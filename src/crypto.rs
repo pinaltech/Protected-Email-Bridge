@@ -302,6 +302,182 @@ impl SessionKey {
         pgp::packet::PacketTrait::to_writer_with_header(&pkesk, &mut out)?;
         Ok(out)
     }
+
+    /// A fresh random AES-256 session key (§15.5.4, §16.10.4).
+    pub fn generate() -> Self {
+        Self {
+            algorithm: SymmetricKeyAlgorithm::AES256,
+            key: Zeroizing::new(crate::util::random_bytes(32)),
+        }
+    }
+
+    /// Rebuild a session key from its raw octets and wire algorithm name
+    /// (`BodyKey`, `AttachmentKeys`).
+    pub fn from_raw(key: &[u8], algorithm: &str) -> Result<Self> {
+        let algorithm = match algorithm.to_ascii_lowercase().as_str() {
+            "aes128" => SymmetricKeyAlgorithm::AES128,
+            "aes192" => SymmetricKeyAlgorithm::AES192,
+            "aes256" | "" => SymmetricKeyAlgorithm::AES256,
+            "3des" => SymmetricKeyAlgorithm::TripleDES,
+            "cast5" => SymmetricKeyAlgorithm::CAST5,
+            other => return Err(Error::Pgp(format!("unknown session key algorithm {other}"))),
+        };
+        if key.len() != algorithm.key_size() {
+            return Err(Error::Pgp("session key has the wrong length".into()));
+        }
+        Ok(Self {
+            algorithm,
+            key: Zeroizing::new(key.to_vec()),
+        })
+    }
+
+    /// Encrypt `data` with this session key, returning **only** the
+    /// symmetrically encrypted data packet (no key packets, §15.5.4 step
+    /// 3.2, §16.10.4).
+    pub fn encrypt_data(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let mut builder = MessageBuilder::from_bytes("", data.to_vec()).seipd_v1(rng(), self.algorithm);
+        builder.set_session_key(RawSessionKey::from(self.key.to_vec()))?;
+        Ok(builder.to_vec(rng())?)
+    }
+
+    /// Decrypt a bare symmetrically encrypted data packet (or a message
+    /// whose key packets are ignored) with this session key.
+    pub fn decrypt_data(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let bin = to_binary(data)?;
+        let msg = Message::from_bytes(&bin[..])?;
+        let plain = PlainSessionKey::V3_4 {
+            sym_alg: self.algorithm,
+            key: RawSessionKey::from(self.key.to_vec()),
+        };
+        let msg = msg.decrypt_with_session_key(plain)?;
+        let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
+        Ok(msg.as_data_vec()?)
+    }
+
+    /// Encrypt this session key with a password, returning a binary v4 SKESK
+    /// packet (password-protected mail, §16.10.6 scheme 2).
+    pub fn encrypt_with_password(&self, password: &[u8]) -> Result<Vec<u8>> {
+        let esk = pgp::packet::SymKeyEncryptedSessionKey::encrypt_v4(
+            &pw(password),
+            &RawSessionKey::from(self.key.to_vec()),
+            pgp::types::StringToKey::new_default(rng()),
+            self.algorithm,
+        )?;
+        let mut out = Vec::new();
+        pgp::packet::PacketTrait::to_writer_with_header(&esk, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// Encrypt `data` to a public key (no signature), returning a binary
+/// message.
+pub fn encrypt_to_public(data: &[u8], key: &SignedPublicKey) -> Result<Vec<u8>> {
+    let mut builder = MessageBuilder::from_bytes("", data.to_vec())
+        .seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
+    match encryption_key(key)? {
+        EncTarget::Subkey(k) => builder.encrypt_to_key(rng(), k)?,
+        EncTarget::Primary(k) => builder.encrypt_to_key(rng(), k)?,
+    };
+    Ok(builder.to_vec(rng())?)
+}
+
+/// Encrypt `data` with a password (symmetric message, armored), e.g. the
+/// `EncToken` of password-protected mail (§16.10.6).
+pub fn encrypt_with_password_armored(data: &[u8], password: &[u8]) -> Result<String> {
+    let mut builder = MessageBuilder::from_bytes("", data.to_vec())
+        .seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
+    builder.encrypt_with_password(pgp::types::StringToKey::new_default(rng()), &pw(password))?;
+    let bin = builder.to_vec(rng())?;
+    armor_message(&bin, None)
+}
+
+/// Decrypt a message encrypted with a password (§16.9.2 step 1).
+pub fn decrypt_with_password(data: &[u8], password: &[u8]) -> Result<Vec<u8>> {
+    let bin = to_binary(data)?;
+    let msg = Message::from_bytes(&bin[..])?;
+    let msg = msg.decrypt_with_password(&pw(password))?;
+    let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
+    Ok(msg.as_data_vec()?)
+}
+
+/// Generate an OpenPGP key pair (Ed25519 primary key with a Curve25519
+/// encryption subkey, §16.4.3 step 1) protected with `passphrase`, and
+/// return it armored and locked.
+pub fn generate_key(user_id: &str, passphrase: &[u8]) -> Result<String> {
+    use pgp::composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder};
+    use pgp::crypto::ecc_curve::ECCCurve;
+    let pass = String::from_utf8_lossy(passphrase).to_string();
+    let mut enc = SubkeyParamsBuilder::default();
+    enc.key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+        .can_sign(false)
+        .can_encrypt(EncryptionCaps::All)
+        .can_authenticate(false)
+        .passphrase(Some(pass.clone()));
+    let mut params = SecretKeyParamsBuilder::default();
+    params
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(true)
+        .can_encrypt(EncryptionCaps::None)
+        .primary_user_id(user_id.into())
+        .passphrase(Some(pass))
+        .subkeys(vec![
+            enc.build()
+                .map_err(|e| Error::Pgp(format!("key parameters: {e}")))?,
+        ]);
+    let key = params
+        .build()
+        .map_err(|e| Error::Pgp(format!("key parameters: {e}")))?
+        .generate(rng())?;
+    Ok(key.to_armored_string(Default::default())?)
+}
+
+/// Re-protect an armored secret key: unlock it with `old` and lock it with
+/// `new` (password change, §16.4.7).
+pub fn reprotect_key(armored: &str, old: &[u8], new: &[u8]) -> Result<String> {
+    let mut key = parse_secret_key(armored.as_bytes())?;
+    key.primary_key
+        .remove_password(&pw(old))
+        .map_err(|_| Error::KeyUnlock)?;
+    key.primary_key.set_password(rng(), &pw(new))?;
+    for sk in &mut key.secret_subkeys {
+        sk.key.remove_password(&pw(old)).map_err(|_| Error::KeyUnlock)?;
+        sk.key.set_password(rng(), &pw(new))?;
+    }
+    Ok(key.to_armored_string(Default::default())?)
+}
+
+/// Lowercase hex SHA-256 over the public key packet body of the primary key
+/// and of every subkey (`SHA256Fingerprints` of a signed key list,
+/// §16.4.3 step 3).
+pub fn sha256_fingerprints(key: &SignedPublicKey) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    let mut out = Vec::new();
+    if let Ok(b) = key.primary_key.to_bytes() {
+        out.push(hex::encode(Sha256::digest(&b)));
+    }
+    for sk in &key.public_subkeys {
+        if let Ok(b) = sk.key.to_bytes() {
+            out.push(hex::encode(Sha256::digest(&b)));
+        }
+    }
+    out
+}
+
+/// Verify a detached signature and return its creation time (Unix seconds),
+/// trying the primary key and each subkey.
+pub fn verify_detached_created(key: &SignedPublicKey, data: &[u8], sig: &[u8]) -> Result<Option<i64>> {
+    let bin = to_binary(sig)?;
+    let parsed = DetachedSignature::from_bytes(&bin[..])?;
+    let ok = parsed.verify(key, data).is_ok()
+        || key.public_subkeys.iter().any(|sk| parsed.verify(&sk.key, data).is_ok());
+    if !ok {
+        return Err(Error::Pgp("signature verification failed".into()));
+    }
+    Ok(parsed
+        .signature
+        .created()
+        .map(|t| t.as_secs() as i64))
 }
 
 /// A secret key together with the passphrase that unlocks it.
@@ -348,6 +524,14 @@ impl UnlockedKey {
 
     pub fn public_key(&self) -> SignedPublicKey {
         self.key.to_public_key()
+    }
+
+    /// A copy of this unlocked key.
+    pub fn duplicate(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            passphrase: self.passphrase.clone(),
+        }
     }
 
     pub fn password(&self) -> Password {
@@ -648,6 +832,39 @@ impl KeyRing {
             }
         }
         Err(Error::Pgp("signature verification failed".into()))
+    }
+
+    /// Verify a detached signature against any key in the ring and return
+    /// the signature's creation time.
+    pub fn verify_detached_created(&self, data: &[u8], sig: &[u8]) -> Result<Option<i64>> {
+        for k in &self.keys {
+            if let Ok(t) = verify_detached_created(&k.public_key(), data, sig) {
+                return Ok(t);
+            }
+        }
+        Err(Error::Pgp("signature verification failed".into()))
+    }
+
+    /// Decrypt a message and verify a detached signature over the
+    /// plaintext, in one operation (§15.4.5 type 3, §15.5.3 step 4). Both
+    /// MUST succeed. Returns the plaintext and the signature creation time.
+    pub fn decrypt_verify_detached(&self, data: &[u8], sig: &[u8]) -> Result<(Vec<u8>, Option<i64>)> {
+        let d = self.decrypt(data)?;
+        let t = self.verify_detached_created(&d.data, sig)?;
+        Ok((d.data, t))
+    }
+
+    /// Encrypt `data` to the first key and produce an armored detached
+    /// signature over the plaintext with the same key (§15.4.5, type 3).
+    pub fn encrypt_sign_detached(&self, data: &[u8]) -> Result<(String, String)> {
+        let msg = self.encrypt_armored(data, false)?;
+        let sig = armor_signature(&self.first()?.sign_detached(data)?)?;
+        Ok((msg, sig))
+    }
+
+    /// The public halves of every key.
+    pub fn public_keys(&self) -> Vec<SignedPublicKey> {
+        self.keys.iter().map(UnlockedKey::public_key).collect()
     }
 }
 

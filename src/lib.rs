@@ -18,6 +18,9 @@
 //! * [`smtp`] — the SMTP submission server and pipeline (§13).
 //! * [`account`] — gateway passwords, address modes and persisted state (§10).
 //! * [`push`] — the mobile push-notification client profile (§14).
+//! * [`mobile`] — the mobile calendar, contacts and event-synchronisation
+//!   profile (§15), the mobile mail client profile (§16) and the optional
+//!   organisation endpoints (Appendix D).
 
 pub mod account;
 pub mod api;
@@ -32,6 +35,7 @@ pub mod import;
 pub mod keys;
 pub mod literal;
 pub mod mime;
+pub mod mobile;
 pub mod push;
 pub mod smtp;
 pub mod srp;

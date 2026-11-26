@@ -1,0 +1,531 @@
+//! Core-domain data (user, addresses, user settings) of the Mobile Client:
+//! the extended data model (§16.5.9, §16.5.10), the endpoints, the core
+//! refresh (§15.3.6) and core change-log processing (§15.3.7).
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::events::{ChangeRef, FetchCache};
+use super::session::MobileSession;
+use super::wire::{extra_flag, flex_bool, flex_i64, null_string};
+use super::{field, get_json, is_not_found};
+use crate::api::ApiClient;
+use crate::api::client::Request;
+use crate::api::types::{Key, event_action};
+use crate::error::Result;
+use crate::util::null_default;
+
+/// Address `Flags` bit 6: bring-your-own-email (§15.6.1).
+pub const ADDRESS_FLAG_BYOE: i64 = 64;
+
+/// Signed key list of an address (§16.5.9).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SignedKeyList {
+    #[serde(default, deserialize_with = "null_string")]
+    pub data: String,
+    #[serde(default, deserialize_with = "null_string")]
+    pub signature: String,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub revision: i64,
+    #[serde(rename = "MinEpochID", default, deserialize_with = "flex_i64")]
+    pub min_epoch_id: i64,
+    #[serde(rename = "MaxEpochID", default, deserialize_with = "flex_i64")]
+    pub max_epoch_id: i64,
+    #[serde(rename = "ExpectedMinEpochID", default, deserialize_with = "flex_i64")]
+    pub expected_min_epoch_id: i64,
+    #[serde(default, deserialize_with = "null_string")]
+    pub obsolescence_token: String,
+}
+
+/// Address (§7.2 with the extensions of §16.5.9).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Address {
+    #[serde(rename = "ID")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_string")]
+    pub email: String,
+    /// `Send` ≠ 0: the address can send.
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub send: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub receive: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub status: i64,
+    #[serde(rename = "Type", default, deserialize_with = "flex_i64")]
+    pub kind: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub order: i64,
+    #[serde(default, deserialize_with = "null_string")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub keys: Vec<Key>,
+    #[serde(rename = "DomainID", default, deserialize_with = "null_string")]
+    pub domain_id: String,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub catch_all: bool,
+    /// HTML address signature.
+    #[serde(default, deserialize_with = "null_string")]
+    pub signature: String,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub flags: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub signed_key_list: SignedKeyList,
+    /// Properties with deployment-defined names (`PROP_HOSTED_MX_FLAG`).
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Address {
+    /// `Status` = 1.
+    pub fn is_enabled(&self) -> bool {
+        self.status == 1
+    }
+    /// `Send` ≠ 0.
+    pub fn can_send(&self) -> bool {
+        self.send != 0
+    }
+    /// Bring-your-own-email address (`Flags` bit 6).
+    pub fn is_byoe(&self) -> bool {
+        self.flags & ADDRESS_FLAG_BYOE != 0
+    }
+    /// The hosted-MX flag named by `PROP_HOSTED_MX_FLAG`.
+    pub fn hosted_mx(&self, prop: &str) -> bool {
+        extra_flag(&self.extra, prop)
+    }
+    /// The primary (first active, else first) key.
+    pub fn primary_key(&self) -> Option<&Key> {
+        self.keys
+            .iter()
+            .find(|k| k.primary)
+            .or_else(|| self.keys.first())
+    }
+}
+
+/// User flags with fixed wire names (§16.5.10).
+pub mod user_flag {
+    pub const HAS_TEMPORARY_PASSWORD: &str = "has-temporary-password";
+    pub const HAS_A_BYOE_ADDRESS: &str = "has-a-byoe-address";
+    pub const NO_LOGIN: &str = "no-login";
+    pub const ONBOARD_CHECKLIST_STORAGE_GRANTED: &str = "onboard-checklist-storage-granted";
+    pub const PROTECTED: &str = "protected";
+    pub const RECOVERY_ATTEMPT: &str = "recovery-attempt";
+    pub const SSO: &str = "sso";
+    pub const TEST_ACCOUNT: &str = "test-account";
+}
+
+/// User (§7.1 with the extensions of §16.5.10).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct User {
+    #[serde(rename = "ID")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_string")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_string")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "null_string")]
+    pub email: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub keys: Vec<Key>,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub used_space: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub max_space: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub max_upload: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub create_time: i64,
+    /// 0 paid, 1 available, 2 overdue, 3 delinquent, 4 not received
+    /// (Appendix C.22).
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub delinquent: i64,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub private: bool,
+    /// 0 none, 1 member, 2 admin.
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub role: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub services: i64,
+    /// Bitmask of subscribed products.
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub subscribed: i64,
+    #[serde(rename = "Type", default, deserialize_with = "flex_i64")]
+    pub kind: i64,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub to_migrate: bool,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub mnemonic_status: i64,
+    #[serde(default, deserialize_with = "flags_map")]
+    pub flags: BTreeMap<String, bool>,
+    /// Per-product used space (`Calendar`, `Contact`, `Drive`, `Mail`,
+    /// `Pass`, …).
+    #[serde(default, deserialize_with = "space_map")]
+    pub product_used_space: BTreeMap<String, i64>,
+}
+
+fn space_map<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, i64>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Object(m) => m
+            .into_iter()
+            .filter_map(|(k, v)| super::wire::value_i64(&v).map(|n| (k, n)))
+            .collect(),
+        _ => BTreeMap::new(),
+    })
+}
+
+fn flags_map<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, bool>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Object(m) => m
+            .into_iter()
+            .map(|(k, v)| (k, super::wire::value_truthy(&v)))
+            .collect(),
+        _ => BTreeMap::new(),
+    })
+}
+
+/// Bit of `Subscribed` for the mail product.
+pub const SUBSCRIBED_MAIL: i64 = 1;
+
+impl User {
+    /// A user flag by its wire name; absent = false.
+    pub fn flag(&self, name: &str) -> bool {
+        self.flags.get(name).copied().unwrap_or(false)
+    }
+    /// Whether the user has a paid mail plan.
+    pub fn has_paid_mail(&self) -> bool {
+        self.subscribed & SUBSCRIBED_MAIL != 0
+    }
+}
+
+/// `{"Value", "Status", "Notify", "Reset"}` (§16.5.10).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RecoverySetting {
+    #[serde(default, deserialize_with = "null_string")]
+    pub value: String,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub status: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub notify: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub reset: i64,
+}
+
+/// `Password` user setting.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PasswordSetting {
+    /// 1 = one password, 2 = two passwords (separate mailbox password).
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub mode: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub expiration_time: i64,
+}
+
+/// A registered security key.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RegisteredKey {
+    #[serde(default, deserialize_with = "null_string")]
+    pub attestation_format: String,
+    #[serde(rename = "CredentialID", default)]
+    pub credential_id: Value,
+    #[serde(default, deserialize_with = "null_string")]
+    pub name: String,
+}
+
+/// `2FA` user setting.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TwoFactorSetting {
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub enabled: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub allowed: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub expiration_time: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub registered_keys: Vec<RegisteredKey>,
+}
+
+/// `HighSecurity` user setting.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct HighSecurity {
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub eligible: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub value: i64,
+}
+
+/// User settings (§8.12 with the extensions of §16.5.10).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserSettings {
+    #[serde(default, deserialize_with = "null_default")]
+    pub password: PasswordSetting,
+    #[serde(rename = "2FA", default, deserialize_with = "null_default")]
+    pub two_factor: TwoFactorSetting,
+    /// Appendix C.14: 0 = default (Monday), 1 = Monday, 6 = Saturday,
+    /// 7 = Sunday.
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub week_start: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub date_format: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub time_format: i64,
+    #[serde(default, deserialize_with = "null_string")]
+    pub locale: String,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub telemetry: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub crash_reports: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub device_recovery: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub email: RecoverySetting,
+    #[serde(default, deserialize_with = "null_default")]
+    pub phone: RecoverySetting,
+    #[serde(default, deserialize_with = "null_default")]
+    pub high_security: HighSecurity,
+    #[serde(default)]
+    pub referral: Value,
+}
+
+/// The core replica.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoreState {
+    pub user: Option<User>,
+    pub user_settings: Option<UserSettings>,
+    pub addresses: BTreeMap<String, Address>,
+}
+
+impl CoreState {
+    /// Addresses sorted by `Order`.
+    pub fn sorted_addresses(&self) -> Vec<Address> {
+        let mut v: Vec<Address> = self.addresses.values().cloned().collect();
+        v.sort_by_key(|a| a.order);
+        v
+    }
+
+    /// The address whose email equals `email` (case-insensitive).
+    pub fn address_by_email(&self, email: &str) -> Option<&Address> {
+        self.addresses
+            .values()
+            .find(|a| a.email.eq_ignore_ascii_case(email.trim()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoints
+// ---------------------------------------------------------------------------
+
+/// `GET /core/v4/users`.
+pub async fn get_user(api: &ApiClient) -> Result<User> {
+    field(
+        &get_json(api, Request::get("/core/v4/users")).await?,
+        "User",
+    )
+}
+
+/// `GET /core/v4/addresses`.
+pub async fn get_addresses(api: &ApiClient) -> Result<Vec<Address>> {
+    field(
+        &get_json(api, Request::get("/core/v4/addresses")).await?,
+        "Addresses",
+    )
+}
+
+/// `GET /core/v4/addresses/{id}`.
+pub async fn get_address(api: &ApiClient, id: &str) -> Result<Address> {
+    field(
+        &get_json(api, Request::get(format!("/core/v4/addresses/{id}"))).await?,
+        "Address",
+    )
+}
+
+/// `GET /core/v4/settings`.
+pub async fn get_user_settings(api: &ApiClient) -> Result<UserSettings> {
+    field(
+        &get_json(api, Request::get("/core/v4/settings")).await?,
+        "UserSettings",
+    )
+}
+
+/// `PUT /core/v4/addresses/{id}` with `{"DisplayName"?, "Signature"?}`
+/// (Appendix D.7).
+pub async fn update_address(
+    api: &ApiClient,
+    id: &str,
+    display_name: Option<&str>,
+    signature: Option<&str>,
+) -> Result<Address> {
+    let mut body = Map::new();
+    if let Some(d) = display_name {
+        body.insert("DisplayName".into(), d.into());
+    }
+    if let Some(s) = signature {
+        body.insert("Signature".into(), s.into());
+    }
+    field(
+        &get_json(
+            api,
+            Request::put(format!("/core/v4/addresses/{id}")).json(Value::Object(body)),
+        )
+        .await?,
+        "Address",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Processing
+// ---------------------------------------------------------------------------
+
+/// Typed core-domain payload (§15.3.2).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CoreEvent {
+    #[serde(default, deserialize_with = "null_default")]
+    pub users: Vec<ChangeRef>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub addresses: Vec<ChangeRef>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub user_settings: Vec<ChangeRef>,
+}
+
+/// Core refresh (§15.3.6): fetch addresses, user and settings concurrently,
+/// then replace the replica in one transaction.
+pub async fn refresh(session: &MobileSession) -> Result<()> {
+    let api = &session.api;
+    let (addresses, user, settings) =
+        tokio::join!(get_addresses(api), get_user(api), get_user_settings(api));
+    let (addresses, user, settings) = (addresses?, user?, settings?);
+    session.replica.transaction(|s| {
+        let keep: HashSet<&str> = addresses.iter().map(|a| a.id.as_str()).collect();
+        s.core.addresses.retain(|id, _| keep.contains(id.as_str()));
+        for a in &addresses {
+            s.core.addresses.insert(a.id.clone(), a.clone());
+        }
+        s.core.user = Some(user.clone());
+        s.core.user_settings = Some(settings.clone());
+        Ok(())
+    })?;
+    session.invalidate_keys();
+    Ok(())
+}
+
+/// Core change-log processing (§15.3.7).
+pub async fn apply_event(
+    session: &MobileSession,
+    ev: &CoreEvent,
+    cache: &FetchCache,
+) -> Result<()> {
+    let api = &session.api;
+    // Fetch phase.
+    let user_fut = async {
+        if ev.users.is_empty() {
+            return Ok(None);
+        }
+        if let Some(u) = cache.get::<User>("user", "") {
+            return Ok(Some(u));
+        }
+        let u = get_user(api).await?;
+        cache.put("user", "", &u);
+        Ok::<_, crate::Error>(Some(u))
+    };
+    let settings_fut = async {
+        if ev.user_settings.is_empty() {
+            return Ok(None);
+        }
+        if let Some(s) = cache.get::<UserSettings>("user-settings", "") {
+            return Ok(Some(s));
+        }
+        let s = get_user_settings(api).await?;
+        cache.put("user-settings", "", &s);
+        Ok::<_, crate::Error>(Some(s))
+    };
+    let addr_futs = ev
+        .addresses
+        .iter()
+        .filter(|r| r.action != event_action::DELETE)
+        .map(|r| async move {
+            if let Some(a) = cache.get::<Address>("address", &r.id) {
+                return Ok((r.id.clone(), Some(a)));
+            }
+            match get_address(api, &r.id).await {
+                Ok(a) => {
+                    cache.put("address", &r.id, &a);
+                    Ok((r.id.clone(), Some(a)))
+                }
+                Err(e) if is_not_found(&e) => Ok((r.id.clone(), None)),
+                Err(e) => Err(e),
+            }
+        });
+    let (user, settings, addrs) =
+        tokio::join!(user_fut, settings_fut, futures::future::join_all(addr_futs));
+    let user = user?;
+    let settings = settings?;
+    let mut fetched: BTreeMap<String, Option<Address>> = BTreeMap::new();
+    for a in addrs {
+        let (id, a) = a?;
+        fetched.insert(id, a);
+    }
+
+    // Apply phase.
+    let mut invalidate = false;
+    session.replica.transaction(|s| {
+        if let Some(u) = &user {
+            s.core.user = Some(u.clone());
+            invalidate = true;
+        }
+        if let Some(st) = &settings {
+            s.core.user_settings = Some(st.clone());
+        }
+        for r in &ev.addresses {
+            if r.action == event_action::DELETE {
+                s.core.addresses.remove(&r.id);
+            } else if let Some(Some(a)) = fetched.get(&r.id) {
+                s.core.addresses.insert(a.id.clone(), a.clone());
+            }
+            invalidate = true;
+        }
+        Ok(())
+    })?;
+    if invalidate {
+        session.invalidate_keys();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_flags_and_address_extensions() {
+        let u: User = serde_json::from_value(serde_json::json!({
+            "ID": "u", "Flags": {"has-temporary-password": true, "no-login": false, "custom": 1},
+            "Subscribed": 1, "Private": 1
+        }))
+        .unwrap();
+        assert!(u.flag(user_flag::HAS_TEMPORARY_PASSWORD));
+        assert!(!u.flag(user_flag::NO_LOGIN));
+        assert!(u.flag("custom"));
+        assert!(u.has_paid_mail() && u.private);
+        let a: Address = serde_json::from_value(serde_json::json!({
+            "ID": "a", "Email": "x@y", "Send": 1, "Status": 1, "Flags": 64, "HostedMx": true, "SignedKeyList": null
+        }))
+        .unwrap();
+        assert!(a.is_byoe() && a.can_send() && a.is_enabled());
+        assert!(a.hosted_mx("HostedMx"));
+        assert!(!a.hosted_mx(""));
+    }
+}

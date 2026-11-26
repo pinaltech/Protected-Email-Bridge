@@ -604,6 +604,8 @@ fn text_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::E
 /// Event refresh bits (§7.7).
 pub mod refresh_flag {
     pub const MAIL: i64 = 1;
+    /// Contacts refresh required (§15.3.10). Not used by the Gateway.
+    pub const CONTACTS: i64 = 2;
     pub const ALL: i64 = 255;
 }
 

@@ -89,6 +89,8 @@ pub(crate) struct Request {
     pub authenticated: bool,
     /// `x-pm-appversion` for this request in place of the configured one.
     pub app_version: Option<String>,
+    /// Total time budget of this request (§16.3.5).
+    pub timeout: Option<Duration>,
 }
 
 impl Request {
@@ -101,6 +103,7 @@ impl Request {
             body: Body::None,
             authenticated: true,
             app_version: None,
+            timeout: None,
         }
     }
     pub fn get(path: impl Into<String>) -> Self {
@@ -140,12 +143,34 @@ impl Request {
         self.authenticated = false;
         self
     }
+    /// Give this request a total time budget (§16.3.5).
+    pub fn timeout(mut self, d: Duration) -> Self {
+        self.timeout = Some(d);
+        self
+    }
+    /// Append query parameters.
+    pub fn queries(mut self, pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.query.extend(pairs);
+        self
+    }
 }
 
 /// A raw successful response.
 #[derive(Debug)]
 pub(crate) struct RawResponse {
     pub body: Vec<u8>,
+    /// Response headers (lower-case names).
+    pub headers: Vec<(String, String)>,
+}
+
+impl RawResponse {
+    /// First value of response header `name` (case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 impl RawResponse {
@@ -157,12 +182,122 @@ impl RawResponse {
 const DEFAULT_USER_AGENT: &str = "NoClient/0.0.1";
 const UNKNOWN_SMTP_AGENT: &str = "UnknownClient/0.0.1";
 
+/// Locale headers re-evaluated on every request (§16.3.9).
+pub trait LocaleProvider: Send + Sync {
+    /// `Accept-Language`: the device locale, if the platform provides one.
+    fn accept_language(&self) -> Option<String>;
+    /// `x-pm-locale`: the locale of the account settings, once known.
+    fn account_locale(&self) -> Option<String>;
+}
+
+/// A human-verification challenge decoded from a 422 / 9001 response
+/// (§16.3.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HumanVerificationChallenge {
+    pub token: String,
+    pub methods: Vec<String>,
+    pub web_url: String,
+    pub direct: bool,
+    pub expires_at: i64,
+    pub description: String,
+}
+
+impl HumanVerificationChallenge {
+    /// Decode the `Details` of an API error with code 9001.
+    pub fn from_error(e: &ApiError) -> Option<Self> {
+        if e.code != 9001 {
+            return None;
+        }
+        let d = e.details.as_ref()?;
+        let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        Some(Self {
+            token: s("HumanVerificationToken"),
+            methods: d
+                .get("HumanVerificationMethods")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
+            web_url: s("WebUrl"),
+            direct: d.get("Direct").and_then(Value::as_i64).unwrap_or(0) != 0,
+            expires_at: d.get("ExpiresAt").and_then(Value::as_i64).unwrap_or(0),
+            description: s("Description"),
+        })
+    }
+}
+
+/// The solution of a human-verification challenge: the token and its type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolvedVerification {
+    pub token: String,
+    pub token_type: String,
+}
+
+/// Completes human-verification challenges on the Service-hosted page at
+/// `WebUrl` (§16.3.4) and returns the resulting token and token type, or
+/// `None` when the challenge failed or was abandoned.
+pub trait HumanVerifier: Send + Sync {
+    fn verify(
+        &self,
+        challenge: HumanVerificationChallenge,
+    ) -> futures::future::BoxFuture<'static, Option<SolvedVerification>>;
+}
+
+/// Re-establishes connectivity after a network failure, e.g. by racing the
+/// direct and alternative-routing hosts again and installing the winner
+/// with [`ApiClient::set_route`] (§16.3.8 step 6). Returns whether the
+/// failed request should be repeated.
+pub trait RouteRecovery: Send + Sync {
+    fn recover<'a>(&'a self, api: &'a ApiClient) -> futures::future::BoxFuture<'a, bool>;
+}
+
 /// Options for [`ApiClient::with_options`].
 #[derive(Clone, Default)]
 pub struct ClientOptions {
     /// Called on every certificate pin mismatch, e.g. to report it to the
     /// Service (§4.10). The connection is refused regardless.
     pub pin_failure: Option<super::pinning::PinFailureHook>,
+    /// `x-pm-appversion` for every request in place of the configured one
+    /// (the Mobile Client's `<platform>-<product>@<version>`, §16.3.1).
+    pub app_version: Option<String>,
+    /// Keep a per-session cookie jar (§16.3.9).
+    pub cookies: bool,
+    /// Locale headers (§16.3.9).
+    pub locale: Option<Arc<dyn LocaleProvider>>,
+    /// Inline human verification for every request (§16.3.4).
+    pub human_verifier: Option<Arc<dyn HumanVerifier>>,
+    /// Total time budget of a request (§16.3.8: 60 s by default for the
+    /// Mobile Client).
+    pub request_timeout: Option<Duration>,
+    /// TCP connect timeout (default 30 s; 5 s for the Mobile Client).
+    pub connect_timeout: Option<Duration>,
+    /// HTTP/2 keep-alive ping interval.
+    pub http2_keep_alive: Option<Duration>,
+    /// Disable the transport-level retries of §4.5 (the Mobile Client's
+    /// queues decide about retries themselves, §16.3.6).
+    pub no_transport_retries: bool,
+    /// Called when a request fails without an HTTP response; when it
+    /// returns `true` the request is repeated once.
+    pub route_recovery: Option<Arc<dyn RouteRecovery>>,
+}
+
+/// Where requests go: the base URL, extra headers, DNS overrides and pins
+/// (direct or alternative routing, §16.3.8).
+#[derive(Debug, Clone, Default)]
+pub struct Route {
+    /// Base URL; empty = `API_BASE_URL`.
+    pub base_url: String,
+    /// Headers added to every request (e.g. `x-pm-doh-host`).
+    pub headers: Vec<(String, String)>,
+    /// Host name → addresses used instead of system DNS.
+    pub resolve: Vec<(String, Vec<std::net::SocketAddr>)>,
+    /// Certificate pins; `None` = `API_TLS_PINS`.
+    pub pins: Option<Vec<String>>,
+}
+
+struct HttpState {
+    http: reqwest::Client,
+    base_url: String,
+    headers: Vec<(String, String)>,
 }
 
 /// Authenticated HTTPS/JSON client for the Service.
@@ -172,7 +307,9 @@ pub struct ApiClient {
 }
 
 struct Inner {
-    http: reqwest::Client,
+    http: std::sync::RwLock<HttpState>,
+    opts: ClientOptions,
+    jar: Arc<reqwest::cookie::Jar>,
     cfg: Arc<DeploymentConfig>,
     tokens: RwLock<SessionTokens>,
     refresh_lock: Mutex<()>,
@@ -194,18 +331,14 @@ impl ApiClient {
 
     /// Create a client with extra options (e.g. a pin-failure hook).
     pub fn with_options(cfg: Arc<DeploymentConfig>, opts: ClientOptions) -> Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .https_only(cfg.api_base_url.starts_with("https://"))
-            .connect_timeout(Duration::from_secs(30));
-        if !cfg.api_tls_pins.is_empty() {
-            let tls = super::pinning::pinned_client_config(&cfg.api_tls_pins, opts.pin_failure)?;
-            builder = builder.tls_backend_preconfigured(tls);
-        }
-        let http = builder.build().map_err(|e| Error::Network(e.to_string()))?;
+        let jar = Arc::new(reqwest::cookie::Jar::default());
+        let http = build_http(&cfg, &opts, &jar, &Route::default())?;
         let (tx, _rx) = watch::channel(true);
         Ok(Self {
             inner: Arc::new(Inner {
-                http,
+                http: std::sync::RwLock::new(http),
+                opts,
+                jar,
                 cfg,
                 tokens: RwLock::new(SessionTokens::default()),
                 refresh_lock: Mutex::new(()),
@@ -222,6 +355,29 @@ impl ApiClient {
 
     pub fn config(&self) -> &DeploymentConfig {
         &self.inner.cfg
+    }
+
+    /// Switch the route of later requests (alternative routing, §16.3.8).
+    /// Session tokens and cookies are kept.
+    pub fn set_route(&self, route: &Route) -> Result<()> {
+        let state = build_http(&self.inner.cfg, &self.inner.opts, &self.inner.jar, route)?;
+        *self.inner.http.write().expect("route lock") = state;
+        Ok(())
+    }
+
+    /// The base URL requests currently go to.
+    pub fn base_url(&self) -> String {
+        self.inner.http.read().expect("route lock").base_url.clone()
+    }
+
+    /// Cookies the jar would send to `url` (§16.3.9), for diagnostics.
+    pub fn cookies_for(&self, url: &str) -> Option<String> {
+        use reqwest::cookie::CookieStore;
+        let url = url.parse().ok()?;
+        self.inner
+            .jar
+            .cookies(&url)
+            .and_then(|v| v.to_str().ok().map(str::to_string))
     }
 
     /// Install the session tokens (after login or when resuming).
@@ -315,10 +471,33 @@ impl ApiClient {
     /// Execute a request, applying transport-level retry (§4.5) and access
     /// token refresh (§4.7). Returns the raw successful response.
     pub(crate) async fn send(&self, req: Request) -> Result<RawResponse> {
-        match self.send_with_retry(&req).await {
+        let mut result = self.send_refreshing(&req).await;
+        if matches!(result, Err(Error::Network(_)))
+            && let Some(r) = self.inner.opts.route_recovery.clone()
+            && r.recover(self).await
+        {
+            result = self.send_refreshing(&req).await;
+        }
+        // Inline human verification (§16.3.4): solve and repeat once; on
+        // failure the original 422 goes back to the caller unchanged.
+        if let (Err(Error::Api(e)), Some(hv)) = (&result, self.inner.opts.human_verifier.clone())
+            && e.status == 422
+            && let Some(challenge) = HumanVerificationChallenge::from_error(e)
+            && let Some(solved) = hv.verify(challenge).await
+        {
+            let req = req
+                .header("x-pm-human-verification-token", solved.token)
+                .header("x-pm-human-verification-token-type", solved.token_type);
+            return self.send_with_retry(&req).await;
+        }
+        result
+    }
+
+    async fn send_refreshing(&self, req: &Request) -> Result<RawResponse> {
+        match self.send_with_retry(req).await {
             Err(Error::Api(e)) if e.status == 401 && req.authenticated => {
                 self.refresh().await?;
-                self.send_with_retry(&req).await
+                self.send_with_retry(req).await
             }
             other => other,
         }
@@ -370,6 +549,9 @@ impl ApiClient {
                 None
             };
             let result = self.execute_once(req, tokens.as_ref()).await;
+            if self.inner.opts.no_transport_retries {
+                return result;
+            }
             let wait = match &result {
                 Err(Error::Api(e)) if e.status == 429 || e.status == 503 => {
                     let base = e
@@ -401,24 +583,37 @@ impl ApiClient {
         req: &Request,
         tokens: Option<&SessionTokens>,
     ) -> Result<RawResponse> {
-        let url = format!(
-            "{}{}",
-            self.inner.cfg.api_base_url.trim_end_matches('/'),
-            req.path
-        );
-        let mut rb = self
-            .inner
-            .http
+        let (http, base, route_headers) = {
+            let s = self.inner.http.read().expect("route lock");
+            (s.http.clone(), s.base_url.clone(), s.headers.clone())
+        };
+        let url = format!("{}{}", base.trim_end_matches('/'), req.path);
+        let mut rb = http
             .request(req.method.clone(), &url)
             .header(
                 "x-pm-appversion",
                 req.app_version
                     .clone()
+                    .or_else(|| self.inner.opts.app_version.clone())
                     .unwrap_or_else(|| self.inner.cfg.app_version_header()),
             )
             .header("User-Agent", self.user_agent().await);
+        for (k, v) in &route_headers {
+            rb = rb.header(k, v);
+        }
+        if let Some(l) = &self.inner.opts.locale {
+            if let Some(v) = l.accept_language() {
+                rb = rb.header("Accept-Language", v);
+            }
+            if let Some(v) = l.account_locale() {
+                rb = rb.header("x-pm-locale", v);
+            }
+        }
         if !req.query.is_empty() {
             rb = rb.query(&req.query);
+        }
+        if let Some(t) = req.timeout {
+            rb = rb.timeout(t);
         }
         if let Some(t) = tokens {
             if !t.uid.is_empty() {
@@ -471,6 +666,11 @@ impl ApiClient {
             let offset = server.as_secs() as i64 - crate::util::now_unix();
             self.inner.clock_offset.store(offset, Ordering::Relaxed);
         }
+        let headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+            .collect();
         let retry_after = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
@@ -487,7 +687,7 @@ impl ApiClient {
         if status.as_u16() >= 400 {
             return Err(Error::Api(decode_api_error(status, &body, retry_after)));
         }
-        Ok(RawResponse { body })
+        Ok(RawResponse { body, headers })
     }
 
     /// Perform a token refresh (§5.5.1, §4.7).
@@ -553,6 +753,45 @@ impl ApiClient {
         }
         req
     }
+}
+
+fn build_http(
+    cfg: &DeploymentConfig,
+    opts: &ClientOptions,
+    jar: &Arc<reqwest::cookie::Jar>,
+    route: &Route,
+) -> Result<HttpState> {
+    let base_url = if route.base_url.is_empty() {
+        cfg.api_base_url.clone()
+    } else {
+        route.base_url.clone()
+    };
+    let mut builder = reqwest::Client::builder()
+        .https_only(base_url.starts_with("https://"))
+        .connect_timeout(opts.connect_timeout.unwrap_or(Duration::from_secs(30)));
+    if let Some(t) = opts.request_timeout {
+        builder = builder.timeout(t);
+    }
+    if let Some(k) = opts.http2_keep_alive {
+        builder = builder.http2_keep_alive_interval(k);
+    }
+    if opts.cookies {
+        builder = builder.cookie_provider(jar.clone());
+    }
+    for (host, addrs) in &route.resolve {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    let pins = route.pins.as_ref().unwrap_or(&cfg.api_tls_pins);
+    if !pins.is_empty() {
+        let tls = super::pinning::pinned_client_config(pins, opts.pin_failure.clone())?;
+        builder = builder.tls_backend_preconfigured(tls);
+    }
+    let http = builder.build().map_err(|e| Error::Network(e.to_string()))?;
+    Ok(HttpState {
+        http,
+        base_url,
+        headers: route.headers.clone(),
+    })
 }
 
 fn decode_api_error(status: StatusCode, body: &[u8], retry_after: Option<u64>) -> ApiError {

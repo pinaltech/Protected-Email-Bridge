@@ -77,6 +77,101 @@ impl DeploymentConfig {
     }
 }
 
+/// Deployment constants used only by the Mobile Client profiles (§3.1,
+/// §15, §16). Like [`DeploymentConfig`] they are fixed by the Service
+/// operator and MUST be supplied by the embedding application.
+#[derive(Debug, Clone, Default)]
+pub struct MobileConfig {
+    /// `SERVICE_MAIL_DOMAINS` — mail domains hosted by the Service
+    /// (§15.4.10). Compared case-insensitively.
+    pub service_mail_domains: Vec<String>,
+    /// `ICAL_PRODID` — the iCalendar `PRODID` of produced objects (§15.6.15).
+    pub ical_prodid: String,
+    /// `PROP_HOSTED_FLAG` — JSON property name of the hosted-address IntBool.
+    pub prop_hosted_flag: String,
+    /// `PROP_HOSTED_MX_FLAG` — JSON property name of the hosted-MX boolean.
+    pub prop_hosted_mx_flag: String,
+    /// `PROP_ALIAS_SERVICE_FLAG` — JSON property name of the alias-service
+    /// IntBool on a message Sender.
+    pub prop_alias_service_flag: String,
+    /// `PROP_BRAND_FOOTER` — mail-setting name of the operator footer switch
+    /// (a client preference, §16.5.7).
+    pub prop_brand_footer: String,
+    /// `PROP_BRAND_FOOTER_REFERRAL` — mail-setting name of the referral link
+    /// switch.
+    pub prop_brand_footer_referral: String,
+    /// `FLAG_NO_HOSTED_ADDRESS` — user flag name: no Service-hosted address.
+    pub flag_no_hosted_address: String,
+    /// `PROP_INTERNAL_INVITE_FLAG` — JSON property name of the IntBool on a
+    /// calendar event marking an invitation between Service users.
+    pub prop_internal_invite_flag: String,
+    /// `QUOTE_CLASS` — HTML class of quoted previous messages. Listed in
+    /// §3.1; no procedure of the current specification uses it.
+    pub quote_class: String,
+    /// `SIGNATURE_BLOCK_CLASS` — HTML class of the draft signature block.
+    /// Listed in §3.1; no procedure of the current specification uses it.
+    pub signature_block_class: String,
+    /// `API_DOMAIN` — DNS domain of the API hosts (§16.3.8).
+    pub api_domain: String,
+    /// `ALT_ROUTING_DOMAIN` — DNS domain of alternative-routing names.
+    pub alt_routing_domain: String,
+    /// `API_TLS_PINS_ALT` — SPKI SHA-256 pins (B64) of alternative-routing
+    /// hosts. Never used for direct hosts, and vice versa.
+    pub api_tls_pins_alt: Vec<String>,
+    /// `INTENT_HOSTED` — `Intent` value of the Service's own password login.
+    pub intent_hosted: String,
+    /// `MOBILE_FOOTER_SIGNATURE` — the operator footer. Listed in §3.1; no
+    /// procedure of the current specification uses it.
+    pub mobile_footer_signature: String,
+    /// The mobile platform token of `x-pm-appversion` (`android` or `ios`).
+    pub platform: String,
+    /// The product token of `x-pm-appversion` (`mail` for this profile).
+    pub product: String,
+    /// The application's semantic version.
+    pub version: String,
+}
+
+impl MobileConfig {
+    /// `<platform>-<product>@<version>` (§16.3.1).
+    pub fn app_version_header(&self) -> String {
+        format!("{}@{}", self.client_id(), self.version)
+    }
+
+    /// The client identifier `<platform>-<product>` (§16.3.1).
+    pub fn client_id(&self) -> String {
+        format!("{}-{}", self.platform, self.product)
+    }
+
+    /// `https://<product>-api.<API_DOMAIN>/` (§16.3.8, mobile and desktop).
+    pub fn api_host_url(&self) -> String {
+        format!("https://{}/", self.api_host())
+    }
+
+    /// The direct API host name `<product>-api.<API_DOMAIN>`.
+    pub fn api_host(&self) -> String {
+        format!("{}-api.{}", self.product, self.api_domain)
+    }
+
+    /// `https://<product>.<API_DOMAIN>/api` (§16.3.8, web clients).
+    pub fn web_api_url(&self) -> String {
+        format!("https://{}.{}/api", self.product, self.api_domain)
+    }
+
+    /// Whether `domain` is one of `SERVICE_MAIL_DOMAINS`.
+    pub fn is_service_domain(&self, domain: &str) -> bool {
+        self.service_mail_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(domain.trim()))
+    }
+
+    /// Whether `host` is `API_DOMAIN` or under it: `API_TLS_PINS` apply.
+    pub fn is_api_domain_host(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let dom = self.api_domain.trim_end_matches('.').to_ascii_lowercase();
+        !dom.is_empty() && (host == dom || host.ends_with(&format!(".{dom}")))
+    }
+}
+
 /// `linux`, `macos` or `windows`.
 pub fn platform_token() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -224,6 +319,54 @@ pub mod limits {
     pub const SRP_LEN: usize = 256;
 
     pub const BCRYPT_COST: u32 = 10;
+
+    /// Mobile Client profile values (§15, §16, Appendix B).
+    pub mod mobile {
+        use std::time::Duration;
+
+        pub const DOMAIN_EVENT_CHAIN_CAP: usize = 50;
+        pub const EVENT_SUBSCRIBER_ATTEMPTS: usize = 3;
+        pub const CONTACT_PAGE_SIZE_DEFAULT: usize = 200;
+        pub const CONTACT_SYNC_PAGE_SIZE: usize = 1000;
+        pub const CONTACT_GROUP_CHUNK: usize = 50;
+        pub const CALENDAR_EVENTS_PAGE_SIZE: usize = 100;
+        pub const VTIMEZONE_MAX_PER_REQUEST: usize = 10;
+        pub const CALENDAR_KEY_USER_ID: &str = "Calendar key <Calendar key>";
+        pub const CALENDAR_PASSPHRASE_OCTETS: usize = 32;
+        pub const RSVP_ATTACHMENT_NAME: &str = "invite.ics";
+        pub const RSVP_ATTACHMENT_TYPE: &str = "text/calendar; method=reply";
+
+        pub const LISTING_PAGE_SIZE_CAP: usize = 200;
+        pub const LISTING_LIMIT_CAP: usize = 150;
+        pub const IDS_PER_LISTING_REQUEST: usize = 50;
+        pub const MAIL_EVENT_FETCH_CHUNK: usize = 50;
+        pub const MESSAGE_BULK_ACTION_CHUNK: usize = 150;
+        pub const ROLLBACK_REFETCH_BATCH: usize = 50;
+        pub const REFRESH_REVALIDATION_PAGE: usize = 50;
+        pub const HISTORY_BACKFILL_PAGE: usize = 200;
+        pub const INCOMING_DEFAULTS_PAGE_SIZE: usize = 100;
+        pub const ATTACHMENTS_PER_MESSAGE: usize = 100;
+        pub const ATTACHMENT_TOTAL_SIZE: u64 = 25 * super::MIB;
+        pub const ATTACHMENT_UPLOAD_ATTEMPTS: u32 = 4;
+        pub const UNSUBSCRIBE_ATTEMPTS: u32 = 3;
+        pub const LARGE_TRANSFER_BUDGET: Duration = Duration::from_secs(120);
+        pub const DELAY_SEND_SECONDS_DEFAULT: i64 = 10;
+        pub const SCHEDULED_MESSAGES_CAP: i64 = 100;
+        pub const MIN_EXPIRATION: Duration = Duration::from_secs(15 * 60);
+        pub const MESSAGE_PASSWORD_MIN_LEN: usize = 8;
+        pub const TRACKER_RECHECK: Duration = Duration::from_secs(3 * 24 * 3600);
+        pub const FORK_SELECTOR_LEN: usize = 20;
+        pub const FORK_USER_CODE_LEN: usize = 8;
+        pub const NEW_KEY_SALT_OCTETS: usize = 16;
+        pub const NEW_SRP_SALT_OCTETS: usize = 10;
+        pub const ADDRESS_KEY_TOKEN_OCTETS: usize = 32;
+        pub const RSVP_SUBJECT_PREFIX: &str = "Re: ";
+        pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+        pub const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+        pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+        pub const HTTP2_KEEPALIVE: Duration = Duration::from_secs(5);
+        pub const DOH_TIMEOUT: Duration = Duration::from_secs(10);
+    }
 }
 
 #[cfg(test)]

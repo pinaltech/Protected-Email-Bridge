@@ -95,6 +95,11 @@ pub enum Error {
     #[error("TLS error: {0}")]
     Tls(String),
 
+    /// The local database could not be acquired in time (§15.3.5,
+    /// §16.3.6). Retryable.
+    #[error("timed out acquiring the local database")]
+    LocalStorageTimeout,
+
     #[error("{0}")]
     Other(String),
 }

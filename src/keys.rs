@@ -74,3 +74,21 @@ pub fn unlock_address_keyring(keys: &[Key], user_ring: &KeyRing, passphrase: &[u
     }
     KeyRing::new(ring)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Appendix E.2.
+    #[test]
+    fn appendix_e2_salted_key_passphrase() {
+        let salts = vec![KeySalt {
+            id: "k".into(),
+            key_salt: "AAECAwQFBgcICQoLDA0ODw==".into(),
+        }];
+        let p = salted_key_passphrase(b"mailbox password", &salts, "k").unwrap();
+        assert_eq!(&p[..], b"57Y7ahKl1TJiudXurAfFKs9CpiPVlpK");
+        let full = bcrypt_raw_salt(b"mailbox password", core::array::from_fn(|i| i as u8)).unwrap();
+        assert_eq!(&*full, "$2y$10$..CA.uOD/eaGAOmJB.yMBu57Y7ahKl1TJiudXurAfFKs9CpiPVlpK");
+    }
+}

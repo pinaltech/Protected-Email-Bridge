@@ -246,6 +246,26 @@ impl EncryptedFileStore {
         std::fs::rename(tmp, path)?;
         Ok(())
     }
+
+    /// The directory holding the files.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// AES-256-GCM seal (nonce ‖ ciphertext ‖ tag).
+    pub(crate) fn seal_plain(&self, plain: &[u8]) -> Result<Vec<u8>> {
+        self.seal(plain)
+    }
+
+    /// Open a value produced by [`Self::seal_plain`].
+    pub(crate) fn open_sealed(&self, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        self.open(data)
+    }
+
+    /// Write `data` to `path` atomically.
+    pub(crate) fn write_file_atomic(&self, path: &Path, data: &[u8]) -> Result<()> {
+        self.write_atomic(path, data)
+    }
 }
 
 impl StateStore for EncryptedFileStore {

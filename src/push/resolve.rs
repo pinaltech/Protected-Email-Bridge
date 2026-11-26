@@ -1,5 +1,5 @@
-//! Opening a notification (§14.7): fresh message resolution and
-//! notification-originated conversation opening.
+//! Notification-originated synchronisation (§14.7): fresh message
+//! resolution and conversation resolution.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,36 +19,17 @@ use crate::util::now_unix;
 /// the rebased pending local actions applied, and the local copy (absent if
 /// the message belongs to no local mailbox set).
 #[derive(Debug, Clone)]
-pub struct OpenedMessage {
+pub struct ResolvedMessage {
     pub metadata: MessageMetadata,
     pub local: Option<LocalMessage>,
 }
 
-/// A conversation opened from a notification (§14.7.2).
+/// A conversation resolved after a notification (§14.7.2).
 #[derive(Debug, Clone)]
-pub struct OpenedConversation {
+pub struct ResolvedConversation {
     pub conversation: Conversation,
-    /// The messages carrying the label the conversation was opened from,
-    /// oldest first.
-    pub messages: Vec<OpenedMessage>,
-    /// The message to focus (§14.7.2 step 7).
-    pub focused_message_id: Option<String>,
-}
-
-/// The label's focus rule: the oldest message in the most recent run of
-/// consecutive unread messages, else the latest message. `messages` must be
-/// ordered oldest first.
-pub fn focused_message(messages: &[MessageMetadata]) -> Option<&MessageMetadata> {
-    match messages.iter().rposition(|m| m.unread) {
-        Some(end) => {
-            let mut start = end;
-            while start > 0 && messages[start - 1].unread {
-                start -= 1;
-            }
-            messages.get(start)
-        }
-        None => messages.last(),
-    }
+    /// The messages carrying the label of the request, oldest first.
+    pub messages: Vec<ResolvedMessage>,
 }
 
 /// Fetch and store any objects the messages reference that are missing
@@ -102,7 +83,9 @@ async fn ensure_dependencies(
 /// neither sent nor scheduled since.
 fn server_copy_applies(ctx: &AccountContext, set: &ImapSet, meta: &MessageMetadata) -> bool {
     let sent_or_scheduled = !meta.is_draft() || meta.flags & message_flag::SCHEDULED_SEND != 0;
-    !(set.message(&meta.id).is_some() && ctx.push.is_draft_open(&meta.id) && !sent_or_scheduled)
+    !(set.message(&meta.id).is_some()
+        && ctx.push.has_unsaved_changes(&meta.id)
+        && !sent_or_scheduled)
 }
 
 /// New local states of queue records, by record ID.
@@ -140,7 +123,10 @@ fn store_in_set(
 
 /// Store server metadata and rebase pending local actions (§14.7.1 step 4),
 /// returning the re-read copies (step 5).
-fn store_messages(ctx: &AccountContext, metas: Vec<MessageMetadata>) -> Result<Vec<OpenedMessage>> {
+fn store_messages(
+    ctx: &AccountContext,
+    metas: Vec<MessageMetadata>,
+) -> Result<Vec<ResolvedMessage>> {
     let labels = ctx.labels();
     let queue = ctx.persisted().action_queue;
     let mut out = Vec::with_capacity(metas.len());
@@ -159,7 +145,7 @@ fn store_messages(ctx: &AccountContext, metas: Vec<MessageMetadata>) -> Result<V
             meta.label_ids = l.label_ids.clone();
             meta.unread = !l.flags.seen;
         }
-        out.push(OpenedMessage {
+        out.push(ResolvedMessage {
             metadata: meta,
             local,
         });
@@ -170,7 +156,10 @@ fn store_messages(ctx: &AccountContext, metas: Vec<MessageMetadata>) -> Result<V
 
 /// Resolve a notification's message from fresh server state (§14.7.1).
 /// Fails with [`Error::NotFound`] if the Service no longer has it.
-pub async fn resolve_message(ctx: &Arc<AccountContext>, message_id: &str) -> Result<OpenedMessage> {
+pub async fn resolve_message(
+    ctx: &Arc<AccountContext>,
+    message_id: &str,
+) -> Result<ResolvedMessage> {
     let meta = ctx
         .client
         .get_message_metadata(message_id)
@@ -182,19 +171,19 @@ pub async fn resolve_message(ctx: &Arc<AccountContext>, message_id: &str) -> Res
         .ok_or_else(|| Error::NotFound("message not found on server".into()))
 }
 
-/// Open a conversation from a notification (§14.7.2). Returns `Ok(None)` if
-/// the conversation was deleted (nothing to display, not an error).
-/// `snooze_reminder` marks the conversation read in `label_id`.
-pub async fn open_conversation(
+/// Resolve a conversation after a notification (§14.7.2), in the context
+/// of `label_id`. Returns `Ok(None)` if the conversation was deleted (not an
+/// error). `snooze_reminder` marks the conversation read in `label_id`.
+pub async fn resolve_conversation(
     ctx: &Arc<AccountContext>,
     connectivity: &dyn Connectivity,
     conversation_id: &str,
     label_id: &str,
     snooze_reminder: bool,
-) -> Result<Option<OpenedConversation>> {
+) -> Result<Option<ResolvedConversation>> {
     if !connectivity.is_online() {
         return Err(Error::Network(
-            "offline: cannot open a notification without fresh state".into(),
+            "offline: cannot resolve a notification without fresh state".into(),
         ));
     }
     let Some((conversation, metas)) = ctx.client.get_conversation(conversation_id).await? else {
@@ -208,14 +197,12 @@ pub async fn open_conversation(
             "conversation is no longer in label {label_id}"
         )));
     }
-    let mut messages: Vec<OpenedMessage> = stored
+    let mut messages: Vec<ResolvedMessage> = stored
         .into_iter()
         .filter(|m| m.metadata.has_label(label_id))
         .collect();
     messages
         .sort_by(|a, b| (a.metadata.time, &a.metadata.id).cmp(&(b.metadata.time, &b.metadata.id)));
-    let metas: Vec<MessageMetadata> = messages.iter().map(|m| m.metadata.clone()).collect();
-    let focused_message_id = focused_message(&metas).map(|m| m.id.clone());
 
     if snooze_reminder {
         let unread: Vec<String> = messages
@@ -244,24 +231,15 @@ pub async fn open_conversation(
         }
     }
 
-    Ok(Some(OpenedConversation {
+    Ok(Some(ResolvedConversation {
         conversation,
         messages,
-        focused_message_id,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn m(id: &str, unread: bool) -> MessageMetadata {
-        MessageMetadata {
-            id: id.into(),
-            unread,
-            ..Default::default()
-        }
-    }
 
     use crate::push::queue::{QueuedAction, QuickAction};
     use crate::push::test_support;
@@ -324,32 +302,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversation_opening() {
+    async fn conversation_resolution() {
         let stub = test_support::start(Arc::new(responder)).await;
         let ctx = test_support::account(&stub.base).await;
         assert!(matches!(
-            open_conversation(&ctx, &Net(false), "c1", "0", false).await,
+            resolve_conversation(&ctx, &Net(false), "c1", "0", false).await,
             Err(Error::Network(_))
         ));
         assert!(
-            open_conversation(&ctx, &Net(true), "deleted", "0", false)
+            resolve_conversation(&ctx, &Net(true), "deleted", "0", false)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(matches!(
-            open_conversation(&ctx, &Net(true), "c1", "6", false).await,
+            resolve_conversation(&ctx, &Net(true), "c1", "6", false).await,
             Err(Error::NotFound(_))
         ));
-        let c = open_conversation(&ctx, &Net(true), "c1", "0", false)
+        let c = resolve_conversation(&ctx, &Net(true), "c1", "0", false)
             .await
             .unwrap()
             .unwrap();
         let ids: Vec<&str> = c.messages.iter().map(|m| m.metadata.id.as_str()).collect();
         assert_eq!(ids, ["m1", "m2", "m3"]);
-        assert_eq!(c.focused_message_id.as_deref(), Some("m2"));
 
-        let c = open_conversation(&ctx, &Net(true), "c1", "0", true)
+        let c = resolve_conversation(&ctx, &Net(true), "c1", "0", true)
             .await
             .unwrap()
             .unwrap();
@@ -365,22 +342,5 @@ mod tests {
         assert_eq!(read.body, serde_json::json!({"IDs": ["m2", "m3"]}));
         let set = ctx.imap_set_for_message("a1").unwrap();
         assert!(set.read().unwrap().message("m3").unwrap().flags.seen);
-    }
-
-    #[test]
-    fn focus_rule() {
-        assert!(focused_message(&[]).is_none());
-        let all_read = [m("a", false), m("b", false)];
-        assert_eq!(focused_message(&all_read).unwrap().id, "b");
-        let run = [
-            m("a", true),
-            m("b", false),
-            m("c", true),
-            m("d", true),
-            m("e", false),
-        ];
-        assert_eq!(focused_message(&run).unwrap().id, "c");
-        let tail = [m("a", false), m("b", true), m("c", true)];
-        assert_eq!(focused_message(&tail).unwrap().id, "b");
     }
 }

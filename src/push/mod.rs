@@ -5,10 +5,11 @@
 //! * [`registration`] — environment codes, the platform registration record
 //!   and the background registration process (§14.3).
 //! * [`envelope`] — the push envelope and its decryption (§14.4).
-//! * [`payload`] — notification payloads and presentation (§14.5).
+//! * [`payload`] — notification payloads (§14.5).
 //! * [`queue`] — notification quick actions and the outgoing-action queue
 //!   (§14.6).
-//! * [`open`] — opening a notification from fresh server state (§14.7).
+//! * [`resolve`] — notification-originated synchronisation from fresh
+//!   server state (§14.7).
 //! * [`fcm`] — the Android cloud-messaging Push Provider transport
 //!   (environment 4), built on `fcm_receiver_rs`.
 //!
@@ -23,10 +24,10 @@
 pub mod device_key;
 pub mod envelope;
 pub mod fcm;
-pub mod open;
 pub mod payload;
 pub mod queue;
 pub mod registration;
+pub mod resolve;
 pub mod seen;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -45,13 +46,13 @@ use crate::gateway::Gateway;
 
 pub use device_key::{DeviceKey, DeviceKeyManager, MemorySecureStore, SecureStore};
 pub use envelope::PushEnvelope;
-pub use open::{OpenedConversation, OpenedMessage};
-pub use payload::{EmailAction, Notification, Presentation, Sender};
+pub use payload::{EmailAction, Notification, Sender};
 pub use queue::QuickAction;
 pub use registration::{
     ApiConnectivity, Connectivity, DeviceRegistrationRecord, Environment, Registrar,
     RegistrationObserver,
 };
+pub use resolve::{ResolvedConversation, ResolvedMessage};
 
 /// Per-account state of the push profile, held by
 /// [`crate::gateway::AccountContext`].
@@ -60,7 +61,7 @@ pub struct AccountPushState {
     /// Serialises the deferred remote phase of the action queue.
     pub(crate) queue_runner: tokio::sync::Mutex<()>,
     conversations: RwLock<HashMap<String, Conversation>>,
-    open_drafts: Mutex<HashSet<String>>,
+    unsaved_drafts: Mutex<HashSet<String>>,
 }
 
 impl AccountPushState {
@@ -80,18 +81,18 @@ impl AccountPushState {
             .insert(c.id.clone(), c);
     }
 
-    /// Record that a draft is open in a local composer (§14.7.1 step 4a).
-    pub fn set_draft_open(&self, message_id: &str, open: bool) {
-        let mut d = self.open_drafts.lock().expect("drafts lock");
-        if open {
+    /// Record that a draft has unsaved local changes (§14.7.1 step 4a).
+    pub fn set_unsaved_changes(&self, message_id: &str, unsaved: bool) {
+        let mut d = self.unsaved_drafts.lock().expect("drafts lock");
+        if unsaved {
             d.insert(message_id.to_string());
         } else {
             d.remove(message_id);
         }
     }
 
-    pub fn is_draft_open(&self, message_id: &str) -> bool {
-        self.open_drafts
+    pub fn has_unsaved_changes(&self, message_id: &str) -> bool {
+        self.unsaved_drafts
             .lock()
             .expect("drafts lock")
             .contains(message_id)
@@ -106,11 +107,10 @@ pub struct ReceivedNotification {
     pub notification: Notification,
 }
 
-/// Displays notifications. Implementations key displayed notifications by
-/// (Account, message ID), group them per Account, and render all text as
-/// plain text (§14.5.2, §15).
-pub trait NotificationPresenter: Send + Sync {
-    fn present(&self, user_id: &str, presentation: &Presentation);
+/// Receives every successfully decrypted and parsed notification. Fields
+/// are advisory and MUST NOT be interpreted as markup (§17 item 12).
+pub trait NotificationHandler: Send + Sync {
+    fn handle(&self, notification: &ReceivedNotification);
 }
 
 /// A log line for a dropped notification that never includes plaintext.
@@ -239,7 +239,7 @@ impl NotificationClient {
         }))
     }
 
-    /// Receive envelopes until the channel closes, presenting each one.
+    /// Receive envelopes until the channel closes, handing each one over.
     ///
     /// Nothing is processed before [`Self::mark_accounts_ready`]; envelopes
     /// wait in the channel. Deliveries already processed — including in an
@@ -247,30 +247,27 @@ impl NotificationClient {
     pub async fn run(
         self: Arc<Self>,
         mut envelopes: mpsc::UnboundedReceiver<PushEnvelope>,
-        presenter: Arc<dyn NotificationPresenter>,
+        handler: Arc<dyn NotificationHandler>,
     ) {
         let mut ready = self.accounts_ready.subscribe();
         if ready.wait_for(|r| *r).await.is_err() {
             return;
         }
         while let Some(env) = envelopes.recv().await {
-            self.process(&env, presenter.as_ref());
+            self.process(&env, handler.as_ref());
         }
     }
 
-    /// Handle one envelope: skip redeliveries, decrypt, map, present, and
+    /// Handle one envelope: skip redeliveries, decrypt, parse, hand over, and
     /// remember it. Dropped and discarded envelopes are remembered too, so
     /// a redelivery is not processed (or logged) again.
-    pub fn process(&self, env: &PushEnvelope, presenter: &dyn NotificationPresenter) {
+    pub fn process(&self, env: &PushEnvelope, handler: &dyn NotificationHandler) {
         if self.seen.contains(env) {
             debug!("skipping a redelivered push notification");
             return;
         }
         if let Ok(Some(r)) = self.receive(env) {
-            let p = Presentation::of(&r.notification);
-            if p != Presentation::Ignore {
-                presenter.present(&r.user_id, &p);
-            }
+            handler.handle(&r);
         }
         if let Err(e) = self.seen.insert(env) {
             warn!("could not record a processed push notification: {e}");
@@ -290,28 +287,33 @@ impl NotificationClient {
         queue::execute(ctx.as_ref(), action, message_id, remaining).await
     }
 
-    /// Resolve the message of a tapped `email` notification (§14.7.1).
-    pub async fn open_message(&self, user_id: &str, message_id: &str) -> Result<OpenedMessage> {
+    /// Resolve the message of an `email` notification from fresh server
+    /// state (§14.7.1).
+    pub async fn resolve_message(
+        &self,
+        user_id: &str,
+        message_id: &str,
+    ) -> Result<ResolvedMessage> {
         let ctx = self
             .gateway
             .account(user_id)
             .ok_or_else(|| Error::NotFound("account is not signed in".into()))?;
-        open::resolve_message(&ctx, message_id).await
+        resolve::resolve_message(&ctx, message_id).await
     }
 
-    /// Open the conversation holding a notification's message (§14.7.2).
-    pub async fn open_conversation(
+    /// Resolve the conversation holding a notification's message (§14.7.2).
+    pub async fn resolve_conversation(
         &self,
         user_id: &str,
         conversation_id: &str,
         label_id: &str,
         snooze_reminder: bool,
-    ) -> Result<Option<OpenedConversation>> {
+    ) -> Result<Option<ResolvedConversation>> {
         let ctx = self
             .gateway
             .account(user_id)
             .ok_or_else(|| Error::NotFound("account is not signed in".into()))?;
-        open::open_conversation(
+        resolve::resolve_conversation(
             &ctx,
             self.connectivity.as_ref(),
             conversation_id,
@@ -341,12 +343,12 @@ impl NotificationClient {
 
     /// Start the Android cloud-messaging transport (§14.3.4 environment 4):
     /// its device token feeds the registration record, and its data
-    /// messages are received and presented once accounts are ready
+    /// messages are received and handed to `handler` once accounts are ready
     /// ([`Self::resume_accounts`] / [`Self::mark_accounts_ready`]).
     pub fn start_fcm(
         self: &Arc<Self>,
         config: fcm::FcmConfig,
-        presenter: Arc<dyn NotificationPresenter>,
+        handler: Arc<dyn NotificationHandler>,
     ) -> Result<fcm::FcmPushProvider> {
         let (tx, rx) = mpsc::unbounded_channel();
         let me = Arc::downgrade(self);
@@ -360,7 +362,7 @@ impl NotificationClient {
             }),
             tx,
         )?;
-        tokio::spawn(self.clone().run(rx, presenter));
+        tokio::spawn(self.clone().run(rx, handler));
         Ok(provider)
     }
 }
@@ -374,13 +376,13 @@ mod tests {
     use crate::push::test_support;
 
     #[derive(Default)]
-    struct Recorder(Mutex<Vec<(String, Presentation)>>);
-    impl NotificationPresenter for Recorder {
-        fn present(&self, user_id: &str, p: &Presentation) {
+    struct Recorder(Mutex<Vec<(String, Notification)>>);
+    impl NotificationHandler for Recorder {
+        fn handle(&self, r: &ReceivedNotification) {
             self.0
                 .lock()
                 .unwrap()
-                .push((user_id.to_string(), p.clone()));
+                .push((r.user_id.clone(), r.notification.clone()));
         }
     }
 
@@ -446,9 +448,7 @@ mod tests {
             let got = rec.0.lock().unwrap();
             assert_eq!(got.len(), 1);
             assert_eq!(got[0].0, "user-1");
-            assert!(
-                matches!(&got[0].1, Presentation::ShowEmail { message_id, .. } if message_id == "m1")
-            );
+            assert!(got[0].1.message_id() == Some("m1"));
         }
 
         // Redelivery in the same run.
@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(
             rec2.0.lock().unwrap().len(),
             1,
-            "new deliveries still shown"
+            "new deliveries still handled"
         );
     }
 }

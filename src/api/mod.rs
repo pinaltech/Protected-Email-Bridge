@@ -10,5 +10,8 @@ pub mod pinning;
 pub mod push;
 pub mod types;
 
-pub use client::{ApiClient, ClientOptions, FormPart, HumanVerification, SessionTokens};
+pub use client::{
+    ApiClient, ClientOptions, FormPart, HumanVerification, HumanVerificationChallenge,
+    HumanVerifier, LocaleProvider, Route, RouteRecovery, SessionTokens, SolvedVerification,
+};
 pub use types::*;

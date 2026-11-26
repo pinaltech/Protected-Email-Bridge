@@ -16,6 +16,18 @@ pub struct Seen {
     pub body: serde_json::Value,
     /// The `x-pm-appversion` header.
     pub app_version: Option<String>,
+    /// Every request header (lower-case names).
+    pub headers: Vec<(String, String)>,
+}
+
+impl Seen {
+    /// First value of header `name`.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 pub type Responder = Arc<dyn Fn(&Seen) -> (u16, String) + Send + Sync>;
@@ -97,11 +109,20 @@ pub async fn start_with_delay(respond: Responder, delay: std::time::Duration) ->
                                 k.eq_ignore_ascii_case("x-pm-appversion")
                                     .then(|| v.trim().to_string())
                             });
+                            let headers = head
+                                .lines()
+                                .skip(1)
+                                .filter_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    Some((k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                                })
+                                .collect();
                             let s = Seen {
                                 method,
                                 path,
                                 body,
                                 app_version,
+                                headers,
                             };
                             let (status, resp) = respond(&s);
                             seen.lock().unwrap().push(s);

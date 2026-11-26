@@ -419,6 +419,64 @@ fn compute_proofs(
     })
 }
 
+/// The SRP verifier *v* = g^x mod N for a hashed password x̂ (§16.4.3 step
+/// 4), little-endian, 256 octets. `modulus` MUST already be verified
+/// (§5.1.2).
+pub fn generate_verifier(modulus: &[u8], hashed_password: &[u8]) -> Result<Vec<u8>> {
+    let grp = Group::new(modulus)?;
+    let g_m = grp.elem(&U2048::from_u8(2));
+    let mut x = U2048::from_le_slice(&pad_le(hashed_password)?);
+    let mut v = g_m.pow(&x);
+    let out = v.retrieve().to_le_bytes().as_ref().to_vec();
+    x.zeroize();
+    v.zeroize();
+    Ok(out)
+}
+
+/// An SRP verifier as sent in `Auth` objects (§16.4.3 step 5):
+/// `{"Version": 4, "ModulusID", "Salt", "Verifier"}`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SrpAuth {
+    #[serde(rename = "Version")]
+    pub version: i64,
+    #[serde(rename = "ModulusID")]
+    pub modulus_id: String,
+    #[serde(rename = "Salt")]
+    pub salt: String,
+    #[serde(rename = "Verifier")]
+    pub verifier: String,
+}
+
+/// Build an [`SrpAuth`] for `password` with password-hash version 4 and the
+/// given 10-octet `salt` over an already verified `modulus`.
+pub fn srp_auth_with_salt(
+    password: &[u8],
+    modulus: &[u8],
+    modulus_id: &str,
+    salt: &[u8],
+    salt_suffix: &[u8; 6],
+) -> Result<SrpAuth> {
+    let salt_b64 = b64(salt);
+    let x = hash_password(4, password, "", &salt_b64, modulus, salt_suffix)?;
+    let v = generate_verifier(modulus, &x)?;
+    Ok(SrpAuth {
+        version: 4,
+        modulus_id: modulus_id.to_string(),
+        salt: salt_b64,
+        verifier: b64(v),
+    })
+}
+
+/// Build an [`SrpAuth`] with a fresh random 10-octet salt (§16.4.3 step 4).
+pub fn srp_auth(
+    password: &[u8],
+    modulus: &[u8],
+    modulus_id: &str,
+    salt_suffix: &[u8; 6],
+) -> Result<SrpAuth> {
+    srp_auth_with_salt(password, modulus, modulus_id, &random_bytes(10), salt_suffix)
+}
+
 /// Compare the server proof in constant time.
 pub fn verify_server_proof(expected: &[u8], server_proof_b64: &str) -> Result<()> {
     use subtle::ConstantTimeEq;
@@ -537,6 +595,96 @@ mod tests {
         assert!(validate_parameters(&n, &BigUint::from(5u32)).is_err());
         let b = BigUint::from(5u32);
         assert!(generate_proofs(&le_pad(&n), &le_pad(&b), &[0u8; 256]).is_err());
+    }
+
+    fn join(s: &str) -> String {
+        s.split_whitespace().collect()
+    }
+
+    /// Appendix E.1 (SRP salt suffix `TEST01`).
+    #[test]
+    fn appendix_e1_vectors() {
+        let n_hat = b64_decode(join(
+            "W2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7Pk
+            Nvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJ
+            Z/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA
+            2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2
+            +nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==",
+        ))
+        .unwrap();
+        let a = b64_decode(join(
+            "dOI6YxRSMayCr+9iZ9y7zGBFcZHL054dgormcoORT0AYJYFWuFp59e1EUgeW8HD+ynuaBZJrHXow
+            mMtL4+CHHnTiOmMUUjGsgq/vYmfcu8xgRXGRy9OeHYKK5nKDkU9AGCWBVrhaefXtRFIHlvBw/sp7
+            mgWSax16MJjLS+Pghx504jpjFFIxrIKv72Jn3LvMYEVxkcvTnh2CiuZyg5FPQBglgVa4Wnn17URS
+            B5bwcP7Ke5oFkmsdejCYy0vj4IcedOI6YxRSMayCr+9iZ9y7zGBFcZHL054dgormcoORT0AYJYFW
+            uFp59e1EUgeW8HD+ynuaBZJrHXowmMtL4+CHHg==",
+        ))
+        .unwrap();
+        let b_hat = b64_decode(join(
+            "rmO2EYL4UGrhkSeuSKVWg/i4wuP9y6B2VtIzOzBl6FfGlojPFpwyxsQqlGogbGDB3fvpI6nfBGn8
+            da+Jpjlh8F7D6zRG1Stto6gkGmcJCqu2IXMJmD3sPbY51HImBmGr82X+CMc8C2OVPd+c9JhR46Ha
+            1oRYDYSIlcXTIlzInHcuuzU069rMyQpFLgwzss+7GcvEib8RCJKcIJhRqCB9HKnBFRh15CZRCYKF
+            +/xgYaIf77CG9ahiFl1sY/pD7odhD1zt0G32I0lZDgmpHAizJv59V3krpttntPDqXzUm5dZBvKam
+            euKX7rR/0RgKfo7ltomkcgK9AihiAp8+sdAiUA==",
+        ))
+        .unwrap();
+        let suffix = *b"TEST01";
+        let x = hash_password(4, b"correct horse battery staple", "", "ABEiM0RVZneImQ==", &n_hat, &suffix).unwrap();
+        let mut full = vec![0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
+        full.extend_from_slice(&suffix);
+        assert_eq!(&bcrypt_r64_encode(&full)[..22], "./CgKyPTXlcGkTPDSzOuKO");
+
+        let mut feed = Some(Zeroizing::new(a));
+        let proofs = generate_proofs_with(&n_hat, &b_hat, &x, || feed.take().unwrap()).unwrap();
+        assert_eq!(
+            proofs.client_ephemeral,
+            join(
+                "9Bl907LcAUTaQiiqDyLAJKI3kuFHnfV+KbCCJjjjInEV5w4xJSqkAxXkWlXwOGlBAEc6Gcq2GFQo
+                WPgFt6Ctv/QsISsrUq8ewZwHEDEgMxe19MTqXr65kCaIffPOPYw8q0VmSRjSilS+RjEac+SwfKUx
+                gyadym2YCaAuuNW7K4FkqgvXOhz94aqJzMSTzuDwsg9sa+h3M2EJwkEO4AqDGrTlnPJf+wL8SchG
+                vcfQD0KLbifYEJrOZXpzcA1qHe1nCzpRVS/WKIJmluNjg5CzE3FwmBhCu8zdWeCCdeIjEG1PrH/8
+                R6XrSppXRwL71gxJ9+VWjAXd7fJYx3zaD7BROA=="
+            )
+        );
+        assert_eq!(
+            proofs.client_proof,
+            join(
+                "VmfGJGm03PkK2Hgl4ras8az2ftk2VRliuL1/vfEUx+E6nVMVjc80U1V+M3q120v7hdjayRRIv1EB
+                M/Xu/F++H4WJgDpjC18NPLeyVqxPpvAYRPAjPa5I+Id4xk9ccTjqYCz3hje8rxLF3HEQeKaQz0lk
+                1e5YkgnBJsk+DLmv4kla8s/EUUq+bWfH5UOMQQDqLcCNY5ZH8QZlc7HcBcO44wzdbHHvUtmfla76
+                p0D+oC7xbnctKeCNZV9CNzw9V9cwpdhGl3acxtd+CzuEpZk98dVXXZrWbnwhgutwXB/JN8W1vM54
+                xntf3Vsuzni/6WGwczKkXd7JYbc/epena7lMnw=="
+            )
+        );
+        let m2 = join(
+            "DAEJKZIXv6F78WW71EBUl4ZGVBC4sDed8gpNASGofhANmlbMYENIjt37CBM23ugXfSVxtYJ0mszd
+            y8FqNyQsSt0WaIzm73rUgfVB0U1bma0DPV8EcIFLqIPijgbDmPcEc8RVGia4EwPC2gXctHJokoQv
+            A63NpfAbWd/iiUqZYQBqwfyBpqu2oU6V3DaR+/2aRLpGCu/W99QM8btBg3uAPLno9WywcU+XuZEV
+            gBQ5ZRA1aKX8zT256HZUwWbFHx3xjvvJZFHjeMAg6gWU7thrBUdGRuvHf2MLU2ac8+e0XzuCSsEz
+            3Cbf60qytK0ygsXbrxJs1cNoNFdggkj88QNaew==",
+        );
+        assert!(verify_server_proof(&proofs.expected_server_proof, &m2).is_ok());
+
+        let auth = srp_auth_with_salt(
+            b"correct horse battery staple",
+            &n_hat,
+            "mid",
+            &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99],
+            &suffix,
+        )
+        .unwrap();
+        assert_eq!(auth.salt, "ABEiM0RVZneImQ==");
+        assert_eq!(
+            auth.verifier,
+            join(
+                "nQEe+b0skj/xM0Y9ZShuACB5ZzbWomG68ea+EKwDr8y+iKTAfF4za9lyUptM+UDPAzAJBXcIBlb0
+                ABhvKWUNfW05v+EMIwO0V7HkGC1DgrF4073sa3TaYnIONj26rZXIw/wVWG9MuamyN3W3MWRrYq/X
+                bC/PjtG5cP82uoiXXz0dfMbejd0yWGJWKn3ZRVGLhW67wZ2TFjZzX/8c4TTw9YwzPNsS7IZBf2SU
+                SYSIYgOibPXk73XV+eyOo904LeZSnoDaKxoKKwBg+kv88afMjvEfvYAt8y2MouaGthXs7BLomQGm
+                fGbBlWGKGKmxXgNSmC71nEioCKH9KikqluARGg=="
+            )
+        );
+        assert_eq!(serde_json::to_value(&auth).unwrap()["Version"], 4);
     }
 
     #[test]
