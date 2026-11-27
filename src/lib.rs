@@ -24,7 +24,10 @@
 //! * [`manage`] — the account, key and mail-management client profile:
 //!   scopes and re-authentication, the change-notification channel,
 //!   account security and recovery, key management with signed key lists,
-//!   Key Transparency, filters, forwarding and more (§17).
+//!   Key Transparency, filters, forwarding, session extensions and forks,
+//!   device-bound sessions, delegated access, organisation membership,
+//!   billing and more (§17), and organisation administration
+//!   (Appendix D).
 //! * [`pass`] — the password-manager client profile: vaults, folders,
 //!   items, sharing, synchronisation, files, secure links, aliases,
 //!   monitoring and access tokens (§18).

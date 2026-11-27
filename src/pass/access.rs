@@ -205,8 +205,9 @@ pub async fn has_extra_password(api: &ApiClient) -> Result<bool> {
 
 /// Verify the extra password (§18.3.3): the SRP challenge of
 /// `/pass/v1/user/srp/info`, then `POST /pass/v1/user/srp/auth`; the server
-/// proof MUST equal M2. Code 8002 (wrong password) is reported as
-/// [`Error::Auth`].
+/// proof MUST equal M2. Codes 8002 and 2011 (wrong extra password, retry
+/// allowed) are reported as [`Error::Auth`]; code 2026 (too many failed
+/// attempts) as [`Error::Deauthenticated`]: the client MUST sign out.
 pub async fn verify_extra_password(api: &ApiClient, extra_password: &[u8]) -> Result<()> {
     let v = get_json(api, Request::get("/pass/v1/user/srp/info")).await?;
     let d = v
@@ -240,12 +241,10 @@ pub async fn verify_extra_password(api: &ApiClient, extra_password: &[u8]) -> Re
         })),
     )
     .await
-    .map_err(|e| {
-        if api_code(&e) == Some(8002) {
-            Error::Auth("wrong extra password".into())
-        } else {
-            e
-        }
+    .map_err(|e| match api_code(&e) {
+        Some(8002) | Some(2011) => Error::Auth("wrong extra password".into()),
+        Some(2026) => Error::Deauthenticated,
+        _ => e,
     })?;
     srp::verify_server_proof(
         &proofs.expected_server_proof,
@@ -305,6 +304,18 @@ pub async fn delete_lock(api: &ApiClient, pin: &str) -> Result<StorageToken> {
     )
     .await?;
     Ok(storage_token(&v))
+}
+
+/// Check the storage token returned by an unlock against the one stored
+/// with the persisted session (§18.3.4). On a mismatch the client MUST
+/// force sign-out: the result is [`Error::Deauthenticated`].
+pub fn check_storage_token(unlocked: &Unlock, stored: &str) -> Result<()> {
+    match unlocked {
+        Unlock::Unlocked(t) if !bool::from(subtle::ConstantTimeEq::ct_eq(t.as_bytes(), stored.as_bytes())) => {
+            Err(Error::Deauthenticated)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The result of an unlock.

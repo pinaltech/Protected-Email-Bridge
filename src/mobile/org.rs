@@ -62,18 +62,28 @@ pub async fn organization_logo(api: &ApiClient, logo_id: &str) -> Result<Vec<u8>
     .await
 }
 
-/// `GET /core/v4/organizations/keys`.
+/// `GET /core/v4/organizations/keys` (§D.8.1).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct OrganizationKeys {
     #[serde(default)]
     pub private_key: Option<String>,
+    /// The legacy copy, unlocked with the administrator's key password.
+    #[serde(default)]
+    pub legacy_private_key: Option<String>,
     #[serde(default)]
     pub public_key: Option<String>,
+    /// The organisation token encrypted to the administrator's primary user
+    /// key (passwordless) or to an address key (invitation).
     #[serde(default)]
     pub token: Option<String>,
     #[serde(default)]
     pub signature: Option<String>,
+    /// Email of the inviting administrator (invitations).
+    #[serde(default)]
+    pub signature_address: Option<String>,
+    #[serde(rename = "EncryptionAddressID", default)]
+    pub encryption_address_id: Option<String>,
     #[serde(default)]
     pub fingerprint_signature: Option<String>,
     #[serde(default)]
@@ -82,6 +92,22 @@ pub struct OrganizationKeys {
     pub access_to_org_key: i64,
     #[serde(default)]
     pub passwordless: Value,
+    /// Subsidiaries: the token encrypted to the parent organisation key.
+    #[serde(default)]
+    pub parent_org_token: Option<String>,
+    #[serde(default)]
+    pub parent_org_token_signature: Option<String>,
+}
+
+impl OrganizationKeys {
+    /// The passwordless form (§D.8.1): `Passwordless` is true, or `Token`,
+    /// `Signature` and `PrivateKey` are all present.
+    pub fn is_passwordless(&self) -> bool {
+        super::wire::value_truthy(&self.passwordless)
+            || [&self.token, &self.signature, &self.private_key]
+                .iter()
+                .all(|f| f.as_deref().is_some_and(|s| !s.is_empty()))
+    }
 }
 
 pub async fn organization_keys(api: &ApiClient) -> Result<OrganizationKeys> {

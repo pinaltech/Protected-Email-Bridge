@@ -50,9 +50,39 @@ pub fn random_hex(n: usize) -> String {
     hex::encode(random_bytes(n))
 }
 
+/// The Crockford Base32 alphabet (no `I`, `L`, `O`, `U`).
+pub const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Crockford Base32 (upper case, most significant bit first, no padding):
+/// user codes (§17.19.7.6) and confirmation codes (§17.20.1).
+pub fn crockford_base32(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &b in data {
+        acc = (acc << 8) | b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(CROCKFORD_ALPHABET[((acc >> bits) & 31) as usize] as char);
+        }
+        acc &= (1 << bits) - 1;
+    }
+    if bits > 0 {
+        out.push(CROCKFORD_ALPHABET[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
 /// A MIME boundary: 64 lowercase hex characters (32 random octets, §11.8.3).
 pub fn mime_boundary() -> String {
     random_hex(32)
+}
+
+/// A random string of `n` characters from `[A-Za-z0-9]`.
+pub fn random_alnum(n: usize) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut r = rand::rng();
+    (0..n).map(|_| A[r.random_range(0..A.len())] as char).collect()
 }
 
 /// Uniform random duration in `[0, max)`.
@@ -96,6 +126,11 @@ pub fn rfc1123z(dt: DateTime<Utc>) -> String {
 /// RFC 1123Z formatted unix timestamp (UTC).
 pub fn rfc1123z_ts(ts: i64) -> String {
     rfc1123z(Utc.timestamp_opt(ts, 0).single().unwrap_or_default())
+}
+
+/// Percent-encode `s` for use as one URL path segment.
+pub fn path_segment(s: &str) -> String {
+    percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
 /// Current unix time in seconds.

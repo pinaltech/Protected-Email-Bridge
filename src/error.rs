@@ -141,6 +141,12 @@ impl From<pgp::errors::Error> for Error {
     }
 }
 
+impl From<url::ParseError> for Error {
+    fn from(e: url::ParseError) -> Self {
+        Error::Invalid(format!("URL: {e}"))
+    }
+}
+
 impl From<base64::DecodeError> for Error {
     fn from(e: base64::DecodeError) -> Self {
         Error::Invalid(format!("base64: {e}"))

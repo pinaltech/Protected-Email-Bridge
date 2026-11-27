@@ -52,6 +52,15 @@ pub struct AuthDevice {
     pub member_id: Option<String>,
     #[serde(default)]
     pub device_token: Option<String>,
+    /// 1 or 2; absent = 1 (§17.20.1).
+    #[serde(default, deserialize_with = "flex_opt_i64")]
+    pub confirmation_code_version: Option<i64>,
+    /// A recovery device (§17.20.4).
+    #[serde(default, deserialize_with = "crate::mobile::wire::flex_bool")]
+    pub is_recovery: bool,
+    /// Only on association responses.
+    #[serde(default)]
+    pub encrypted_secret: Option<String>,
 }
 
 pub async fn list(api: &ApiClient) -> Result<Vec<AuthDevice>> {
@@ -130,37 +139,80 @@ pub struct LocalDevice {
     pub secret: String,
 }
 
-fn entry(user_id: &str) -> String {
+pub(crate) fn entry(user_id: &str) -> String {
     format!("device-secret-{user_id}")
 }
 
-/// Encrypt the key password with the device secret (AES-256-GCM, 12-octet
-/// nonce ‖ ciphertext ‖ tag, B64).
+/// Associated data of `EncryptedSecret` (§17.20.1).
+pub const AAD_DEVICE_SECRET: &[u8] = b"account.device-secret";
+
+/// Encrypt the key password with the device secret (§17.20.1):
+/// AES-256-GCM with associated data `account.device-secret`, 12-octet
+/// nonce ‖ ciphertext ‖ tag, B64.
 pub fn encrypt_secret(secret: &[u8], key_password: &[u8]) -> Result<String> {
-    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
     let c = aes_gcm::Aes256Gcm::new_from_slice(secret).map_err(|e| Error::Crypto(e.to_string()))?;
     let n: [u8; 12] = random_bytes(12).try_into().expect("12");
     let mut out = n.to_vec();
     out.extend(
-        c.encrypt(&aes_gcm::Nonce::from(n), key_password)
-            .map_err(|_| Error::Crypto("device secret encryption failed".into()))?,
+        c.encrypt(
+            &aes_gcm::Nonce::from(n),
+            Payload {
+                msg: key_password,
+                aad: AAD_DEVICE_SECRET,
+            },
+        )
+        .map_err(|_| Error::Crypto("device secret encryption failed".into()))?,
     );
     Ok(b64(out))
 }
 
-/// Decrypt an `EncryptedSecret` with the device secret.
+/// Decrypt an `EncryptedSecret` with the device secret (associated data
+/// `account.device-secret`; no other format is accepted).
 pub fn decrypt_secret(secret: &[u8], encrypted: &str) -> Result<Zeroizing<Vec<u8>>> {
-    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
     let data = b64_decode(encrypted)?;
     if data.len() < 12 + 16 {
         return Err(Error::Crypto("encrypted secret too short".into()));
     }
     let c = aes_gcm::Aes256Gcm::new_from_slice(secret).map_err(|e| Error::Crypto(e.to_string()))?;
-    let n: [u8; 12] = data[..12].try_into().expect("12");
-    Ok(Zeroizing::new(
-        c.decrypt(&aes_gcm::Nonce::from(n), &data[12..])
-            .map_err(|_| Error::Crypto("device secret decryption failed".into()))?,
-    ))
+    let n = aes_gcm::Nonce::from(<[u8; 12]>::try_from(&data[..12]).expect("12"));
+    c.decrypt(
+        &n,
+        Payload {
+            msg: &data[12..],
+            aad: AAD_DEVICE_SECRET,
+        },
+    )
+    .map(Zeroizing::new)
+    .map_err(|_| Error::Crypto("device secret decryption failed".into()))
+}
+
+/// Decode a stored device secret: B64 of exactly 32 octets (§17.20.1).
+pub fn decode_secret(stored: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let d = Zeroizing::new(b64_decode(stored.trim()).map_err(|_| Error::Crypto("malformed device secret".into()))?);
+    if d.len() != 32 {
+        return Err(Error::Crypto("a device secret has 32 octets".into()));
+    }
+    Ok(d)
+}
+
+/// Discard an invalid device (§17.20.1): delete the local secret and the
+/// device itself (`DELETE /auth/v4/devices/{id}`, best effort).
+pub async fn invalidate_device(api: &ApiClient, store: &dyn SecureStore, user_id: &str, device_id: &str) -> Result<()> {
+    store.delete(&entry(user_id))?;
+    if !device_id.is_empty() {
+        let _ = delete(api, Some(device_id)).await;
+    }
+    Ok(())
+}
+
+/// Whether an association error means the local device secret is invalid
+/// and MUST be deleted: 10300, 10302, 10303 (§16.4.12) and HTTP 422 with
+/// code 2011 (§17.20.5).
+pub fn invalidates_local_secret(e: &Error) -> bool {
+    matches!(api_code(e), Some(10300) | Some(10302) | Some(10303))
+        || (e.status() == Some(422) && api_code(e) == Some(2011))
 }
 
 /// The outcome of the device-bound procedure.
@@ -180,25 +232,28 @@ pub async fn unlock_with_device(
     device_name: &str,
 ) -> Result<DeviceOutcome> {
     if let Some(raw) = store.get(&entry(user_id))? {
-        let local: LocalDevice = serde_json::from_str(&raw)?;
-        match associate(api, &local.device_id, &local.device_token).await {
-            Ok(enc) if !enc.is_empty() => {
-                return Ok(DeviceOutcome::KeyPassword(decrypt_secret(
-                    &b64_decode(&local.secret)?,
-                    &enc,
-                )?));
-            }
-            Ok(_) => {}
-            Err(e) => match api_code(&e) {
-                Some(10300) | Some(10302) | Some(10303) => store.delete(&entry(user_id))?,
-                Some(10301) => {
-                    return Ok(DeviceOutcome::AwaitingActivation(Box::new(AuthDevice {
-                        id: local.device_id,
-                        state: device_state::PENDING_ACTIVATION,
-                        ..Default::default()
-                    })));
-                }
-                _ => return Err(e),
+        match serde_json::from_str::<LocalDevice>(&raw) {
+            Err(_) => store.delete(&entry(user_id))?,
+            Ok(local) => match decode_secret(&local.secret) {
+                Err(_) => invalidate_device(api, store, user_id, &local.device_id).await?,
+                Ok(secret) => match associate(api, &local.device_id, &local.device_token).await {
+                    Ok(enc) if !enc.is_empty() => match decrypt_secret(&secret, &enc) {
+                        Ok(kp) => return Ok(DeviceOutcome::KeyPassword(kp)),
+                        Err(_) => invalidate_device(api, store, user_id, &local.device_id).await?,
+                    },
+                    Ok(_) => {}
+                    Err(e) if invalidates_local_secret(&e) => store.delete(&entry(user_id))?,
+                    Err(e) => match api_code(&e) {
+                        Some(10301) => {
+                            return Ok(DeviceOutcome::AwaitingActivation(Box::new(AuthDevice {
+                                id: local.device_id,
+                                state: device_state::PENDING_ACTIVATION,
+                                ..Default::default()
+                            })));
+                        }
+                        _ => return Err(e),
+                    },
+                },
             },
         }
     }
@@ -225,7 +280,7 @@ pub async fn activate_with_key_password(
         .get(&entry(user_id))?
         .ok_or_else(|| Error::NotFound("no local device".into()))?;
     let local: LocalDevice = serde_json::from_str(&raw)?;
-    let enc = encrypt_secret(&b64_decode(&local.secret)?, key_password)?;
+    let enc = encrypt_secret(&decode_secret(&local.secret)?, key_password)?;
     activate(api, &local.device_id, &enc).await
 }
 

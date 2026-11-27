@@ -285,13 +285,23 @@ impl ApiClient {
 
     /// `GET /mail/v4/messages/count`.
     pub async fn get_message_counts(&self) -> Result<Vec<MessageCount>> {
+        self.get_message_counts_for(None).await
+    }
+
+    /// `GET /mail/v4/messages/count[?AddressID=<id>]`: with an address,
+    /// the counts are scoped to it.
+    pub async fn get_message_counts_for(&self, address_id: Option<&str>) -> Result<Vec<MessageCount>> {
         #[derive(Deserialize)]
         struct R {
             #[serde(rename = "Counts", default, deserialize_with = "null_default")]
             counts: Vec<MessageCount>,
         }
+        let mut req = Request::get("/mail/v4/messages/count");
+        if let Some(a) = address_id {
+            req = req.query("AddressID", a);
+        }
         Ok(self
-            .send_json::<R>(Request::get("/mail/v4/messages/count"))
+            .send_json::<R>(req)
             .await?
             .counts)
     }
@@ -464,16 +474,29 @@ impl ApiClient {
 
     /// `POST /mail/v4/messages/{draftID}` — send.
     pub async fn send_draft(&self, draft_id: &str, packages: &[SendPackage]) -> Result<Message> {
+        self.send_draft_from(draft_id, packages, None).await
+    }
+
+    /// `POST /mail/v4/messages/{draftID}[?Source=<source>]`: `source`
+    /// identifies the sending origin (for example `composer`).
+    pub async fn send_draft_from(
+        &self,
+        draft_id: &str,
+        packages: &[SendPackage],
+        source: Option<&str>,
+    ) -> Result<Message> {
         #[derive(Deserialize)]
         struct R {
             #[serde(rename = "Sent")]
             sent: Message,
         }
+        let mut req = Request::post(format!("/mail/v4/messages/{draft_id}"))
+            .json(json!({ "Packages": packages }));
+        if let Some(s) = source {
+            req = req.query("Source", s);
+        }
         Ok(self
-            .send_json::<R>(
-                Request::post(format!("/mail/v4/messages/{draft_id}"))
-                    .json(json!({ "Packages": packages })),
-            )
+            .send_json::<R>(req)
             .await?
             .sent)
     }

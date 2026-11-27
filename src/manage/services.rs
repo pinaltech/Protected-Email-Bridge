@@ -1,5 +1,8 @@
-//! Optional account services (§17.18): breach alerts, retention rules and
-//! organisation-wide sender rules.
+//! Optional account services (§17.18): breach alerts (§17.18.1),
+//! retention rules (§17.18.2), organisation-wide sender rules (§17.18.3)
+//! and bring-your-own-email addresses (§17.18.4). The importer, external
+//! OAuth and organisation migration are in [`super::importer`]; the AI
+//! writing assistant is in [`super::ai`].
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -61,6 +64,22 @@ pub async fn set_domain_breach_alerts(
         Request::new(reqwest::Method::PATCH, path)
     };
     get_json(api, r).await.map(|_| ())
+}
+
+/// Retention-rule `Action` values.
+pub mod retention_action {
+    /// Retain, and purge deleted mail.
+    pub const PURGE_DELETED: i64 = 0;
+    /// Retain, and purge all mail.
+    pub const PURGE_ALL: i64 = 1;
+    /// Retain all mail.
+    pub const RETAIN_ALL: i64 = 2;
+}
+
+/// Retention-rule scope `EntityType` values.
+pub mod retention_entity {
+    pub const USER: i64 = 1;
+    pub const GROUP: i64 = 2;
 }
 
 /// A retention-rule scope.
@@ -182,6 +201,54 @@ pub async fn delete_org_sender_rules(api: &ApiClient, ids: &[String]) -> Result<
     get_json(
         api,
         Request::put("/mail/v4/orgincomingdefaults/delete").json(json!({"IDs": ids})),
+    )
+    .await
+    .map(|_| ())
+}
+
+// ---------------------------------------------------------------------------
+// §17.18.4 Bring your own email
+// ---------------------------------------------------------------------------
+
+/// `POST /mail/v4/byoe-address/claimable`: whether an external address can
+/// be connected directly to the mail service.
+pub async fn byoe_claimable(api: &ApiClient, email: &str) -> Result<bool> {
+    let v = get_json(api, Request::post("/mail/v4/byoe-address/claimable").json(json!({ "Email": email }))).await?;
+    Ok(v.get("CanBeClaimed").and_then(Value::as_bool).unwrap_or(false))
+}
+
+/// `POST /mail/v4/byoe-address` → the new address (address flag 64).
+pub async fn byoe_connect(api: &ApiClient, email: &str) -> Result<crate::mobile::core::Address> {
+    crate::mobile::field(
+        &get_json(api, Request::post("/mail/v4/byoe-address").json(json!({ "Email": email }))).await?,
+        "Address",
+    )
+}
+
+/// `POST /mail/v4/byoe-address/{addressID}/convert`: convert an existing
+/// external address into a bring-your-own-email address.
+pub async fn byoe_convert(api: &ApiClient, address_id: &str) -> Result<crate::mobile::core::Address> {
+    crate::mobile::field(
+        &get_json(
+            api,
+            Request::post(format!("/mail/v4/byoe-address/{}/convert", crate::util::path_segment(address_id))),
+        )
+        .await?,
+        "Address",
+    )
+}
+
+/// `PUT /mail/v4/byoe-addresses/{addressID}/disconnection` (`connected` =
+/// false) or `…/reconnection`, with the address's new signed key list.
+pub async fn byoe_set_connected(api: &ApiClient, address_id: &str, connected: bool, signed_key_list: &Value) -> Result<()> {
+    let action = if connected { "reconnection" } else { "disconnection" };
+    get_json(
+        api,
+        Request::put(format!(
+            "/mail/v4/byoe-addresses/{}/{action}",
+            crate::util::path_segment(address_id)
+        ))
+        .json(json!({ "SignedKeyList": signed_key_list })),
     )
     .await
     .map(|_| ())

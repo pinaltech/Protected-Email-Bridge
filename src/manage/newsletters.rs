@@ -29,6 +29,8 @@ pub struct Subscription {
     #[serde(rename = "ID")]
     pub id: String,
     #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
     pub address_id: Option<String>,
     #[serde(default)]
     pub list_id: Option<String>,
@@ -194,15 +196,16 @@ pub async fn unsubscribe(api: &ApiClient, id: &str) -> Result<()> {
     .map(|_| ())
 }
 
-/// Mark a subscription (un)subscribed without unsubscribing.
-pub async fn mark(api: &ApiClient, id: &str, unsubscribed: bool) -> Result<()> {
-    get_json(
+/// Mark a subscription (un)subscribed without unsubscribing → the updated
+/// subscription.
+pub async fn mark(api: &ApiClient, id: &str, unsubscribed: bool) -> Result<Subscription> {
+    let v = get_json(
         api,
         Request::post(format!("/mail/v4/newsletter-subscriptions/{id}"))
             .json(json!({"Unsubscribed": unsubscribed})),
     )
-    .await
-    .map(|_| ())
+    .await?;
+    crate::mobile::field_or_default(&v, "NewsletterSubscription")
 }
 
 /// Which mail a sender-wide filter applies to.
@@ -220,7 +223,7 @@ pub async fn filter(
     apply_to: ApplyTo,
     destination_folder: Option<&str>,
     mark_as_read: Option<bool>,
-) -> Result<()> {
+) -> Result<Subscription> {
     let mut body = Map::new();
     body.insert(
         "ApplyTo".into(),
@@ -236,13 +239,13 @@ pub async fn filter(
     if let Some(m) = mark_as_read {
         body.insert("MarkAsRead".into(), json!(m));
     }
-    get_json(
+    let v = get_json(
         api,
         Request::post(format!("/mail/v4/newsletter-subscriptions/{id}/filter"))
             .json(Value::Object(body)),
     )
-    .await
-    .map(|_| ())
+    .await?;
+    crate::mobile::field_or_default(&v, "NewsletterSubscription")
 }
 
 /// `DELETE /mail/v4/newsletter-subscriptions/{id}`.

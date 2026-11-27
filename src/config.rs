@@ -37,6 +37,9 @@ pub struct DeploymentConfig {
     pub product_name: String,
     /// `API_TLS_PINS` — optional base64 SHA-256 SPKI pins.
     pub api_tls_pins: Vec<String>,
+    /// `TLS_REPORT_URL` — optional HTTPS URL receiving pin-violation
+    /// reports (§4.10).
+    pub tls_report_url: Option<String>,
 }
 
 impl DeploymentConfig {
@@ -101,6 +104,9 @@ pub struct MobileConfig {
     /// `PROP_BRAND_FOOTER_REFERRAL` — mail-setting name of the referral link
     /// switch.
     pub prop_brand_footer_referral: String,
+    /// `PROP_BRAND_FOOTER_CONTENT` — mail-setting name of the read-only
+    /// rendered footer HTML.
+    pub prop_brand_footer_content: String,
     /// `FLAG_NO_HOSTED_ADDRESS` — user flag name: no Service-hosted address.
     pub flag_no_hosted_address: String,
     /// `PROP_INTERNAL_INVITE_FLAG` — JSON property name of the IntBool on a
@@ -288,6 +294,9 @@ pub struct PassConfig {
     pub prop_pat_agent_flag: String,
     /// `CREDENTIAL_CHECK_BASE_URL`.
     pub credential_check_base_url: String,
+    /// `PASS_STATIC_BASE_URL` — optional base URL of static assets, desktop
+    /// update manifests and agent instructions (§18.17).
+    pub pass_static_base_url: Option<String>,
 }
 
 /// Identifiers visible only between the Gateway and its Clients (§3.2).
@@ -376,6 +385,10 @@ pub mod limits {
     pub const BACKOFF_JITTER_SECS: u64 = 10;
 
     pub const TRANSPORT_RETRIES: usize = 3;
+    /// Attempts of one request across session refreshes (§17.28.2).
+    pub const AUTH_ATTEMPTS: usize = 5;
+    /// Interactive clients repeat a 429 only below this `Retry-After`.
+    pub const INTERACTIVE_RETRY_AFTER_MAX: Duration = Duration::from_secs(10);
     pub const RETRY_AFTER_DEFAULT: Duration = Duration::from_secs(10);
     pub const RETRY_WAIT_CAP: Duration = Duration::from_secs(60);
 
@@ -459,6 +472,52 @@ pub mod limits {
         pub const EO_MAX_REPLY_ATTACHMENTS: usize = 10;
         pub const FILTER_VERSION: i64 = 2;
         pub const USER_KEY_ID: &str = "not_for_email_use@domain.tld";
+
+        // Session extensions (§17.19).
+        pub const SSO_HANDBACK_TIMEOUT: Duration = Duration::from_secs(600);
+        pub const CLIENT_KEY_OCTETS: usize = 32;
+        pub const OFFLINE_SALT_OCTETS: usize = 32;
+        pub const ARGON2_T_COST: u32 = 3;
+        pub const ARGON2_P_COST: u32 = 4;
+        pub const ARGON2_M_COST_KIB: u32 = 64 * 1024;
+        pub const ARGON2_TAG_OCTETS: usize = 32;
+        pub const COOKIE_STATE_CHARS: usize = 24;
+        pub const FORK_KEY_OCTETS: usize = 32;
+        pub const FORK_SECRET_OCTETS: usize = 32;
+        pub const FORK_STATE_OCTETS: usize = 32;
+        pub const FORK_STATE_MAX_CHARS: usize = 100;
+        pub const FORK_PROTOCOL_VERSION: u32 = 2;
+        pub const FORK_MAX_LOCAL_ID: i64 = 100_000_000;
+        pub const FORK_POLL_INTERVAL: Duration = Duration::from_secs(3);
+        pub const FORK_SELECTOR_LIFETIME: Duration = Duration::from_secs(9 * 60);
+        pub const FORK_TOTAL_TIMEOUT: Duration = Duration::from_secs(27 * 60);
+        pub const FORK_PROMPT_BYPASS_SECS: i64 = 30;
+        pub const USER_CODE_OCTETS: usize = 5;
+        pub const USER_CODE_CHARS: usize = 8;
+
+        // Device-bound sessions (§17.20, §D.4).
+        pub const DEVICE_SECRET_OCTETS: usize = 32;
+        pub const CONFIRMATION_CODE_CHARS: usize = 4;
+        pub const MEMBER_DEVICE_PASSWORD_CHARS: usize = 16;
+
+        // Delegated access (§17.21).
+        pub const DELEGATED_TOKEN_OCTETS: usize = 32;
+        pub const MAX_EMERGENCY_CONTACTS: usize = 5;
+        pub const MAX_RECOVERY_CONTACTS: usize = 5;
+
+        // Billing (§17.24).
+        pub const PAYMENT_TOKEN_POLL: Duration = Duration::from_secs(5);
+        pub const PAYMENT_TOKEN_TIMEOUT: Duration = Duration::from_secs(150);
+
+        // Organisations (Appendix D).
+        pub const MEMBER_TOKEN_OCTETS: usize = 128;
+        pub const ORG_TOKEN_OCTETS: usize = 32;
+        pub const GROUP_TOKEN_OCTETS: usize = 32;
+        pub const ACTIVATION_TOKEN_OCTETS: usize = 32;
+        pub const MEMBERS_PAGE_TIMEOUT: Duration = Duration::from_secs(120);
+        pub const ORG_KEY_DEMOTION_BATCH: usize = 1000;
+        pub const SERVICE_ACCOUNT_ADDRESS_ATTEMPTS: usize = 20;
+        pub const SERVICE_ACCOUNT_PASSWORD_OCTETS: usize = 32;
     }
 
     /// Vault Client profile values (§18, Appendix B).
@@ -473,6 +532,9 @@ pub mod limits {
         pub const ITEM_FORMAT_VERSION: i64 = 8;
         pub const LIST_PAGE: usize = 100;
         pub const ITEM_BATCH: usize = 100;
+        /// Items per import batch request in the reference client (the
+        /// Service accepts up to `ITEM_BATCH`).
+        pub const IMPORT_CHUNK: usize = 50;
         pub const MOVE_BATCH: usize = 10;
         pub const FETCH_BATCH: usize = 10;
         pub const INVITE_CHECK: usize = 10;
@@ -561,6 +623,7 @@ mod tests {
             push_app_platform: None,
             product_name: "App".into(),
             api_tls_pins: Vec::new(),
+            tls_report_url: None,
         }
     }
 

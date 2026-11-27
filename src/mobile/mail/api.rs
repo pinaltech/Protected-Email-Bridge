@@ -42,6 +42,12 @@ impl Sort {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListFilter {
     pub label_ids: Vec<String>,
+    /// Exclusive location label ID.
+    pub location: Option<String>,
+    /// 1 = starred only, 0 = unstarred only.
+    pub starred: Option<bool>,
+    /// Messages only: messages of these newsletter subscriptions (§17.14).
+    pub newsletter_subscription_ids: Vec<String>,
     pub ids: Vec<String>,
     /// Messages only.
     pub conversation_ids: Vec<String>,
@@ -77,9 +83,13 @@ impl ListFilter {
     pub fn query(&self, messages: bool) -> Query {
         let mut q = Query::new()
             .array("LabelID", &self.label_ids)
+            .str("Location", self.location.as_deref())
+            .intbool("Starred", self.starred)
             .array("ID", &self.ids);
         if messages {
-            q = q.array("ConversationID", &self.conversation_ids);
+            q = q
+                .array("NewsletterSubscriptionID", &self.newsletter_subscription_ids)
+                .array("ConversationID", &self.conversation_ids);
         }
         q = q
             .str("AddressID", self.address_id.as_deref())
@@ -232,7 +242,21 @@ pub async fn get_conversation(
     api: &ApiClient,
     id: &str,
 ) -> Result<(Conversation, Vec<MessageMetadata>)> {
-    let v = get_json(api, Request::get(format!("/mail/v4/conversations/{id}"))).await?;
+    get_conversation_around(api, id, None).await
+}
+
+/// `GET /mail/v4/conversations/{id}[?MessageID=<id>]`: with a message, the
+/// response focuses on the context containing it.
+pub async fn get_conversation_around(
+    api: &ApiClient,
+    id: &str,
+    message_id: Option<&str>,
+) -> Result<(Conversation, Vec<MessageMetadata>)> {
+    let mut r = Request::get(format!("/mail/v4/conversations/{id}"));
+    if let Some(m) = message_id {
+        r = r.query("MessageID", m);
+    }
+    let v = get_json(api, r).await?;
     Ok((
         field(&v, "Conversation")?,
         field_or_default(&v, "Messages")?,
@@ -275,17 +299,29 @@ pub async fn get_attachment(api: &ApiClient, id: &str) -> Result<Vec<u8>> {
 /// `GET /mail/v4/messages/count?OnlyInInboxForCategories=1` (or restricted
 /// to `label_ids`).
 pub async fn message_counts(api: &ApiClient, label_ids: &[String]) -> Result<Vec<Count>> {
-    counts(api, "/mail/v4/messages/count", label_ids).await
+    counts(api, "/mail/v4/messages/count", label_ids, None).await
 }
 
 /// `GET /mail/v4/conversations/count?OnlyInInboxForCategories=1`.
 pub async fn conversation_counts(api: &ApiClient, label_ids: &[String]) -> Result<Vec<Count>> {
-    counts(api, "/mail/v4/conversations/count", label_ids).await
+    counts(api, "/mail/v4/conversations/count", label_ids, None).await
 }
 
-async fn counts(api: &ApiClient, path: &str, label_ids: &[String]) -> Result<Vec<Count>> {
+/// Message (`conversations` = false) or conversation counters restricted
+/// to one address (`AddressID`).
+pub async fn address_counts(api: &ApiClient, conversations: bool, address_id: &str) -> Result<Vec<Count>> {
+    let path = if conversations {
+        "/mail/v4/conversations/count"
+    } else {
+        "/mail/v4/messages/count"
+    };
+    counts(api, path, &[], Some(address_id)).await
+}
+
+async fn counts(api: &ApiClient, path: &str, label_ids: &[String], address_id: Option<&str>) -> Result<Vec<Count>> {
     let q = Query::new()
         .str("OnlyInInboxForCategories", Some("1"))
+        .str("AddressID", address_id)
         .array("LabelIDs", label_ids);
     field_or_default(
         &get_json(api, Request::get(path).queries(q.0)).await?,
@@ -481,12 +517,17 @@ pub mod messages {
 
     /// `DELETE /mail/v4/messages/empty?LabelID=<id>`.
     pub async fn empty(api: &ApiClient, label_id: &str) -> Result<()> {
-        get_json(
-            api,
-            Request::delete("/mail/v4/messages/empty").query("LabelID", label_id),
-        )
-        .await
-        .map(|_| ())
+        empty_for(api, label_id, None).await
+    }
+
+    /// `DELETE /mail/v4/messages/empty?LabelID=<id>[&AddressID=<id>]`: with
+    /// an address, only that address's items are removed.
+    pub async fn empty_for(api: &ApiClient, label_id: &str, address_id: Option<&str>) -> Result<()> {
+        let mut r = Request::delete("/mail/v4/messages/empty").query("LabelID", label_id);
+        if let Some(a) = address_id {
+            r = r.query("AddressID", a);
+        }
+        get_json(api, r).await.map(|_| ())
     }
 
     /// `POST /core/v4/reports/phishing` with the decrypted body (§19 item
@@ -797,9 +838,17 @@ pub async fn upload_attachment(api: &ApiClient, up: &Upload) -> Result<MessageAt
 
 /// `DELETE /mail/v4/attachments/{id}`.
 pub async fn delete_attachment(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/mail/v4/attachments/{id}")))
-        .await
-        .map(|_| ())
+    delete_draft_attachment(api, id, None).await
+}
+
+/// `DELETE /mail/v4/attachments/{id}[?MessageID=<draftID>]` (web clients
+/// name the draft).
+pub async fn delete_draft_attachment(api: &ApiClient, id: &str, draft_id: Option<&str>) -> Result<()> {
+    let mut r = Request::delete(format!("/mail/v4/attachments/{id}"));
+    if let Some(d) = draft_id {
+        r = r.query("MessageID", d);
+    }
+    get_json(api, r).await.map(|_| ())
 }
 
 /// `PUT /mail/v4/attachments/{id}/disposition`.
@@ -903,6 +952,8 @@ pub struct SendOptions {
     pub delivery_time: Option<i64>,
     pub expiration_time: Option<i64>,
     pub expires_in: Option<i64>,
+    /// The sending origin (`?Source=`, for example `composer`).
+    pub source: Option<String>,
 }
 
 /// The send response.
@@ -936,11 +987,11 @@ pub async fn send_draft(
     } else if let Some(t) = o.expires_in {
         b["ExpiresIn"] = json!(t);
     }
-    let v = get_json(
-        api,
-        Request::post(format!("/mail/v4/messages/{draft_id}")).json(b),
-    )
-    .await?;
+    let mut r = Request::post(format!("/mail/v4/messages/{draft_id}")).json(b);
+    if let Some(src) = &o.source {
+        r = r.query("Source", src);
+    }
+    let v = get_json(api, r).await?;
     Ok(serde_json::from_value(v)?)
 }
 
@@ -965,10 +1016,26 @@ pub struct DirectMessage {
     pub sender: SenderPayload,
     #[serde(rename = "ToList")]
     pub to_list: Vec<RecipientPayload>,
+    #[serde(rename = "CCList", skip_serializing_if = "Vec::is_empty", default)]
+    pub cc_list: Vec<RecipientPayload>,
+    #[serde(rename = "BCCList", skip_serializing_if = "Vec::is_empty", default)]
+    pub bcc_list: Vec<RecipientPayload>,
+    #[serde(rename = "MIMEType", skip_serializing_if = "Option::is_none", default)]
+    pub mime_type: Option<String>,
+    #[serde(rename = "Flags", skip_serializing_if = "Option::is_none", default)]
+    pub flags: Option<u64>,
     #[serde(rename = "Body")]
     pub body: String,
     #[serde(rename = "Attachments")]
     pub attachments: Vec<DirectAttachment>,
+}
+
+/// Optional fields of a direct send.
+#[derive(Debug, Clone, Default)]
+pub struct DirectSendOptions {
+    pub attachment_keys: Option<Value>,
+    pub expiration_time: Option<i64>,
+    pub expires_in: Option<i64>,
 }
 
 /// `POST /mail/v4/messages/send/direct` (§15.6.15, §16.6.8).
@@ -979,10 +1046,33 @@ pub async fn send_direct(
     packages: &[Package],
     auto_save_contacts: bool,
 ) -> Result<Message> {
+    send_direct_with(api, message, parent, packages, auto_save_contacts, &DirectSendOptions::default()).await
+}
+
+/// [`send_direct`] with the optional `AttachmentKeys`, `ExpirationTime` and
+/// `ExpiresIn`. `parent` is (`ParentID`, `Action`: 0 reply, 1 reply-all,
+/// 2 forward, 3 auto-response, 4 read-receipt); both are omitted when
+/// unused.
+pub async fn send_direct_with(
+    api: &ApiClient,
+    message: &DirectMessage,
+    parent: Option<(&str, i64)>,
+    packages: &[Package],
+    auto_save_contacts: bool,
+    o: &DirectSendOptions,
+) -> Result<Message> {
     let mut b = json!({"Message": message, "Packages": packages, "AutoSaveContacts": u8::from(auto_save_contacts)});
     if let Some((pid, action)) = parent {
         b["ParentID"] = json!(pid);
         b["Action"] = json!(action);
+    }
+    if let Some(k) = &o.attachment_keys {
+        b["AttachmentKeys"] = k.clone();
+    }
+    if let Some(t) = o.expiration_time {
+        b["ExpirationTime"] = json!(t);
+    } else if let Some(t) = o.expires_in {
+        b["ExpiresIn"] = json!(t);
     }
     field(
         &get_json(api, Request::post("/mail/v4/messages/send/direct").json(b)).await?,
@@ -1066,6 +1156,66 @@ pub mod incoming {
         }
     }
 
+    /// One page in the web form: `GET /mail/v4/incomingdefaults?Location=&Page=&PageSize=&Keyword=`
+    /// → (rules, `Total`, `GlobalTotal`).
+    pub async fn list_page(
+        api: &ApiClient,
+        location: Option<i64>,
+        page: i64,
+        page_size: i64,
+        keyword: Option<&str>,
+    ) -> Result<(Vec<IncomingDefault>, i64, i64)> {
+        let q = Query::new()
+            .int("Location", location)
+            .int("Page", Some(page))
+            .int("PageSize", Some(page_size))
+            .str("Keyword", keyword);
+        let v = get_json(api, Request::get("/mail/v4/incomingdefaults").queries(q.0)).await?;
+        let n = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
+        Ok((field_or_default(&v, "IncomingDefaults")?, n("Total"), n("GlobalTotal")))
+    }
+
+    /// The subject of a rule: one sender address or a whole domain.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Subject {
+        Email(String),
+        Domain(String),
+    }
+
+    impl Subject {
+        fn body(&self, location: i64) -> Value {
+            match self {
+                Subject::Email(e) => json!({"Email": e, "Location": location}),
+                Subject::Domain(d) => json!({"Domain": d, "Location": location}),
+            }
+        }
+    }
+
+    /// `POST /mail/v4/incomingdefaults[?Overwrite=1]`: with `overwrite`,
+    /// an existing rule for the same sender or domain is replaced.
+    pub async fn create_rule(api: &ApiClient, subject: &Subject, location: i64, overwrite: bool) -> Result<IncomingDefault> {
+        let mut r = Request::post("/mail/v4/incomingdefaults").json(subject.body(location));
+        if overwrite {
+            r = r.query("Overwrite", 1);
+        }
+        field(&get_json(api, r).await?, "IncomingDefault")
+    }
+
+    /// `PUT /mail/v4/incomingdefaults/{id}` for an address or domain rule.
+    /// Code 35023 (see [`is_gone`]) means the entry no longer exists.
+    pub async fn update_rule(api: &ApiClient, id: &str, subject: &Subject, location: i64) -> Result<IncomingDefault> {
+        field(
+            &get_json(api, Request::put(format!("/mail/v4/incomingdefaults/{id}")).json(subject.body(location))).await?,
+            "IncomingDefault",
+        )
+    }
+
+    /// Code 35023 on update: the entry no longer exists and the list
+    /// SHOULD be re-synchronised.
+    pub fn is_gone(e: &crate::Error) -> bool {
+        crate::mobile::api_code(e) == Some(35023)
+    }
+
     pub async fn create(api: &ApiClient, email: &str, location: i64) -> Result<IncomingDefault> {
         field(
             &get_json(
@@ -1114,6 +1264,17 @@ pub struct ProxiedImage {
     pub tracker_provider: Option<String>,
 }
 
+/// An absolute image-proxy URL for contexts that cannot send the session
+/// headers (for example an HTML image element): the session is named with
+/// `UID=<sessionUID>` and authenticated by the session cookies.
+pub fn proxy_image_url(base_url: &str, url: &str, dry_run: bool, uid: &str) -> String {
+    let q = Query::new()
+        .str("Url", Some(url))
+        .intbool("DryRun", Some(dry_run))
+        .str("UID", Some(uid));
+    format!("{}/core/v4/images?{}", base_url.trim_end_matches('/'), q.encode())
+}
+
 /// `GET /core/v4/images?Url=&DryRun=`.
 pub async fn proxy_image(api: &ApiClient, url: &str, dry_run: bool) -> Result<ProxiedImage> {
     let raw = api
@@ -1142,21 +1303,33 @@ pub struct LogoRequest {
     pub format: Option<String>,
 }
 
-/// `GET /core/v4/images/logo`. Either `Address` or `Domain` is required.
-pub async fn sender_logo(api: &ApiClient, r: &LogoRequest) -> Result<Vec<u8>> {
+/// The query of a logo request.
+fn logo_query(r: &LogoRequest) -> Result<Query> {
     if r.address.is_none() && r.domain.is_none() {
         return Err(crate::Error::Invalid(
             "a logo request needs Address or Domain".into(),
         ));
     }
-    let q = Query::new()
+    Ok(Query::new()
         .str("Address", r.address.as_deref())
         .str("Domain", r.domain.as_deref())
         .str("BimiSelector", r.bimi_selector.as_deref())
         .int("Size", r.size)
         .int("MaxScaleUpFactor", r.max_scale_up_factor)
         .str("Mode", Some(if r.dark { "dark" } else { "light" }))
-        .str("Format", r.format.as_deref());
+        .str("Format", r.format.as_deref()))
+}
+
+/// An absolute sender-logo URL naming the session with `UID` (see
+/// [`proxy_image_url`]).
+pub fn sender_logo_url(base_url: &str, r: &LogoRequest, uid: &str) -> Result<String> {
+    let q = logo_query(r)?.str("UID", Some(uid));
+    Ok(format!("{}/core/v4/images/logo?{}", base_url.trim_end_matches('/'), q.encode()))
+}
+
+/// `GET /core/v4/images/logo`. Either `Address` or `Domain` is required.
+pub async fn sender_logo(api: &ApiClient, r: &LogoRequest) -> Result<Vec<u8>> {
+    let q = logo_query(r)?;
     get_bytes(api, Request::get("/core/v4/images/logo").queries(q.0)).await
 }
 
@@ -1284,8 +1457,40 @@ pub mod ancillary {
         field_or_default(&get_json(api, req).await?, "Features")
     }
 
+    /// `GET /core/v4/features` with every filter: `Limit` (≤ 150) and
+    /// `Type` in addition to the page and the codes → (features, `Total`).
+    pub async fn legacy_features_filtered(
+        api: &ApiClient,
+        page: i64,
+        page_size: i64,
+        limit: Option<i64>,
+        kind: Option<&str>,
+        codes: &[&str],
+    ) -> Result<(Vec<Value>, i64)> {
+        let mut req = Request::get("/core/v4/features")
+            .query("Page", page)
+            .query("PageSize", page_size.min(150));
+        if let Some(l) = limit {
+            req = req.query("Limit", l.min(150));
+        }
+        if let Some(t) = kind {
+            req = req.query("Type", t);
+        }
+        if !codes.is_empty() {
+            req = req.query("Code", codes.join(","));
+        }
+        let v = get_json(api, req).await?;
+        Ok((field_or_default(&v, "Features")?, v.get("Total").and_then(Value::as_i64).unwrap_or(0)))
+    }
+
     /// `PUT /core/v4/features/{code}/value`.
     pub async fn override_feature(api: &ApiClient, code: &str, value: bool) -> Result<Value> {
+        override_feature_value(api, code, &json!(value)).await
+    }
+
+    /// `PUT /core/v4/features/{code}/value` with a typed value. Only
+    /// features with `Writable` = true accept overrides.
+    pub async fn override_feature_value(api: &ApiClient, code: &str, value: &Value) -> Result<Value> {
         let v = get_json(
             api,
             Request::put(format!("/core/v4/features/{code}/value")).json(json!({ "Value": value })),
@@ -1294,9 +1499,73 @@ pub mod ancillary {
         field(&v, "Feature")
     }
 
+    /// `POST /feature/v2/frontend/client/metrics`: feature-flag usage
+    /// metrics.
+    pub async fn feature_metrics(api: &ApiClient, body: &Value) -> Result<()> {
+        get_json(api, Request::post("/feature/v2/frontend/client/metrics").json(body))
+            .await
+            .map(|_| ())
+    }
+
     /// `POST /core/v4/reports/bug` (multipart).
     pub async fn bug_report(api: &ApiClient, parts: Vec<FormPart>) -> Result<()> {
-        get_json(api, Request::post("/core/v4/reports/bug").multipart(parts))
+        bug_report_token(api, parts).await.map(|_| ())
+    }
+
+    /// `POST /core/v4/reports/bug` (multipart) → the optional `Token` used
+    /// to upload attachments asynchronously (with `AsyncAttachments` = 1).
+    pub async fn bug_report_token(api: &ApiClient, parts: Vec<FormPart>) -> Result<Option<String>> {
+        let v = get_json(api, Request::post("/core/v4/reports/bug").multipart(parts)).await?;
+        Ok(v.get("Token").and_then(Value::as_str).map(str::to_string))
+    }
+
+    /// `POST /core/v4/reports/bug/attachments`: asynchronous attachment
+    /// upload for a report sent with `AsyncAttachments` = 1. `files` are
+    /// the binary file parts.
+    pub async fn bug_report_attachments(
+        api: &ApiClient,
+        product: &str,
+        body: &str,
+        token: &str,
+        files: Vec<FormPart>,
+    ) -> Result<()> {
+        let mut parts = vec![
+            FormPart::text("Product", product),
+            FormPart::text("Body", body),
+            FormPart::text("Token", token),
+        ];
+        parts.extend(files);
+        get_json(api, Request::post("/core/v4/reports/bug/attachments").multipart(parts))
+            .await
+            .map(|_| ())
+    }
+
+    /// Legacy `POST /metrics` with `{"Log", "Title"?, "Data"?}`. No
+    /// personal data.
+    pub async fn legacy_metrics(api: &ApiClient, log: &str, title: Option<&str>, data: Option<&Value>) -> Result<()> {
+        let mut b = json!({ "Log": log });
+        if let Some(t) = title {
+            b["Title"] = json!(t);
+        }
+        if let Some(d) = data {
+            b["Data"] = d.clone();
+        }
+        get_json(api, Request::post("/metrics").json(b)).await.map(|_| ())
+    }
+
+    /// `POST /data/v1/stats`: one telemetry event `{"MeasurementGroup",
+    /// "Event", "Values"?, "Dimensions"?}` (only with `Telemetry` = 1, no
+    /// personal data).
+    pub async fn stat(api: &ApiClient, event: &Value) -> Result<()> {
+        get_json(api, Request::post("/data/v1/stats").json(event))
+            .await
+            .map(|_| ())
+    }
+
+    /// `POST /data/v1/telemetry`: web product telemetry (only with
+    /// `Telemetry` = 1, no personal data).
+    pub async fn web_telemetry(api: &ApiClient, body: &Value) -> Result<()> {
+        get_json(api, Request::post("/data/v1/telemetry").json(body))
             .await
             .map(|_| ())
     }

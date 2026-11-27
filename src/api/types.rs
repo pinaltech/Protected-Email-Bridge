@@ -776,6 +776,30 @@ pub struct SessionInfo {
     pub revocable: bool,
     #[serde(default)]
     pub localized_client_name: String,
+    #[serde(default)]
+    pub expiration_time: Option<i64>,
+    #[serde(default)]
+    pub unlock_expiration_time: Option<i64>,
+    #[serde(default)]
+    pub access_expiration_time: Option<i64>,
+    /// Whether the session supports OpenPGP v6 keys.
+    #[serde(default, deserialize_with = "crate::util::null_default")]
+    pub pgp_v6_capable: Option<bool>,
+    /// Integer scope bitmask.
+    #[serde(default)]
+    pub scope: Option<i64>,
+    #[serde(rename = "ParentUID", default)]
+    pub parent_uid: Option<String>,
+    #[serde(default)]
+    pub refresh_counter: Option<i64>,
+    #[serde(default)]
+    pub flags: Option<i64>,
+    #[serde(default)]
+    pub algo: Option<serde_json::Value>,
+    #[serde(rename = "UserID", default)]
+    pub user_id: Option<String>,
+    #[serde(rename = "OwnerUserID", default)]
+    pub owner_user_id: Option<String>,
 }
 
 #[cfg(test)]

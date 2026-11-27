@@ -95,6 +95,24 @@ pub async fn anonymous_session(
     Ok(tokens)
 }
 
+/// Anonymous session (§16.3.2) with the wrapper body used by web clients:
+/// `{"ClientSecret"?, "Payload"?: <challenge payload>}`. Installs and
+/// returns the tokens.
+pub async fn anonymous_session_wrapped(
+    api: &ApiClient,
+    client_secret: Option<&str>,
+    payload: Option<&Value>,
+) -> Result<SessionTokens> {
+    let mut b = serde_json::Map::new();
+    if let Some(c) = client_secret {
+        b.insert("ClientSecret".into(), Value::String(c.into()));
+    }
+    if let Some(p) = payload {
+        b.insert("Payload".into(), p.clone());
+    }
+    anonymous_session(api, Some(&Value::Object(b))).await
+}
+
 /// Reachability probe (§16.3.7): `GET /core/v4/tests/ping`; any HTTP
 /// response counts as reachable.
 pub async fn ping(api: &ApiClient) -> bool {

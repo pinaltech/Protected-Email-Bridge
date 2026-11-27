@@ -74,6 +74,14 @@ pub enum SettingChange {
     WeekStart(i64),
     DateFormat(i64),
     TimeFormat(i64),
+    /// 0 comfortable, 1 compact.
+    Density(i64),
+    HideSidePanel(bool),
+    /// `{"Mode", "LightTheme", "DarkTheme", "FontSize", "FontFace",
+    /// "Features"}` (integers).
+    Theme(Value),
+    /// Marks `WelcomeFlag` complete.
+    Welcome,
     /// Any subset of `Flags`.
     Flags {
         flags: serde_json::Map<String, Value>,
@@ -83,7 +91,7 @@ pub enum SettingChange {
     CrashReports(bool),
     EarlyAccess(bool),
     InvoiceText(String),
-    /// `PATCH news` with a partial bitmask object.
+    /// `PATCH news` with a partial object of boolean flags (see [`news`]).
     News(Value),
     HighSecurity(bool),
     HighSecuritySummaryEmail(bool),
@@ -131,6 +139,17 @@ impl SettingChange {
             Self::WeekStart(n) => Request::put(p("weekstart")).json(json!({"WeekStart": n})),
             Self::DateFormat(n) => Request::put(p("dateformat")).json(json!({"DateFormat": n})),
             Self::TimeFormat(n) => Request::put(p("timeformat")).json(json!({"TimeFormat": n})),
+            Self::Density(n) => {
+                if !(0..=1).contains(n) {
+                    return Err(Error::Invalid("density must be 0 or 1".into()));
+                }
+                Request::put(p("density")).json(json!({"Density": n}))
+            }
+            Self::HideSidePanel(x) => {
+                Request::put(p("hide-side-panel")).json(json!({"HideSidePanel": b(*x)}))
+            }
+            Self::Theme(t) => Request::put(p("theme")).json(t),
+            Self::Welcome => Request::put(p("welcome")),
             Self::Flags { flags, persist } => {
                 Request::put(p("flags")).json(with_persist(Value::Object(flags.clone()), *persist))
             }
@@ -169,6 +188,56 @@ impl SettingChange {
                 Request::put(p("devicerecovery")).json(json!({"DeviceRecovery": b(*x)}))
             }
         })
+    }
+}
+
+/// Newsletter preference keys: the `News` bitmask and the boolean keys of
+/// `PATCH /core/v4/settings/news` (§17.4.2).
+pub mod news {
+    use serde_json::{Map, Value};
+
+    /// (key, bit) for every preference.
+    pub const KEYS: [(&str, i64); 18] = [
+        ("Announcements", 1 << 0),
+        ("Features", 1 << 1),
+        ("Newsletter", 1 << 2),
+        ("Beta", 1 << 3),
+        ("Business", 1 << 4),
+        ("Offers", 1 << 5),
+        ("NewEmailNotif", 1 << 6),
+        ("Onboarding", 1 << 7),
+        ("UserSurveys", 1 << 8),
+        ("InboxNews", 1 << 9),
+        ("VpnNews", 1 << 10),
+        ("DriveNews", 1 << 11),
+        ("PassNews", 1 << 12),
+        ("WalletNews", 1 << 13),
+        ("InAppNotifications", 1 << 14),
+        ("LumoNews", 1 << 15),
+        ("MeetNews", 1 << 16),
+        ("AccountRecovery", 1 << 17),
+    ];
+
+    /// The bit of a preference key.
+    pub fn bit(key: &str) -> Option<i64> {
+        KEYS.iter().find(|(k, _)| *k == key).map(|(_, b)| *b)
+    }
+
+    /// Whether the preference `key` is set in the `News` bitmask.
+    pub fn is_set(news: i64, key: &str) -> bool {
+        bit(key).is_some_and(|b| news & b != 0)
+    }
+
+    /// A `PATCH` body: each changed key with a JSON boolean. Unknown keys
+    /// are dropped.
+    pub fn patch(changes: &[(&str, bool)]) -> Value {
+        let mut m = Map::new();
+        for (k, v) in changes {
+            if bit(k).is_some() {
+                m.insert((*k).to_string(), Value::Bool(*v));
+            }
+        }
+        Value::Object(m)
     }
 }
 
@@ -545,5 +614,18 @@ mod tests {
         );
         assert_eq!(auth_event_name(32), "TOTP enabled");
         assert_eq!(auth_event_name(999), "Account event");
+    }
+
+    #[test]
+    fn news_keys_and_patch() {
+        assert_eq!(news::bit("AccountRecovery"), Some(1 << 17));
+        assert!(news::is_set(0b100, "Newsletter"));
+        assert_eq!(
+            news::patch(&[("Beta", true), ("Unknown", true), ("Offers", false)]),
+            serde_json::json!({"Beta": true, "Offers": false})
+        );
+        let r = SettingChange::Welcome.request().unwrap();
+        assert_eq!(r.path, "/core/v4/settings/welcome");
+        assert!(SettingChange::Density(2).request().is_err());
     }
 }

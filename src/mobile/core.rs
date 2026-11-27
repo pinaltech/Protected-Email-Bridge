@@ -126,6 +126,35 @@ pub mod user_flag {
     pub const RECOVERY_ATTEMPT: &str = "recovery-attempt";
     pub const SSO: &str = "sso";
     pub const TEST_ACCOUNT: &str = "test-account";
+    /// The session is a delegated access (§17.21).
+    pub const DELEGATED_ACCESS: &str = "delegated-access";
+    pub const ORG_ACCESS: &str = "org-access";
+    pub const DRIVE_EARLY_ACCESS: &str = "drive-early-access";
+    pub const PASS_LIFETIME: &str = "pass-lifetime";
+    pub const PASS_FROM_SL: &str = "pass-from-sl";
+}
+
+/// `User.Type` (§17.19.10).
+pub mod user_type {
+    pub const OWN: i64 = 1;
+    pub const MANAGED: i64 = 2;
+    pub const EXTERNAL: i64 = 3;
+}
+
+/// `User.LockedFlags` bits (§17.19.10).
+pub mod locked_flags {
+    pub const BASE_STORAGE_EXCEEDED: i64 = 1;
+    pub const DRIVE_STORAGE_EXCEEDED: i64 = 2;
+    pub const ORG_ISSUE_PRIMARY_ADMIN: i64 = 4;
+    pub const ORG_ISSUE_MEMBER: i64 = 8;
+    pub const HAS_CUSTOM_DOMAIN: i64 = 16;
+}
+
+/// `User.Role` and `Member.Role` (Appendix D).
+pub mod user_role {
+    pub const NONE: i64 = 0;
+    pub const MEMBER: i64 = 1;
+    pub const ADMIN: i64 = 2;
 }
 
 /// User (§7.1 with the extensions of §16.5.10).
@@ -179,6 +208,34 @@ pub struct User {
     /// Session-based account recovery state (§17.5.7).
     #[serde(default, deserialize_with = "null_default")]
     pub account_recovery: Option<AccountRecovery>,
+    // §17.19.10 extensions.
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub used_base_space: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub max_base_space: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub used_drive_space: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub max_drive_space: i64,
+    #[serde(rename = "NumAI", default, deserialize_with = "flex_i64")]
+    pub num_ai: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub num_lumo: i64,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub idle: bool,
+    /// Present only when an administrator acts as a member (§D.2.5).
+    #[serde(default, deserialize_with = "null_default")]
+    pub organization_private_key: Option<String>,
+    /// [`locked_flags`] bits.
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub locked_flags: i64,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub billed: bool,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub has_multiple_subscriptions: bool,
+    /// Products the organisation does not allow this user to use.
+    #[serde(default, deserialize_with = "null_default")]
+    pub forbidden_products: Vec<Value>,
 }
 
 /// `User.AccountRecovery` (§17.5.7, Appendix C.28).
@@ -377,9 +434,39 @@ pub struct UserSettings {
     /// 0 unset, 1 off, 2 server-side, 3 on-device.
     #[serde(rename = "AIAssistantFlags", default, deserialize_with = "flex_i64")]
     pub ai_assistant_flags: i64,
+    /// UI layout density: 0 comfortable, 1 compact.
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub density: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub hide_side_panel: i64,
+    /// Session-based account recovery enabled (§17.5.7).
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub session_account_recovery: i64,
+    /// Sign-in identifier bitmask (§17.4.2).
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub login_identifier_policy: i64,
+    /// Per-product opt-out map.
+    #[serde(default, deserialize_with = "null_default")]
+    pub product_disabled: Map<String, Value>,
+    /// Active onboarding checklist identifiers (§17.26).
+    #[serde(default, deserialize_with = "null_default")]
+    pub checklists: Vec<String>,
+    /// The other settings (`Theme`, `ThemeType`, `Welcome`, `WelcomeFlag`,
+    /// `AppWelcome`, `UsedClientFlags`, `UsedClients`,
+    /// `OrganizationPolicy`, the security timestamps, …), preserved.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl UserSettings {
+    /// The referral link of the given programme (`b2c` or `b2c2b`), or the
+    /// default `Link` when `programme` is `None` or has no entry.
+    pub fn referral_link(&self, programme: Option<&str>) -> Option<&str> {
+        programme
+            .and_then(|p| self.referral.get("Links")?.get(p)?.as_str())
+            .or_else(|| self.referral.get("Link")?.as_str())
+    }
+
     /// `Flags.SupportPgpV6Keys` = 1: the user accepts v6 keys (§17.6.2).
     pub fn supports_v6_keys(&self) -> bool {
         self.flags

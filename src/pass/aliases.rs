@@ -325,6 +325,16 @@ pub async fn create_contact(
     crate::mobile::field(&v, "Contact")
 }
 
+/// One contact, including its statistics.
+pub async fn contact(api: &ApiClient, share_id: &str, item_id: &str, contact_id: i64) -> Result<AliasContact> {
+    let v = get_json(
+        api,
+        Request::get(format!("/pass/v1/share/{share_id}/alias/{item_id}/contact/{contact_id}")),
+    )
+    .await?;
+    crate::mobile::field(&v, "Contact")
+}
+
 /// Delete a contact.
 pub async fn delete_contact(
     api: &ApiClient,
@@ -407,24 +417,26 @@ pub async fn verify_mailbox(api: &ApiClient, id: i64, code: &str) -> Result<Mail
     crate::mobile::field(&v, "Mailbox")
 }
 
-/// Resend a mailbox verification code.
-pub async fn resend_mailbox_code(api: &ApiClient, id: i64) -> Result<()> {
-    get_json(
+/// Resend a mailbox verification code → the mailbox.
+pub async fn resend_mailbox_code(api: &ApiClient, id: i64) -> Result<Option<Mailbox>> {
+    let v = get_json(
         api,
         Request::get(format!("/pass/v1/user/alias/mailbox/{id}/verify")),
     )
-    .await
-    .map(|_| ())
+    .await?;
+    crate::mobile::field_or_default(&v, "Mailbox")
 }
 
-/// Start (`Some`) or cancel (`None`) a mailbox email change.
-pub async fn change_mailbox_email(api: &ApiClient, id: i64, email: Option<&str>) -> Result<()> {
+/// Start (`Some`, → the mailbox with its pending email) or cancel (`None`)
+/// a mailbox email change.
+pub async fn change_mailbox_email(api: &ApiClient, id: i64, email: Option<&str>) -> Result<Option<Mailbox>> {
     let path = format!("/pass/v1/user/alias/mailbox/{id}/email");
     let r = match email {
         Some(e) => Request::put(path).json(json!({"Email": e})),
         None => Request::delete(path),
     };
-    get_json(api, r).await.map(|_| ())
+    let v = get_json(api, r).await?;
+    crate::mobile::field_or_default(&v, "Mailbox")
 }
 
 /// Delete a mailbox, optionally moving its aliases.

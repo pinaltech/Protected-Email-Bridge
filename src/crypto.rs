@@ -1036,6 +1036,43 @@ pub fn encrypt_sign_many(
     Ok(builder.to_vec(rng())?)
 }
 
+/// Encrypt `data` to `to` as a signed message whose signature packets are
+/// `signature_packets` (binary, copied unchanged) followed by a binary
+/// literal data packet: the "Signature Packet, OpenPGP Message" form.
+/// Used to re-encrypt a token while keeping the original signer's
+/// signature (social recovery, §17.21.5).
+pub fn encrypt_with_signatures(
+    data: &[u8],
+    to: &SignedPublicKey,
+    signature_packets: &[u8],
+) -> Result<Vec<u8>> {
+    use pgp::packet::{LiteralData, PacketTrait, SymEncryptedProtectedData};
+    let literal = LiteralData::from_bytes("", data.to_vec().into())?;
+    let mut inner = to_binary(signature_packets)?;
+    literal.to_writer_with_header(&mut inner)?;
+    let sk = SessionKey::generate();
+    let mut out = sk.encrypt_to(to)?;
+    let edata = SymEncryptedProtectedData::encrypt_seipdv1(rng(), sk.algorithm, &sk.key, &inner)?;
+    edata.to_writer_with_header(&mut out)?;
+    Ok(out)
+}
+
+/// Split a message into its key packets and its data packet, recover the
+/// session key with `ring`, and encrypt that session key to `to`. Returns
+/// the new binary PKESK ("re-encrypting the session key", §D.3.4, §D.8.3,
+/// §D.9.5) and the decrypted plaintext.
+pub fn reencrypt_session_key(
+    ring: &KeyRing,
+    message: &[u8],
+    to: &SignedPublicKey,
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+    let bin = to_binary(message)?;
+    let (keys, data) = split_message(&bin)?;
+    let sk = ring.decrypt_session_key(&keys)?;
+    let plain = Zeroizing::new(sk.decrypt_data(&data)?);
+    Ok((sk.encrypt_to(to)?, plain))
+}
+
 impl KeyRing {
     /// Decrypt like [`KeyRing::decrypt`], also accepting messages that were
     /// transformed by proxy re-encryption for a forwardee key

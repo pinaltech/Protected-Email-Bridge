@@ -18,12 +18,15 @@
 //! * [`pat`] — personal access tokens and audit records (§18.15).
 //! * [`org`] — organisation policies (§18.16).
 //! * [`notifications`] — in-app notifications, coupons (§18.17).
+//! * [`assets`] — unauthenticated static assets and desktop update
+//!   manifests (§18.17).
 //!
 //! A [`VaultClient`] holds the API client, the deployment constants, a
 //! [`KeySource`] for the account's OpenPGP keys and the opened local state.
 
 pub mod access;
 pub mod aliases;
+pub mod assets;
 pub mod content;
 pub mod crypto;
 pub mod files;
@@ -137,6 +140,19 @@ pub fn is_locked(e: &Error) -> bool {
 /// 9108: the extra password is required (§18.3.3).
 pub fn needs_extra_password(e: &Error) -> bool {
     api_code(e) == Some(9108)
+}
+
+/// Errors after which the session MUST be treated as invalid without a
+/// refresh: 2026 (SRP failure / too many extra-password attempts, forced
+/// sign-out), 8002 with HTTP 401 (session invalid; with HTTP 422 it only
+/// means a wrong password) and 10021 (invalid cookies during the
+/// cookie-auth upgrade).
+pub fn session_invalid(e: &Error) -> bool {
+    match api_code(e) {
+        Some(2026) | Some(10021) => true,
+        Some(8002) => e.status() == Some(401),
+        _ => matches!(e, Error::Deauthenticated),
+    }
 }
 
 /// 300007: a plan resource limit was exceeded.
@@ -331,7 +347,9 @@ pub(crate) async fn paginate<T: serde::de::DeserializeOwned>(
                     .map(str::to_string)
                     .or_else(|| c.as_i64().map(|n| n.to_string()))
             })
-            .filter(|c| !c.is_empty());
+            // An integer cursor of 0 terminates pagination (alias contacts,
+            // §18.13.2).
+            .filter(|c| !c.is_empty() && c != "0");
         match next {
             Some(c) if n > 0 && cursor.as_deref() != Some(c.as_str()) => cursor = Some(c),
             _ => break,

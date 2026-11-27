@@ -33,6 +33,12 @@ pub async fn list(api: &ApiClient) -> Result<Vec<Address>> {
     super::fetch_paged(api, Request::get("/core/v4/addresses"), "Addresses").await
 }
 
+/// Every address including address handles (the presence-only `Handles`
+/// parameter), paged.
+pub async fn list_with_handles(api: &ApiClient) -> Result<Vec<Address>> {
+    super::fetch_paged(api, Request::get("/core/v4/addresses?Handles"), "Addresses").await
+}
+
 /// `GET /core/v4/addresses/{id}`.
 pub async fn get(api: &ApiClient, id: &str) -> Result<Address> {
     crate::mobile::core::get_address(api, id).await

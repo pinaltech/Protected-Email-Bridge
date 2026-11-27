@@ -49,8 +49,9 @@ pub struct AccessToken {
     pub create_time: i64,
     #[serde(default)]
     pub modify_time: i64,
-    #[serde(default)]
-    pub token_mask: Option<String>,
+    /// An integer mask (older responses carried a string).
+    #[serde(default, deserialize_with = "crate::mobile::wire::flex_opt_i64")]
+    pub token_mask: Option<i64>,
     /// Returned only at creation.
     #[serde(default)]
     pub token: Option<String>,
@@ -276,7 +277,13 @@ pub async fn list(api: &ApiClient, pat_product: &str) -> Result<Vec<AccessToken>
             .query("Product", pat_product),
     )
     .await?;
-    crate::mobile::field_or_default(&v, "PersonalAccessTokens")
+    // `{"PersonalAccessTokens": {"PersonalAccessTokens": [...], "Total",
+    // "LastToken"}}` (double nested); a bare array is accepted as well.
+    match v.get("PersonalAccessTokens") {
+        Some(Value::Object(o)) => crate::mobile::field_or_default(&Value::Object(o.clone()), "PersonalAccessTokens"),
+        Some(a @ Value::Array(_)) => Ok(serde_json::from_value(a.clone())?),
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// Delete a token.

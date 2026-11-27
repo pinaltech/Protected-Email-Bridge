@@ -456,6 +456,10 @@ pub async fn send_reply(
             name: String::new(),
             group: None,
         }],
+        cc_list: Vec::new(),
+        bcc_list: Vec::new(),
+        mime_type: None,
+        flags: None,
         body,
         attachments: vec![DirectAttachment {
             filename: limits::RSVP_ATTACHMENT_NAME.into(),

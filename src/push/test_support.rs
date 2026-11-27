@@ -51,6 +51,7 @@ pub fn config(base: &str) -> Arc<DeploymentConfig> {
         push_app_platform: None,
         product_name: "Test".into(),
         api_tls_pins: Vec::new(),
+        tls_report_url: None,
     })
 }
 

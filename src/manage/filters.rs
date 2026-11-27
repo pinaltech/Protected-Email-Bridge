@@ -606,15 +606,27 @@ pub async fn order(api: &ApiClient, ids: &[String]) -> Result<()> {
     .map(|_| ())
 }
 
-/// One issue of a Sieve check.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct SieveIssue {
+/// A position in a Sieve script (0-based line and character).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct SievePosition {
     #[serde(default)]
     pub line: i64,
     #[serde(default)]
-    pub column: i64,
+    pub ch: i64,
+}
+
+/// One issue of a Sieve check:
+/// `{"from": {"line", "ch"}, "to"?, "message"?, "severity"?}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct SieveIssue {
     #[serde(default)]
+    pub from: SievePosition,
+    #[serde(default)]
+    pub to: Option<SievePosition>,
+    #[serde(default, deserialize_with = "crate::util::null_default")]
     pub message: String,
+    #[serde(default)]
+    pub severity: Option<String>,
 }
 
 /// `PUT /mail/v4/filters/check`; an empty list means the script is valid.
@@ -638,7 +650,9 @@ pub async fn advanced_filter_body(
     if let Some(i) = issues.first() {
         return Err(Error::Invalid(format!(
             "Sieve error at {}:{}: {}",
-            i.line, i.column, i.message
+            i.from.line + 1,
+            i.from.ch + 1,
+            i.message
         )));
     }
     Ok(
@@ -842,5 +856,14 @@ mod tests {
         let mut bad = v;
         bad["Actions"]["FileInto"] = json!("archive");
         assert!(validate_simple(&bad).is_err());
+    }
+
+    #[test]
+    fn sieve_issue_shape() {
+        let v = serde_json::json!({"Issues": [{"from": {"line": 2, "ch": 4}, "to": {"line": 2, "ch": 9}, "message": "bad", "severity": "error"}]});
+        let i: Vec<SieveIssue> = crate::mobile::field_or_default(&v, "Issues").unwrap();
+        assert_eq!(i[0].from, SievePosition { line: 2, ch: 4 });
+        assert_eq!(i[0].to.unwrap().ch, 9);
+        assert_eq!(i[0].severity.as_deref(), Some("error"));
     }
 }

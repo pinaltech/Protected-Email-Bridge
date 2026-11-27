@@ -400,6 +400,9 @@ pub struct HealthReport {
     pub inactive_2fa: i64,
     pub excluded_items: i64,
     pub weak_passwords: i64,
+    /// Optional count of compromised passwords.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compromised_passwords: Option<i64>,
 }
 
 /// `POST /pass/v1/organization/report/client_data`.

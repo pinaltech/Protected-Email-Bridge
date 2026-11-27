@@ -122,7 +122,8 @@ pub async fn create_user(api: &ApiClient, u: &NewUser) -> Result<Value> {
     get_json(api, Request::post("/core/v4/users").json(u)).await
 }
 
-/// `POST /core/v4/users/external`.
+/// `POST /core/v4/users/external` (`Type` = 1; legacy clients sent the
+/// same value as `UserType`).
 pub async fn create_external_user(
     api: &ApiClient,
     email: &str,
@@ -132,7 +133,7 @@ pub async fn create_external_user(
     get_json(
         api,
         Request::post("/core/v4/users/external")
-            .json(json!({"UserType": 1, "Email": email, "Auth": auth, "Referrer": referrer})),
+            .json(json!({"Type": 1, "Email": email, "Auth": auth, "Referrer": referrer})),
     )
     .await
 }
@@ -144,12 +145,36 @@ pub async fn setup_address(
     display_name: &str,
     addresses: &[String],
 ) -> Result<Value> {
-    get_json(
-        api,
-        Request::post("/core/v4/addresses/setup")
-            .json(json!({"Domain": domain, "DisplayName": display_name, "AddressList": addresses})),
-    )
+    setup_address_with(api, &AddressSetup {
+        domain: domain.into(),
+        display_name: display_name.into(),
+        address_list: addresses.to_vec(),
+        ..Default::default()
+    })
     .await
+}
+
+/// The body of `POST /core/v4/addresses/setup`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AddressSetup {
+    pub domain: String,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub address_list: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// The member the address is created for (organisation setups).
+    #[serde(rename = "MemberID", skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
+    /// The member requesting the setup.
+    #[serde(rename = "RequesterMemberID", skip_serializing_if = "Option::is_none")]
+    pub requester_member_id: Option<String>,
+}
+
+/// `POST /core/v4/addresses/setup` with every optional field.
+pub async fn setup_address_with(api: &ApiClient, setup: &AddressSetup) -> Result<Value> {
+    get_json(api, Request::post("/core/v4/addresses/setup").json(setup)).await
 }
 
 /// Password policy (§16.4.8).

@@ -198,6 +198,27 @@ pub async fn reset_password(
     Ok(uk.salted_passphrase)
 }
 
+/// Step 5 for an account without keys: `POST /core/v4/keys/reset` with
+/// `{"Username", "Token", "Auth"}` only (no `PrimaryKey` and no
+/// `AddressKeys`). After signing in with the new password, the key setup of
+/// §16.4.3 creates the keys.
+pub async fn reset_password_without_keys(
+    api: &ApiClient,
+    username: &str,
+    code: &str,
+    new_password: &[u8],
+) -> Result<()> {
+    let auth = srp_auth_for(api, new_password).await?;
+    get_json(
+        api,
+        Request::post("/core/v4/keys/reset")
+            .unauthenticated()
+            .json(json!({"Username": username, "Token": code, "Auth": auth})),
+    )
+    .await
+    .map(|_| ())
+}
+
 // ---------------------------------------------------------------------------
 // §17.5.3 Recovery phrase
 // ---------------------------------------------------------------------------
@@ -300,7 +321,7 @@ pub fn recovery_offered(
     token_based_keys && has_self_scope && private_account
 }
 
-fn phrase_body(
+pub(crate) fn phrase_body(
     phrase: &RecoveryPhrase,
     user_keys: &[(String, UnlockedKey)],
     auth: Value,
@@ -399,13 +420,13 @@ async fn phrase_srp(
     path: &str,
     persistent: bool,
 ) -> Result<AuthResponse> {
-    let info = get_json(
-        api,
-        Request::post("/auth/v4/mnemonic/info")
-            .json(json!({"Username": username}))
-            .unauthenticated(),
-    )
-    .await?;
+    // Anonymous for the sign-in; on the existing session for the
+    // re-authentication (where `Username` may also be omitted).
+    let mut info_req = Request::post("/auth/v4/mnemonic/info").json(json!({"Username": username}));
+    if path == "/auth/v4/mnemonic" {
+        info_req = info_req.unauthenticated();
+    }
+    let info = get_json(api, info_req).await?;
     let (mut fields, m2) = srp_fields(api, &info, username, phrase.secret().as_bytes())?;
     fields.insert("Username".into(), json!(username));
     fields.insert("PersistentCookies".into(), json!(u8::from(persistent)));

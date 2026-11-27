@@ -55,29 +55,18 @@ fn parse_group(group_id: &str, v: &Value) -> Result<GroupAddress> {
     })
 }
 
-/// Unlock the organisation key (Appendix D.1): its `Token` is encrypted to
-/// and signed by a key the member holds; legacy organisation keys are
-/// protected with the salted key passphrase.
+/// Unlock the organisation key (§D.8.2): passwordless keys through the
+/// `Token` decrypted with the user keys, whose `Signature` MUST carry the
+/// critical context `account.key-token.organization`; legacy keys with
+/// the salted key passphrase (`LegacyPrivateKey` preferred).
 pub async fn unlock_organization_key(
     api: &ApiClient,
     user_ring: &KeyRing,
     legacy_passphrase: Option<&[u8]>,
+    notation: &str,
 ) -> Result<UnlockedKey> {
     let k = organization_keys(api).await?;
-    let armored = k
-        .private_key
-        .ok_or_else(|| Error::NotAllowed("no access to the organisation key".into()))?;
-    match (k.token.as_deref(), k.signature.as_deref()) {
-        (Some(t), Some(sig)) if !t.is_empty() => {
-            let token = Zeroizing::new(user_ring.decrypt(t.as_bytes())?.data);
-            user_ring.verify_detached(&token, sig.as_bytes())?;
-            UnlockedKey::unlock(&armored, &token)
-        }
-        _ => {
-            let p = legacy_passphrase.ok_or(Error::KeyUnlock)?;
-            UnlockedKey::unlock(&armored, p)
-        }
-    }
+    Ok(super::org::keys::unlock(&k, user_ring, legacy_passphrase, notation)?.key)
 }
 
 /// Unlock group address keys whose tokens are encrypted to the primary user
@@ -158,7 +147,7 @@ pub async fn unlock_group(
     let ring = match path {
         GroupKeyPath::UserKey => unlock_with_user_key(&g.keys, user_ring, notation)?,
         GroupKeyPath::OrganizationKey => {
-            let org = unlock_organization_key(api, user_ring, None).await?;
+            let org = unlock_organization_key(api, user_ring, None, notation).await?;
             unlock_with_org_key(&g.keys, &org)?
         }
     };

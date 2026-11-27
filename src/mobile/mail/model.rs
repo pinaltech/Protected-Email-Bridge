@@ -342,6 +342,18 @@ pub struct MessageMetadata {
     pub expiration_time: i64,
     #[serde(default, deserialize_with = "null_default")]
     pub attachments_metadata: Vec<AttachmentMetadata>,
+    /// MIME type → `{"attachment"?: I, "inline"?: I}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_info: Option<Map<String, Value>>,
+    /// Category label ID (`20`–`26`).
+    #[serde(rename = "CategoryID", default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    /// Set when the message returned from snooze.
+    #[serde(default, deserialize_with = "flex_bool", skip_serializing_if = "std::ops::Not::not")]
+    pub display_snoozed_reminder: bool,
+    /// The associated newsletter subscription (§17.14).
+    #[serde(rename = "NewsletterSubscriptionID", default, skip_serializing_if = "Option::is_none")]
+    pub newsletter_subscription_id: Option<String>,
 }
 
 impl MessageMetadata {
@@ -447,6 +459,15 @@ pub struct Message {
     pub attachments: Vec<MessageAttachment>,
     #[serde(default)]
     pub reply_to: Option<Sender>,
+    /// Draft / password-protected message fields (§16.5.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hint: Option<String>,
+    #[serde(default, deserialize_with = "flex_bool", skip_serializing_if = "std::ops::Not::not")]
+    pub right_to_left: bool,
+    #[serde(rename = "EORecipient", default, skip_serializing_if = "Option::is_none")]
+    pub eo_recipient: Option<String>,
 }
 
 impl Message {
@@ -624,6 +645,11 @@ impl MailSettings {
     /// A boolean setting named by a deployment constant.
     pub fn flag(&self, prop: &str) -> bool {
         extra_flag(&self.extra, prop)
+    }
+    /// A string setting named by a deployment constant, for example the
+    /// read-only rendered footer named by `PROP_BRAND_FOOTER_CONTENT`.
+    pub fn text(&self, prop: &str) -> Option<&str> {
+        self.extra.get(prop).and_then(Value::as_str)
     }
 }
 

@@ -118,27 +118,31 @@ pub async fn get(api: &ApiClient) -> Result<Organization> {
     crate::mobile::field_or_default(&v, "Organization")
 }
 
-/// Administrators: update settings (any subset except `PasswordPolicy`).
-pub async fn update_settings(api: &ApiClient, settings: Value) -> Result<Value> {
+/// Administrators: update settings (any subset except `PasswordPolicy`)
+/// → the organisation with its new settings.
+pub async fn update_settings(api: &ApiClient, settings: Value) -> Result<Organization> {
     if settings.get("PasswordPolicy").is_some() {
         return Err(Error::Invalid(
             "use update_password_policy for the password policy".into(),
         ));
     }
-    get_json(
+    let v = get_json(
         api,
         Request::put("/pass/v1/organization/settings").json(settings),
     )
-    .await
+    .await?;
+    crate::mobile::field_or_default(&v, "Organization")
 }
 
-/// Administrators: update the password policy.
-pub async fn update_password_policy(api: &ApiClient, p: &PasswordPolicy) -> Result<Value> {
-    get_json(
+/// Administrators: update the password policy → the organisation with its
+/// new settings.
+pub async fn update_password_policy(api: &ApiClient, p: &PasswordPolicy) -> Result<Organization> {
+    let v = get_json(
         api,
         Request::put("/pass/v1/organization/settings/password_policy").json(p),
     )
-    .await
+    .await?;
+    crate::mobile::field_or_default(&v, "Organization")
 }
 
 /// The member report (one page).
@@ -155,11 +159,12 @@ pub async fn report(api: &ApiClient, page: usize, page_size: usize) -> Result<Va
 
 /// The per-member sharing usage report.
 pub async fn user_shares_report(api: &ApiClient) -> Result<Value> {
-    get_json(
+    let v = get_json(
         api,
         Request::get("/pass/v1/organization/report/user_shares"),
     )
-    .await
+    .await?;
+    Ok(v.get("Report").cloned().unwrap_or(Value::Null))
 }
 
 /// URL-pause switches: `{"AutofillEnabled", "Autofill2faEnabled",
@@ -204,12 +209,12 @@ pub async fn create_url_pause(
     Ok(v.get("Entry").cloned().unwrap_or(Value::Null))
 }
 
-/// Update a URL-pause entry.
+/// Update a URL-pause entry: the `Values` fields go at the top level of
+/// the body.
 pub async fn update_url_pause(api: &ApiClient, id: &str, values: &UrlPauseValues) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/pass/v1/organization/urlpause/{id}"))
-            .json(json!({"Values": values})),
+        Request::put(format!("/pass/v1/organization/urlpause/{id}")).json(values),
     )
     .await
     .map(|_| ())

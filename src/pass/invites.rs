@@ -535,6 +535,18 @@ pub async fn recommended(
     plan_page_size: Option<usize>,
     plan_since: Option<&str>,
 ) -> Result<Value> {
+    recommended_starting_with(api, share_id, plan_page_size, plan_since, None).await
+}
+
+/// Recommended invitees, optionally restricted to those starting with
+/// `starts_with` (`StartsWith`).
+pub async fn recommended_starting_with(
+    api: &ApiClient,
+    share_id: &str,
+    plan_page_size: Option<usize>,
+    plan_since: Option<&str>,
+    starts_with: Option<&str>,
+) -> Result<Value> {
     let mut r = Request::get(format!(
         "/pass/v1/share/{share_id}/invite/recommended_emails"
     ));
@@ -543,6 +555,9 @@ pub async fn recommended(
     }
     if let Some(s) = plan_since {
         r = r.query("PlanSince", s);
+    }
+    if let Some(s) = starts_with {
+        r = r.query("StartsWith", s);
     }
     let v = get_json(api, r).await?;
     Ok(v.get("Recommendation").cloned().unwrap_or(Value::Null))

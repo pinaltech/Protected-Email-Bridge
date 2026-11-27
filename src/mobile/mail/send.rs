@@ -1054,6 +1054,7 @@ pub async fn remote_send(session: &MobileSession, local_id: &str) -> Result<()> 
         delivery_time: draft.delivery_time,
         expiration_time: draft.expiration_time,
         expires_in: None,
+        source: None,
     };
     match mapi::send_draft(&session.api, &draft_id, &packages, &opts).await {
         Ok(resp) => {

@@ -117,6 +117,39 @@ pub async fn start(
     redirect_url(&String::from_utf8_lossy(&raw.body))
 }
 
+/// The unversioned page browser clients MAY open directly in a tab:
+/// `<web base>/auth/sso/{token}[?FinalRedirectBaseUrl=…]`. `base` is the
+/// web API base URL (for example [`crate::config::MobileConfig::web_api_url`]).
+pub fn browser_url(base: &str, challenge_token: &str, final_redirect: Option<&str>) -> String {
+    let mut url = format!(
+        "{}/auth/sso/{}",
+        base.trim_end_matches('/'),
+        crate::util::path_segment(challenge_token)
+    );
+    if let Some(f) = final_redirect {
+        url.push_str("?FinalRedirectBaseUrl=");
+        url.push_str(&crate::util::path_segment(f));
+    }
+    url
+}
+
+/// Parse the `window.postMessage` data the browser landing page delivers
+/// to the opener: `{"action": "sso", "payload": {"uid", "token"}}` →
+/// the hand-back (session UID and SSO response token). Any other message
+/// is `None`.
+pub fn browser_handback(message: &Value) -> Option<crate::manage::session::SsoHandback> {
+    if message.get("action").and_then(Value::as_str) != Some("sso") {
+        return None;
+    }
+    let p = message.get("payload")?;
+    let uid = p.get("uid").and_then(Value::as_str)?.to_string();
+    let token = p.get("token").and_then(Value::as_str)?.to_string();
+    (!uid.is_empty() && !token.is_empty()).then_some(crate::manage::session::SsoHandback {
+        uid,
+        response_token: token,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +163,17 @@ mod tests {
         );
         assert!(redirect_url("<html></html>").is_err());
         assert!(redirect_url(r#"<meta http-equiv="refresh" content="0;url='http://x'">"#).is_err());
+    }
+
+    #[test]
+    fn browser_flow() {
+        let m = json!({"action": "sso", "payload": {"uid": "U", "token": "T"}});
+        let h = browser_handback(&m).unwrap();
+        assert_eq!((h.uid.as_str(), h.response_token.as_str()), ("U", "T"));
+        assert!(browser_handback(&json!({"action": "other"})).is_none());
+        assert_eq!(
+            browser_url("https://mail.example/api/", "a/b", Some("https://x/")),
+            "https://mail.example/api/auth/sso/a%2Fb?FinalRedirectBaseUrl=https%3A%2F%2Fx%2F"
+        );
     }
 }

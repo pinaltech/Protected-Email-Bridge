@@ -38,6 +38,9 @@ pub struct AddressKeyPayload {
     pub signature: String,
     #[serde(rename = "SignedKeyList")]
     pub signed_key_list: SignedKeyListPayload,
+    /// Optional key revision (the Service assumes 0 when absent).
+    #[serde(rename = "Revision", skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
 /// A generated user key.
@@ -123,6 +126,7 @@ pub fn generate_address_key(
         token: enc_token,
         signature,
         signed_key_list: signed_key_list(&unlocked, sig_context_notation)?,
+        revision: None,
     })
 }
 
@@ -141,6 +145,44 @@ pub struct KeySetupResult {
     pub salted_passphrase: Zeroizing<Vec<u8>>,
 }
 
+/// Optional parts of a key setup request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySetupOptions {
+    /// `AsyncUserInitialization` query parameter (`None` omits it).
+    pub async_user_initialization: Option<bool>,
+    /// `Revision` of every address key (`None` omits it; the Service then
+    /// assumes 0).
+    pub revision: Option<i64>,
+}
+
+impl Default for KeySetupOptions {
+    /// The Mobile Client's request: `AsyncUserInitialization=1`, no
+    /// `Revision`.
+    fn default() -> Self {
+        Self {
+            async_user_initialization: Some(true),
+            revision: None,
+        }
+    }
+}
+
+impl KeySetupOptions {
+    /// Apply the options to a key-setup request and its body.
+    pub(crate) fn apply(&self, mut req: Request, body: &mut Value) -> Request {
+        if let Some(a) = self.async_user_initialization {
+            req = req.query("AsyncUserInitialization", u8::from(a));
+        }
+        if let Some(r) = self.revision
+            && let Some(keys) = body.get_mut("AddressKeys").and_then(Value::as_array_mut)
+        {
+            for k in keys {
+                k["Revision"] = json!(r);
+            }
+        }
+        req
+    }
+}
+
 /// First-login key setup: user key, one address key per address, SRP
 /// verifier, then `POST /core/v4/keys/setup?AsyncUserInitialization=1`.
 /// `addresses` are (ID, email).
@@ -150,6 +192,17 @@ pub async fn setup_keys(
     addresses: &[(String, String)],
     sig_context_notation: Option<&str>,
 ) -> Result<KeySetupResult> {
+    setup_keys_with(api, password, addresses, sig_context_notation, &KeySetupOptions::default()).await
+}
+
+/// [`setup_keys`] with explicit [`KeySetupOptions`].
+pub async fn setup_keys_with(
+    api: &ApiClient,
+    password: &[u8],
+    addresses: &[(String, String)],
+    sig_context_notation: Option<&str>,
+    opts: &KeySetupOptions,
+) -> Result<KeySetupResult> {
     let user_key = generate_user_key(password, "user <user>")?;
     let ring = user_key.ring()?;
     let mut address_keys = Vec::new();
@@ -157,19 +210,14 @@ pub async fn setup_keys(
         address_keys.push(generate_address_key(id, email, &ring, sig_context_notation)?);
     }
     let auth = srp_auth_for(api, password).await?;
-    let body = json!({
+    let mut body = json!({
         "Auth": auth,
         "PrimaryKey": user_key.armored,
         "KeySalt": b64(&user_key.key_salt),
         "AddressKeys": address_keys,
     });
-    get_json(
-        api,
-        Request::post("/core/v4/keys/setup")
-            .query("AsyncUserInitialization", 1)
-            .json(body),
-    )
-    .await?;
+    let req = opts.apply(Request::post("/core/v4/keys/setup"), &mut body);
+    get_json(api, req.json(body)).await?;
     Ok(KeySetupResult {
         salted_passphrase: user_key.salted_passphrase,
     })

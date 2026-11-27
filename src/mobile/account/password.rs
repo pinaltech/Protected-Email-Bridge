@@ -114,6 +114,39 @@ pub fn reprotect_user_keys(
     Ok((out, salt, new_salted))
 }
 
+/// The optional properties of `PUT /core/v4/keys/private` (§16.4.7).
+#[derive(Debug, Clone, Default)]
+pub struct KeysPrivateExtras {
+    /// Address keys to re-protect (`Keys`, same entry shape as `UserKeys`:
+    /// `{"ID", "PrivateKey"}`).
+    pub keys: Vec<Value>,
+    /// Armored organisation key re-protected with the new passphrase
+    /// (organisation administrators).
+    pub organization_key: Option<String>,
+    /// The key password encrypted with the device secret (device-bound
+    /// sessions, §16.4.12).
+    pub encrypted_secret: Option<String>,
+    /// Whether the `password` scope survives the request.
+    pub persist_password_scope: Option<bool>,
+}
+
+impl KeysPrivateExtras {
+    fn merge(&self, body: &mut Value) {
+        if !self.keys.is_empty() {
+            body["Keys"] = Value::Array(self.keys.clone());
+        }
+        if let Some(o) = &self.organization_key {
+            body["OrganizationKey"] = json!(o);
+        }
+        if let Some(e) = &self.encrypted_secret {
+            body["EncryptedSecret"] = json!(e);
+        }
+        if let Some(p) = self.persist_password_scope {
+            body["PersistPasswordScope"] = json!(p);
+        }
+    }
+}
+
 /// One-password mode, login password change (and two-password mailbox
 /// password change with `with_auth` = false): `PUT /core/v4/keys/private`.
 /// Requires a prior [`elevate`]. Returns the new salted passphrase, which
@@ -125,11 +158,24 @@ pub async fn change_key_password(
     new_password: &[u8],
     with_auth: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    change_key_password_with(api, user_keys, old_salted, new_password, with_auth, &KeysPrivateExtras::default()).await
+}
+
+/// [`change_key_password`] with the optional properties of the request.
+pub async fn change_key_password_with(
+    api: &ApiClient,
+    user_keys: &[Key],
+    old_salted: &[u8],
+    new_password: &[u8],
+    with_auth: bool,
+    extras: &KeysPrivateExtras,
+) -> Result<Zeroizing<Vec<u8>>> {
     let (entries, salt, new_salted) = reprotect_user_keys(user_keys, old_salted, new_password)?;
     let mut body = json!({"KeySalt": b64(&salt), "UserKeys": entries});
     if with_auth {
         body["Auth"] = serde_json::to_value(srp_auth_for(api, new_password).await?)?;
     }
+    extras.merge(&mut body);
     get_json(api, Request::put("/core/v4/keys/private").json(body))
         .await
         .map_err(wrong_password)?;
@@ -151,6 +197,27 @@ pub async fn change_key_password_inline(
     new_password: &[u8],
     with_auth: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    change_key_password_inline_with(
+        api, username, current_password, sf, user_keys, old_salted, new_password, with_auth,
+        &KeysPrivateExtras::default(),
+    )
+    .await
+}
+
+/// [`change_key_password_inline`] with the optional properties of the
+/// request.
+#[allow(clippy::too_many_arguments)]
+pub async fn change_key_password_inline_with(
+    api: &ApiClient,
+    username: &str,
+    current_password: &[u8],
+    sf: &SecondFactor,
+    user_keys: &[Key],
+    old_salted: &[u8],
+    new_password: &[u8],
+    with_auth: bool,
+    extras: &KeysPrivateExtras,
+) -> Result<Zeroizing<Vec<u8>>> {
     let (entries, salt, new_salted) = reprotect_user_keys(user_keys, old_salted, new_password)?;
     let (proof, m2) = srp_proof(api, username, current_password).await?;
     let mut body = json!({"KeySalt": b64(&salt), "UserKeys": entries});
@@ -161,6 +228,7 @@ pub async fn change_key_password_inline(
     if with_auth {
         body["Auth"] = serde_json::to_value(srp_auth_for(api, new_password).await?)?;
     }
+    extras.merge(&mut body);
     let v = get_json(api, Request::put("/core/v4/keys/private").json(body))
         .await
         .map_err(wrong_password)?;

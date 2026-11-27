@@ -56,6 +56,25 @@ pub enum MailSettingChange {
     AutoDeleteSpamAndTrashDays(Option<i64>),
     ConfirmLink(bool),
     MailCategoryViewCountersEnabled(bool),
+    /// Reminder preference for bring-your-own-email accounts.
+    ByoeNewMessageReminder(bool),
+    /// 0 normal, 1 maximised.
+    ComposerMode(i64),
+    /// 0 column, 1 row.
+    ViewLayout(i64),
+    Shortcuts(bool),
+    EnableFolderColor(bool),
+    InheritParentFolderColor(bool),
+    FontFace(String),
+    FontSize(i64),
+    UnreadFavicon(bool),
+    SwipeLeft(i64),
+    SwipeRight(i64),
+    /// Legacy account-wide default display name (superseded by the
+    /// per-address setting, §17.8).
+    DisplayName(String),
+    /// Legacy account-wide default signature.
+    Signature(String),
     AutoResponder(AutoResponder),
 }
 
@@ -102,6 +121,25 @@ impl MailSettingChange {
                 "mail-category-view-counters-enabled",
                 json!({"MailCategoryViewCountersEnabled": x}),
             ),
+            Self::ByoeNewMessageReminder(x) => (
+                "byoe-new-message-reminder",
+                json!({"ByoeNewMessageReminder": x}),
+            ),
+            Self::ComposerMode(n) => ("composermode", json!({"ComposerMode": n})),
+            Self::ViewLayout(n) => ("viewlayout", json!({"ViewLayout": n})),
+            Self::Shortcuts(x) => ("shortcuts", json!({"Shortcuts": b(*x)})),
+            Self::EnableFolderColor(x) => ("enablefoldercolor", json!({"EnableFolderColor": b(*x)})),
+            Self::InheritParentFolderColor(x) => (
+                "inheritparentfoldercolor",
+                json!({"InheritParentFolderColor": b(*x)}),
+            ),
+            Self::FontFace(f) => ("fontface", json!({"FontFace": f})),
+            Self::FontSize(n) => ("fontsize", json!({"FontSize": n})),
+            Self::UnreadFavicon(x) => ("unread-favicon", json!({"UnreadFavicon": b(*x)})),
+            Self::SwipeLeft(n) => ("swipeleft", json!({"SwipeLeft": n})),
+            Self::SwipeRight(n) => ("swiperight", json!({"SwipeRight": n})),
+            Self::DisplayName(n) => ("display", json!({"DisplayName": n})),
+            Self::Signature(sig) => ("signature", json!({"Signature": sig})),
             Self::AutoResponder(a) => ("autoresponder", json!({"AutoResponder": a})),
         }
     }

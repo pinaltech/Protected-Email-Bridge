@@ -210,13 +210,14 @@ pub fn key_password(qr: &TransferString, payload: Option<&str>) -> Result<Zeroiz
 }
 
 /// Origin device: approve a transfer string (`POST /auth/v4/sessions/forks`),
-/// forking only to the `ChildClientID` it names.
+/// forking only to the `ChildClientID` it names. The user code and client
+/// identifier are validated as in §17.19.7.6.
 pub async fn approve(
     api: &ApiClient,
     transfer: &str,
     salted_key_passphrase: &[u8],
 ) -> Result<String> {
-    let qr = TransferString::parse(transfer)?;
+    let qr = crate::manage::fork::parse_transfer_string(transfer)?;
     let mut body =
         json!({"ChildClientID": qr.client_id, "Independent": 1, "UserCode": qr.user_code});
     if let Some(k) = &qr.key {

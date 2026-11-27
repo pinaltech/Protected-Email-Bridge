@@ -25,13 +25,24 @@ impl ApiClient {
 
     /// `GET /core/v4/addresses`, sorted by ascending `Order`.
     pub async fn get_addresses(&self) -> Result<Vec<Address>> {
+        self.get_addresses_opt(false).await
+    }
+
+    /// `GET /core/v4/addresses?Handles`: the addresses including their
+    /// address handles (the presence-only `Handles` parameter).
+    pub async fn get_addresses_with_handles(&self) -> Result<Vec<Address>> {
+        self.get_addresses_opt(true).await
+    }
+
+    async fn get_addresses_opt(&self, handles: bool) -> Result<Vec<Address>> {
         #[derive(Deserialize)]
         struct R {
             #[serde(rename = "Addresses", default, deserialize_with = "null_default")]
             addresses: Vec<Address>,
         }
+        let path = if handles { "/core/v4/addresses?Handles" } else { "/core/v4/addresses" };
         let mut a = self
-            .send_json::<R>(Request::get("/core/v4/addresses"))
+            .send_json::<R>(Request::get(path))
             .await?
             .addresses;
         sort_addresses(&mut a);
@@ -72,15 +83,13 @@ impl ApiClient {
 
     /// `GET /core/v4/labels?Type=<n>`.
     pub async fn get_labels(&self, kind: i64) -> Result<Vec<Label>> {
-        #[derive(Deserialize)]
-        struct R {
-            #[serde(rename = "Labels", default, deserialize_with = "null_default")]
-            labels: Vec<Label>,
-        }
-        Ok(self
-            .send_json::<R>(Request::get("/core/v4/labels").query("Type", kind))
-            .await?
-            .labels)
+        // `Labels` may be an array or an object keyed by label ID.
+        let v: serde_json::Value = self
+            .send_json(Request::get("/core/v4/labels").query("Type", kind))
+            .await?;
+        Ok(crate::mobile::wire::values_of(
+            v.get("Labels").cloned().unwrap_or(serde_json::Value::Null),
+        )?)
     }
 
     /// Labels of the given types, concatenated in order.
@@ -109,6 +118,20 @@ impl ApiClient {
         kind: i64,
         parent_id: Option<&str>,
     ) -> Result<Label> {
+        self.create_label_with(name, color, kind, parent_id, &LabelOptions::default())
+            .await
+    }
+
+    /// `POST /core/v4/labels` with the optional `Expanded` flag (`Sticky`
+    /// and `Display` are accepted by updates only).
+    pub async fn create_label_with(
+        &self,
+        name: &str,
+        color: &str,
+        kind: i64,
+        parent_id: Option<&str>,
+        opts: &LabelOptions,
+    ) -> Result<Label> {
         #[derive(Deserialize)]
         struct R {
             #[serde(rename = "Label")]
@@ -117,6 +140,9 @@ impl ApiClient {
         let mut body = json!({ "Name": name, "Color": color, "Type": kind });
         if let Some(p) = parent_id.filter(|p| !p.is_empty()) {
             body["ParentID"] = json!(p);
+        }
+        if let Some(e) = opts.expanded {
+            body["Expanded"] = json!(u8::from(e));
         }
         Ok(self
             .send_json::<R>(Request::post("/core/v4/labels").json(body))
@@ -132,6 +158,20 @@ impl ApiClient {
         color: &str,
         parent_id: Option<&str>,
     ) -> Result<Label> {
+        self.update_label_with(id, name, color, parent_id, &LabelOptions::default())
+            .await
+    }
+
+    /// `PUT /core/v4/labels/{id}` with the optional `Sticky`, `Expanded`
+    /// and `Display` flags.
+    pub async fn update_label_with(
+        &self,
+        id: &str,
+        name: &str,
+        color: &str,
+        parent_id: Option<&str>,
+        opts: &LabelOptions,
+    ) -> Result<Label> {
         #[derive(Deserialize)]
         struct R {
             #[serde(rename = "Label")]
@@ -140,6 +180,11 @@ impl ApiClient {
         let mut body = json!({ "Name": name, "Color": color });
         if let Some(p) = parent_id.filter(|p| !p.is_empty()) {
             body["ParentID"] = json!(p);
+        }
+        for (k, v) in [("Sticky", opts.sticky), ("Expanded", opts.expanded), ("Display", opts.display)] {
+            if let Some(v) = v {
+                body[k] = json!(u8::from(v));
+            }
         }
         Ok(self
             .send_json::<R>(Request::put(format!("/core/v4/labels/{id}")).json(body))
@@ -246,4 +291,12 @@ impl ApiClient {
             .await?
             .user_settings)
     }
+}
+
+/// Optional label flags (§8.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LabelOptions {
+    pub sticky: Option<bool>,
+    pub expanded: Option<bool>,
+    pub display: Option<bool>,
 }

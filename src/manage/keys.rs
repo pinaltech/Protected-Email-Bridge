@@ -29,8 +29,21 @@ use crate::util::{b64, random_bytes, random_hex};
 pub const CTX_KEY_LIST: &str = "key-transparency.key-list";
 /// Signature context of verified epochs (critical).
 pub const CTX_VERIFIED_EPOCH: &str = "key-transparency.verified-epoch.1";
-/// Signature context of address-key tokens of group addresses (critical).
+/// Signature context of group-address tokens held by group owners and of
+/// group membership signatures (critical, §D.9).
 pub const CTX_ADDRESS_KEY_TOKEN: &str = "account.key-token.address";
+/// Organisation tokens and their re-encryptions (critical, §D.8, §D.12).
+pub const CTX_ORGANIZATION_TOKEN: &str = "account.key-token.organization";
+/// Organisation identity signatures (critical, §D.8.5).
+pub const CTX_ORGANIZATION_FINGERPRINT: &str = "account.organization-fingerprint";
+/// Delegated-access tokens (critical, §17.21).
+pub const CTX_DELEGATED_TOKEN: &str = "account.key-token.delegated";
+/// Unprivatization invitations (critical, §D.3.2).
+pub const CTX_UNPRIVATIZATION_INVITATION: &str = "account.unprivatization-invitation-data";
+/// Unprivatization activation tokens (critical, §D.3.3).
+pub const CTX_USER_UNPRIVATIZATION: &str = "account.key-token.user-unprivatization";
+/// Group-owner invitations (critical, §D.9.5).
+pub const CTX_GROUP_OWNER_INVITE: &str = "account.key-token.group-owner-invite";
 
 /// Key flags (Appendix C.25).
 pub mod key_flags {
@@ -966,6 +979,11 @@ impl KeyManager {
 }
 
 /// The passphrase that unlocks an [`UnlockedKey`]'s secret material.
+/// Export an unlocked key protected with `passphrase` (armored).
+pub fn reprotect_unlocked(k: &UnlockedKey, passphrase: &[u8]) -> Result<String> {
+    keyops::protect(&k.key, &key_passphrase_of(k), passphrase)
+}
+
 pub(crate) fn key_passphrase_of(k: &UnlockedKey) -> Zeroizing<Vec<u8>> {
     let p = k.password();
     Zeroizing::new(p.read().to_vec())

@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 aes-gcm = "0.11.1"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 bip39 = "2"
 base64 = "0.23.1"
 bcrypt = "0.19.3"
@@ -57,3 +58,10 @@ zeroize = "1.9.1"
 
 [dev-dependencies]
 time = "0.3"
+
+# Argon2id (offline keys, §17.19.6) is slow without optimisation.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

@@ -150,6 +150,82 @@ impl ServerCertVerifier for PinningVerifier {
     }
 }
 
+/// PEM encoding of a DER certificate.
+pub fn cert_pem(der: &[u8]) -> String {
+    let body = b64(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in body.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+/// The RFC 7469-style pin-violation report body (§4.10).
+///
+/// `port` is the decimal port of the request, `pins` the configured pins
+/// (Base64 SPKI SHA-256), `app_version` the `x-pm-appversion` value and
+/// `now` the reference time (Unix seconds). Pins carry no expiry, so the
+/// effective expiration date is the report time.
+pub fn tls_report(
+    failure: &PinFailure,
+    port: u16,
+    pins: &[String],
+    app_version: &str,
+    now: i64,
+) -> serde_json::Value {
+    let ts = chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let chain: Vec<String> = failure.chain_der.iter().map(|c| cert_pem(c)).collect();
+    serde_json::json!({
+        "date-time": ts,
+        "hostname": failure.host,
+        "port": port.to_string(),
+        "effective-expiration-date": ts,
+        "include-subdomains": false,
+        "noted-hostname": failure.host,
+        "served-certificate-chain": chain,
+        "validated-certificate-chain": chain,
+        "known-pins": pins.iter().map(|p| format!("pin-sha256=\"{}\"", p.trim())).collect::<Vec<_>>(),
+        "app-version": app_version,
+    })
+}
+
+/// Submit a pin-violation report to `TLS_REPORT_URL` (§4.10): an
+/// unauthenticated `POST` with `User-Agent` and `x-pm-appversion`. The
+/// report goes through a client without pins, since the pinned route is the
+/// one that failed. Does nothing when no report URL is configured.
+pub async fn send_tls_report(
+    report_url: Option<&str>,
+    user_agent: &str,
+    app_version: &str,
+    report: &serde_json::Value,
+) -> Result<()> {
+    let Some(url) = report_url.map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(());
+    };
+    if !url.starts_with("https://") {
+        return Err(Error::Invalid("TLS_REPORT_URL must be an HTTPS URL".into()));
+    }
+    let http = reqwest::Client::builder()
+        .build()
+        .map_err(|e| Error::Tls(e.to_string()))?;
+    let resp = http
+        .post(url)
+        .header("User-Agent", user_agent)
+        .header("x-pm-appversion", app_version)
+        .json(report)
+        .send()
+        .await
+        .map_err(|e| Error::Tls(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(Error::Tls(format!("TLS report rejected: HTTP {}", resp.status())));
+    }
+    Ok(())
+}
+
 /// Build a rustls client configuration that validates certificates with
 /// the OS trust store and enforces `pins`.
 pub fn pinned_client_config(
@@ -277,5 +353,17 @@ mod tests {
         assert!(parse_pins(&[b64([1u8; 16])]).is_err());
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         assert!(pinned_client_config(&[b64([1u8; 32])], None).is_ok());
+    }
+
+    #[test]
+    fn tls_report_body() {
+        let (der, _) = cert();
+        let f = PinFailure { host: "api.example".into(), presented: vec![], chain_der: vec![der] };
+        let r = tls_report(&f, 443, &["AAAA".into()], "linux-app@1.0.0", 0);
+        assert_eq!(r["port"], "443");
+        assert_eq!(r["date-time"], "1970-01-01T00:00:00Z");
+        assert_eq!(r["known-pins"][0], "pin-sha256=\"AAAA\"");
+        assert!(r["served-certificate-chain"][0].as_str().unwrap().starts_with("-----BEGIN CERTIFICATE-----\n"));
+        assert_eq!(r["include-subdomains"], false);
     }
 }

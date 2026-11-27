@@ -25,29 +25,71 @@
 //! * [`eo`] — recipient-side access to password-protected messages
 //!   (§17.16).
 //! * [`contacts`] — contact extensions (§17.17).
-//! * [`services`] — optional account services (§17.18).
+//! * [`services`] — optional account services: breach alerts, retention
+//!   rules, organisation sender rules, bring-your-own-email (§17.18.1–4).
+//! * [`importer`] — mail import and sync, external-provider OAuth and
+//!   organisation migration (§17.18.5).
+//! * [`ai`] — the mail AI writing assistant and completions (§17.18.6).
+//! * [`session`] — session extensions: path aliases, claimed-address and
+//!   single-sign-on completion, token-based sessions, the session
+//!   inventory, persisted session secrets, third-party authorisation and
+//!   the cookie-based transport (§17.19).
+//! * [`fork`] — session forks: fork secrets and challenges, user codes,
+//!   fork payloads and the redirect, extension, user-code, companion and
+//!   self-downgrade flows (§17.19.7).
+//! * [`devices`] — device-bound session cryptography (§17.20).
+//! * [`delegated`] — emergency and recovery contacts (§17.21).
+//! * [`membership`] — organisation membership from the user's side and
+//!   the policies affecting users (§17.22, §17.23).
+//! * [`billing`], [`referrals`], [`ancillary`] — billing and
+//!   subscriptions, referrals and trials, ancillary endpoints
+//!   (§17.24–§17.26).
+//! * [`account_events`] — the account entities of the core change log
+//!   (§17.27).
+//! * [`signin`], [`signup`], [`password`] — the complete sign-in, sign-up
+//!   and session-handling profile: session lifecycle, human verification,
+//!   password and single-sign-on sign-in, key setup, sign-up, invited
+//!   members, password modes and changes (§17.28).
+//! * [`lookup`] — Key-Transparency-verified public-key lookups.
+//! * [`org`] — organisation administration (Appendix D).
 //!
 //! Requests that may need an elevated session go through a [`Manager`],
 //! which handles missing scopes (§17.3.2). The other endpoints are plain
 //! functions over an [`ApiClient`].
 
+pub mod account_events;
 pub mod addresses;
+pub mod ai;
+pub mod ancillary;
+pub mod billing;
 pub mod contacts;
+pub mod delegated;
+pub mod devices;
 pub mod eo;
 pub mod filters;
+pub mod fork;
 pub mod forwarding;
 pub mod groups;
+pub mod importer;
 pub mod keys;
 pub mod kt;
 pub mod labels;
+pub mod lookup;
 pub mod mail_settings;
+pub mod membership;
 pub mod messages;
 pub mod newsletters;
+pub mod password;
 pub mod notifier;
+pub mod org;
 pub mod recovery;
+pub mod referrals;
 pub mod scopes;
 pub mod security;
 pub mod services;
+pub mod session;
+pub mod signin;
+pub mod signup;
 pub mod smtp_tokens;
 pub mod verification;
 

@@ -76,6 +76,8 @@ pub(crate) enum Body {
     None,
     Json(Value),
     Multipart(Vec<FormPart>),
+    /// Raw bytes; the caller sets `Content-Type`.
+    Bytes(Vec<u8>),
 }
 
 /// A request description.
@@ -124,6 +126,11 @@ impl Request {
     }
     pub fn multipart(mut self, parts: Vec<FormPart>) -> Self {
         self.body = Body::Multipart(parts);
+        self
+    }
+    /// A raw body; set `Content-Type` with [`Request::header`].
+    pub fn body(mut self, data: Vec<u8>) -> Self {
+        self.body = Body::Bytes(data);
         self
     }
     pub fn query(mut self, k: impl Into<String>, v: impl ToString) -> Self {
@@ -200,6 +207,8 @@ pub struct HumanVerificationChallenge {
     pub direct: bool,
     pub expires_at: i64,
     pub description: String,
+    /// `Details.Title`, if any (§17.28.3).
+    pub title: String,
 }
 
 impl HumanVerificationChallenge {
@@ -221,6 +230,7 @@ impl HumanVerificationChallenge {
             direct: d.get("Direct").and_then(Value::as_i64).unwrap_or(0) != 0,
             expires_at: d.get("ExpiresAt").and_then(Value::as_i64).unwrap_or(0),
             description: s("Description"),
+            title: s("Title"),
         })
     }
 }
@@ -278,6 +288,14 @@ pub struct ClientOptions {
     /// Called when a request fails without an HTTP response; when it
     /// returns `true` the request is repeated once.
     pub route_recovery: Option<Arc<dyn RouteRecovery>>,
+    /// Interactive client profile (§17.28.2): HTTP 429 is repeated only
+    /// when `Retry-After` is below 10 s, authentication requests and
+    /// network failures are not retried automatically.
+    pub interactive: bool,
+    /// Identify the session in token refreshes with the `x-pm-uid` header
+    /// and send the minimal body without `UID`, `State` and `AccessToken`
+    /// (§5.5.1).
+    pub refresh_with_uid_header: bool,
 }
 
 /// Where requests go: the base URL, extra headers, DNS overrides and pins
@@ -331,6 +349,9 @@ struct Inner {
     connectivity: watch::Sender<bool>,
     clock_offset: AtomicI64,
     deauth_fired: AtomicBool,
+    /// Set by the first code-5003 answer: the application version is no
+    /// longer supported and no further request is sent (§17.28.2).
+    unsupported_version: std::sync::Mutex<Option<ApiError>>,
     token_listener: RwLock<Option<TokenListener>>,
     deauth_listener: RwLock<Option<DeauthListener>>,
 }
@@ -360,6 +381,7 @@ impl ApiClient {
                 connectivity: tx,
                 clock_offset: AtomicI64::new(0),
                 deauth_fired: AtomicBool::new(false),
+                unsupported_version: std::sync::Mutex::new(None),
                 token_listener: RwLock::new(None),
                 deauth_listener: RwLock::new(None),
             }),
@@ -494,6 +516,16 @@ impl ApiClient {
         self.inner.user_agent.read().await.clone()
     }
 
+    /// Report a pin mismatch to `TLS_REPORT_URL` (§4.10), if configured.
+    /// `port` is the port of the failed request.
+    pub async fn report_pin_failure(&self, failure: &super::pinning::PinFailure, port: u16) -> Result<()> {
+        let cfg = &self.inner.cfg;
+        let pins = self.inner.http.read().map(|h| h.pins.clone()).unwrap_or_default();
+        let app_version = self.inner.opts.app_version.clone().unwrap_or_else(|| cfg.app_version_header());
+        let report = super::pinning::tls_report(failure, port, &pins, &app_version, self.server_now());
+        super::pinning::send_tls_report(cfg.tls_report_url.as_deref(), &self.user_agent().await, &app_version, &report).await
+    }
+
     /// Current connectivity state (§4.8).
     pub fn is_connected(&self) -> bool {
         *self.inner.connectivity.borrow()
@@ -535,6 +567,28 @@ impl ApiClient {
     /// Execute a request, applying transport-level retry (§4.5) and access
     /// token refresh (§4.7). Returns the raw successful response.
     pub(crate) async fn send(&self, req: Request) -> Result<RawResponse> {
+        if let Some(e) = self.inner.unsupported_version.lock().expect("version lock").clone() {
+            return Err(Error::Api(e));
+        }
+        if req.authenticated && self.inner.deauth_fired.load(Ordering::SeqCst) {
+            return Err(Error::Deauthenticated);
+        }
+        let result = self.send_inner(req).await;
+        if let Err(Error::Api(e)) = &result
+            && e.code == 5003
+        {
+            *self.inner.unsupported_version.lock().expect("version lock") = Some(e.clone());
+        }
+        result
+    }
+
+    /// Whether the Service answered code 5003: the application version is
+    /// no longer supported and an update is required.
+    pub fn version_unsupported(&self) -> bool {
+        self.inner.unsupported_version.lock().expect("version lock").is_some()
+    }
+
+    async fn send_inner(&self, req: Request) -> Result<RawResponse> {
         let mut result = self.send_refreshing(&req).await;
         if matches!(result, Err(Error::Network(_)))
             && let Some(r) = self.inner.opts.route_recovery.clone()
@@ -557,14 +611,37 @@ impl ApiClient {
         result
     }
 
+    /// HTTP 401: refresh the session (one refresh shared by concurrent
+    /// requests) and repeat, at most 5 attempts in total (§17.28.2). A 401
+    /// with code 8002 (too many wrong second-factor codes) is final.
     async fn send_refreshing(&self, req: &Request) -> Result<RawResponse> {
-        match self.send_with_retry(req).await {
-            Err(Error::Api(e)) if e.status == 401 && req.authenticated => {
-                self.refresh().await?;
-                self.send_with_retry(req).await
+        let mut attempt = 1;
+        loop {
+            let used = if req.authenticated {
+                Some(self.inner.tokens.read().await.access_token.clone())
+            } else {
+                None
+            };
+            match self.send_with_retry(req).await {
+                Err(Error::Api(e))
+                    if e.status == 401 && e.code != 8002 && req.authenticated && attempt < limits::AUTH_ATTEMPTS =>
+                {
+                    self.refresh_shared(used.as_deref().unwrap_or_default()).await?;
+                    attempt += 1;
+                }
+                other => return other,
             }
-            other => other,
         }
+    }
+
+    /// Refresh unless another request already refreshed the tokens that
+    /// `used_access_token` belonged to.
+    async fn refresh_shared(&self, used_access_token: &str) -> Result<()> {
+        let _guard = self.inner.refresh_lock.lock().await;
+        if self.inner.tokens.read().await.access_token != used_access_token {
+            return Ok(());
+        }
+        self.refresh_locked().await
     }
 
     /// Execute a request exactly once, with transport-level retries (§4.5)
@@ -616,7 +693,20 @@ impl ApiClient {
             if self.inner.opts.no_transport_retries {
                 return result;
             }
+            let interactive = self.inner.opts.interactive;
+            let auth_request = is_authentication_path(&req.path);
             let wait = match &result {
+                Err(Error::Api(e)) if interactive && e.status == 429 => {
+                    let ra = e.details.as_ref().and_then(|d| d.get("__retry_after")).and_then(Value::as_u64);
+                    match ra {
+                        Some(s) if !auth_request && Duration::from_secs(s) < limits::INTERACTIVE_RETRY_AFTER_MAX => {
+                            Some(Duration::from_secs(s))
+                        }
+                        _ => None,
+                    }
+                }
+                Err(Error::Api(_)) | Err(Error::Network(_)) if interactive && auth_request => None,
+                Err(Error::Network(_)) if interactive => None,
                 Err(Error::Api(e)) if e.status == 429 || e.status == 503 => {
                     let base = e
                         .details
@@ -718,6 +808,7 @@ impl ApiClient {
         rb = match &req.body {
             Body::None => rb,
             Body::Json(v) => rb.json(v),
+            Body::Bytes(b) => rb.body(b.clone()),
             Body::Multipart(parts) => {
                 let mut form = reqwest::multipart::Form::new();
                 for p in parts {
@@ -791,24 +882,37 @@ impl ApiClient {
     /// Perform a token refresh (§5.5.1, §4.7).
     pub async fn refresh(&self) -> Result<()> {
         let _guard = self.inner.refresh_lock.lock().await;
+        self.refresh_locked().await
+    }
+
+    /// The refresh itself; the caller holds `refresh_lock`. A refresh
+    /// answered with 400, 401 or 422 means the session is dead; 409, 429
+    /// and 5xx are transient (§17.28.2).
+    async fn refresh_locked(&self) -> Result<()> {
         let current = self.tokens().await;
         if current.uid.is_empty() || current.refresh_token.is_empty() {
             return Err(Error::Deauthenticated);
         }
+        let minimal = self.inner.opts.refresh_with_uid_header;
         let mut body = serde_json::json!({
-            "UID": current.uid,
             "RefreshToken": current.refresh_token,
             "ResponseType": "token",
             "GrantType": "refresh_token",
             "RedirectURI": self.inner.cfg.refresh_redirect_uri,
-            "State": b64(random_bytes(32)),
         });
-        if !current.access_token.is_empty() {
-            body["AccessToken"] = Value::String(current.access_token.clone());
+        if !minimal {
+            body["UID"] = Value::String(current.uid.clone());
+            body["State"] = Value::String(b64(random_bytes(32)));
+            if !current.access_token.is_empty() {
+                body["AccessToken"] = Value::String(current.access_token.clone());
+            }
         }
-        let req = Request::post("/auth/v4/refresh")
+        let mut req = Request::post("/auth/v4/refresh")
             .unauthenticated()
             .json(body);
+        if minimal {
+            req = req.header("x-pm-uid", current.uid.clone());
+        }
         match self.send_with_retry(&req).await {
             Ok(raw) => {
                 let r: super::auth::AuthResponse = raw.json()?;
@@ -823,7 +927,7 @@ impl ApiClient {
                 }
                 Ok(())
             }
-            Err(Error::Api(e)) if e.status == 400 || e.status == 422 || e.code == 10013 => {
+            Err(Error::Api(e)) if matches!(e.status, 400 | 401 | 422) || e.code == 10013 => {
                 self.fire_deauth().await;
                 Err(Error::Api(e))
             }
@@ -892,6 +996,17 @@ fn build_http(
         pins: pins.clone(),
         resolve: route.resolve.clone(),
     })
+}
+
+/// Authentication requests, which interactive clients do not repeat
+/// automatically (§17.28.2).
+fn is_authentication_path(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or_default();
+    matches!(
+        p,
+        "/auth/v4" | "/auth/v4/info" | "/auth/v4/2fa" | "/auth/v4/mnemonic" | "/auth/v4/mnemonic/info"
+            | "/core/v4/auth" | "/core/v4/auth/info" | "/core/v4/auth/2fa" | "/core/v4/member/reset"
+    )
 }
 
 fn decode_api_error(status: StatusCode, body: &[u8], retry_after: Option<u64>) -> ApiError {
@@ -976,6 +1091,81 @@ pub(crate) fn check_code(v: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::push::test_support;
+    use std::sync::atomic::AtomicUsize;
+
+    /// §5.5.1: the minimal refresh body names the session in `x-pm-uid`.
+    #[tokio::test]
+    async fn minimal_refresh_body() {
+        let stub = test_support::start(Arc::new(|s| match s.path.as_str() {
+            "/auth/v4/refresh" => (200, r#"{"Code":1000,"AccessToken":"new","RefreshToken":"rt2"}"#.into()),
+            _ => (200, r#"{"Code":1000}"#.into()),
+        }))
+        .await;
+        let opts = ClientOptions { refresh_with_uid_header: true, ..Default::default() };
+        let api = ApiClient::with_options(test_support::config(&stub.base), opts).unwrap();
+        api.set_tokens(SessionTokens { uid: "uid-9".into(), access_token: "a".into(), refresh_token: "rt".into() }).await;
+        api.refresh().await.unwrap();
+        {
+            let seen = stub.seen.lock().unwrap();
+            let r = seen.iter().find(|s| s.path == "/auth/v4/refresh").unwrap();
+            assert_eq!(r.header("x-pm-uid"), Some("uid-9"));
+            assert!(r.body.get("UID").is_none() && r.body.get("State").is_none() && r.body.get("AccessToken").is_none());
+            assert_eq!(r.body["RefreshToken"], "rt");
+        }
+        assert_eq!(api.tokens().await.uid, "uid-9");
+    }
+
+    /// §17.28.2: 401 → shared refresh and repeat (at most 5 attempts); a
+    /// 401 with 8002 is final; a refresh answered 401 kills the session;
+    /// 5003 stops every later request.
+    #[tokio::test]
+    async fn request_handling_rules() {
+        let users = Arc::new(AtomicUsize::new(0));
+        let u2 = users.clone();
+        let stub = test_support::start(Arc::new(move |s| match s.path.as_str() {
+            "/auth/v4/refresh" if s.body["RefreshToken"] == "dead" => (401, r#"{"Code":10013}"#.into()),
+            "/auth/v4/refresh" => (200, r#"{"Code":1000,"AccessToken":"new","RefreshToken":"rt2","UID":"uid-1"}"#.into()),
+            "/always401" => (401, r#"{"Code":0}"#.into()),
+            "/auth/v4/2fa" => (401, r#"{"Code":8002}"#.into()),
+            "/old" => (400, r#"{"Code":5003,"Error":"update"}"#.into()),
+            _ => {
+                u2.fetch_add(1, Ordering::SeqCst);
+                if s.header("authorization") == Some("Bearer new") {
+                    (200, r#"{"Code":1000}"#.into())
+                } else {
+                    (401, r#"{"Code":0}"#.into())
+                }
+            }
+        }))
+        .await;
+        let api = test_support::client(&stub.base).await;
+        // Two concurrent requests share one refresh.
+        let (a, b) = tokio::join!(api.send(Request::get("/x")), api.send(Request::get("/y")));
+        assert!(a.is_ok() && b.is_ok());
+        let refreshes = |stub: &test_support::Stub| stub.seen.lock().unwrap().iter().filter(|s| s.path == "/auth/v4/refresh").count();
+        assert_eq!(refreshes(&stub), 1);
+        // At most 5 attempts in total.
+        let n = stub.seen.lock().unwrap().len();
+        assert!(api.send(Request::get("/always401")).await.is_err());
+        let seen = stub.seen.lock().unwrap()[n..].iter().filter(|s| s.path == "/always401").count();
+        assert_eq!(seen, 5);
+        // 8002 on the second factor: no refresh.
+        let r = refreshes(&stub);
+        assert!(api.send(Request::post("/auth/v4/2fa")).await.is_err());
+        assert_eq!(refreshes(&stub), r);
+        // A refresh answered 401 kills the session.
+        api.set_tokens(SessionTokens { uid: "uid-1".into(), access_token: "old".into(), refresh_token: "dead".into() }).await;
+        assert!(api.send(Request::get("/z")).await.is_err());
+        assert!(matches!(api.send(Request::get("/z")).await, Err(Error::Deauthenticated)));
+        // 5003 stops everything.
+        let api = test_support::client(&stub.base).await;
+        assert!(api.send(Request::get("/old").unauthenticated()).await.is_err());
+        assert!(api.version_unsupported());
+        let n = stub.seen.lock().unwrap().len();
+        assert!(api.send(Request::get("/x")).await.is_err());
+        assert_eq!(stub.seen.lock().unwrap().len(), n);
+    }
 
     #[test]
     fn fold() {

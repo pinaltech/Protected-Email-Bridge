@@ -49,16 +49,31 @@ The document covers:
   session-based recovery), the full key-management lifecycle with signed key
   lists, Key Transparency verification and self-audit, address, label,
   mail-setting, filter and forwarding management (including proxy
-  re-encryption), further message operations, newsletter subscriptions,
-  SMTP submission tokens, and recipient-side access to password-protected
-  messages (§17),
+  re-encryption), further message operations, newsletter subscriptions, SMTP
+  submission tokens, recipient-side access to password-protected messages,
+  bring-your-own-email addresses, mail import and external-provider OAuth, and
+  optional AI writing assistance (§17),
+  together with session extensions (claimed-address and single-sign-on
+  completion, persisted session secrets, general session forks, challenge
+  iframes and third-party/partner authorisation), device-bound session
+  cryptography, delegated access through emergency and recovery contacts,
+  organisation membership and joining links, billing, payment tokens, invoices
+  and entitlements, referrals, the account entities of the core change log,
+  and the complete sign-in, sign-up, human-verification and password-mode
+  procedures (§17.19–§17.28),
 * the password-manager client profile: the vault, folder and item key
   hierarchy with AES-256-GCM and associated-data tags, the binary content
   formats of vaults, folders and items, sharing with users, new users and
   groups, change-log synchronisation, file attachments, secure links,
   aliases, breach monitoring and leaked-password checks, personal access
   tokens, PIN lock and extra password, and organisation policies (§18),
-* optional organisation and business-account endpoints (Appendix D),
+* optional organisation and business-account endpoints (Appendix D):
+  organisation settings, member creation and management, member keys and
+  acting as a member, administrator key access, member devices, custom
+  domains, single sign-on and directory provisioning, the organisation-key
+  lifecycle (legacy and passwordless), groups with proxy re-encryption and
+  group owners, organisation roles and permissions, service accounts,
+  managed subsidiaries and activity logs,
 * test vectors for SRP, key passphrases, alternative routing, QR sign-in,
   MIME bodies, encryption headers, send packages, recovery phrases,
   Key Transparency hashing, filter trees, auto-responder times, and
@@ -182,7 +197,7 @@ not reproduce their values.
 | `PROP_HOSTED_FLAG` | The JSON property name of the IntBool that says an address is hosted by the Service. It appears on ContactEmail (§15.4.1), on message Sender and Recipient objects (§16.5.3) and in public-key responses (§16.6.12). |
 | `PROP_HOSTED_MX_FLAG` | The JSON property name of the boolean that says a domain's MX records point to the Service (§16.5.9, §16.6.12). |
 | `PROP_ALIAS_SERVICE_FLAG` | The JSON property name of the IntBool on a message Sender that says the sender is a forwarding alias of the operator's alias service (§16.5.3). |
-| `PROP_BRAND_FOOTER`, `PROP_BRAND_FOOTER_REFERRAL` | The JSON property names of the mail settings that enable the operator footer and its referral link on outgoing mail (§16.5.7). |
+| `PROP_BRAND_FOOTER`, `PROP_BRAND_FOOTER_REFERRAL`, `PROP_BRAND_FOOTER_CONTENT` | The JSON property names of the mail settings that enable the operator footer and its referral link on outgoing mail, and carry its rendered HTML content (§16.5.7). |
 | `FLAG_NO_HOSTED_ADDRESS` | The name of the user flag that says the account has no address hosted by the Service (§16.4.1, §16.5.10). |
 | `QUOTE_CLASS` | The HTML class the Service's clients put on quoted previous messages (§16.9.7, §16.10.2). |
 | `SIGNATURE_BLOCK_CLASS` | The HTML class of the block that holds the user signature in a draft (§16.10.1). |
@@ -210,6 +225,8 @@ not reproduce their values.
 | `PAT_PRODUCT` | The product identifier of the password manager in personal-access-token requests (§18.15). |
 | `PROP_PAT_AGENT_FLAG` | The JSON property name, inside a personal access token's `Flags`, of the boolean that marks tokens used by automated agents (§18.15). |
 | `CREDENTIAL_CHECK_BASE_URL` | HTTPS base URL of the k-anonymity leaked-password corpus (§18.14.2). |
+| `TLS_REPORT_URL` | OPTIONAL HTTPS URL to which TLS certificate-pinning violation reports are submitted (§4.10). |
+| `PASS_STATIC_BASE_URL` | OPTIONAL HTTPS base URL hosting static password-manager assets, desktop update manifests, and agent instructions (§18.17). |
 
 ### 3.2 Local Artifacts
 
@@ -252,6 +269,12 @@ but MUST use them consistently. Recommended neutral names are shown.
 | `x-pm-human-verification-token` | When retrying after a human-verification challenge (§5.3) | The verification token. |
 | `x-pm-human-verification-token-type` | Same as above | Comma-separated list of verification methods. |
 | `X-HTTP-Method-Override` | Message listing (§8.6) | `GET`. Sent on a `POST` whose body carries the filter. |
+| `x-pm-fork-secret` | Pulling a fork that was pushed with a fork challenge (§17.19.7.5) | The fork secret (64 lower-case hex characters). Sent on that request only. |
+| `x-enforce-unauthsession` | Creating an anonymous session from a browser (§17.19.11) | `true`. |
+| `x-pm-locale` | Every request, where the account locale is known (§16.3.9) | The locale chosen in the account settings. |
+| `x-pm-product` | Subscription and product purchase requests (§17.24.6) | Product identifier string for checkout attribution. |
+| `X-PM-Payment-Info-Token` | Username availability checks during paid sign-up (§16.4.8, §17.28.7) | Opaque payment-info token. |
+| `x-lumo-resume-token` | Resumable AI completion requests and job control (§17.18.6) | Opaque resumption token for a server-side completion job. |
 | `Priority` | Metrics submission (§8.12) | `u=6`. |
 
 ### 4.3 Clock Synchronisation
@@ -342,7 +365,26 @@ response, including an error status, counts as reachable.
 
 The Gateway SHOULD validate that the API server's certificate chain contains a
 public key matching one of `API_TLS_PINS`. On a mismatch it MAY report the
-failure to the Service and SHOULD refuse the connection.
+failure to `TLS_REPORT_URL` and SHOULD refuse the connection.
+
+When reporting a mismatch, the client sends an unauthenticated `POST` to
+`TLS_REPORT_URL` with headers `User-Agent` and `x-pm-appversion` and an
+RFC 7469-style JSON body:
+
+```json
+{
+  "date-time": "<RFC 3339 timestamp>",
+  "hostname": "<request host>",
+  "port": "<decimal port string>",
+  "effective-expiration-date": "<RFC 3339 timestamp>",
+  "include-subdomains": false,
+  "noted-hostname": "<pinned host>",
+  "served-certificate-chain": ["<PEM certificate>", "..."],
+  "validated-certificate-chain": ["<PEM certificate>", "..."],
+  "known-pins": ["pin-sha256=\"<B64 SPKI SHA-256>\"", "..."],
+  "app-version": "<x-pm-appversion value>"
+}
+```
 
 ---
 
@@ -372,6 +414,7 @@ Response:
   "ServerEphemeral": "<B64>",
   "Salt": "<B64>",
   "SRPSession": "<opaque>",
+  "Username": "<canonical username, optional>",
   "2FA": { "Enabled": 0, "FIDO2": { "AuthenticationOptions": null, "RegisteredKeys": [] } }
 }
 ```
@@ -463,7 +506,10 @@ headers are added.
 }
 ```
 
-(The `FIDO2` object MAY be sent empty, as above. `TwoFactorCode` is omitted.)
+(The `FIDO2` object MAY be sent empty, as above. Clients MAY also supply
+`TwoFactorCode` or a populated `FIDO2` assertion inline in `POST /auth/v4` when
+a second factor is already known, instead of making a separate `POST /auth/v4/2fa`
+call.)
 
 Response:
 
@@ -476,7 +522,9 @@ Response:
   "RefreshToken": "<token>",
   "ServerProof": "<B64>",
   "Scope": "<space separated scopes>",
+  "Scopes": ["<scope>", "..."],
   "2FA": { "Enabled": <0|1|2|3>, "FIDO2": { "AuthenticationOptions": {...}, "RegisteredKeys": [...] } },
+  "TwoFactor": <0|1|2|3>,
   "PasswordMode": <1|2>
 }
 ```
@@ -484,7 +532,10 @@ Response:
 The Gateway MUST compare B64-decoded `ServerProof` with M2. On a mismatch it
 MUST abort and treat the server as unauthenticated.
 
-* `2FA.Enabled` is a bitmask: 1 = TOTP, 2 = FIDO2, 3 = both.
+* `Scope` (space-separated string) and `Scopes` (array of strings) carry the
+  session's granted scopes; clients SHOULD accept either representation.
+* `2FA.Enabled` (and legacy parallel field `TwoFactor`) is a bitmask: 1 = TOTP,
+  2 = FIDO2, 3 = both.
 * `PasswordMode`: 1 = single password (the login password is also the key
   password); 2 = two passwords (a separate mailbox password unlocks the keys).
 
@@ -536,6 +587,9 @@ logged in".
 }
 ```
 
+On success, `POST /auth/v4/2fa` returns `{"Code": 1000, "Scopes": [S]}` carrying
+the updated list of session scopes.
+
 ### 5.3 Human Verification
 
 If a login-phase request (`/auth/v4`, `/core/v4/users`) fails with code
@@ -546,7 +600,8 @@ If a login-phase request (`/auth/v4`, `/core/v4/users`) fails with code
 ```
 
 The Gateway MUST surface the challenge to the user. Once it is solved, the
-Gateway repeats the full login (from §5.1.1). On the auth request and the
+Gateway repeats the full login (from §5.1.1). The complete set of methods
+and token formats is specified in §17.28.3. On the auth request and the
 first user fetch, it adds `x-pm-human-verification-token: <token>` and
 `x-pm-human-verification-token-type: <methods joined by ",">`.
 
@@ -582,7 +637,10 @@ first user fetch, it adds `x-pm-human-verification-token: <token>` and
 }
 ```
 
-The response has the same shape as §5.1.6.
+The response has the same shape as §5.1.6 (including `Scope` and/or `Scopes`).
+Alternatively, a client MAY identify the session with the `x-pm-uid` request
+header and omit `UID`, `State` and `AccessToken` from the JSON body (the same
+minimal body used by `POST /auth/refresh`, §17.19.11).
 
 At start-up, a stored Account MUST be resumed with a refresh. If that fails
 with code 10013, the stored UID and RefreshToken MUST be cleared.
@@ -594,9 +652,15 @@ MUST call it on explicit logout, and on login failures after step 2 of §5.4.
 
 #### 5.5.3 Other Session Endpoints (OPTIONAL)
 
-* `GET /auth/v4/sessions` → `{"Sessions":[{"UID","CreateTime","ClientID","MemberID","Revocable","LocalizedClientName"}]}`
+* `GET /auth/v4/sessions` → `{"Sessions": [Session]}`, where each `Session`
+  contains `UID`, `CreateTime`, `ClientID`, `MemberID`, `Revocable`,
+  `LocalizedClientName`, and optionally `ExpirationTime`,
+  `UnlockExpirationTime`, `AccessExpirationTime`, `PgpV6Capable` (boolean,
+  whether the session supports OpenPGP v6 keys), `Scope` (integer bitmask),
+  `ParentUID`, `RefreshCounter`, `Flags`, `Algo`, `UserID`, and `OwnerUserID`.
 * `DELETE /auth/v4/sessions/{uid}` revokes one session.
-* `DELETE /auth/v4/sessions` revokes all sessions.
+* `DELETE /auth/v4/sessions` revokes all **other** sessions of the account,
+  preserving the calling session.
 * `GET /auth/v4/modulus` → `{"Modulus","ModulusID"}`.
 
 ---
@@ -615,7 +679,10 @@ MUST call it on explicit logout, and on login failures after step 2 of §5.4.
 
 For a key with ID *id*:
 
-1. Find the salt entry with matching `ID`. If there is none, fail.
+1. Find the salt entry with matching `ID`. If there is none, the Gateway
+   MUST fail. (Full clients accept accounts created before key salts
+   existed: for them the raw key password is the passphrase, §17.28.4
+   step 7.)
 2. Compute `bcrypt(keyPassword, R64(B64decode(KeySalt)))` (cost 10, `$2y$`).
 3. The salted key passphrase is the **last 31 octets** of the 60-character
    result (the hash component).
@@ -963,6 +1030,9 @@ ones require the authenticated headers of §4.2.
 | POST | `/auth/v4/sessions/forks` | Fork the current session to a child or target device | 16.4.5, 16.4.6 |
 | GET | `/auth/v4/sessions/forks/{selector}` | Collect a forked session | 16.4.5, 16.4.6 |
 | GET | `/auth/v4/sessions/uuid` | Stable session identifier | 16.4.6 |
+| GET | `/auth/v4/sessions/forks/code/{userCode}` | Location of the device that displayed a user code | 17.19.7 |
+| POST | `/core/v4/auth/cookies` | Exchange tokens for session cookies | 17.19.11 |
+| POST | `/auth/refresh` | Refresh (cookie or token transport) | 17.19.11 |
 | GET | `/auth/v4/password-policies` | Password rules | 16.4.8 |
 | POST | `/core/v4/keys/setup` | First-login key setup | 16.4.3 |
 | POST | `/core/v4/keys/address` | Create an address key | 16.4.3 |
@@ -972,7 +1042,9 @@ ones require the authenticated headers of §4.2.
 | GET | `/core/v4/users/available`, `/core/v4/users/availableExternal` | Username availability | 16.4.8 |
 | GET | `/core/v4/domains/available` | Sign-up domains | 16.4.8 |
 | POST | `/core/v4/users`, `/core/v4/users/external` | Create a user | 16.4.8 |
-| POST | `/core/v4/users/code` | Send a verification code | 16.4.8 |
+| POST | `/core/v4/users/code` | Send a verification code | 16.4.8, 17.28.3 |
+| POST | `/core/v4/member/reset` | Session from a managed member's reset code | 17.28.10 |
+| PUT | `/core/v4/settings/username` | Set the username of an account without one | 17.28.6 |
 | POST | `/core/v4/validate/email`, `/core/v4/validate/phone` | Validate recovery methods | 16.4.8 |
 | POST | `/core/v4/addresses/setup` | Create the first address | 16.4.8 |
 | GET | `/core/v4/captcha` | Captcha page | 16.4.8 |
@@ -1020,7 +1092,9 @@ ones require the authenticated headers of §4.2.
 | POST | `/payments/v5/tokens` | Register a store purchase | 16.11.4 |
 | POST | `/payments/v5/subscription` | Create or change a subscription | 16.11.4 |
 | PUT | `/core/v4/addresses/{id}` | Address display name and signature | D.7 |
-| various | `/core/v4/organizations…`, `/core/v4/members…`, `/core/v4/domains…`, `/core/v4/saml/setup/fields` | Organisation endpoints | Appendix D |
+| various | `/core/v4/organizations…`, `/core/v4/members…`, `/members/{id}/keys…`, `/core/v4/domains…` (`/domains…`), `/core/v4/saml…`, `/core/v4/organizations/scim` | Organisation, members, domains, SSO | D.1–D.7 |
+| various | `/core/v4/organizations/keys…`, `/core/v4/keys/group`, `/core/v4/groups…` | Organisation keys, groups | D.8, D.9 |
+| various | `/permissions/v1/…`, `/account/v1/service-accounts…`, `/core/v4/organizations/subsidiaries…`, `/organizations/subsidiaries…`, `/account/organization/events…` | Roles, service accounts, subsidiaries, activity logs | D.10–D.13 |
 | GET | `/core/v4/auth/scopes` | Session scopes | 17.3.2 |
 | PUT | `/core/v4/users/unlock`, `/core/v4/users/lock` | Unlock / drop elevated scopes | 17.3.2 |
 | GET, POST | `/core/v4/verification/{method}/{token}[/{code}]` | Ownership verification | 17.3.3 |
@@ -1035,6 +1109,17 @@ ones require the authenticated headers of §4.2.
 | various | `/mail/v4/messages/batch…`, `/expire`, `/{id}/force_send`, `/{id}/receipt`, `/{id}/unsubscribe` | Message operations | 17.13 |
 | various | `/mail/v4/newsletter-subscriptions…`, `/mail/v4/smtptokens…` | Subscriptions, SMTP tokens | 17.14, 17.15 |
 | GET, POST | `/mail/v4/eo/…` | Password-protected message access | 17.16 |
+| various | `/core/v4/auth…` (aliases), `/auth/v4/jwt`, `/auth/v4/sessions/local…`, `/auth/v4/sessions/forks/code/{code}`, `/auth/v4/sessions/payload`, `/oauth/v1/…`, `/core/v4/users/disable/{jwt}` | Session extensions | 17.19 |
+| various | `/auth/v4/devices/{id}`, `/auth/v4/recovery/devices…` | Device-bound sessions | 17.20 |
+| various | `/account/v1/access…` | Delegated access | 17.21 |
+| various | `/core/v4/users/invitations…`, `/core/v4/members/organizations`, `/core/v4/members/me`, `/core/v4/organizations/membership`, `/core/v4/users/apps`, `/auth/v4/organizations/loginlink/…` | Organisation membership | 17.22 |
+| various | `/payments/v4/…`, `/payments/v5/…`, `/payments/v6/…`, `/core/v5/entitlements` | Billing | 17.24 |
+| various | `/core/v4/referrals…`, `/core/v4/trials/{id}` | Referrals and trials | 17.25 |
+| various | `/core/v4/users/check`, `/core/v4/invites/check`, `/core/v4/system/config`, `/core/v4/connection-information`, `/core/v4/reports/…`, `/core/v4/nps/…`, `/core/v4/checklist/…`, `/core/v4/resources/zendesk`, `/core/v4/org-provisioning/{token}`, `/inapp/…`, `/mail/v4/onboarding-survey/…`, `/partner/v1/…`, `/account/v1/born-private/recover` | Ancillary account endpoints | 17.26 |
+| various | `/mail/v4/byoe-address…`, `/importer/v1/…`, `/oauth-token/v1/…` | BYOE, mail import/sync, external OAuth, org migration | 17.18.4, 17.18.5 |
+| various | `/mail/v4/ai-assistant`, `/ai/v1/…` | Mail AI writing assistant and completions | 17.18.6 |
+| various | `/auth/v4/sessions/external/{jwt}`, `/oauth/partners/{partnerId}/authorize`, `/challenge/v4/html`, `/challenge/v5/html`, `/auth/sso/{token}` | Additional session, partner OAuth and challenge endpoints | 17.19 |
+| various | `/core/v4/members/…lumo-api`, `/vpn/v1/business/…` | Additional organisation B2B endpoints | D.2.3, D.13 |
 | various | `/pass/v1/user/access…`, `/pass/v1/user/srp…`, `/pass/v1/user/session/lock…` | Password-manager access, extra password, PIN lock | 18.3 |
 | various | `/pass/v1/share…`, `/pass/v1/vault…`, `/pass/v1/share/{id}/folder…`, `/pass/v1/share/{id}/item…` | Shares, vaults, folders and items | 18.6–18.8 |
 | various | `/pass/v1/invite…`, `/pass/v1/share/{id}/invite…` | Sharing and invitations | 18.9 |
@@ -1046,7 +1131,8 @@ ones require the authenticated headers of §4.2.
 ### 8.2 Users and Addresses
 
 * `GET /core/v4/users` → `{"User": User}`
-* `GET /core/v4/addresses` → `{"Addresses": [Address]}`
+* `GET /core/v4/addresses[?Handles]` → `{"Addresses": [Address]}`. The
+  optional presence-only query parameter `Handles` includes address handles.
 * `GET /core/v4/addresses/{id}` → `{"Address": Address}`
 
 ### 8.3 Keys
@@ -1058,7 +1144,7 @@ See §6.1 and §6.4.
 Create: `POST /core/v4/labels`
 
 ```json
-{ "Name": "x", "Color": "#f66", "Type": 3, "ParentID": "<id, omitted if none>" }
+{ "Name": "x", "Color": "#f66", "Type": 3, "ParentID": "<id, omitted if none>", "Expanded": <0|1, optional> }
 ```
 
 Response: `{"Label": Label}`.
@@ -1066,7 +1152,7 @@ Response: `{"Label": Label}`.
 Update: `PUT /core/v4/labels/{id}`
 
 ```json
-{ "Name": "y", "Color": "<unchanged color>", "ParentID": "<omitted if none>" }
+{ "Name": "y", "Color": "<unchanged color>", "ParentID": "<omitted if none>", "Sticky": <0|1, optional>, "Expanded": <0|1, optional>, "Display": <0|1, optional> }
 ```
 
 Response: `{"Label": Label}`.
@@ -1119,9 +1205,10 @@ HTTP 422 means the message no longer exists.
 **ID enumeration.** `GET /mail/v4/messages/ids?Limit=<≤1000>[&AfterID=<id>]`
 → `{"IDs": [S]}`. Repeat with `AfterID` = last ID until the result is empty.
 
-**Counts.** `GET /mail/v4/messages/count` →
+**Counts.** `GET /mail/v4/messages/count[?AddressID=<id>]` →
 `{"Counts": [{"LabelID": S, "Total": I, "Unread": I}]}`. The total for label
-`"5"` (All Mail) is the Account's message count.
+`"5"` (All Mail) is the Account's message count. When `AddressID` is supplied,
+counts are scoped to that address.
 
 ### 8.7 Message Actions
 
@@ -1146,7 +1233,8 @@ Response: `{"Responses":[{"ID","Response":{...}}], "UndoToken": UndoToken}`.
 If any item in a chunk fails, the Gateway MUST undo every previously
 *successful* chunk of the same logical operation. For each collected token
 whose `ValidUntil` is still in the future, it sends `POST /mail/v4/undoactions`
-with the token object as body. It then reports failure. Response to undo:
+with `{"Token": S}` (or the full `UndoToken` object, whose extra `ValidUntil`
+field is ignored by the Service). It then reports failure. Response to undo:
 `{"Messages":[Message]}`.
 
 ### 8.8 Drafts
@@ -1180,7 +1268,12 @@ Update: `PUT /mail/v4/messages/{id}`, with `{"Message": {...}, "AttachmentKeyPac
 
 ### 8.9 Send
 
-`POST /mail/v4/messages/{draftID}`
+`POST /mail/v4/messages/{draftID}[?Source=<source>]`
+
+The optional `Source` query parameter identifies the sending origin (for
+example `composer`). Clients MAY submit the body either as JSON (below) or as
+`multipart/form-data` using bracket-indexed form field names (`Packages[i]...`)
+with binary parts for encrypted payloads.
 
 ```json
 {
@@ -1264,9 +1357,14 @@ failure.
 * `GET /contacts/v4/{id}` → `{"Contact": Contact}`.
 * `GET /core/v4/settings` → `{"UserSettings": {"Telemetry": I, "CrashReports": I}}`.
 * OPTIONAL ancillary endpoints, with no effect on mail semantics:
-  * `GET /feature/v2/frontend?<stickyKey>=<uuid>` → `{"Code", "toggles":[{"name","enabled"}]}` (remote feature switches);
+  * `GET /feature/v2/frontend[?bridgeStickyKey=<uuid>&remoteAddress=<ip>&browserFamily=<f>&webExtensionId=<id>]`
+    → `{"Code": I, "toggles": [{"name", "enabled", "variant"?}]}` (remote feature switches);
+  * `POST /feature/v2/frontend/client/metrics` (feature-toggle usage metrics);
   * `POST /data/v1/metrics` with `{"Metrics":[{"Name","Version","Timestamp","Data"}]}`;
-  * `POST /core/v4/reports/bug` (multipart);
+  * `POST /metrics` with `{"Log": S, "Title"?: S, "Data"?: any}` (legacy metrics);
+  * `POST /data/v1/stats` with `{"MeasurementGroup": S, "Event": S, "Values"?: {...}, "Dimensions"?: {...}}` (single telemetry event; see §16.6.13 for batch `POST /data/v1/stats/multiple`);
+  * `POST /data/v1/telemetry` (web product telemetry);
+  * `POST /core/v4/reports/bug` (multipart; returns `{"Code", "Token"?: S}`) and `POST /core/v4/reports/bug/attachments` (multipart async attachment upload; §16.6.13);
   * `GET /core/v4/organizations`.
 
 ---
@@ -3202,7 +3300,7 @@ Mobile Client fetches the current state itself (§15.3.7, §15.3.8).
 |---|---|
 | core | `Users`, `Addresses`, `UserSettings` |
 | contacts | `Contacts`, `Labels` (contact groups) |
-| mail | `Labels`, `Conversations`, `Messages`, `MailSettings`, `IncomingDefaults` |
+| mail | `Labels`, `Conversations`, `Messages`, `MailSettings`, `IncomingDefaults`, `Filters`, `IncomingForwardings`, `OutgoingForwardings` |
 
 #### 15.3.3 Initialisation
 
@@ -4255,14 +4353,17 @@ used as `ChildClientID` in session forks (§16.4.5, §16.4.6).
 Before login, and for unauthenticated flows such as sign-up and QR-code
 sign-in, the Mobile Client MUST obtain an **anonymous session**:
 
-`POST /auth/v4/sessions`. The body is OPTIONAL. When present, it is the
-anti-abuse challenge payload of §16.4.2.
+`POST /auth/v4/sessions`. The body is OPTIONAL. When present, it is either
+the anti-abuse challenge payload of §16.4.2 directly, or the wrapper object
+`{"ClientSecret"?: S, "Payload"?: <challenge payload>}` used by web clients.
 
 Response: the token object of §5.1.6 (`UID`, `AccessToken`, `RefreshToken`,
-`Scopes`), without `UserID`. The anonymous session is used with the headers of
-§4.2 and is refreshed like any other session (§5.5.1). A successful login
-(§16.4.1) upgrades the session in place: the `UID` and tokens returned by
-`POST /auth/v4` replace the anonymous ones.
+`Scopes`, and optionally `LocalID`), without `UserID`. The anonymous session
+is used with the headers of §4.2 and MAY be refreshed like any other session
+(§5.5.1) in mobile/native clients (browser cookie sessions create a fresh
+anonymous session instead, §17.19.11). A successful login (§16.4.1) upgrades
+the session in place: the `UID` and tokens returned by `POST /auth/v4` replace
+the anonymous ones.
 
 #### 16.3.3 Query-String Encoding
 
@@ -4490,7 +4591,7 @@ Used when an account has no keys yet.
    verifier for the password: verify the modulus (§5.1.2), draw a fresh
    random 10-octet salt *s*, compute *x* with password-hash version 4
    (§5.1.3) and the verifier *v* = g^x mod N, little-endian, 256 octets.
-5. `POST /core/v4/keys/setup?AsyncUserInitialization=1`:
+5. `POST /core/v4/keys/setup[?AsyncUserInitialization=<0|1>]`:
 
 ```json
 {
@@ -4500,12 +4601,15 @@ Used when an account has no keys yet.
   "AddressKeys": [
     {
       "AddressID": "<id>", "PrivateKey": "<armored>", "Primary": 1,
+      "Revision": 0,
       "Token": "<armored>", "Signature": "<armored>",
       "SignedKeyList": { "Data": "<json>", "Signature": "<armored>" }
     }
   ]
 }
 ```
+
+`Revision` is optional (default `0`). Response: `{"Code": 1000, "User": User}`.
 
 To add a key to a single address later (finalisation step 5 of §16.4.1):
 `POST /core/v4/keys/address` with
@@ -4521,6 +4625,9 @@ then re-fetches the user, records whether the temporary-password flag is
 still set, and continues with finalisation (§16.4.1 step 4) using *p′*.
 
 #### 16.4.5 QR-Code Sign-In
+
+(The complete fork protocol, including every header, is specified in
+§17.19.7; this subsection is the mobile profile of its flow C.)
 
 QR-code sign-in transfers a session to a new device without typing a
 password.
@@ -4571,6 +4678,8 @@ receiver MUST try the legacy encoding first and fall back to the current one.
 
 #### 16.4.6 Forking for Child Applications
 
+(Flow D of §17.19.7.)
+
 A signed-in Mobile Client MAY create a session for a companion application of
 the same user: `POST /auth/v4/sessions/forks` with
 `{"ChildClientID": "<platform>-<product>", "Independent": 0}` (optionally with
@@ -4609,10 +4718,10 @@ of the current session.
    `PUT /core/v4/keys/private` also accepts: `Keys` (address keys to
    re-protect, same entry shape as `UserKeys`), `OrganizationKey` (armored, for
    organisation administrators), `EncryptedSecret` (device-bound sessions,
-   §16.4.12), and, instead of a prior elevation, inline SRP proof fields
-   `ClientEphemeral`, `ClientProof`, `SRPSession`, `TwoFactorCode` and
-   `FIDO2`; in that case the response carries `ServerProof`, which MUST be
-   checked as in step 1.
+   §16.4.12), `PersistPasswordScope` (boolean, optional), and, instead of a
+   prior elevation, inline SRP proof fields `ClientEphemeral`, `ClientProof`,
+   `SRPSession`, `TwoFactorCode` and `FIDO2`; in that case the response carries
+   `ServerProof`, which MUST be checked as in step 1.
 3. **Two-password mode, login password change.** Only the SRP verifier
    changes: `PUT /core/v4/settings/password` with `{"Auth": {...}}`.
 4. **Two-password mode, mailbox password change.** As step 2, without
@@ -4621,6 +4730,8 @@ of the current session.
 Error 8002 means the current password is wrong.
 
 #### 16.4.8 Sign-Up (Informative)
+
+(Superseded by the complete specification in §17.28.7.)
 
 Sign-up runs on an anonymous session:
 
@@ -4634,11 +4745,12 @@ Sign-up runs on an anonymous session:
 * `POST /core/v4/users/code` sends a verification code:
   `{"Username", "Type": "email"|"sms", "Platform": "android", "Destination": {"Address"|"Phone"}}`.
 * `POST /core/v4/users` creates the user:
-  `{"Type": 1, "Username", "Domain", "Auth": {...verifier...}, "Email", "Phone", "Referrer", "Payload": {challenge, §16.4.2}}`.
+  `{"Type": 1, "Username", "Domain", "Auth": {...verifier...}, "Email", "Phone", "Referrer", "Payload": {challenge, §16.4.2}}` → `{"Code": 1000, "User": User}`.
   `POST /core/v4/users/external` creates a user identified by an external
-  email: `{"UserType": 1, "Email", "Auth", "Referrer"}`.
+  email: `{"Type": 1, "Email", "Auth", "Referrer"}` (legacy clients may send
+  `"UserType": 1`) → `{"Code": 1000, "User": User}`.
 * After the first login, `POST /core/v4/addresses/setup`
-  `{"Domain", "DisplayName", "AddressList": [...]}` creates the address, and
+  `{"Domain", "DisplayName", "AddressList"?: [...], "Signature"?: S, "MemberID"?: S, "RequesterMemberID"?: S}` creates the address, and
   the key setup of §16.4.3 creates the keys.
 * `GET /auth/v4/password-policies` →
   `{"PasswordPolicies": [{"PolicyName", "State": 0|1|2, "RequirementMessage", "ErrorMessage", "Regex", "HideIfValid"}]}`.
@@ -4700,7 +4812,7 @@ these states:
 | `PUT /auth/v4/devices/{id}/admin` | — | — (asks an administrator to activate) |
 | `PUT /auth/v4/devices/{id}/reject` | — | — |
 | `DELETE /auth/v4/devices/{id}` | — | — |
-| `DELETE /auth/v4/devices` | — | — (all devices) |
+| `DELETE /auth/v4/devices` | — | — (all **other** devices; preserves the calling device) |
 
 **Procedure.**
 
@@ -4716,6 +4828,9 @@ these states:
    * the user entering a backup password, after which the client itself
      encrypts the key password with the device secret and calls
      `POST /auth/v4/devices/{id}`.
+
+   The device secret, activation token, confirmation code and encrypted
+   secret are specified in §17.20.
 3. Error handling: 10300 (device not found) → create a new device; 10301
    (device not active) → wait for activation or use a backup password;
    10302 (device token invalid) and 10303 (device rejected) → delete the
@@ -4745,11 +4860,16 @@ The response is either the SRP challenge of §5.1.1 or, for an SSO account,
    `<meta http-equiv="refresh" content="0;url='<URL>'">`; the client extracts
    `<URL>` (replacing `&amp;` with `&`). A body without that element is an
    error.
+   Browser clients MAY instead open the unversioned path
+   `GET /auth/sso/{SSOChallengeToken}[?FinalRedirectBaseUrl=<url>]` directly in
+   a browser tab; on completion the landing page delivers
+   `{"action": "sso", "payload": {"uid": S, "token": S}}` to the opener via
+   `window.postMessage`.
 2. The client opens `<URL>` in a browser context so the user authenticates
    with the identity provider. The provider and the Service's web pages
-   complete the flow and redirect to `FinalRedirectBaseUrl`. The hand-back of
-   the resulting session is not part of the inspected client code and is not
-   specified here.
+   complete the flow and redirect to `FinalRedirectBaseUrl`. The hand-back
+   delivers a session UID and an SSO response token, which complete the
+   login as specified in §17.19.3.
 3. Keys are unlocked with a device-bound session (§16.4.12).
 
 #### 16.4.14 Second-Factor Registration and Recovery Settings
@@ -4799,8 +4919,9 @@ an absent field and to the type's default value.
 | `Sticky` | B | Advisory. |
 | `LastUnseenMessageEventID` | S | For category labels: the mail-domain event ID of the newest message the user has not yet seen in the category. `null` if none. |
 
-`GET /core/v4/labels` MAY return `Labels` either as an array or as an object
-keyed by label ID. A receiver MUST accept both.
+`GET /core/v4/labels` and `POST /core/v4/labels/by-ids` MAY return `Labels`
+either as an array or as an object keyed by label ID. A receiver MUST accept
+both.
 
 **System labels.** In addition to §7.3, the Mobile Client uses:
 
@@ -4868,6 +4989,10 @@ In addition to §7.4, MessageMetadata carries:
 | `SnoozeTime` | I | Unix seconds; 0 = not snoozed. |
 | `ExpirationTime` | I | Unix seconds; 0 = never. |
 | `AttachmentsMetadata` | []AttachmentMetadata | |
+| `AttachmentInfo` | object | Optional. MIME type → `{"attachment"?: I, "inline"?: I}`. |
+| `CategoryID` | S | Optional. Category label ID (`20`–`26`). |
+| `DisplaySnoozedReminder` | B | Optional. Set when returned from snooze. |
+| `NewsletterSubscriptionID` | S | Optional. Associated newsletter subscription ID (§17.14). |
 | `Sender` | Sender | See below. |
 | `ToList`, `CCList`, `BCCList` | []Recipient | See below. |
 
@@ -4899,10 +5024,11 @@ recipient was added through a group).
 #### 16.5.4 Message Body (Extensions)
 
 The full message (§7.4) additionally carries `ReplyTo` (a Sender, the
-primary reply address) and `ReplyTos` ([]Sender). `ParsedHeaders` values are
-strings or arrays of strings. `MIMEType` MAY also be `multipart/related`,
-`message/rfc822`, `application/json` or `application/pdf`; values other than
-`text/plain`, `text/html` and `multipart/mixed` are treated as
+primary reply address), `ReplyTos` ([]Sender), and optional draft/EO fields
+`Password` (S), `PasswordHint` (S), `RightToLeft` (B), and `EORecipient` (S).
+`ParsedHeaders` values are strings or arrays of strings. `MIMEType` MAY also be
+`multipart/related`, `message/rfc822`, `application/json` or `application/pdf`;
+values other than `text/plain`, `text/html` and `multipart/mixed` are treated as
 `text/html`.
 
 **MessageAttachment** (extends §7.4 Attachment):
@@ -4963,11 +5089,16 @@ nullable).
 | `AlmostAllMail` | I | 1 | §16.5.1. |
 | `NextMessageOnMove` | I | 0 | 0 disabled (explicit), 1 disabled (implicit), 2 enabled. Nullable. Updated with §16.6.9. |
 | `MailCategoryView` | boolean | false | Category classification enabled. Updated with §16.6.9. |
+| `MailCategoryViewCountersEnabled` | boolean | | Category counters enabled. Updated with §17.10. |
+| `ByoeNewMessageReminder` | boolean | | Reminder flag for bring-your-own-email accounts. Updated with §17.10. |
+| `RemoveImageMetadata` | boolean | | Strip metadata from attached images before upload. Updated with §17.10. |
+| `KT` | I | | Key Transparency mode (§17.7.1). Updated with §17.10. |
+| `AutoResponder` | object | | Out-of-office auto-responder configuration (§17.10). |
 | `SpamAction` | I | | 0 = nothing, 1 = request one-click unsubscribe when moving to Spam (`SpamAction` of §16.6.5). Nullable. |
 | `AutoDeleteSpamAndTrashDays` | I | | Service-side retention. Nullable. |
 | `MobileSettings` | object | | Opaque client preferences, see below. Nullable. |
-| Branded footer flags | | | The properties named by `PROP_BRAND_FOOTER` (I) and `PROP_BRAND_FOOTER_REFERRAL` (B). Client preferences. |
-| Other fields | | | `ConfirmLink`, `ViewLayout`, `ShowMoved`, `SwipeLeft`, `SwipeRight`, `MessageButtons`, `BlockSenderConfirmation`, `PromptPin`, `NumMessagePerPage`, `ComposerMode`, `RightToLeft`, `FontFace`, `Shortcuts`, `StickyLabels`, `EnableFolderColor`, `InheritParentFolderColor`, `SubmissionAccess`, `Theme`: client preferences with no protocol effect. They MUST be preserved. |
+| Branded footer flags | | | The properties named by `PROP_BRAND_FOOTER` (I), `PROP_BRAND_FOOTER_REFERRAL` (B), and `PROP_BRAND_FOOTER_CONTENT` (S, read-only rendered footer HTML). Client preferences. |
+| Other fields | | | `ConfirmLink`, `ViewLayout`, `ShowMoved`, `SwipeLeft`, `SwipeRight`, `MessageButtons`, `BlockSenderConfirmation`, `PromptPin`, `NumMessagePerPage`, `PageSize`, `ComposerMode`, `RightToLeft`, `FontFace`, `FontSize`, `UnreadFavicon`, `Shortcuts`, `StickyLabels`, `EnableFolderColor`, `InheritParentFolderColor`, `SubmissionAccess`, `RecipientLimit`, `Theme`: client preferences or Service limits with no gateway-protocol effect. They MUST be preserved. |
 
 **MobileSettings**: `{"ListToolbar": T, "MessageToolbar": T, "ConversationToolbar": T}`,
 where T = `{"IsCustom": boolean, "Actions": [string, ...]}`. The action
@@ -5012,9 +5143,11 @@ The user settings (`GET /core/v4/settings`, §8.12) additionally carry
 `Password` (`{"Mode": 1|2, "ExpirationTime"}`), `2FA`
 (`{"Enabled", "Allowed", "ExpirationTime", "RegisteredKeys": [{"AttestationFormat", "CredentialID", "Name"}]}`),
 `WeekStart` (Appendix C.14), `DateFormat`, `TimeFormat`, `Locale`,
-`Telemetry`, `CrashReports`, `DeviceRecovery`, `Email` and `Phone`
+`Telemetry`, `CrashReports`, `DeviceRecovery`, `SessionAccountRecovery` (B),
+`Density` (I), `HideSidePanel` (B), `Welcome` (B), `Email` and `Phone`
 (`{"Value", "Status", "Notify", "Reset"}`), `HighSecurity`
-(`{"Eligible", "Value"}`) and `Referral`.
+(`{"Eligible", "Value"}`) and `Referral` (`{"Eligible": boolean, "Link": S, "Links"?: {"b2c"?: S, "b2c2b"?: S}}`).
+For the complete `UserSettings` object see §17.4.1.
 
 ### 16.6 Mail Endpoint Reference
 
@@ -5029,6 +5162,9 @@ encoded per §16.3.3.
 | Parameter | Type | Conv. | Msg. | Meaning |
 |---|---|---|---|---|
 | `LabelID` | []S | ✓ | ✓ | Items carrying any of these labels. |
+| `Location` | S | ✓ | ✓ | Exclusive location label ID filter. |
+| `Starred` | IntBool | ✓ | ✓ | 1 = starred only, 0 = unstarred only. |
+| `NewsletterSubscriptionID` | []S | | ✓ | Messages belonging to these newsletter subscriptions (§17.14). |
 | `ID` | []S | ✓ | ✓ | Items with these IDs. |
 | `ConversationID` | []S | | ✓ | Messages of these conversations. |
 | `AddressID` | S | ✓ | ✓ | Items received on / sent from this address. |
@@ -5067,9 +5203,10 @@ Response:
 
 #### 16.6.2 Single Objects
 
-* `GET /mail/v4/conversations/{id}` →
+* `GET /mail/v4/conversations/{id}[?MessageID=<id>]` →
   `{"Conversation": Conversation, "Messages": [MessageMetadata]}`. HTTP 422
-  with code 20052: the conversation does not exist.
+  with code 20052: the conversation does not exist. When `MessageID` is given,
+  the response focuses on the context containing that message.
 * `GET /mail/v4/messages/{id}` → `{"Message": Message}`. HTTP 422 with code
   2501: the message does not exist.
 * `GET /mail/v4/attachments/{id}/metadata` → `{"Attachment": Attachment}`
@@ -5078,11 +5215,12 @@ Response:
 
 #### 16.6.3 Counts
 
-* `GET /mail/v4/messages/count?OnlyInInboxForCategories=1` and
-  `GET /mail/v4/conversations/count?OnlyInInboxForCategories=1` →
+* `GET /mail/v4/messages/count?OnlyInInboxForCategories=1[&AddressID=<id>]` and
+  `GET /mail/v4/conversations/count?OnlyInInboxForCategories=1[&AddressID=<id>]` →
   `{"Counts": [Count]}` for every label. With
   `OnlyInInboxForCategories=1` the category counters only count items that
-  are also in the Inbox. A Mobile Client MUST send this parameter.
+  are also in the Inbox. A Mobile Client MUST send this parameter. Optional
+  `AddressID` restricts counters to that address.
 * `GET /mail/v4/messages/count?LabelIDs[0]=…` and
   `GET /mail/v4/conversations/count?LabelIDs[0]=…` restrict the result to
   the given labels.
@@ -5120,7 +5258,7 @@ Message bulk actions use `"IDs"` with at most **150** IDs per request (§4.9).
 | `PUT /mail/v4/messages/{id}/mark/ham` | — | `{"Code", "AddedFlag", "EditedIncomingDefaults", "FedLogs", "EditedLabels"}` (booleans) | Not spam; the Service also allow-lists the sender. |
 | `PUT /mail/v4/messages/mark/unsubscribed` | `{"IDs"}` | — | Records that the user unsubscribed (sets flag 19). |
 | `POST /mail/v4/messages/{id}/relabel` | `{"LabelIDs": [...]}` | `{"Message": MessageMetadata}` | Replaces the label set. |
-| `DELETE /mail/v4/messages/empty?LabelID=<id>` | — | — | Empties a label (Trash, Spam, Drafts or a user folder/label) asynchronously (§16.8.7). |
+| `DELETE /mail/v4/messages/empty?LabelID=<id>[&AddressID=<id>]` | — | — | Empties a label (Trash, Spam, Drafts or a user folder/label) asynchronously (§16.8.7); optional `AddressID` scopes the operation to one address. |
 | `POST /core/v4/reports/phishing` | `{"MessageID", "MIMEType", "Body"}` | — | Reports phishing. `Body` is the **decrypted** message body (§19, item 23). |
 
 `SpamAction` = 1 on a move to Spam asks the Service to also perform a
@@ -5187,14 +5325,20 @@ encrypted detached signature (§16.10.4). Response:
 { "Attachment": { "ID", "Name", "Size", "Disposition", "KeyPackets", "Signature", "EncSignature", "Headers" } }
 ```
 
-**Delete attachment:** `DELETE /mail/v4/attachments/{id}`.
+**Delete attachment:** `DELETE /mail/v4/attachments/{id}[?MessageID=<draftID>]`.
+Web clients pass `MessageID` as a query parameter.
 
 **Change disposition:** `PUT /mail/v4/attachments/{id}/disposition` with
 `{"Disposition": "inline"|"attachment", "ContentID": "<cid without <>; null for attachment>"}`.
 
 #### 16.6.8 Send
 
-**Send a draft:** `POST /mail/v4/messages/{draftID}`
+**Send a draft:** `POST /mail/v4/messages/{draftID}[?Source=<source>]`
+
+The optional `Source` query parameter identifies the sending origin (for
+example `composer`). Clients MAY submit the body either as JSON (below) or as
+`multipart/form-data` using bracket-indexed form field names (`Packages[i]...`)
+with binary parts for encrypted payloads.
 
 ```json
 {
@@ -5247,10 +5391,12 @@ Per-attachment collections are objects keyed by attachment ID for a draft
 send, and arrays in attachment order for a direct send (§15.6.15).
 
 **Direct send:** `POST /mail/v4/messages/send/direct` (§15.6.15):
-`{"Message": {"Subject", "Sender", "ToList", "Body", "Attachments": [{"Filename", "MIMEType", "Contents": B64}]}, "ParentID"?, "Action"?, "Packages", "AutoSaveContacts"}`.
-Each attachment's `Contents` is the encrypted data packet followed by its key
-packets and, if present, its binary detached signature. Response:
-`{"Sent": Message}`.
+`{"Message": {"Subject", "Sender", "ToList", "CCList"?, "BCCList"?, "MIMEType"?, "Flags"?, "Body", "Attachments": [{"Filename", "MIMEType", "Contents": B64}]}, "ParentID"?, "Action"?, "Packages", "AutoSaveContacts", "AttachmentKeys"?, "ExpirationTime"?, "ExpiresIn"?}`.
+`Action` takes the same values as §8.8 (`0` reply, `1` reply-all, `2` forward,
+`3` auto-response, `4` read-receipt); `ParentID` and `Action` MAY be `null` or
+omitted when unused. Each attachment's `Contents` is the encrypted data packet
+followed by its key packets and, if present, its binary detached signature.
+Response: `{"Sent": Message}`.
 
 **Cancel send:** `POST /mail/v4/messages/{id}/cancel_send` →
 `{"Message": MessageMetadata}`. The message returns to Drafts.
@@ -5265,24 +5411,26 @@ packets and, if present, its binary detached signature. Response:
 
 #### 16.6.10 Incoming Defaults
 
-| Method & path | Body | Response |
+| Method & path | Parameters / Body | Response |
 |---|---|---|
-| `GET /mail/v4/incomingdefaults` | `{"Page": n, "PageSize": 100}` (sent as a JSON body) | `{"IncomingDefaults": [IncomingDefault], "Total", "GlobalTotal"}` |
-| `POST /mail/v4/incomingdefaults` | `{"Email", "Location"}` | `{"IncomingDefault": IncomingDefault}` |
-| `PUT /mail/v4/incomingdefaults/{id}` | `{"Email", "Location"}` | `{"IncomingDefault": IncomingDefault}` |
-| `PUT /mail/v4/incomingdefaults/delete` | `{"IDs": [id]}` | — |
+| `GET /mail/v4/incomingdefaults[?Location=&Page=&PageSize=&Keyword=]` | Query params (web) or JSON body `{"Page": n, "PageSize": 100}` (mobile) | `{"IncomingDefaults": [IncomingDefault], "Total", "GlobalTotal"}` |
+| `POST /mail/v4/incomingdefaults[?Overwrite=1]` | `{"Email"?, "Domain"?, "Location"}` (one of `Email` or `Domain` is required) | `{"IncomingDefault": IncomingDefault}` |
+| `PUT /mail/v4/incomingdefaults/{id}` | `{"Email"?, "Domain"?, "Location"}` | `{"IncomingDefault": IncomingDefault}` |
+| `PUT /mail/v4/incomingdefaults/delete` | `{"IDs": [id]}` | `{"Code", "Responses"}` |
 
-Paging continues until `GlobalTotal` entries have been read. Code 35023 on
-update means the entry no longer exists; the list SHOULD be re-synchronised.
+Paging continues until `GlobalTotal` entries have been read. With `Overwrite=1`,
+creating a rule replaces any existing rule for the same sender/domain. Code
+35023 on update means the entry no longer exists; the list SHOULD be
+re-synchronised.
 
 #### 16.6.11 Images
 
-* **Proxy:** `GET /core/v4/images?Url=<absolute URL>&DryRun=<0|1>`. With
+* **Proxy:** `GET /core/v4/images?Url=<absolute URL>&DryRun=<0|1>[&UID=<sessionUID>]`. With
   `DryRun=0` the response body is the image and `Content-Type` its type; an
   empty body means the image could not be loaded. With `DryRun=1` the image
   is not returned. In both cases the response header `X-Pm-Tracker-Provider`,
   if present, names the tracking provider the URL belongs to.
-* **Sender logo:** `GET /core/v4/images/logo?Address=<email>|Domain=<domain>&BimiSelector=&Size=&MaxScaleUpFactor=&Mode=light|dark&Format=`
+* **Sender logo:** `GET /core/v4/images/logo?Address=<email>|Domain=<domain>&BimiSelector=&Size=&MaxScaleUpFactor=&Mode=light|dark&Format=[&UID=<sessionUID>]`
   → image bytes. Either `Address` or `Domain` is required.
 
 #### 16.6.12 Public Keys
@@ -5323,25 +5471,36 @@ request fails for another reason.
 
 #### 16.6.13 Ancillary Endpoints
 
-* **Feature flags:** `GET /feature/v2/frontend?appName=&userId=&sessionId=&currentTime=&<property>=<value>…`
-  → `{"toggles": [{"name", "enabled", "impressionData", "variant": {"name", "enabled", "feature_enabled", "payload": {"type": "json"|"csv"|"string"|"number", "value"}}}]}`.
-  Unknown toggles default to disabled.
-* **Legacy features:** `GET /core/v4/features` (paged) →
+* **Feature flags:** `GET /feature/v2/frontend?appName=&userId=&sessionId=&currentTime=&remoteAddress=&<property>=<value>…`
+  → `{"Code": 1000, "toggles": [{"name", "enabled", "impressionData", "variant": {"name", "enabled", "feature_enabled", "payload": {"type": "json"|"csv"|"string"|"number", "value"}}}]}`.
+  Unknown toggles default to disabled. Clients MAY also pass
+  `bridgeStickyKey` (Gateway), `browserFamily` and `webExtensionId` (browser
+  extensions). `POST /feature/v2/frontend/client/metrics` reports feature-flag
+  usage metrics.
+* **Legacy features:** `GET /core/v4/features` (paged; query params `Page`,
+  `PageSize`, `Limit` up to 150, `Type`, and comma-separated `Code`) →
   `{"Total", "Features": [{"Code", "Type", "Value", "DefaultValue", "Minimum"?, "Maximum"?, "Global", "Writable", "ExpirationTime", "UpdateTime"}]}`.
 * **Reachability:** §16.3.7.
-* **Bug report:** `POST /core/v4/reports/bug` (multipart).
-* **Metrics:** `POST /data/v1/metrics` (§8.12). Metric payloads MUST NOT
-  contain personal data.
+* **Bug report:** `POST /core/v4/reports/bug` (`multipart/form-data`, fields as
+  §17.26 plus optional `AsyncAttachments`: `0|1`, `BrowserExtensions`,
+  `DisplayMode`, `Country`, `ISP`; optional log archive part named
+  `ApplicationLogs` or `logs.zip`, `application/zip`). Response:
+  `{"Code": 1000, "Token"?: S}`. When `AsyncAttachments=1`, follow up with
+  `POST /core/v4/reports/bug/attachments` (`multipart/form-data` with `Product`,
+  `Body`, `Token` from the initial response, and one or more binary file parts)
+  → `{"Code": 1000}`.
+* **Metrics:** `POST /data/v1/metrics` (§8.12) and legacy `POST /metrics`
+  (`{"Log": S, "Title"?: S, "Data"?: any}`). Metric payloads MUST NOT contain
+  personal data.
 * **Feature-flag override:** `PUT /core/v4/features/{Code}/value` with
-  `{"Value": true|false}` → `{"Code": 1000, "Feature": {...}}` (same shape as
-  a legacy feature). Only features with `Writable` = true accept overrides.
-  The legacy listing takes `Page`, `PageSize`, `Type` and `Code` (a
-  comma-separated list of feature codes).
-* **Telemetry statistics:** `POST /data/v1/stats/multiple` with
-  `{"EventInfo": [{"MeasurementGroup": S, "Event": S, "Values": {name: number}, "Dimensions": {name: S}}]}`
-  and header `Priority: u=6`. Events are queued locally and sent in batches in
-  the background. They MUST only be sent if the user setting `Telemetry` = 1
-  and MUST NOT contain personal data.
+  `{"Value": <typed value>}` → `{"Code": 1000, "Feature": {...}}` (same shape
+  as a legacy feature). Only features with `Writable` = true accept overrides.
+* **Telemetry statistics:** `POST /data/v1/stats` with a single event
+  `{"MeasurementGroup": S, "Event": S, "Values"?: {name: number}, "Dimensions"?: {name: S}}`,
+  `POST /data/v1/stats/multiple` with `{"EventInfo": [...]}` and header
+  `Priority: u=6`, or `POST /data/v1/telemetry` (web product telemetry). Events
+  are queued locally and sent in the background. They MUST only be sent if the
+  user setting `Telemetry` = 1 and MUST NOT contain personal data.
 * **Growth measurements:** `POST /growth/v1/measurement` with one event, or
   `POST /growth/v1/measurements` with an array of events. An event is
   `{"event_type": "install"|"signup"|"sub"|"feature_usage"|"uninstall"|"open"|"opt_out", "event_timestamp_ms": I, "asid": S, "app_package_name": S, "session_start_ms": I?, <additional fields>: string|boolean|number|null}`
@@ -5430,8 +5589,9 @@ This completes §15.3.9. The mail domain is polled after the core domain
 #### 16.7.4 Unified Change Log (Legacy Mode)
 
 A Mobile Client MAY consume the unified change log
-`GET /core/v5/events/{id}?ConversationCounts=1&MessageCounts=1` instead of the
-domain-split feeds. Events then carry full objects:
+`GET /core/v5/events/{id}?ConversationCounts=<0|1>&MessageCounts=<0|1>[&OnlyInInboxForCategoriesCounts=<0|1>]`
+(initial cursor from `GET /core/v5/events/latest` or `GET /core/v4/events/latest`)
+instead of the domain-split feeds. Events then carry full objects:
 `Messages: [{ID, Action, Message: MessageMetadata}]`,
 `Conversations: [{ID, Action, Conversation}]`,
 `Labels: [{ID, Action, Label}]`, `MailSettings` (object),
@@ -6194,13 +6354,24 @@ an anonymous session (§16.3.2).
 | Password-protected messages | Recipient-side retrieval, decryption and reply. | 17.16 |
 | Contacts | Group membership, export and bulk deletion. | 17.17 |
 | Optional services | Breach alerts, retention rules and organisation-wide sender rules. | 17.18 |
+| Session extensions | Path aliases, claimed-address login, SSO completion, token-based sessions, session inventory, persisted session secrets, general forks, third-party authorisation, the complete User object. | 17.19 |
+| Device-bound sessions | Device secret, confirmation codes, activation and recovery devices. | 17.20 |
+| Delegated access | Emergency contacts and recovery contacts. | 17.21 |
+| Organisation membership | Invitations, several organisations, joining links. | 17.22 |
+| Organisation policies | Password policies, second-factor requirement, sign-in identifiers. | 17.23 |
+| Billing | Plans, subscription, price checks, payment tokens and methods, invoices, credits, entitlements. | 17.24 |
+| Referrals | Referral programme and trials. | 17.25 |
+| Ancillary endpoints | Sign-up checks, reports, partner and miscellaneous account endpoints. | 17.26 |
+| Change log | Account entities of the core change log. | 17.27 |
+| Sign-in and sign-up | Session lifecycle, request-handling rules, human verification, the complete password and single-sign-on sign-in, address and key setup, sign-up, invited-member activation, password modes. | 17.28 |
 
 **Out of scope:** user-interface behaviour; local search indexing; calendar
 management beyond §15 (sharing, subscriptions, booking pages); the password
 manager (specified separately in §18); file storage, VPN, wallet,
 conferencing and assistant products;
-third-party mailbox importers and their OAuth connections; billing beyond
-§16.11; and organisation administration beyond Appendix D.
+third-party mailbox importers and their OAuth connections; store-specific
+purchase flows beyond §16.11; and the interactive approval steps of payment
+processors and identity providers, which run outside the API client.
 
 ### 17.2 Additional Terminology
 
@@ -6354,11 +6525,12 @@ Unknown events and malformed data MUST be ignored.
 
 **Subscription.** After `Hello`, send
 `POST /event-notifier/v1/connection/{id}/loops` with
-`{"Add": [{"Type": S, "Identifier": S}], "Remove": []}`. `Type` is one of
-`core`, `mail`, `contacts`, `calendar` or `legacy` (§15.3.10, §16.7.4); other
-product-specific values exist. `Identifier` is the user ID for user-scoped
-change logs and the calendar ID for per-calendar change logs. Pings arrive
-only after a successful subscription.
+`{"Add": [{"Type": S, "Identifier": S}], "Remove": [{"Type": S, "Identifier": S}]}`.
+`Type` is one of `core`, `mail`, `contacts`, `calendar`, `lumo`, `meet` or
+`legacy` (§15.3.10, §16.7.4); other product-specific values exist. `Identifier`
+is the user ID for user-scoped change logs and the calendar ID for per-calendar
+change logs. Entries in `Add` subscribe the connection; entries in `Remove`
+unsubscribe it. Pings arrive only after a successful subscription.
 
 **Polling while connected.** While the channel is subscribed, a client MAY
 lengthen its polling interval. It MUST NOT exceed 60 times its normal
@@ -6394,8 +6566,20 @@ In addition to §16.5.10, `GET /core/v4/settings` returns:
 | `News` | I | Bitmask of newsletter subscriptions. |
 | `InvoiceText` | S | Free text printed on invoices. |
 | `EarlyAccess` | B | Opt-in to pre-release client versions. |
-| `Flags` | object | `{"Welcomed", "SupportPgpV6Keys": B, "EdmOptOut", "PasswordReminderOptOut", "Fido2CredentialsPinOptIn", ...}`. `SupportPgpV6Keys` = 1 means the user accepts v6 keys (§17.6.2). |
+| `Flags` | object | `{"Welcomed", "SupportPgpV6Keys": B, "EdmOptOut", "PasswordReminderOptOut", "Fido2CredentialsPinOptIn", "DisplayTrialEndModal", ...}`. `SupportPgpV6Keys` = 1 means the user accepts v6 keys (§17.6.2). |
 | `AIAssistantFlags` | I | 0 unset, 1 off, 2 server-side, 3 on-device. |
+| `Density` | I | UI layout density: 0 comfortable, 1 compact. |
+| `HideSidePanel` | B | 0 show side panel, 1 hide side panel. |
+| `Theme`, `ThemeType` | S, I | Serialised theme configuration and legacy theme type. |
+| `Welcome`, `WelcomeFlag`, `AppWelcome` | B, I, object | Onboarding welcome flags (`AppWelcome`: `{"Account"?, "Calendar"?, "Contacts"?, "Mail"?, "Drive"?}`). |
+| `Checklists` | []S | Active onboarding checklist identifiers (§17.26). |
+| `Referral` | object | `{"Eligible": boolean, "Link": S, "Links"?: {"b2c"?: S, "b2c2b"?: S}}` (§17.25). |
+| `SessionAccountRecovery` | B | Whether session-based account recovery is enabled (§17.5.7). |
+| `LoginIdentifierPolicy` | I | Sign-in identifier bitmask (§17.4.2, §17.23.3). |
+| `ProductDisabled` | object | Per-product opt-out map (`{"Mail", "VPN", "Calendar", "Drive", "Pass", "Wallet"}`). |
+| `UsedClientFlags`, `UsedClients` | I, object | Bitmask / map of client applications used by the account. |
+| `OrganizationPolicy` | object | `{"Enforced": I}`: whether an organisation policy is enforced on this account. |
+| Security timestamps | I (nullable) | `NextPasswordReminderTime`, `EmergencyContactsLastModifiedTime`, `QrCodeSignInLastModifiedTime`, `RecoveryContactsLastModifiedTime`, `SignedInResetLastModifiedTime` (Unix seconds). |
 
 #### 17.4.2 Settings Endpoints
 
@@ -6416,19 +6600,32 @@ the change arrives through the core change log (§15.3.7).
 | `password/upgrade` | `{"Auth"}` | §17.3.2. |
 | `weekstart` | `{"WeekStart"}` | Appendix C.14. |
 | `dateformat`, `timeformat` | `{"DateFormat"}`, `{"TimeFormat"}` | |
+| `density` | `{"Density": 0\|1}` | 0 comfortable, 1 compact. |
+| `hide-side-panel` | `{"HideSidePanel": 0\|1}` | 0 show, 1 hide. |
+| `theme` | `{"Mode", "LightTheme", "DarkTheme", "FontSize", "FontFace", "Features"}` | Integer theme settings. |
+| `welcome` | — | Marks `WelcomeFlag` complete. |
 | `flags` | any subset of `Flags`, plus `"PersistPasswordScope"?` | |
 | `telemetry`, `crashreports` | `{"Telemetry": 0\|1}`, `{"CrashReports": 0\|1}` | |
 | `earlyaccess` | `{"EarlyAccess": 0\|1}` | |
 | `invoicetext` | `{"InvoiceText"}` | |
-| `news` (`PATCH`) | partial bitmask object | |
+| `news` (`PATCH`) | partial object of boolean flags (below) | Returns `{"UserSettings": {"News": I}}`. |
 | `highsecurity` (`POST` / `DELETE`) | `{}` | Enable / disable. |
 | `highsecurity/summary/email` (`POST` / `DELETE`) | `{}` | |
 | `breachalerts` (`POST` / `DELETE`) | `{}` | |
 | `loginidentifierpolicy` | `{"LoginIdentifierPolicy": 1 \| 6}` | Bitmask of identifiers accepted at sign-in: 1 all, 2 username, 4 primary address. Only 1 and 6 are accepted. |
-| `product-disabled` | `{"Product": I, "Disabled": 0\|1}` | |
+| `product-disabled` | `{"Product": I, "Disabled": 0\|1}` | Product code (e.g. `6` = Wallet). |
 | `ai-assistant-flags` | `{"AIAssistantFlags"}` | |
 | `sessionaccountrecovery` | `{"SessionAccountRecovery": 0\|1, "PersistPasswordScope"?}` | **(P)** §17.5.7. |
 | `devicerecovery` | `{"DeviceRecovery": 0\|1}` | §16.4.14. |
+
+**Newsletter preference keys (`News` bitmask and `PATCH /core/v4/settings/news`):**
+`Announcements` (`1<<0`), `Features` (`1<<1`), `Newsletter` (`1<<2`),
+`Beta` (`1<<3`), `Business` (`1<<4`), `Offers` (`1<<5`),
+`NewEmailNotif` (`1<<6`), `Onboarding` (`1<<7`), `UserSurveys` (`1<<8`),
+`InboxNews` (`1<<9`), `VpnNews` (`1<<10`), `DriveNews` (`1<<11`),
+`PassNews` (`1<<12`), `WalletNews` (`1<<13`), `InAppNotifications` (`1<<14`),
+`LumoNews` (`1<<15`), `MeetNews` (`1<<16`), `AccountRecovery` (`1<<17`). Each
+key in the `PATCH` body takes a JSON boolean (`true`/`false`).
 
 #### 17.4.3 TOTP Enrolment
 
@@ -6509,7 +6706,8 @@ dismisses future reminders.
 * `GET /core/v4/users/delete` returns code 1000 if the account may be deleted
   now, or an error that explains why not.
 * `PUT /core/v4/users/delete` with `{"Reason"?, "Feedback"?, "Email"?}`
-  **(P)** deletes the account. The session is then invalid, and the client
+  **(P)** deletes the account (older clients MAY call `DELETE /core/v4/users/delete`
+  with inline SRP proof fields). The session is then invalid, and the client
   MUST delete every local artefact of the account (§16.4.9).
 
 ### 17.5 Account Recovery
@@ -6551,7 +6749,7 @@ unreadable until those keys are reactivated (§17.6.7).
    | `PasswordMode` | 1 or 2. |
    | `Sessions` | `[{"CreateTime", "LocalizedClientName"}]`: other signed-in sessions, which may still hold unlocked keys (§17.5.7). |
    | `2FA` | `{"Enabled"}`. |
-   | `DelegatedAccesses` | Emergency-access grants (informative). |
+   | `DelegatedAccesses` | Emergency-access grants: `[{"DelegatedAccessID", "State", "Types", "TargetEmail", "CreateTime"}]` (informative). |
 
    HTTP 422 with code 2001 means an invalid code.
 3. If the device holds a recovery file whose keys cover the user keys
@@ -6569,7 +6767,10 @@ unreadable until those keys are reactivated (§17.6.7).
   "Auth": { "Version": 4, "ModulusID", "Salt", "Verifier" } }
 ```
 
-   This request is the only one that consumes the code.
+   For an account without keys, `PrimaryKey` and `AddressKeys` are omitted
+   (`{"Username", "Token", "KeySalt"?, "Auth"}`); legacy accounts may omit
+   `Token`/`Signature` on `AddressKeys` entries. This request is the only one
+   that consumes the code.
 6. Sign in with the new password (§5.1). If the user still has no keys,
    run the key setup of §16.4.3.
 7. Record the new signed key lists for Key Transparency (§17.7.8). Reset the
@@ -6626,8 +6827,9 @@ and are signed in as themselves (`self` scope) with a private account.
 This flow keeps the user keys, and therefore the data.
 
 1. Decode the phrase to *E*; *P* = B64(*E*).
-2. *Anonymous.* `POST /auth/v4/mnemonic/info` with `{"Username"}` → an SRP
-   challenge for the phrase verifier (§5.1.1).
+2. *Anonymous.* `POST /auth/v4/mnemonic/info` with `{"Username"?}` → an SRP
+   challenge for the phrase verifier (§5.1.1). `Username` is omitted when called
+   on an authenticated session.
 3. `POST /auth/v4/mnemonic` with `{"Username", "PersistentCookies": 0|1}` plus
    the SRP proof fields computed with password *P*. The response is the auth
    response of §5.1.6. `ServerProof` MUST be checked. Code 8002 means a wrong
@@ -6647,8 +6849,8 @@ set are restored. Newer keys remain inactive.
 
 #### 17.5.5 Re-authenticating With the Recovery Phrase
 
-On an existing session: `POST /auth/v4/mnemonic/info` with `{"Username"}`, then
-`POST /auth/v4/mnemonic/reauth` with `{"Username", "PersistentCookies": 0|1}`
+On an existing session: `POST /auth/v4/mnemonic/info` (body `{"Username"}` or
+omitted), then `POST /auth/v4/mnemonic/reauth` with `{"Username", "PersistentCookies": 0|1}`
 plus the SRP proof for *P*. Success grants the `password` scope (for
 example, to disable a lost second factor).
 
@@ -6809,7 +7011,13 @@ that lacks a matching notation. Contexts used in this document:
 |---|---|---|
 | `key-transparency.key-list` | no | Signed key lists |
 | `key-transparency.verified-epoch.1` | yes | Verified epochs (§17.7.9) |
-| `account.key-token.address` | yes | Address-key tokens of group addresses (an organisation feature; informative) |
+| `account.key-token.address` | yes | Group-address tokens held by group owners, and group membership signatures (§D.9) |
+| `account.key-token.organization` | yes | Organisation tokens and their re-encryptions (§D.8, §D.12) |
+| `account.organization-fingerprint` | yes | Organisation identity signatures (§D.8.5) |
+| `account.key-token.delegated` | yes | Delegated-access tokens (§17.21) |
+| `account.unprivatization-invitation-data` | yes | Unprivatization invitations (§D.3.2) |
+| `account.key-token.user-unprivatization` | yes | Unprivatization activation tokens (§D.3.3) |
+| `account.key-token.group-owner-invite` | yes | Group-owner invitations (§D.9.5) |
 
 **SKL object** as returned by the Service:
 `{"Data", "Signature", "Revision", "MinEpochID", "MaxEpochID", "ExpectedMinEpochID", "ObsolescenceToken"}`.
@@ -6842,7 +7050,7 @@ will include it. An **obsolete** list has no `Data` or `Signature`, and an
 
 For accounts that still use legacy address keys, the key is protected with
 the salted key passphrase and sent to `POST /core/v4/keys` with
-`{"AddressID", "Primary", "PrivateKey", "SignedKeyList"}`.
+`{"AddressID", "Primary", "PrivateKey", "SignedKeyList", "AddressForwardingID"?, "GroupMemberID"?}`.
 
 **Import.** The user supplies an armored private key and its passphrase. The
 client unlocks it locally and re-protects it with a fresh token as above. The
@@ -6857,7 +7065,7 @@ are the defaults (§17.6.1). The request is the same.
 | Make a key primary | `PUT /core/v4/keys/{id}/primary` with `{"SignedKeyList", "Primary": 1}`. |
 | Remove primary status from a v6 key | Same, with `"Primary": 0`. Required before end-to-end encrypted forwarding can be set up (§17.12.4). |
 | Change flags | `PUT /core/v4/keys/{id}/flags` with `{"Flags", "SignedKeyList"}`. |
-| Delete an address key | `POST /core/v4/keys/address/{id}/delete` with `{"SignedKeyList"}` (the list without the key, or `null`). A primary key cannot be deleted. |
+| Delete an address key | `POST /core/v4/keys/address/{id}/delete` (legacy alias `POST /core/v4/keys/{id}/delete`) with `{"SignedKeyList"}` (the list without the key, or `null`). A primary key cannot be deleted. |
 | Delete a user key | `DELETE /core/v4/keys/user/{id}`. |
 | Set which keys are active | `PUT /core/v4/keys/address/active` with `{"AddressID", "Keys": [{"AddressKeyID", "Active": 0\|1}], "SignedKeyList"}`. |
 | Address-wide encryption switch | `PUT /core/v4/addresses/{id}/encryption` with `{"Encrypt": 0\|1, "Sign": 0\|1, "SignedKeyList"}`. In the list, every active key has bit 4 set if `Encrypt` = 0 and bit 8 set if `Sign` = 0, and those bits cleared otherwise. |
@@ -7264,15 +7472,15 @@ organisation, 16 send to the organisation), `Flags` (§17.6.1). The address
 
 | Method & path | Body | Notes |
 |---|---|---|
-| `GET /core/v4/addresses?Page=&PageSize=` | — | `{"Addresses", "Total"}`; paged (§17.3.1). |
+| `GET /core/v4/addresses?Page=&PageSize=[&Handles]` | — | `{"Addresses", "Total"}`; paged (§17.3.1). Optional presence-only `Handles` includes address handles. |
 | `GET /core/v4/addresses/{id}` | — | `{"Address"}`. |
 | `POST /core/v4/addresses` | `{"Local", "Domain", "DisplayName"?, "Signature"?, "MemberID"?}` | `{"Address"}`. Then create a key (§17.6.4). |
 | `PUT /core/v4/addresses/{id}` | `{"DisplayName"?, "Signature"?}` | |
 | `PUT /core/v4/addresses/order` | `{"AddressIDs": [...]}` | The first address becomes the default sender. |
 | `PUT /core/v4/addresses/{id}/enable` | — | |
 | `PUT /core/v4/addresses/{id}/disable` | — | The Service makes the address's list obsolete. |
-| `PUT /core/v4/addresses/{id}/delete` | — | Only for disabled addresses. |
-| `GET /core/v4/addresses/allowAddressDeletion` | — | Whether the account may delete addresses. |
+| `PUT /core/v4/addresses/{id}/delete` | — | Only for disabled addresses (older clients MAY also call `DELETE /core/v4/addresses/{id}`). |
+| `GET /core/v4/addresses/allowAddressDeletion` | — | `{"AddressDeletion": {"Allow": boolean}}`: whether the account may delete addresses. |
 | `PUT /core/v4/addresses/{id}/rename/internal` | `{"Local", "AddressKeys": [{"ID", "PrivateKey"}]}` | |
 | `PUT /core/v4/addresses/{id}/rename/external` | `{"Local", "Domain", "AddressKeys": [...]}` | |
 | `PUT /core/v4/addresses/{id}/type` | `{"Type", "SignedKeyList"}` | |
@@ -7293,7 +7501,7 @@ Labels additionally carry `Notify` (B), `Expanded` (B), `Sticky` (B),
 | `PUT /core/v4/labels/order/tree` | — | The Service sorts all folders alphabetically at every level. |
 | `GET /core/v4/labels/available?Name=&Type=&ParentID=` | — | Code 1000 if the name is free at that level. |
 | `DELETE /core/v4/labels` | `{"LabelIDs": [...]}` | Bulk deletion. |
-| `PUT /core/v4/labels/{id}` (system folder) | `{"Name", "Color", "Display"}` | Only these properties can change on system folders. |
+| `PUT /core/v4/labels/{id}` (system folder) | `{"Name", "Color", "Display"}` | Only these properties can change on system folders. Non-system folders also accept `Sticky`, `Expanded` and `Display`; `POST /core/v4/labels` also accepts `Expanded`. |
 
 Contact groups are labels of `Type` 2 and use the same create, update and
 delete endpoints (§17.17).
@@ -7331,6 +7539,15 @@ client MUST preserve them (§16.5.7) but need not offer them.
 | `pmsignature`, `pmsignature-referral` | value of the property named by `PROP_BRAND_FOOTER` / `PROP_BRAND_FOOTER_REFERRAL` | |
 | `mail-category-view`, `next-message-on-move` | §16.6.9 | |
 | `mail-category-view-counters-enabled` | `{"MailCategoryViewCountersEnabled": true\|false}` | |
+| `byoe-new-message-reminder` | `{"ByoeNewMessageReminder": true\|false}` | Reminder preference for bring-your-own-email accounts. |
+| `composermode` | `{"ComposerMode": I}` | Presentation preference (0 normal, 1 maximised). |
+| `viewlayout` | `{"ViewLayout": I}` | Presentation preference (0 column, 1 row). |
+| `shortcuts` | `{"Shortcuts": 0\|1}` | Presentation preference (keyboard shortcuts). |
+| `enablefoldercolor`, `inheritparentfoldercolor` | `{"EnableFolderColor": 0\|1}`, `{"InheritParentFolderColor": 0\|1}` | Presentation preferences (folder colours). |
+| `fontface`, `fontsize` | `{"FontFace": S}`, `{"FontSize": I}` | Presentation preferences (default composer font). |
+| `unread-favicon` | `{"UnreadFavicon": 0\|1}` | Presentation preference (unread badge in browser tab icon). |
+| `swipeleft`, `swiperight` | `{"SwipeLeft": I}`, `{"SwipeRight": I}` | Presentation preferences (mobile swipe actions). |
+| `display`, `signature` | `{"DisplayName": S}`, `{"Signature": S}` | Legacy account-wide defaults (superseded by per-address `PUT /core/v4/addresses/{id}`, §17.8). |
 | `autoresponder` | `{"AutoResponder": AutoResponder}` | See below. |
 
 **AutoResponder:**
@@ -7373,13 +7590,13 @@ evaluation order), `Version` (1 or 2; new filters use 2), `Simple`
 |---|---|---|
 | `GET /mail/v4/filters` | — | `{"Filters": [Filter]}` |
 | `GET /mail/v4/filters/{id}` | — | `{"Filter"}` |
-| `POST /mail/v4/filters[?Source=AutoLabel\|AutoFolder]` | `{"Name", "Status", "Version", "Simple"?, "Tree"?, "Sieve"?}` | `{"Filter"}` |
+| `POST /mail/v4/filters[?Source=AutoLabel\|AutoFolder]` | `{"ID"?, "Name", "Status", "Version", "Simple"?, "Tree"?, "Sieve"?}` | `{"Filter"}` |
 | `PUT /mail/v4/filters/{id}` | same | `{"Filter"}` |
-| `PUT /mail/v4/filters/{id}/enable`, `…/disable` | — | |
-| `DELETE /mail/v4/filters/{id}` | — | |
+| `PUT /mail/v4/filters/{id}/enable`, `…/disable` | — | `{"Code": 1000}` |
+| `DELETE /mail/v4/filters/{id}` | — | `{"Code": 1000}` |
 | `PUT /mail/v4/filters/order` | `{"FilterIDs": [...]}` | Sets `Priority` by position. |
-| `PUT /mail/v4/filters/check` | `{"Sieve", "Version"}` | `{"Issues": [{"line", "column", "message"}]}`; empty means valid. |
-| `POST /mail/v4/messages/apply-filters` | see §17.11.5 | |
+| `PUT /mail/v4/filters/check` | `{"Sieve", "Version"}` | `{"Issues": [{"from": {"line": I, "ch": I}, "to"?: {"line": I, "ch": I}, "message"?: S, "severity"?: S}]}` (0-based lines); empty means valid. |
+| `POST /mail/v4/messages/apply-filters` | see §17.11.5 | `{"Code": 1000}` (asynchronous) |
 
 A simple or tree filter is sent with both `Simple` and `Tree`. An advanced
 filter is sent with `Sieve` only, after a successful check. `Source` marks
@@ -7528,15 +7745,15 @@ forwarding awaits acceptance).
 | Method & path | Body | Notes |
 |---|---|---|
 | `GET /mail/v4/forwardings/outgoing?Page=&PageSize=&AddressID=` | — | `{"OutgoingAddressForwardings", "Total"}` |
-| `GET /mail/v4/forwardings/outgoing/{id}` | — | |
+| `GET /mail/v4/forwardings/outgoing/{id}` | — | `{"OutgoingAddressForwarding"}` |
 | `GET /mail/v4/forwardings/incoming?Page=&PageSize=&AddressID=` | — | `{"IncomingAddressForwardings", "Total"}` |
-| `GET /mail/v4/forwardings/incoming/{id}` | — | |
+| `GET /mail/v4/forwardings/incoming/{id}` | — | `{"IncomingAddressForwarding"}` |
 | `POST /mail/v4/forwardings` | §17.12.3 | `{"OutgoingAddressForwarding"}` |
-| `PUT /mail/v4/forwardings/{id}` | `{"ForwardeePrivateKey", "ActivationToken", "ProxyInstances"}` | Re-enables an outdated encrypted forwarding. No body is returned. |
-| `PUT /mail/v4/forwardings/{id}/filter` | `{"Tree", "Version"}` | |
-| `PUT /mail/v4/forwardings/{id}/pause`, `…/resume` | — | |
-| `PUT /mail/v4/forwardings/{id}/reinvite` | — | Resends the invitation. |
-| `DELETE /mail/v4/forwardings/{id}` | — | Deletes (forwarder) or rejects (forwardee). |
+| `PUT /mail/v4/forwardings/{id}` | `{"ForwardeePrivateKey", "ActivationToken", "ProxyInstances"}` | Re-enables an outdated encrypted forwarding. Returns `{"Code": 1000}`. |
+| `PUT /mail/v4/forwardings/{id}/filter` | `{"Tree", "Version"}` | `{"Code": 1000}` |
+| `PUT /mail/v4/forwardings/{id}/pause`, `…/resume` | — | `{"Code": 1000}` |
+| `PUT /mail/v4/forwardings/{id}/reinvite` | — | Resends the invitation. Returns `{"Code": 1000}`. |
+| `DELETE /mail/v4/forwardings/{id}` | — | Deletes (forwarder) or rejects (forwardee). Returns `{"Code": 1000}`. |
 | `GET /mail/v4/forwardings/external/{jwt}` | — | *Anonymous.* `{"Type", "State", "ForwarderEmail", "ForwardeeEmail"}` for an external invitation link. |
 | `PUT` / `DELETE /mail/v4/forwardings/external/{jwt}` | — | *Anonymous.* Accepts / rejects an external invitation. |
 
@@ -7644,7 +7861,7 @@ The Service groups received bulk mail by sender into **subscriptions**:
 
 | Field | Meaning |
 |---|---|
-| `ID`, `AddressId`, `ListId` | |
+| `ID`, `UserId`, `AddressId`, `ListId` | |
 | `Name`, `SenderAddress`, `BimiSelector` | Sender identity and logo selector (§16.9.8). |
 | `ReceivedMessageCount`, `UnreadMessageCount`, `ReceivedMessages` | `ReceivedMessages` = `{"Total", "Last30Days", "Last90Days"}`. |
 | `FirstReceivedTime`, `LastReceivedTime` | Time strings. |
@@ -7659,8 +7876,8 @@ The Service groups received bulk mail by sender into **subscriptions**:
 |---|---|---|
 | `GET /mail/v4/newsletter-subscriptions?<query>` | — | `{"NewsletterSubscriptions", "PageInfo": {"Total", "NextPage": {"QueryString"} \| null}}` |
 | `POST /mail/v4/newsletter-subscriptions/{id}/unsubscribe` | — | The Service performs the unsubscription. |
-| `POST /mail/v4/newsletter-subscriptions/{id}` | `{"Unsubscribed": true\|false}` | Marks the subscription without unsubscribing. |
-| `POST /mail/v4/newsletter-subscriptions/{id}/filter` | `{"ApplyTo": "All"\|"Existing"\|"New", "DestinationFolder"?, "MarkAsRead"?}` | Moves and/or marks the sender's mail. |
+| `POST /mail/v4/newsletter-subscriptions/{id}` | `{"Unsubscribed": true\|false}` | Marks the subscription without unsubscribing. Response: `{"NewsletterSubscription"}`. |
+| `POST /mail/v4/newsletter-subscriptions/{id}/filter` | `{"ApplyTo": "All"\|"Existing"\|"New", "DestinationFolder"?, "MarkAsRead"?}` | Moves and/or marks the sender's mail. Response: `{"NewsletterSubscription"}`. |
 | `DELETE /mail/v4/newsletter-subscriptions/{id}` | — | |
 
 The query uses `PageSize`, `Active` (0 or 1), `Spam` (0 or 1) and one or more
@@ -7717,9 +7934,10 @@ password-encrypted) and `Replies` (earlier replies of this recipient).
 | `KeyPackets[]`, `DataPacket[]` | Per attachment: the file encrypted to `PublicKey`, split into key and data packets (binary). |
 
 Inline images quoted from the original message are re-encrypted to
-`PublicKey` like attachments. A reply MUST NOT be empty. The reference
-profile allows at most **5** replies per message and **10** attachments per
-reply.
+`PublicKey` like attachments. A reply MUST NOT be empty. Response:
+`{"Code": 1000, "Reply": {"Attachments": [Attachment], "Body": S, "Time": I}}`.
+The reference profile allows at most **5** replies per message and **10**
+attachments per reply.
 
 ### 17.17 Contacts (Extensions)
 
@@ -7731,25 +7949,1803 @@ reply.
 | `GET /contacts/v4/contacts/export?Page=&PageSize=&LabelID=` | — | `{"Contacts": [{"ID", "Cards": [...]}]}`, at most 50 per page. Cards are decrypted and verified as in §15.4.5, and merged into vCards. |
 | `DELETE /contacts/v4/contacts` | — | Deletes every contact. |
 
-### 17.18 Optional Account Services
+### 17.18 Optional Account and Mail Services
 
-* **Breach alerts.** `GET /account/v4/breaches[?Recent=true]` lists exposures
-  of the user's addresses in third-party breaches.
-  `GET /account/v4/breaches/unread/count`. `PUT /account/v4/breaches/state`
-  with `{"ID", "State"}` marks one as read or resolved.
-  `PATCH /account/v1/breaches/email-notifications` toggles notification mail.
-  For organisations, `PUT` (enable) and `PATCH` (disable)
-  `/account/v1/breaches/domains/{domainID}/breach-alerts`.
-* **Retention rules** (organisations). `GET`/`POST /account/retention/v1/rule`,
-  `PUT`/`DELETE /account/retention/v1/rule/{id}`, with
-  `{"Name", "Products", "Lifetime": I|null, "Action", "Scopes": [{"ID"|null, "EntityType", "EntityID"}]}`.
-* **Organisation sender rules.** As §16.6.10, at the organisation level:
-  `GET /mail/v4/orgincomingdefaults?Location=&Page=&PageSize=&Keyword=`,
-  `POST /mail/v4/orgincomingdefaults[?Overwrite=1]` with
-  `{"Email"|"Domain", "Location"}`, `PUT /mail/v4/orgincomingdefaults/{id}`,
-  and `PUT /mail/v4/orgincomingdefaults/delete` with `{"IDs"}`.
+#### 17.18.1 Breach Alerts
 
-### 17.19 Error Summary
+| Method & path | Body | Response / Notes |
+|---|---|---|
+| `GET /account/v4/breaches[?Recent=true]` | — | `{"Breaches": [Breach], "Samples": [Breach], "IsEligible": boolean, "Count": I}` (breach item schema as §18.14.1). |
+| `GET /account/v4/breaches/unread/count` | — | `{"Count": I}` |
+| `PUT /account/v4/breaches/state` | `{"ID": S, "State": 1\|2\|3}` | `1` unread, `2` read, `3` resolved. |
+| `PATCH /account/v1/breaches/email-notifications` | `{"Enabled": boolean \| 0\|1}` | Toggles breach-alert notification mail. |
+| `PUT` / `PATCH /account/v1/breaches/domains/{domainID}/breach-alerts` | — | Organisations: enable (`PUT`) / disable (`PATCH`) breach monitoring for a custom domain. |
+
+#### 17.18.2 Retention Rules (Organisations)
+
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /account/retention/v1/rule` | — | `{"RetentionRules": [rule]}` |
+| `POST /account/retention/v1/rule` | `{"Name", "Products", "Lifetime": I\|null, "Action", "Scopes": [{"ID": S\|null, "EntityType", "EntityID"}]}` | `{"RetentionRule": rule}` |
+| `PUT /account/retention/v1/rule/{id}` | same | `{"RetentionRule": rule}` |
+| `DELETE /account/retention/v1/rule/{id}` | — | `{"Code": 1000}` |
+
+A **retention rule** object contains `ID`, `OrganizationID`, `Products`
+(bitmask; `1` = Mail), `Lifetime` (seconds, or `null` for indefinite),
+`Action` (`0` = retain and purge deleted mail, `1` = retain and purge all
+mail, `2` = retain all mail), `Name`, `Scopes` (`EntityType`: `1` = user,
+`2` = group), `CreateTime`, and `ModifyTime`.
+
+#### 17.18.3 Organisation Sender Rules
+
+As §16.6.10, at the organisation level:
+
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /mail/v4/orgincomingdefaults?Location=&Page=&PageSize=&Keyword=` | — | `{"Code": 1000, "IncomingDefaults": [IncomingDefault], "Total": I, "GlobalTotal": I}` |
+| `POST /mail/v4/orgincomingdefaults[?Overwrite=1]` | `{"Email"?, "Domain"?, "Location"}` | `{"Code": 1000, "IncomingDefault": IncomingDefault}` |
+| `PUT /mail/v4/orgincomingdefaults/{id}` | `{"Email"?, "Domain"?, "Location"}` | `{"Code": 1000, "IncomingDefault": IncomingDefault}` |
+| `PUT /mail/v4/orgincomingdefaults/delete` | `{"IDs": [S]}` | `{"Code": 1000, "Responses": [result]}` (§16.5.6) |
+
+#### 17.18.4 Bring Your Own Email (BYOE)
+
+An account may connect an external email address directly to the mail service
+(address flag 64, §17.6.1):
+
+| Method & path | Body | Response |
+|---|---|---|
+| `POST /mail/v4/byoe-address/claimable` | `{"Email": S}` | `{"CanBeClaimed": boolean}` |
+| `POST /mail/v4/byoe-address` | `{"Email": S}` | `{"Address": Address}` |
+| `POST /mail/v4/byoe-address/{addressID}/convert` | — | `{"Address": Address}` (converts an existing external address into a BYOE address) |
+| `PUT /mail/v4/byoe-addresses/{addressID}/disconnection` | `{"SignedKeyList": SKL}` | `{"Code": 1000}` |
+| `PUT /mail/v4/byoe-addresses/{addressID}/reconnection` | `{"SignedKeyList": SKL}` | `{"Code": 1000}` |
+
+#### 17.18.5 Mail Importer, Sync, External OAuth and Organisation Migration
+
+**External provider OAuth tokens.** Browser authorisation starts via redirect
+to `GET /api/oauth-token/v1/authorization/{google|googleworkspace|microsoftbusiness}`:
+
+| Method & path | Parameters / Body | Response |
+|---|---|---|
+| `GET /oauth-token/v1/tokens` | — | `{"Tokens": [{"ID", "Account", "Provider"}]}` |
+| `GET /oauth-token/v1/tokens/features?Account=&Features[]=&Provider=` | query params | `{"Tokens": [token]}` (`ID`, `Account`, `Provider`, `Products`, `Features`) |
+| `POST /oauth-token/v1/tokens` | `{"Code", "Provider", "RedirectUri", "Features": [S], "Source": S, "Account"?}` | `{"Token": token}` |
+| `DELETE /oauth-token/v1/tokens/{tokenId}` | — | `{"Code": 1000}` |
+| `POST /oauth-token/v1/tokens/external` | `{"Code", "Provider", "RedirectUri", "Features": [S], "Source": S}` | *Anonymous/sign-up.* `{"ValidatedOAuthTokenOutput": {"Account": S, "Provider": 0\|1\|2}}` |
+
+`Provider`: `0` = IMAP, `1` = Google, `2` = Outlook/Microsoft.
+
+**Continuous mail sync:**
+
+| Method & path | Body | Response |
+|---|---|---|
+| `POST /importer/v1/sync` | `{"ImporterID": S, "Product": "Mail", "Source": S}` | `{"Sync": sync}` |
+| `GET /importer/v1/sync` | — | `{"Code": 1000, "Syncs": [sync]}` (`ID`, `Account`, `ImporterID`, `Product`, `State`: `0` offline / `1` active / `2` expired, `CreateTime`, `LastImportTime`, `LastRenewTime`) |
+| `PUT /importer/v1/sync/{syncId}/resume` | — | `{"Code": 1000}` |
+| `DELETE /importer/v1/sync/{syncId}` | — | `{"Code": 1000}` |
+
+**Importers, tasks and reports:**
+
+| Method & path | Parameters / Body | Response |
+|---|---|---|
+| `GET /importer/v1/mail/importers/authinfo?Email=` | query | `{"Authentication": {"Sasl", "OAuthUrl", "OAuthParams": [S], "ImapHost", "ImapPort", "ImporterID"}}` |
+| `POST /importer/v1/importers` | `{"TokenID"?, "Source"?, "Mail"?: {"Account", "ImapHost"?, "ImapPort"?, "Sasl": "PLAIN"\|"XOAUTH2", "Code"?, "AllowSelfSigned"?, "RedirectUri"?}, "Calendar"?, "Contacts"?, "Drive"?}` | `{"ImporterID": S}` |
+| `GET /importer/v1/importers` | — | `{"Importers": [importer]}` (`ID`, `TokenID`?, `Account`, `Provider`, `Product`, `Active`, `ModifyTime`, IMAP fields) |
+| `GET /importer/v1/importers/{importerID}` | — | `{"Importer": importer}` |
+| `PUT /importer/v1/importers/{importerID}` | same as `POST` | `{"Importer"?: importer}` |
+| `GET /importer/v1/mail/importers/{importerID}[?Code=]` | optional `Code` | `{"Folders": [{"Source", "Separator", "Size", "Hierarchy"?, "Flags", "Total"?, "DestinationCategory"?, "DestinationFolder"?}]}` |
+| `GET /importer/v1/{calendar\|contacts\|drive}/importers/{importerID}` | — | Product-specific source inventory |
+| `POST /importer/v1/importers/start` | `{"ImporterID", "Mail"?: {"AddressID", "Code"?, "ImportLabel"?, "StartTime"?, "EndTime"?, "Mapping", "CustomFields"?}, "Calendar"?, "Contacts"?, "Drive"?}` | `{"Code": 1000}` |
+| `POST /importer/v1/mail/importers/start/all` | `{"Source", "Account", "Provider", "AutomaticImport": 0\|1, "QuotaThresholdRatio": number\|null, "StartTime"?, "Byoe": 0\|1, "ClaimAddress": 0\|1}` | `{"Code": 1000}` (sign-up / BYOE bulk import) |
+| `PUT /importer/v1/importers/cancel`, `…/resume` | `{"ImporterID": S, "Features": [S]}` | `{"Code": 1000}` |
+| `GET /importer/v1/reports` | — | `{"Reports": [report]}` (`ID`, `CreateTime`, `EndTime`, `Provider`, `Account`, `State`, `Summary`, `TotalSize`) |
+| `POST /importer/v1/reports/{reportID}/undo` | `{"Features": [S]}` | `{"Code": 1000}` |
+| `DELETE /importer/v1/{mail\|calendar\|contacts\|drive}/importers/reports/{reportID}` | — | `{"Code": 1000}` |
+
+Importer states: `0` queued, `1` running, `2` done, `3` failed, `4` paused, `5`
+cancelled, `6` delayed. Rollback states: `0` cannot rollback, `1` can rollback,
+`2` rolling back, `3` rolled back.
+
+**Organisation migration and joining-link storage:**
+
+| Method & path | Parameters / Body | Response |
+|---|---|---|
+| `GET /importer/v1/organizations` | — | `{"ImporterOrganizations": [orgImporter]}` (`ImporterOrganizationID`, `OrganizationID`, `AdminUserID`, `DomainName`, `ExternalCustomerID`, `Provider`, `State`: `0` initialised / `1` active / `2` completed / `3` finalised, `ImporterConfig`, `CreateTime`, `ModifyTime`) |
+| `POST /importer/v1/organizations` | `{"Provider", "Products": ["Mail"\|"Contacts"\|"Calendar"], "ImportOrganizationSettings": boolean, "DomainName"?}` | `orgImporter` object |
+| `PATCH /importer/v1/organizations/{importerOrganizationId}` | `{"State": 0\|1\|2\|3}` | `{"Code": 1000}` |
+| `GET /importer/v1/organizations/domains?Provider=` | query | `{"DomainsNames": [S]}` |
+| `GET /importer/v1/organizations/users?DomainName=&Provider=[&UseCachedData=true]` | query | `{"Users": [{"ID", "Email", "AdminSetName", "Domain", "FirstName", "LastName", "TotalQuota", "UsedQuota", "ProductQuotas", "ImporterOrganizationUser"?, "Eligibility": {"IsEligible", "Reasons"}}], "TooManyUsers"?: boolean}` |
+| `POST /importer/v1/organizations/migrations` | `{"ImporterOrganizationId": S, "AddressIds": [S]}` | `{"Code": 1000}` |
+| `GET /importer/v1/organizations/connection/status/{provider}` | — | `{"Status": {"IsConnected": boolean}}` |
+| `GET /importer/v1/organizations/{importerOrganizationId}/joining-link` | — | `{"JoiningLinkData": {"Token": S, "EncryptedTempPassword": S, "TokenStatus": 0\|1, "TokenExpirationTime": I} \| null}` (§17.22.3) |
+| `POST /importer/v1/organizations/{importerOrganizationId}/joining-link` | `{"EncryptedTempPassword": S}` | `{"JoiningLinkData": ...}` (§17.22.3) |
+| `GET /importer/v1/organizations/{importerOrganizationId}/reports?UserId=` | query | `{"Reports": [{"UserID", "Product", "Report": {"State", "TotalSize", "NumMessages"?, "NumContacts"?, "NumEvents"?, "Failures"?, "Journal": [...]}}]}` |
+
+#### 17.18.6 Mail AI Writing Assistant and Completions
+
+Optional endpoints supporting on-device and server-side AI writing assistance
+in Mail (controlled by `UserSettings.AIAssistantFlags`, §17.4.1):
+
+| Method & path | Request / Headers | Response |
+|---|---|---|
+| `GET /mail/v4/ai-assistant` | Served on API subdomain | HTML iframe host for the on-device writing assistant. |
+| `GET /ai/v1/models` | — | On-device writing assistant: `[{"ModelID", "Priority", "ModelURL", "ModelLibURL", "VRAMRequiredMB", "LowResourceRequired", "RequiredFeatures"}]`. Remote assistant: `{"object": "list", "data": [model]}`. |
+| `POST /ai/v1/chat/completions` | Body: `{"model", "messages": [{"role": "system"\|"user"\|"assistant"\|"tool"\|"lumo_tool_call", "content", "encrypted"?}], "stream": boolean, "stream_options"?, "reasoning_effort"?, "tools"?, "tool_choice"?, "response_format"?, "lumo"?: {"client_type": "frontend"\|"lumo_desktop"\|"lumo_mail", "job_id"?, "resumable"?, "target"?, "request_key"?, "request_id"?, "feature_flags"?, "answer_now"?}}`. Optional header `x-lumo-resume-token`. | Server-Sent Events stream (`text/event-stream`). |
+| `GET /ai/v1/limits` | — | `{"limits": {"lite"?, "max"?, "images"?}}` |
+| `GET /ai/v1/jobs/{jobId}/resume` | Header `x-lumo-resume-token` | Resumes SSE completion stream. |
+| `DELETE /ai/v1/jobs/{jobId}` | Header `x-lumo-resume-token` | Cancels/discards a resumable completion job (`{"Code": 1000}`). |
+| `POST /ai/v1/feedback` | `{"Category", "Sentiment": "Positive"\|"Negative"\|"Neutral", "Environment": "Local"\|"Remote", "Component": "Mail"\|"Lumo", "Body", "ModelID"?, "RequestedModel"?, "HasGeneratedImages"?, "ToolsUsed"?, "Platform"?, "NativeAppVersion"?, "AppVersion"?, "PromptTokens"?, "CompletionTokens"?, "ShareWithApertus"?, "Prompt"?, "ModelOutput"?, "Conversation"?}` | `{"Code": 1000}` |
+
+### 17.19 Session Extensions
+
+This subsection completes §5, §16.3.2 and §16.4 with the session features
+used by full-featured clients.
+
+#### 17.19.1 Path Aliases
+
+The authentication endpoints are also reachable under the `/core/v4/auth`
+prefix. The following pairs denote the same operation, and a client MAY use
+either form:
+
+| Canonical (§5) | Alias |
+|---|---|
+| `POST /auth/v4/info` | `POST /core/v4/auth/info` |
+| `POST /auth/v4` | `POST /core/v4/auth` |
+| `POST /auth/v4/2fa` | `POST /core/v4/auth/2fa` |
+| `DELETE /auth/v4` | `DELETE /core/v4/auth` |
+| `GET /auth/v4/modulus` | `GET /core/v4/auth/modulus` |
+| `POST /auth/v4/jwt` (§17.19.4) | `POST /core/v4/auth/jwt` |
+| `GET /auth/v4/scopes` | `GET /core/v4/auth/scopes` (§17.3.2) |
+
+Likewise, some organisation resources (custom domains, member keys and
+member sessions) are addressed without the `/core/v4` prefix by the
+reference client (`/domains…`, `/members/{id}/keys…`,
+`/members/{id}/sessions`). Appendix D gives both forms where they differ.
+
+#### 17.19.2 Info and Auth Request Extensions
+
+In addition to §5.1.1, §5.1.6 and §16.4.13:
+
+| Request | Property | Meaning |
+|---|---|---|
+| info, auth | `ClaimedAddressID` (S) | Authenticates to the account that a **claimed address** belonged to (below). |
+| auth | `PersistentCookies` (IntBool) | Asks for a long-lived session. Clients that hold tokens themselves MAY send 0. |
+| auth | `SSOResponseToken` (S) | Completes a single-sign-on login (§17.19.3). Sent **instead of** `Username` and the SRP proof fields. |
+
+**Info response extension.** `ClaimedAddresses` (`[S]`, optional) appears on
+both the SRP and the SSO form of the info response. Each entry is an opaque
+identifier of a disabled address that an organisation claimed when it
+registered the address's domain. The identifiers are deliberately unrelated
+to any address ID the account itself sees.
+
+**Claimed-address login.** To sign in to the account that a claimed address
+used to belong to, the client:
+
+1. sends the info request with `Username` set to the email the identifiers
+   were returned for and `ClaimedAddressID` set to one identifier;
+2. completes the SRP exchange (§5.1) with that account's password, sending
+   the same `Username` and `ClaimedAddressID` in the auth request.
+
+An SRP challenge can be consumed only once. To try another identifier, the
+client MUST restart from the info request. A password that matches no
+identifier fails with the last error received (normally 8002).
+
+**Auth response extension.** In addition to §5.1.6, the auth response
+carries:
+
+| Field | Meaning |
+|---|---|
+| `ExpiresIn` | Access-token lifetime in seconds. |
+| `TokenType` | `Bearer`. |
+| `EventID` | The current core change-log position (§15.3), usable as the initial cursor. |
+| `TemporaryPassword` | IntBool. The password was set by an administrator and MUST be replaced (§16.4.4). |
+| `LocalID` | Integer slot of the session among the sessions the Service links to the same client installation (§17.19.5). |
+| `SSOBackupPasswordDisabled` | Boolean. For SSO accounts: no backup password may be set; keys unlock only through device-bound sessions (§17.20). |
+| `FirstLoginAfterConversion` | Boolean. First sign-in after the account was converted (for example from a managed to an SSO account). |
+| `HasRecoveryEmail`, `HasRecoveryPhone`, `HasRecoveryPhrase` | Booleans. Summary of the recovery methods set up (§17.5.1). |
+| `2FA.TOTP` | IntBool. TOTP is enabled (complements the `Enabled` bitmask). |
+
+The token-refresh response (§5.5.1) carries `AccessToken`, `ExpiresIn`,
+`TokenType`, `Scope`, `UID` and `RefreshToken`.
+
+#### 17.19.3 Completing a Single-Sign-On Login
+
+§16.4.13 leaves the hand-back from the identity provider unspecified. The
+hand-back delivers a pair (**session UID**, **SSO response token**) to the
+client. The delivery channel is platform-specific (for example, a message
+from the browser context that ran the identity-provider flow). A client
+SHOULD abandon the flow after 10 minutes without a hand-back.
+
+The client then sends `POST /auth/v4` with
+`{"SSOResponseToken": "<token>", "PersistentCookies": 0|1}` on the session
+identified by the returned UID (header `x-pm-uid`). The response is the auth
+response of §17.19.2. It carries no `ServerProof`, since no SRP exchange took
+place. Keys are then unlocked through a device-bound session (§17.20) or, if
+the organisation allows it, a backup password.
+
+The same request completes an SSO **re-authentication** (§17.3.2 step 2)
+when the client obtains the token through `ReauthScope`; the token is then
+sent as `SsoReauthToken` in the request that needed the scope.
+
+#### 17.19.4 Token-Based Sessions
+
+`POST /auth/v4/jwt` *(anonymous)* with `{"Token": S, "ClientSecret"?: S}`
+exchanges a signed link token for a session. The Service issues such tokens
+inside links it sends by email (for example one-click unsubscribe pages or
+companion-application set-up). The response is an auth response with a
+limited scope. Such a session never unlocks keys.
+
+`GET /core/v4/users/disable/{jwt}` *(anonymous)* disables the account named
+by a signed token that the Service sent to its recovery address (the "this
+was not me" link of a newly created account).
+
+#### 17.19.5 Session Inventory and Session Revocation
+
+`GET /auth/v4/sessions/local[?Email=<email>]` lists the sessions that the
+Service links to the same client installation:
+`{"Sessions": [{"UID", "UserID", "LocalID", "Username"?, "DisplayName", "PrimaryEmail"?, "AccessType"}]}`.
+`Email` restricts the list to the sessions of one account. A client uses it
+to find an existing session for an account before creating a new one.
+
+`AccessType` is a bitmask describing how the session reaches the account:
+
+| Bit | Meaning |
+|---|---|
+| 1 | Administrator access: an organisation administrator signed in to a member (§D.2). |
+| 2 | Delegated access: an emergency contact or service-account manager signed in to the account (§17.21, §D.11). |
+| 4 | Organisation access granted through an organisation-wide mechanism. |
+
+0 is a session of the user itself. The same information is derived from the
+User object: bit 1 when `OrganizationPrivateKey` is present, bit 2 when the
+user flag `delegated-access` is set and bit 4 when `org-access` is set.
+
+`DELETE /auth/v4?Child=1` revokes a session that was obtained through a fork
+(§16.4.5, §16.4.6, §17.19.7). A client SHOULD send `Child=1` when it
+discards a forked session that it does not need (for example because it
+already holds a valid session for the same user).
+
+`DELETE /auth/v4/sessions/external/{jwt}` *(anonymous)* revokes all active
+sessions of the account named by the URL-encoded signed JWT (for example from
+a "too many devices" sign-out link).
+
+#### 17.19.6 Persisted Session Secrets
+
+A client that stores sessions on a device it does not trust to keep secrets
+(for example browser storage) SHOULD NOT store the key password in clear. The
+Service offers a per-session **client key** for this purpose:
+
+1. After authentication, generate 32 random octets *C*. Send
+   `PUT /auth/v4/sessions/local/key` with `{"Key": "<B64(C)>"}`.
+2. Store locally only the **session blob**: the JSON object
+   `{"keyPassword": S, "type": "default"}` (or, with an offline key,
+   `{"type": "offline", "keyPassword": S, "offlineKeyPassword": S}`),
+   encrypted with *C* as described below.
+3. To resume, call `GET /auth/v4/sessions/local/key` → `{"ClientKey": "<B64>"}`
+   with the stored session's UID, and decrypt the blob. A blob that fails to
+   decrypt or parse invalidates the stored session.
+
+The client key never leaves the Service except to an authenticated session;
+the blob never leaves the device. Neither alone reveals the key password.
+
+**Blob encryption.** AES-256-GCM with key *C*. Three payload versions exist:
+
+| Version | IV length | Associated data | Plaintext encoding |
+|---|---|---|---|
+| 1 | 16 octets | none | each character's code unit as one octet |
+| 2 | 16 octets | UTF-8 `session` | as version 1 |
+| 3 | 12 octets | UTF-8 `session` | UTF-8 |
+
+The serialised form is IV ‖ ciphertext ‖ 16-octet tag, B64-encoded. New blobs
+SHOULD use version 3. The version MUST be stored next to the blob.
+
+**Offline key.** A client that must unlock keys without network access MAY
+derive an offline key from the clear-text key password: Argon2id
+(RFC 9106) with the second recommended parameter set (t = 3, p = 4,
+m = 64 MiB, 32-octet tag) and a random 32-octet salt. The B64 result is
+`offlineKeyPassword`, and the B64 salt is kept with the blob.
+
+#### 17.19.7 Session Forks
+
+A **fork** creates a new session (the **child**) for the same user from an
+existing, authenticated session (the **parent**), without the password. The
+parent can hand the child the key password, encrypted under a key that never
+reaches the Service, so the child can unlock the keys too. §16.4.5 and
+§16.4.6 describe the mobile forms. This subsection is the complete
+specification and takes precedence where the two differ in detail.
+
+##### 17.19.7.1 Roles, Flows and Terms
+
+| Term | Meaning |
+|---|---|
+| **Parent** | The client that holds the authenticated session and pushes the fork. |
+| **Child** | The client that pulls the fork and receives the new session. |
+| **Selector** | Opaque identifier of a fork (20 characters when generated by `GET /auth/v4/sessions/forks`). Whoever presents it, subject to the checks below, receives the child session. |
+| **User code** | 8-character code that a person carries from the child's screen to the parent (§17.19.7.6). |
+| **Fork key** *K* | 32 random octets that encrypt the fork payload. Generated by the parent (redirect flow) or by the child (user-code flow). Never sent to the Service. |
+| **Fork secret** | 32 random octets, lower-case hex (64 characters), generated and kept by the child (§17.19.7.5). |
+| **Fork challenge** | Lower-case hex SHA-256 of the fork secret's ASCII text. |
+| **Child client identifier** | The `<platform>-<product>` client identifier of the child (§17.19.7.4). |
+| **Independent** | A fork whose child session is not tied to the parent session (below). |
+
+Five flows use the same endpoints:
+
+| Flow | Who creates the selector | Key *K* | Channel to the child | Typical use |
+|---|---|---|---|---|
+| A. Redirect | Service, on push | Parent | URL fragment of a redirect | A web or desktop application asks an account portal for a session. |
+| B. Extension | Service, on push | none | Local messaging to the extension | Browser extension sign-in; the key password travels over the messaging channel. |
+| C. User code | Child, with `GET /auth/v4/sessions/forks` | Child | QR code or link carrying the user code and *K* | Sign-in with another device (§16.4.5), desktop sign-in through a browser. |
+| D. Companion | Service, on push | Optional | In-process | A companion application on the same device (§16.4.6). |
+| E. Self-downgrade | Service, on push | none | In-process | A client turns its own session into a child session of itself (below). |
+
+**Independent forks.** With `Independent` = 1, revoking the parent does not
+revoke the child. Forks for another device (flow C) and redirect forks that
+request it are independent. Companion and self-downgrade forks are normally
+dependent (`Independent` = 0): logging out of the parent ends the child.
+
+**Self-downgrade (flow E).** A client that wants a session with the scope of
+a child (for example a background component) pushes a fork with its own
+child client identifier and immediately pulls it with the same HTTP client.
+The pulled tokens replace the client's credentials.
+
+##### 17.19.7.2 Endpoints and Headers
+
+Every request carries the general headers of §4.2 (`x-pm-appversion`,
+`User-Agent`) and, where the platform sends them, `Accept-Language` and
+`x-pm-locale` (§16.3.9). The table lists the headers specific to each fork
+request. "Session headers" means `x-pm-uid: <UID>` together with either
+`Authorization: Bearer <AccessToken>` (token transport) or the session
+cookies (cookie transport, §17.19.11).
+
+| Request | Side | Required headers | Body | Success response |
+|---|---|---|---|---|
+| `GET /auth/v4/sessions/forks` | child (flow C) | `x-pm-appversion` of the **child**. Session headers of an anonymous session if the child holds one (§16.3.2); otherwise none. | — | `{"Selector": S, "UserCode": S}` |
+| `POST /auth/v4/sessions/forks` | parent | Session headers of the **parent**; `x-pm-appversion` of the parent. | §17.19.7.3 | `{"Selector": S}`. The response MAY set the cookie `Session-Id` (below). |
+| `GET /auth/v4/sessions/forks/{selector}` | child | `x-pm-appversion` of the **child**, whose client identifier MUST equal the `ChildClientID` of the push. `x-pm-fork-secret: <fork secret>` when the push carried a `ForkChallenge`. No session headers are required; a child MAY send those of its anonymous session. | — | §17.19.7.3 |
+| `GET /auth/v4/sessions/forks/code/{userCode}` | parent (flow C) | Session headers of the parent. The user code is percent-encoded in the path. | — | `{"IP": S\|null, "CountryCode": S\|null}` |
+| `DELETE /auth/v4?Child=1` | either | Session headers of the session to revoke. | — | — |
+| `POST /core/v4/auth/cookies` | child, cookie transport | `x-pm-uid` and `Authorization: Bearer` of the new session. | §17.19.11 | sets the session cookies |
+| `POST /auth/refresh` | child | §17.19.11 | §17.19.11 | refresh response (§17.19.2) |
+
+**`x-pm-fork-secret`.** Carries the fork secret in clear, over TLS, on the
+pull only. It MUST NOT be sent on any other request and MUST NOT be logged.
+
+**`Session-Id` cookie.** The Service identifies a client installation with
+the `Session-Id` cookie and assigns `LocalID` values per installation
+(§17.19.5). A client that keeps cookies MUST send this cookie on every
+request, including fork pulls. The reference mobile client reads the
+`Session-Id` value from the `Set-Cookie` header of the push response and
+returns it, with the selector, to the component that asked for the fork.
+
+**Pull before confirmation.** In flow C the child polls the pull endpoint
+before the parent has pushed. HTTP **422** means "not yet pushed"; any other
+error ends the attempt. Network errors during polling are treated as "not
+yet pushed".
+
+##### 17.19.7.3 Push and Pull Bodies
+
+**Push** (`POST /auth/v4/sessions/forks`):
+
+| Property | Type | Meaning |
+|---|---|---|
+| `ChildClientID` | S, REQUIRED | Child client identifier (§17.19.7.4). |
+| `Independent` | IntBool, default 0 | §17.19.7.1. |
+| `Payload` | S, optional | B64 encrypted fork payload (§17.19.7.7). Omitted when the child must not receive the key password (flow B, flow E, or a flow C without *K*). |
+| `ForkChallenge` | S, optional | The child's fork challenge (§17.19.7.5). Absent for independent forks requested without one. |
+| `UserCode` | S, flow C | The user code read from the child. The Service binds the fork to the selector that issued the code. |
+| `Selector` | S, optional | Push to an existing selector instead of creating one. |
+| `ActiveOrganizationID` | S, optional | For users in several organisations: the organisation the child acts in (§17.22.2). |
+
+**Pull** (`GET /auth/v4/sessions/forks/{selector}`) response:
+
+| Field | Meaning |
+|---|---|
+| `UID` | The child session UID. |
+| `UserID` | The user. |
+| `LocalID` | The child's slot on this installation (§17.19.5). |
+| `AccessToken`, `RefreshToken`, `ExpiresIn`, `TokenType` | Child credentials. |
+| `Scopes` | `[S]`: scopes of the child session. |
+| `EventID` | S, optional: initial change-log cursor. |
+| `Payload` | S or absent: the encrypted fork payload of the push. |
+
+A selector can be pulled **once**. A second pull fails.
+
+**Errors on push.**
+
+| Code | Meaning | Client behaviour |
+|---|---|---|
+| 10402 | The child application is not valid for this account (for example, not allowed for single-sign-on users). | Report that the product is not available. |
+| 10403 | An organisation administrator blocked the product for this user. | Same. |
+| 10404 | An access restriction blocks the product. | Same. |
+| 10406 | The user reached the maximum number of sessions. | Report it; the user must end another session first. |
+| 5003 | Application version not supported. | §4.4. |
+
+##### 17.19.7.4 Child Client Identifier
+
+The child client identifier is `<platform>-<product>[-<qualifier>…]`, where
+`<platform>` is one of `web`, `ios`, `android`, `apple_tv`, `android_tv`,
+`vega_tv`, `linux`, `windows`, `macos`, `browser`, and each further component
+is lower-case letters only (regular expression
+`^(web|ios|android|apple_tv|android_tv|vega_tv|linux|windows|macos|browser)-[a-z]+(-[a-z]+)*$`).
+It is the part of the child's `x-pm-appversion` value before `@`
+(§4.2, §16.3.1). A parent MUST validate an identifier received from an
+untrusted source against this syntax; the Service rejects identifiers that
+do not exist.
+
+##### 17.19.7.5 Fork Secret and Challenge
+
+The fork challenge binds a fork to the child that asked for it, so that a
+leaked selector (for example from a redirect URL in a browser history)
+cannot be redeemed by someone else.
+
+1. The child draws the fork secret *f* (32 random octets, lower-case hex)
+   and keeps it locally, keyed by the request's `state` (§17.19.7.8).
+2. The child computes the challenge *c* = hex(SHA-256(ASCII(*f*))) and sends
+   only *c* to the parent (as the `forkChallenge` request parameter).
+3. The parent pushes with `"ForkChallenge": c`.
+4. The child pulls with `x-pm-fork-secret: f`. The Service checks that the
+   SHA-256 of the presented secret equals the stored challenge.
+
+A child SHOULD use a fork challenge for every dependent redirect fork. For
+independent forks the challenge MAY be omitted; the child then pulls without
+the header.
+
+##### 17.19.7.6 User Codes and Transfer Strings (Flow C)
+
+A user code is 5 random octets in Crockford Base32: exactly 8 characters from
+`0-9 A-H J K M N P-T V-Z`. A client MUST reject any other value read from an
+untrusted source.
+
+The child builds the **transfer string**
+`0:<UserCode>:<B64(K) or empty>:<child client identifier>` (§16.4.5). The
+parent MUST check: four colon-separated fields; version `0`; a valid user
+code; a non-empty client identifier; *K*, if present, decoding to exactly
+32 octets.
+
+**Browser hand-off for desktop applications.** A desktop child without a
+camera can send the user to the account portal's desktop sign-in page with
+the transfer string in the URL fragment:
+`<portal>/desktop/login?app=<product>&pt=offline&pv=3&redirectUrl=<custom scheme URL>&remember=2#payload=<transfer string>`.
+The portal MUST check that the child client identifier contains the product
+name given in `app`, and that `redirectUrl`, if present, uses one of the
+operator's application URL schemes. After the user picks an account and
+consents, the portal pushes the fork with `UserCode` and a payload encrypted
+under *K* (payload version from `pv`).
+
+**Timers** (reference values):
+
+| Parameter | Value |
+|---|---|
+| Child poll interval | 3 s (mobile: a "modest interval") |
+| Lifetime of one selector | 9 min; then request a new selector and user code |
+| Total time before giving up | 27 min |
+
+##### 17.19.7.7 Fork Payload
+
+The payload is the JSON text
+`{"type": "default", "keyPassword": S}` or, when the child asked for offline
+material (`pt=offline`) and the parent has it,
+`{"type": "offline", "keyPassword": S, "offlineKeyPassword": S, "offlineKeySalt": S}`
+(§17.19.6). It is encrypted with *K* using the blob encryption of §17.19.6
+with associated data UTF-8 `fork` (versions 2 and 3; none for version 1).
+The payload version is chosen by the child (`pv`, default 1, values outside
+1–3 are treated as 1) and travels with *K*; it is not sent to the Service.
+
+On pull, the child decrypts the payload with *K*. An empty or absent payload
+means an empty key password. A payload that fails to decrypt MUST fail the
+fork. The child then unlocks the user keys with `keyPassword` used directly
+as the salted key passphrase.
+
+##### 17.19.7.8 Redirect Flow (Flow A) in Detail
+
+**1. Child requests a fork.** The child navigates the user to the account
+portal at `/authorize` with these query parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `app` | REQUIRED. The child product. Requests without a known product are invalid. |
+| `state` | REQUIRED. Random 32 octets, B64URL-NP. Echoed back; the child keeps request context and the fork secret under it. At most 100 characters are used. |
+| `v` | Fork protocol version, currently `2`. |
+| `u` | Optional `LocalID` of the session to fork (integer 0–100 000 000). |
+| `email` | Optional: prefer a session of this account (ignored if not a valid address). |
+| `t` | Optional fork type: `1` switch account, `2` sign up, `3` log in. |
+| `independent` | `1` or `true` for an independent fork; default 0. |
+| `forkChallenge` | Optional fork challenge (§17.19.7.5). |
+| `clientId` | Optional child client identifier overriding the default for `app`. |
+| `pt` | Payload type: `offline` or default. |
+| `pv` | Payload version: `1`, `2` or `3`. |
+| `prompt` | `login` to require re-authentication before the fork. |
+| `promptType` | `default`, `offline` or `offline-bypass`. |
+| `promptBypass` | `sso` (default: users of single sign-on are not prompted) or `none`. |
+| `remember` | Whether the "stay signed in" choice is offered: 0 or 1 offered, 2 or 3 not offered (session always persistent). |
+| `redirectUrl` | Optional alternative destination for the fork (validated, below). |
+| `uru` | Optional relative return path used if the user abandons the sign-in (must start with `/`). |
+| `plan`, `partnerId` | Optional purchase context and partner identifier. |
+
+**2. Parent produces the fork.** The portal resumes the session given by
+`u` (or lets the user pick or sign in). If `prompt=login`, it re-authenticates
+the user first, except when the session's source is a third-party
+authorisation, or when `promptType=offline-bypass` and the session was
+persisted less than 30 s ago and holds offline material. It draws *K*,
+encrypts the payload, and pushes the fork with the requested `ChildClientID`,
+`Independent` and `ForkChallenge`.
+
+**3. Delivery.** The portal redirects the user to the child's fork path
+(`/login`) with the result **in the URL fragment**, so it is never sent to a
+server:
+
+| Fragment parameter | Meaning |
+|---|---|
+| `selector` | The selector. |
+| `sk` | *K*, B64URL-NP. |
+| `state` | The child's `state`. |
+| `v` | Fork protocol version. |
+| `p` | `1` if the session is persistent. |
+| `tr` | `1` if the device is trusted. |
+| `t` | Fork type. |
+| `pv`, `pt` | Payload version and type. |
+| `source` | Session source: 0 password, 1 single sign-on, 2 third-party authorisation, 3 managed-service provider. |
+
+Query parameters of the original request MAY be preserved in the query part.
+
+**Redirect URL validation.** A `redirectUrl` is accepted only if it is one
+of:
+
+* `https:` with the same second-level domain as the child's own fork URL
+  and either the same host name or that host name prefixed with `new-`;
+* a URL in one of the operator's application URL schemes (desktop
+  applications); the user MUST confirm the hand-off to the application;
+* `http://localhost…`; the user MUST confirm the redirect.
+
+For a custom scheme, the fork URL becomes
+`<scheme>://<fork path without leading slash><query><fragment>`. Otherwise
+the redirect URL keeps its origin (and its path unless it is `/`) and
+receives the fork URL's query and fragment.
+
+**4. Child consumes the fork.**
+
+1. Read the fragment; clear it from the visible URL immediately. A fragment
+   without `selector` or a decodable `sk` is invalid.
+2. Look up the stored context for `state`. A missing context is not by
+   itself an error (protection against forged forks lies in the fork
+   challenge, which the Service checks).
+3. Pull the fork (§17.19.7.2) with the stored fork secret, if any.
+4. If the installation already holds a valid session in the returned
+   `LocalID` slot: if it belongs to the same `UserID`, keep it and revoke the
+   new child with `DELETE /auth/v4?Child=1`; if it belongs to another user,
+   revoke the old one (`Child=1`) and continue with the fork.
+5. Decrypt the payload (§17.19.7.7). Fetch the user with the child's
+   credentials.
+6. In cookie transport, exchange the tokens for cookies (§17.19.11), with
+   `Persistent` from `p`.
+7. Persist the session (§17.19.6) and continue.
+
+A client MAY refresh the child's tokens once immediately after the pull
+(§17.19.11) instead of using the pulled access token; the reference
+password-manager client does so.
+
+##### 17.19.7.9 Extension Flow (Flow B)
+
+The parent pushes without `Payload` and delivers
+`{"selector", "keyPassword", "offlineKey"?, "persistent", "trusted", "state"}`
+to the extension through the browser's extension messaging channel, which
+only the target extension receives. The extension pulls the fork as in step
+4 above, using the delivered key password instead of a payload.
+
+`offlineKey`, when present, is `{"password": S, "salt": S}`: the B64
+offlineKeyPassword and the B64 32-octet salt of §17.19.6 (the same values
+as `offlineKeyPassword` and `offlineKeySalt` in a fork payload). It is
+absent when the parent session has no offline key.
+
+##### 17.19.7.10 Security Requirements
+
+* *K* and the fork secret MUST NOT be sent to the Service except as
+  specified, and MUST NOT be logged.
+* The fragment parameters MUST NOT be copied into a query string.
+* A parent MUST NOT push a fork for a child client identifier, redirect URL
+  or user code it has not validated as above.
+* A parent SHOULD show the user where the requesting device is
+  (`…/forks/code/{userCode}`) before pushing a flow-C fork.
+
+#### 17.19.8 Anti-Abuse Challenge Iframes and Payload Without Login
+
+Browser clients collect anti-abuse challenge payloads (§16.4.2) by embedding
+an unauthenticated challenge iframe hosted on the API subdomain:
+
+* `GET /challenge/v4/html?Type=<I>&Name=<S>[&Lang=<S>&Dir=ltr|rtl&Retry=<I>]`
+* `GET /challenge/v5/html?Type=<I>&Name=<S>[&Lang=<S>&Dir=ltr|rtl&Retry=<I>]`
+
+`POST /auth/v4/sessions/payload` with `{"Payload": {…}}` submits an
+anti-abuse challenge payload (§16.4.2) for the current session outside of a
+login or sign-up request.
+
+#### 17.19.9 Third-Party Application Authorisation and Partner OAuth
+
+The account can authorise third-party applications registered with the
+Service (OAuth 2.0 clients):
+
+| Method & path | Body / query | Response |
+|---|---|---|
+| `GET /oauth/v1/client/{clientID}` | — | `{"Info": {"ClientID", "Name", "Logo", "CreateTime", "ModifyTime"}}` |
+| `GET /oauth/v1/last_access?ClientID=` | — | `{"Access": {"Accepted": bool, "LastAccess": I\|null, "AcceptanceTime": I\|null}}` |
+| `POST /oauth/v1/fork` | `{"ClientID", "OaSession"}` | `{"Data": {"Code", "RedirectUri"}}` |
+| `GET /oauth/partners/{partnerId}/authorize` | — | *Anonymous.* `{"RedirectURL": S}`. Initiates a partner OAuth 2.0 sign-in; the callback yields an `SSOResponseToken` submitted to `POST /core/v4/auth` (§17.19.3). |
+
+`OaSession` is the opaque authorisation-request identifier the Service gave
+to the third-party application. The response carries the authorisation code
+and the redirect URI to which the code is delivered. A client MUST obtain
+the user's consent before calling `POST /oauth/v1/fork`, unless
+`Access.Accepted` shows that the user already consented for this client. The
+client then sends the user to `RedirectUri`. All three requests carry the
+session headers of the user's session (§17.19.7.2).
+
+A session created by a third-party authorisation has session source 2
+(§17.19.7.8). It cannot be re-authenticated and MUST NOT be forked to
+applications other than the one it was authorised for.
+
+#### 17.19.10 User Object (Complete)
+
+In addition to §7.1, §16.5.10 and §17.5.7, the User object carries:
+
+| Field | Meaning |
+|---|---|
+| `UsedBaseSpace`, `MaxBaseSpace` | Storage used and allowed for every product except file storage. |
+| `UsedDriveSpace`, `MaxDriveSpace` | Storage used and allowed for file storage. |
+| `NumAI`, `NumLumo` | Assistant seats assigned to the user. |
+| `Idle` | IntBool. The account has been inactive for a long time. |
+| `OrganizationPrivateKey` | Present only on sessions where an administrator acts as a member (§D.2). |
+| `LockedFlags` | Bitmask: 1 base storage exceeded, 2 file storage exceeded, 4 organisation issue (primary administrator), 8 organisation issue (member), 16 account owns a custom domain. |
+| `Billed` | Boolean. The account is billed through an invoice. |
+| `HasMultipleSubscriptions` | Boolean (§17.24.3). |
+| `ForbiddenProducts` | Products the organisation does not allow this user to use. |
+| `AccountRecovery` | §17.5.7. |
+
+`Type`: 1 own account, 2 managed (created by an organisation), 3 external
+(identified by an email address not hosted by the Service).
+
+Additional fixed user-flag names: `delegated-access` (the session is a
+delegated access, §17.21), `org-access`, `drive-early-access`,
+`pass-lifetime` and `pass-from-sl` (product entitlements obtained through
+one-time purchases or a partner product).
+
+#### 17.19.11 Cookie-Based Session Transport
+
+Browser clients may hold sessions in HTTP-only cookies instead of keeping
+tokens in script-readable storage. In this transport:
+
+* After obtaining tokens (login, fork pull, anonymous session creation), the
+  client sends `POST /core/v4/auth/cookies` with headers `x-pm-uid` and
+  `Authorization: Bearer <AccessToken>` and body
+  `{"UID", "ResponseType": "token", "GrantType": "refresh_token", "RefreshToken", "RedirectURI": <REFRESH_REDIRECT_URI>, "Persistent": 0|1, "State": <random 24-character string>}`.
+  The Service answers with cookies that carry the credentials. `Persistent`
+  selects long-lived cookies.
+* Every later request carries `x-pm-uid` and the cookies, and no
+  `Authorization` header.
+* Refresh is `POST /auth/refresh` with `x-pm-uid` and **no body**; the
+  cookies carry the refresh token and the response renews them.
+
+In token transport, `POST /auth/refresh` with `x-pm-uid` and body
+`{"ResponseType": "token", "GrantType": "refresh_token", "RefreshToken", "RedirectURI"}`
+is equivalent to §5.5.1.
+
+**Anonymous sessions.** `POST /auth/v4/sessions` (§16.3.2) creates one; web
+clients send the header `x-enforce-unauthsession: true` and optional body
+`{"ClientSecret"?: S, "Payload"?: ChallengePayload}`. The response assigns the
+session to the installation identified by the `Session-Id` cookie. In browser
+cookie transport, an anonymous session that never authenticated is replaced
+with a new one when it expires rather than refreshed (token-transport clients
+MAY refresh anonymous sessions via `POST /auth/v4/refresh`, §16.3.2). Two
+contexts of the same installation SHOULD NOT create anonymous sessions
+concurrently, because they could be assigned the same `LocalID`.
+
+### 17.20 Device-Bound Session Cryptography
+
+This subsection specifies the cryptography that §16.4.12 leaves implicit.
+
+#### 17.20.1 Device Secret
+
+A **device secret** *D* is 32 random octets, generated on the device and
+stored in its secure credential store, together with the device ID and the
+`DeviceToken` returned at creation. A device holds at most one secret per
+user.
+
+A stored secret MUST decode (B64) to exactly 32 octets. There is no other
+accepted format. A stored value that does not decode, or a secret that
+fails to decrypt `EncryptedSecret` or to unlock the primary user key, makes
+the device **invalid**: the client deletes the local secret, deletes the
+device (`DELETE /auth/v4/devices/{id}`) and creates a new one.
+
+* **Encrypted secret.** `EncryptedSecret` = B64(AES-256-GCM(key = *D*,
+  plaintext = UTF-8 key password, associated data = UTF-8
+  `account.device-secret`)), serialised as 12-octet IV ‖ ciphertext ‖ tag.
+* **Confirmation code.** Let *h* = SHA-256 over the octets of B64(*D*) (the
+  Base64 text, each character as one octet). The code is the first four
+  characters of the Crockford Base32 encoding (upper case, no padding) of:
+  * version 1: the lower-case hex text of *h* (as ASCII octets);
+  * version 2: *h* itself.
+
+  The version is the device's `ConfirmationCodeVersion` (absent = 1). Other
+  values MUST be rejected. New devices currently declare version 1.
+* **Activation token.** `ActivationToken` is an armored OpenPGP message
+  containing the text B64(*D*), encrypted to the primary key of one of the
+  user's addresses. `ActivationAddressID` identifies that address.
+
+#### 17.20.2 AuthDevice Object (Extensions)
+
+In addition to §16.4.12: `Platform` (one of `Web`, `Windows`, `macOS`,
+`Linux`, `Android`, `AndroidTV`, `iOS`, `AppleTV`), `ConfirmationCodeVersion`
+(1 or 2) and `IsRecovery` (boolean, below). `GET /auth/v4/devices/{id}`
+returns `{"AuthDevice"}` for one device. `POST /auth/v4/devices` accepts
+`ConfirmationCodeVersion` in addition to `Name` and `ActivationToken`.
+
+#### 17.20.3 Activation by Another Device of the User
+
+1. The new device creates its secret *D*, encrypts B64(*D*) to the primary
+   key of the user's primary address (from the public-key lookup), and sends
+   `POST /auth/v4/devices` with `ActivationToken`. It displays its
+   confirmation code.
+2. An active device lists the devices in state 2, decrypts `ActivationToken`
+   with the keys of the address `ActivationAddressID`, and recomputes the
+   confirmation code from the decrypted secret. The user MUST confirm that
+   the code matches the one displayed on the new device. A mismatch MUST
+   abort the activation.
+3. The active device encrypts its own key password with *D*
+   (`EncryptedSecret`, §17.20.1) and sends `POST /auth/v4/devices/{id}`.
+4. The new device associates its session (`…/associate`), decrypts
+   `EncryptedSecret` with *D*, and unlocks the user keys with the result. If
+   the primary user key does not unlock, the device secret is invalid and
+   MUST be discarded.
+
+Administrator activation (state 3) follows the same pattern from the
+administrator side (§D.4).
+
+#### 17.20.4 Recovery Devices
+
+A member of an organisation who has lost every means to unlock the keys can
+ask an administrator to restore access:
+
+1. Create a device secret and send `POST /auth/v4/recovery/devices` with
+   `{"Name", "ActivationToken", "ConfirmationCodeVersion"}`. The activation
+   token is encrypted to the armored public key of the primary address. The
+   created device has `IsRecovery` = true.
+2. An administrator activates it (§D.4). Activation replaces the user keys'
+   protection with a new key password, which the administrator stores in
+   `EncryptedSecret`.
+3. The device sends `POST /auth/v4/recovery/devices/{id}/associate` with
+   `{"DeviceToken"}` → `{"AuthDevice": {"ID", "EncryptedSecret"}}`, decrypts
+   the key password and unlocks the keys.
+
+#### 17.20.5 Association Errors
+
+In addition to §16.4.12 step 3: HTTP 422 with code 2011 (not allowed) on
+association also means the device is invalid; the client MUST delete the
+local secret.
+
+### 17.21 Delegated Access: Emergency and Recovery Contacts
+
+A user (the **source**) can give another user of the Service (the
+**target**) a copy of the source's user keys, wrapped under a token that only
+the target can decrypt. Two uses exist:
+
+* **Emergency access:** the target may sign in to the source's account after
+  a waiting period, or immediately if the source grants it.
+* **Social recovery** (recovery contact): after a password reset, the target
+  helps the source recover the old keys and therefore the old data.
+
+Organisation service accounts use the same mechanism (§D.11).
+
+#### 17.21.1 Model
+
+**DelegatedAccess** (outgoing, source's view): `DelegatedAccessID`,
+`State`, `Types`, `TargetEmail`, `SourceAddressID`, `TriggerDelay`
+(seconds), `AccessibleTime` (I|null), `RecoverableTime` (I|null),
+`CreateTime`, `RecoveryToken` (S|null).
+
+**DelegatedAccess** (incoming, target's view): `DelegatedAccessID`,
+`State`, `Types`, `SourceEmail`, `TargetAddressID`, `TriggerDelay`,
+`AccessibleTime`, `CreateTime`, `RecoveryToken`.
+
+`Types` is a bitmask: 1 emergency access, 2 social recovery, 4 service
+account.
+
+| `State` | Meaning |
+|---|---|
+| 0 | Disabled |
+| 1 | Enabled |
+| 2 | Accessible (emergency access): the target may now sign in |
+| 3 | Recoverable (social recovery): the source asked the target for help |
+
+**Availability.** Incoming access requires that the user has keys and is
+signed in as itself (`self` scope, §17.3.2). Outgoing access additionally
+requires a private account or an administrator. A source has at most **5**
+emergency contacts and **5** recovery contacts.
+
+**Key-change blocking.** While any incoming or outgoing access is in state 2
+or 3, a client MUST NOT start optional account-wide key changes (for example
+opting in to a new key version), to avoid cutting off an access or a
+recovery in progress.
+
+#### 17.21.2 Endpoints
+
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /account/v1/access/outgoing` | — | `{"DelegatedAccesses": [Outgoing]}` |
+| `GET /account/v1/access/outgoing/{id}` | — | `{"DelegatedAccess": Outgoing}` |
+| `GET /account/v1/access/incoming` | — | `{"DelegatedAccesses": [Incoming]}` |
+| `GET /account/v1/access/incoming/{id}` | — | `{"DelegatedAccess": Incoming}` |
+| `POST /account/v1/access` | grant (below), `PersistPasswordScope`? | `{"DelegatedAccess": Outgoing}` **(P)** |
+| `PUT /account/v1/access/{id}` | grant (below) | `{"DelegatedAccess": Outgoing}` |
+| `PUT /account/v1/access/{id}/delete` | `{"Types"}` | Removes the given types; the access disappears when no type is left. Either side may call it. |
+| `PUT /account/v1/access/{id}/reset` | — | Returns the access to state 1. Source: `{"OutgoingDelegatedAccess"}`; target: `{"IncomingDelegatedAccess"}`. |
+| `PUT /account/v1/access/{id}/trigger` | — | Target requests emergency access; the waiting period starts. `{"IncomingDelegatedAccess"}` |
+| `POST /account/v1/access/{id}/auth` | — | Target signs in (§17.21.4). |
+| `PUT /account/v1/access/{id}/recover` | — | Source asks the target for recovery help (state 3). `{"DelegatedAccess": Outgoing}` |
+| `GET /account/v1/access/{id}/token` | — | Target: `{"UserKeyToken"}` |
+| `PUT /account/v1/access/{id}/token` | `{"RecoveryToken"}` | Target returns the token re-encrypted to the source. `{"DelegatedAccess": Incoming}` |
+| `GET /account/v1/access/{id}/keys` | — | Source: `{"UserKeys": [{"UserKeyID", "PrivateKey"}], "RecoveryToken", "SignatureAddressKeyID", "SignedKeyList": SKL\|null}` |
+
+Changes arrive through the core change log as `OutgoingDelegatedAccess` and
+`IncomingDelegatedAccess` collections (§17.27).
+
+#### 17.21.3 Creating or Refreshing a Grant
+
+The **grant** body is
+`{"Types", "TargetEmail", "SourceAddressID", "UserKeys": [{"UserKeyID", "PrivateKey"}], "UserKeyToken", "TriggerDelay"}`.
+
+1. Look up the target's public keys (internal and external), verified by
+   Key Transparency (§17.7.7), bypassing caches. No keys: fail with "address
+   does not exist"; no usable key: fail with "address is not set up". The
+   first address key is the encryption key.
+2. Let *S* be the source's primary address and *k*ₛ its first unlocked key.
+3. Draw a token *t*: 32 random octets, lower-case hex (64 characters).
+4. `UserKeyToken` = *t* encrypted to the target key and signed with *k*ₛ,
+   with the critical signature context `account.key-token.delegated`
+   (§17.6.3). Armored.
+5. `UserKeys` = every unlocked user key, re-protected with passphrase *t*.
+6. `SourceAddressID` = *S*.`ID`.
+
+`PUT /account/v1/access/{id}` with a fresh grant updates an access (for
+example a new `TriggerDelay`). **Granting** emergency access immediately is
+an update with `TriggerDelay` = 0. After any change of the user keys
+(rotation, reactivation, password reset recovery), the source SHOULD refresh
+every outgoing access with a fresh grant so that the copies include the
+current keys.
+
+#### 17.21.4 Emergency Sign-In (Target)
+
+1. `POST /account/v1/access/{id}/auth` →
+   `{"UID", "AccessToken", "RefreshToken", "TokenType", "Scopes", "LocalID", "RefreshCounter", "UserKeyToken"}`.
+   This creates a session on the **source's** account.
+2. Fetch the source's verified public keys (§17.7.7) by `SourceEmail`. No
+   usable key: fail.
+3. With the new session, `GET /core/v4/users`. If a valid session for that
+   user already exists on the device, the client MAY resume it and revoke
+   the new one.
+4. Determine the key password:
+   * if the User object carries `OrganizationPrivateKey` (the target is an
+     administrator of the source's organisation), use the organisation token
+     (§D.8);
+   * otherwise decrypt `UserKeyToken` with the keys of the target's address
+     `TargetAddressID`, requiring a valid signature by the source's keys with
+     context `account.key-token.delegated`.
+5. Unlock the source's user keys with the key password. If none unlocks,
+   fail. The session is a delegated session (user flag `delegated-access`,
+   §17.19.5). It MUST NOT be used for key-management operations.
+
+#### 17.21.5 Social Recovery
+
+**Source, step 1.** After a password reset that left old keys inactive
+(§17.5.2), the source sends `PUT /account/v1/access/{id}/recover`.
+
+**Target.**
+
+1. Fetch the source's **internal** public keys, verified by Key
+   Transparency. The first one is the encryption key.
+2. `GET /account/v1/access/{id}/token` → `UserKeyToken`.
+3. Decrypt `UserKeyToken` with the keys of `TargetAddressID`, **keeping the
+   original signature** (do not verify it; the target may not have the old
+   source key). Re-encrypt the same plaintext to the source's encryption key,
+   attaching the original signature packets unchanged.
+4. `PUT /account/v1/access/{id}/token` with `{"RecoveryToken": "<armored>"}`.
+
+**Source, step 2.**
+
+1. `GET /account/v1/access/{id}/keys`.
+2. Find, among the keys of `SourceAddressID`, the Key object
+   `SignatureAddressKeyID`. Import its public part.
+3. Check the key with the "key to recover" verification of §17.7.7 against
+   `SignedKeyList`. If the result is *unverified*, the client MUST warn the
+   user and MAY continue only with explicit consent; it then decrypts
+   without signature verification.
+4. Decrypt `RecoveryToken` with the current address keys of
+   `SourceAddressID`. When the key was verified, require a valid signature by
+   it with context `account.key-token.delegated`.
+5. For each `UserKeys` entry whose `UserKeyID` matches a user Key that is
+   currently **not** unlocked, unlock `PrivateKey` with the token.
+6. Reactivate the recovered keys (§17.6.7). If none could be reactivated,
+   fail with "no keys to recover".
+7. Refresh every outgoing access with a fresh grant (§17.21.3).
+
+A client MUST NOT run two social recoveries concurrently, and SHOULD pause
+change-log polling while one runs.
+
+### 17.22 Organisation Membership From the User's Side
+
+#### 17.22.1 Invitations to Join an Organisation
+
+An existing account can be invited to join an organisation as a member
+(paying for the organisation's plan instead of its own):
+
+| Method & path | Response |
+|---|---|
+| `GET /core/v4/users/invitations` | `{"UserInvitations": [PendingInvitation]}` |
+| `GET /core/v4/users/invitations/{id}` | `{"UserInvitation": PendingInvitation}` |
+| `POST /core/v4/users/invitations/{id}/accept` | — |
+| `POST /core/v4/users/invitations/{id}/reject` | — |
+
+**PendingInvitation:** `ID`, `InviterEmail`, `OrganizationName`, `MaxSpace`
+and `Validation`, an object of booleans that explain whether the invitation
+can be accepted now: `Valid`, `IsLifetimeAccount`, `HasSubscription`,
+`HasOrgWithMembers`, `HasCustomDomains`, `ExceedsMaxSpace`,
+`ExceedsAddresses`, `HasUnpaidInvoice`, `ExceedsMaxAcceptedInvitations`,
+`IsExternalUser`. A client MUST NOT call accept unless `Valid` is true.
+Changes arrive as the `UserInvitations` change-log collection.
+
+Accepting makes the user a **private** member (the organisation holds no
+copy of the keys). The organisation may later ask for key access through
+unprivatization (§D.3).
+
+#### 17.22.2 Several Organisations
+
+`GET /core/v4/members/organizations` →
+`{"Organizations": [{"OrganizationID", "OrganizationName", "MemberRole", "MemberState", "Status", "MaxMembers", "UsedMembers", "IsPrimary", "AddressIDs"}]}`
+lists the organisations the user belongs to. `AddressIDs` are the user's
+addresses that belong to each organisation. The fork property
+`ActiveOrganizationID` (§17.19.7) selects the organisation a child session
+acts in.
+
+`GET /core/v4/members/me` → `{"Member": Member}`: the user's own member
+record in the primary organisation (§D.2).
+
+`DELETE /core/v4/organizations/membership` leaves the organisation.
+
+`GET /core/v4/users/apps` → `{"Apps": [S]}`: the product applications this
+user may use, after organisation restrictions (`ForbiddenProducts`).
+
+#### 17.22.3 Organisation Joining Links
+
+An administrator can create managed accounts that the future member
+activates through a **joining link** instead of a password typed by the
+administrator. The link's URL fragment is the B64URL-NP encoding of a URL
+query string with these parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `t` | Redemption token. |
+| `p` | Temporary password set by the administrator. |
+| `o` | Organisation name (informative). |
+| `d` | Domain name (informative). |
+| `u` | Username (informative, optional). |
+
+A link without `t` or `p` is invalid. The temporary password is stored on
+the Service only encrypted to the organisation key (binary OpenPGP message,
+B64) via `POST` and `GET /importer/v1/organizations/{importerOrganizationId}/joining-link`
+(§17.18.5), so administrators can re-display the link.
+
+**Redemption** (all requests on an anonymous session):
+
+1. `POST /auth/v4/organizations/loginlink/token` with
+   `{"Token": t, "Email": "<the member's email>"}`. The Service sends a
+   one-time code to that email.
+2. `POST /auth/v4/organizations/loginlink/verify-code` with `{"Code"}` →
+   an auth response (§17.19.2) for the member account.
+3. With that session: fetch the user, the addresses, the key salts
+   (`GET /core/v4/keys/salts`) and the password policies (§16.4.8). Derive
+   the salted key passphrase from `p` and the **first** salt, and unlock the
+   user and address keys.
+4. The member chooses a new password that satisfies the policies. Draw a new
+   key salt, re-protect the keys (the key payload of §17.28.9), and send
+   `PUT /core/v4/keys/private` with an SRP **verifier** (`Auth`, §16.4.3
+   step 4) for the new password merged into the body. No SRP **proof** is
+   sent, neither for the temporary password nor for the new one: the
+   session obtained in step 2 is sufficient. Because `Auth` is present, the
+   account ends in one-password mode (§17.28.9). The organisation key is not
+   involved.
+5. Continue with the session as after a normal login.
+
+Expiry of the session during step 2 returns the flow to step 1.
+
+### 17.23 Organisation Policies Affecting Users
+
+#### 17.23.1 Password Policies
+
+Paid accounts SHOULD fetch the policies of §16.4.8 before accepting a new
+password; a failure to fetch them is treated as "no policies". Policy names
+are `AtLeastXCharacters`, `AtLeastOneNumber`, `AtLeastOneSpecialCharacter`,
+`AtLeastOneUpperCaseAndOneLowercase`, `DisallowSequences` and
+`DisallowCommonPasswords`. Administrators configure them through the
+organisation settings (§D.1).
+
+#### 17.23.2 Two-Factor Requirement
+
+`Organization.TwoFactorRequired` (0 none, 1 administrators, 2 everyone) and
+`TwoFactorGracePeriod` (seconds, nullable) apply to members. A member
+subject to the requirement sees `2FA.ExpirationTime` in its user settings
+(§17.4.1). After that time the Service restricts the account until a second
+factor is enabled.
+
+#### 17.23.3 Sign-In Identifier Policy
+
+The user setting `loginidentifierpolicy` (§17.4.2) selects which
+identifiers the account accepts at sign-in.
+
+### 17.24 Billing and Subscriptions
+
+This subsection extends §16.11 to card, wallet, bank and credit payments.
+All amounts are integers in the currency's minor unit (cents). `Currency` is
+an ISO 4217 code accepted by the Service. `Cycle` is the term length in
+months (1, 3, 6, 12, 15, 18, 24 or 30). `PlanIDs` is an object mapping plan
+and add-on names to quantities.
+
+#### 17.24.1 Availability and Plans
+
+| Method & path | Response |
+|---|---|
+| `GET /payments/v5/status` | `{"CountryCode", "State"?, "ZipCode"?, "VendorStates": {"Card", "Paypal", "Apple", "Google", "Bitcoin", "Ideal": 0\|1}}`: the payment methods offered (wire values are `0\|1` integers; `Cash` is not returned by the Service and is treated as enabled by web clients) and the billing country inferred for the client. |
+| `GET /payments/v4/plans[?Currency=&Offer=]` | `{"Plans": [Plan]}` |
+| `GET /payments/v4/plans/default[?Currency=]` | `{"Plans": FreePlan}`: limits of the free tier. |
+| `GET /payments/v5/init` | `{"User": {"PostedInvoices": [{"ID", "CreateTime", "DueTime"?}]}\|null}`: invoices awaiting payment. |
+| `GET /core/v4/org-provisioning/{token}` | *Anonymous.* Resolves a sales-provisioned business signup link (`{"Provisioning": {"OrganizationName", "AdminDisplayName", "AdminEmail", "BillingAddress", "InvoiceEmail", "Taxable": bool, "PaymentMethod": "BankTransfer"\|"Card", "PaymentTermsDays": I}}`). HTTP 404 or 422 means unknown, expired, revoked or already redeemed. |
+
+**Plan:** `ID`, `ParentMetaPlanID`, `Type` (0 add-on, 1 plan, 2 one-time
+product), `Name`, `Title`, `State` (0 unavailable, 1 available), `Cycle`,
+`Currency`, `Amount`, `Pricing` and `DefaultPricing` (cycle → amount),
+`PeriodEnd` (cycle → Unix time), `Offers` (cycle → `{"Name", "Description"}`),
+`Quantity`, `Services`, `Features`, `MaxDomains`, `MaxAddresses`,
+`MaxSpace`, `MaxCalendars`, `MaxMembers`, `MaxVPN`, `MaxTier`. The free
+plan additionally carries `MaxBaseSpace`, `MaxDriveSpace`, `MaxRewardSpace`,
+`MaxBaseRewardSpace` and `MaxDriveRewardSpace` (each defaulting to
+`MaxSpace` or `MaxRewardSpace` when absent).
+
+#### 17.24.2 Billing Address
+
+`GET` / `PUT /payments/v5/account/billing-information` with
+`{"BillingAddress": {"CountryCode", "State"?, "ZipCode"?, "Company"?, "Address"?, "City"?, "FirstName"?, "LastName"?}, "VatId"?}`.
+The same body applies to one invoice at
+`GET` / `PUT /payments/v5/invoices/{id}/billing-information`. `State` is
+REQUIRED for countries with states, and `ZipCode` for countries with
+mandatory postal codes.
+
+#### 17.24.3 Subscription
+
+`GET /payments/v4/subscription` → `{"Subscription": Subscription, "UpcomingSubscription": Subscription|null}`.
+Accounts with `HasMultipleSubscriptions` that are administrators also call
+`GET /payments/v5/subscription?no-redirect=1` →
+`{"Subscriptions": [...], "UpcomingSubscriptions": [...]}`; an upcoming
+subscription belongs to the subscription whose `ID` equals its
+`ParentSubscriptionID`. The subscription is readable only by paid accounts
+with the administrator role (`User.Role` = 2, `Subscribed` ≠ 0); every other
+account is treated as being on the free tier without calling the endpoint.
+
+**Subscription:** `ID`, `InvoiceID`, `Cycle`, `RenewCycle` (null = same
+cycle), `PeriodStart`, `PeriodEnd`, `CreateTime`, `CouponCode`, `Currency`,
+`Amount`, `Discount`, `RenewAmount`, `BaseRenewAmount`, `RenewDiscount`,
+`Renew` (0 disabled, 1 enabled), `Plans` (plans and add-ons with their
+`Quantity` and optional `Offer`), `External` (0 billed by the Service, 1 and
+2 billed by a mobile store), `IsTrial`, `TrialType`, and, on upcoming
+subscriptions only, `IsPrepaid` (an invoice already exists).
+
+`PeriodEnd` alone does not tell when the account returns to the free tier: a
+subscription with `Renew` = 0 and no upcoming subscription ends at
+`PeriodEnd`; otherwise it continues.
+
+`GET /payments/v6/subscription/latest` →
+`{"Subscription": {"Cycle", "Currency", "PeriodStart", "PeriodEnd", "CreateTime", "CancelTime", "CouponCode", "Plans": [{"Name", "Quantity"}], "External", "IsTrial"}|null}`:
+the most recent cancelled subscription.
+
+#### 17.24.4 Price Check
+
+`POST /payments/v5/subscription/check` with
+`{"Plans", "Currency", "Cycle", "Codes"?, "CouponCode"?, "Offer"?, "IsTrial"?, "BillingAddress"?, "VatId"?, "ProrationMode"?, "ValidateBillingAddress"?, "ValidateGuards"?, "ProvisioningToken"?}`
+returns the price the account would pay:
+
+| Field | Meaning |
+|---|---|
+| `Amount` | Full price before discounts. |
+| `AmountDue` | Amount to charge now, after discounts, proration, credits and taxes. |
+| `Proration`, `UnusedCredit`, `Credit`, `Gift`, `CouponDiscount` | Components of the difference. `Credit` is negative when credits are consumed and positive when the change leaves credit. |
+| `Coupon` | `{"Code", "Description", "MaximumRedemptionsPerUser"}` or null. |
+| `CouponDiscountBreakdown`, `OfferDiscount` | Per-plan discount lines `{"Name", "Amount"}`. |
+| `Taxes`, `TaxMode` | `[{"Name", "Rate" (percent), "Amount"}]`; mode 0 exclusive, 1 inclusive, 2 reverse charge. |
+| `SubscriptionMode` | 0 regular (prorated, new term starts now), 1 custom billing (pay only for added add-ons until the term ends), 2 scheduled and charged now, 3 scheduled and charged at the next term, 4 trial. |
+| `PeriodEnd`, `BaseRenewAmount`, `RenewCycle` | Term end and the price and cycle of the following term. |
+| `GuardResult` | Null, or reasons why the selection is not allowed. |
+
+`ProrationMode` 1 asks for exact (per-second) proration. `Codes` carries
+coupon and gift codes. A client MUST show `AmountDue` as the price and
+MUST pass the same `Amount` and `Currency` to the subscription request.
+
+#### 17.24.5 Payment Tokens
+
+Every charge uses a **payment token** that the Service creates and the
+payment processor authorises.
+
+1. `POST /payments/v5/tokens` with
+   `{"Amount", "Currency", "Payment": {"Type": "card"|"paypal"|"sepa-direct-debit"|"apple-pay"|"google-pay"|"ideal", "Details"?}}`
+   (for `Type` = `"card"`, `Details` MAY carry `{"Bin": S}`),
+   `{"Amount", "Currency", "PaymentMethodID"}` for a saved method, or
+   `{"Amount", "Currency", "Payment": {"Type": "cryptocurrency", "Details": {"Coin": "bitcoin"}}}`
+   → `{"Token", "Status", "ApprovalURL"?, "ReturnHost"?, "Data"?}`. `Data`
+   describes the processor's payment intent (`{"ID", "Status": "inited"|"authorized", "Amount", "GatewayAccountID", "ExpiresAt", "PaymentMethodType", "CreatedAt", "ModifiedAt", "UpdatedAt", "ResourceVersion", "Object": "payment_intent", "CustomerID", "CurrencyCode", "Gateway", "ReferenceID", "Email"?}`).
+2. If `Status` is 0 (pending) and an `ApprovalURL` is present, the user
+   must approve the payment at that URL (for example 3-D Secure or a wallet
+   confirmation). The approval happens outside the API client.
+3. Poll `GET /payments/v5/tokens/{token}` (or v4 `GET /payments/v4/tokens/{token}`)
+   → `{"Status"}` every 5 s while the status is 0, for at most 150 s.
+
+| `Status` | Meaning |
+|---|---|
+| 0 | Pending |
+| 1 | Chargeable: use the token |
+| 2 | Failed |
+| 3 | Consumed (already used) |
+| 4 | Not supported |
+
+A chargeable token is sent as `{"PaymentToken": "<token>"}` (or, in older
+endpoints, `{"Payment": {"Type": "token", "Details": {"Token": "<token>"}}}`).
+
+`GET /payments/v5/web-configuration` returns the public configuration of
+the card processor (`Site`, `PublishableKey`, `Domain`) that a client needs
+to tokenise card data with the processor directly. Browser clients load the
+hosted tokenisation iframe from `GET /payments/v5/forms/cards` on the API
+subdomain.
+
+#### 17.24.6 Subscribing and Renewal
+
+* `POST /payments/v5/subscription` (with optional header `x-pm-product`) with
+  `{"Plans", "Currency", "Cycle", "Amount", "PaymentToken"?, "v"?: 5, "Codes"?, "Offer"?, "StartTrial"?, "BillingAddress", "ProvisioningToken"?}`
+  creates or changes the subscription. A VAT number travels inside
+  `BillingAddress` as `VatId`. When `AmountDue` is 0 (credits cover it, or a
+  trial starts), `PaymentToken` is omitted. The response carries the new
+  subscription (and optional `GuardFields`).
+* `PUT /payments/v5/subscription/renew` (or `…/subscription/{id}/renew`
+  for a secondary subscription) with `{"RenewalState": 1}` re-enables
+  renewal, or with
+  `{"RenewalState": 0, "CancellationFeedback": {"Reason", "Feedback", "ReasonDetails", "Context"}}`
+  disables it. The subscription then ends at `PeriodEnd`.
+* **One-time products.** `POST /payments/v5/products/check` with
+  `{"ProductType", "Quantity", "Currency", "BillingAddress", "ValidateGuards"?}` →
+  `{"Amount", "AmountDue", "Credit", "Currency", "TaxInclusive", "Taxes"}`;
+  `POST /payments/v5/products` (with header `x-pm-product`) with
+  `{"ProductType", "Quantity", "PaymentToken", "Amount", "Currency", "BillingAddress"}`
+  buys it. Wire `ProductType` values include `"pass-lifetime"` and
+  `"lumo-credit"`.
+* **Assistant credit balance and auto top-up.**
+  * `GET /payments/v5/products/lumo-credit` →
+    `{"Code": 1000, "Balance": S, "AutoTopUp": {"Enabled": bool, "Threshold": I, "Quantity": I|null, "SpendingLimitEnabled": bool, "SpendingLimit": I|null, "Spent": I, "Status"?: "Failed"|"Paused", "Reason"?: S}}`.
+  * `PUT /payments/v5/products/lumo-credit/auto-top-up` with
+    `{"Enabled": bool, "Quantity"?: I, "Threshold"?: I, "SpendingLimitEnabled"?: bool, "SpendingLimit"?: I}` → `{"Code": 1000}`.
+
+#### 17.24.7 Payment Methods
+
+| Method & path | Body | Notes |
+|---|---|---|
+| `GET /payments/v5/methods` | — | `{"PaymentMethods": [Method]}`, in charge order. |
+| `GET /payments/v5/methods/{id}` | — | `{"PaymentMethod"}` |
+| `POST /payments/v5/methods` (legacy v4: `POST /payments/v4/methods`) | `{"PaymentToken", "v": 5, "Autopay"?}` (v4 uses `{"Payment": {"Type": "token", "Details": {"Token"}}, "Autopay"?}`) | Saves the method behind a chargeable token. |
+| `PUT /payments/v5/methods/{id}` | `{"Autopay": 0\|1}` | Whether renewals may charge it automatically. |
+| `PUT /payments/v5/methods/order` | `{"PaymentMethodIDs": [...]}` | The first method is the default. |
+| `DELETE /payments/v5/methods/{id}` | — | |
+
+**Method:** `ID`, `Type` (`chargebee-card`, `chargebee-paypal`,
+`sepa-direct-debit`, `chargebee-ideal`, `apple-pay`, `google-pay`), `Order`,
+`Autopay`, `IsDefault` and `Details`: for cards and wallets
+`{"Brand", "Last4", "ExpMonth", "ExpYear", "ZIP", "Country", "Name"?}`, for
+PayPal `{"BillingAgreementID", "PayerID", "Payer"}`, for bank debit
+`{"AccountName", "Country", "Last4"}`. Changes arrive as the
+`PaymentsMethods` change-log collection.
+
+#### 17.24.8 Invoices, Transactions and Credits
+
+| Method & path | Body / query | Notes |
+|---|---|---|
+| `GET /payments/v5/invoices` | `Page`, `PageSize`, `Owner` (0 user, 1 organisation), `State`?, `Type`?, `Document`? (`invoice`, `credit_note`, `currency_conversion`) | `{"Invoices", "Total"}` |
+| `GET /payments/v5/invoices/{id}` (v4: `/payments/v4/invoices/{id}`) | — | The invoice as a PDF document (binary). |
+| `PUT /payments/v5/invoices/{id}/check` (v4: `/payments/v4/invoices/{id}/check`) | `{"GiftCode"?}` | `{"Amount", "AmountDue", "Credit", "Currency", ...}`: what paying now would cost. |
+| `POST /payments/v5/invoices/{id}` (v4: `/payments/v4/invoices/{id}`) | `{"Amount", "Currency", "Payment"?: {"Type": "token", "Details": {"Token"}}}` (or `{"Amount": 0, "Currency"}` for credits only; `"PaymentToken"?` also accepted) | Pays an unpaid invoice. |
+| `GET /payments/v5/transactions` | `Page`, `PageSize`, `Owner` | `{"Transactions", "Total"}` |
+| `GET /payments/v5/invoices/TX-{transactionID}` | — | Receipt of one transaction (PDF). |
+| `POST /payments/v5/credit` | `{"Amount", "Currency", "Payment": {"Type": "token", "Details": {"Token"}}, "v"?: 5}`, `{"Amount", "Currency", "PaymentToken"}`, or `{"GiftCode", "Amount"}` | Buys credit or redeems a gift code. |
+| `POST /payments/v5/credit/check` | `{"GiftCode"}` | Validates a gift code (`{"Code": 1000, "Credit": I, "Currency": S}`). |
+| `GET /payments/v5/coupons/redemptions?Codes=<c1,c2>` | — | `{"Redemptions": [{"Code", "Redemptions"}]}`: how often the user already used each coupon. |
+
+**Invoice:** `ID`, `Type` (0 other, 1 subscription, 2 cancellation, 3
+credit, 4 donation, 5 chargeback, 6 renewal, 7 refund, 8 modification, 9
+addition, 10 currency conversion, 12 product, 13 manual), `State` (0 unpaid,
+1 paid, 2 void, 3 billed, 4 written off, 5 posted), `Currency`, `AmountDue`,
+`AmountCharged`, `CreateTime`, `ModifyTime`, `AttemptTime`, `Attempts`,
+`IsExternal`.
+
+**Transaction:** `TransactionID`, `ExternalID`, `CurrencyCode`, `Amount`,
+`CreatedAt` (time string), `Type` (0 authorisation, 1 payment, 2 refund, 3
+payment reversal, 4 currency conversion, 5 credit, 6 gift card, 7 bank
+transfer, 8 bitcoin, 9 cash) and `State` (0 success, 1 voided, 2 failure, 3
+timeout, 4 needs attention, 5 refunded, 6 chargeback).
+
+An account with unpaid invoices has `User.Delinquent` > 0 (§16.5.10). Some
+operations then fail with the missing scope `delinquent` (§17.3.2).
+
+#### 17.24.9 Entitlements
+
+`GET /core/v5/entitlements` →
+`{"UserEntitlements": [E], "OrganizationEntitlements": [E], "MemberEntitlements": [E]}`,
+with *E* = `{"Name", "Type" (0 value, 1 switch), "Quantity", "Scope"}`.
+`Scope` is 0 (organisation-wide), 1 (assigned to individual members) or 2
+(distributed evenly to every member). For a member-assignable entitlement,
+only the member entry counts: a missing member entry means the member does
+not have it, even if the organisation does.
+
+`GET /payments/v6/plans/entitlements` →
+`{"Plans": [{"Name", "Entitlements": [C]}], "Addons": [...]}`, with *C* =
+`{"Name", "Type", "Quantity", "Scope", "MergeStrategy" (0 sum, 1 max)}`:
+what each plan and add-on grants, and how quantities combine.
+
+Changes arrive through the `OrganizationEntitlements` and
+`MemberEntitlements` change-log collections.
+
+### 17.25 Referrals and Trials
+
+| Method & path | Body / query | Response |
+|---|---|---|
+| `GET /core/v4/referrals` | `Offset`, `Limit`, `b2c2b`? | `{"Referrals": [Referral], "Total", "TotalEarned", "TotalSubscribed", "CreditBalance"}` |
+| `GET /core/v4/referrals/status` | — | `{"Status": {"RewardMonths", "RewardMonthsLimit", "EmailsAvailable", "RewardAmount", "RewardAmountLimit"}}` |
+| `GET /core/v4/referrals/info` | `b2c2b`? | `{"Currency", "RefereeRewardAmount", "RefereeRewardType": "fixed"\|"percentage", "ReferrerRewardAmount", "MaxRewardAmount"}`: the current referral offer. `b2c2b=true` selects the business programme, whose referrer reward is per seat. |
+| `POST /core/v4/referrals[?b2c2b=true]` | `{"Recipients": [email]}` | Sends invitation emails (`b2c2b=true` for business referrals). |
+| `GET /core/v4/referrals/identifiers/{identifier}` | — | *Anonymous.* Code 1000 if the identifier is valid. |
+| `GET /core/v4/trials/{identifier}` | — | *Anonymous.* `{"TrialPlans": [S], "CreditCardRequiredPlans": [S]}` |
+| `POST /core/v4/referrals/register` | `{"ReferralIdentifier", "ReferralID"?, "Plans"?, "Cycle"?, "PaymentToken"?, "BillingAddress"?, "Codes"?, "Currency"?}` | Records that a newly signed-up account was referred, optionally starting the referred plan. |
+
+**Referral:** `ReferralID`, `UserId` and `ReferredUserID` (encrypted
+identifiers; the latter null for email invitations not yet accepted),
+`Email` (email invitations only), `State` (0 invited, 1 signed up, 2 trial,
+3 completed, 4 rewarded), `CreateTime`, `SignupTime`, `TrialTime`,
+`CompleteTime`, `RewardTime`, `RewardMonths`, `InvoiceID`,
+`ReferredUserSubscriptionCycle`, and, for business referrals,
+`RewardAmount` and `RewardDueTime`.
+
+The **referral identifier** is a short Base32 string that identifies the
+referring user. Sign-up requests (§16.4.8) carry it as `ReferralIdentifier`
+and, for direct email invitations, the invitation's `ReferralID`.
+
+### 17.26 Ancillary Account Endpoints
+
+| Method & path | Body | Meaning |
+|---|---|---|
+| `PUT /core/v4/users/check` | `{"Token", "TokenType": "email"\|"sms"\|"invite"\|"coupon"\|"payment", "Type"}` | *Anonymous.* Validates a sign-up verification token before account creation. `Type` 1 = mail client, 2 = VPN client. |
+| `POST /core/v4/invites/check` | `{"Selector", "Token", "Type"}` | *Anonymous.* Validates a sign-up invitation. |
+| `GET /core/v4/system/config` | — | `{"Config": {"oauth.google.client_id": S, "oauth.outlook.client_id": S, "oauth.zoom.client_id": S}}`: public identifiers of the third-party OAuth clients the deployment uses. |
+| `GET /core/v4/connection-information` | — | `{"Ip", "CountryCode", "IspProvider", "IsVpnConnection"}` of the requesting connection. |
+| `POST /account/v1/born-private/recover` | `{"ParentEmail", "ReservedEmail", "ActivationKey"}` | *Anonymous.* Recovers access to an address that a parent or guardian reserved on behalf of a child, using the activation key issued with the reservation. |
+| `PUT /partner/v1/domain` | `{"Token"}` | Claims a domain prepared by a reseller partner. |
+| `POST /partner/v1/whitelist` | `{"Token"}` | Registers the account with a partner programme. |
+| `GET /core/v4/settings/news/external`, `PATCH` same | partial boolean object (same keys as `PATCH /core/v4/settings/news`, §17.4.2) | Newsletter preferences of an address without a full session, authenticated with the limited session obtained from `POST /core/v4/auth/jwt` (§17.19.4). Returns `{"UserSettings": {"News": I}}`. |
+| `POST /core/v4/reports/bug` | `{"ClientType", "Client", "ClientVersion", "Title", "Description", "Email", "Username", "OS", "OSVersion", "Browser"?, "BrowserVersion"?, "BrowserExtensions"?, "DisplayMode"?, "Resolution"?, "DeviceName"?, "DeviceModel"?, "Country"?, "ISP"?, "AsyncAttachments"?: 0\|1}` | Problem report (JSON or `multipart/form-data` with attachments). Returns `{"Code": 1000, "Token"?: S}`. When `AsyncAttachments=1`, upload attachments via `POST /core/v4/reports/bug/attachments` (§16.6.13). |
+| `DELETE /core/v4/reports/bug/{ticketID}?RequesterID=&CreatedAt=&BrandID=` | — | Closes a support ticket from a link. |
+| `POST /core/v4/reports/cancel-plan` | `{"Reason", "Message", "Email", "OS", "OSVersion", "Browser"?, "BrowserVersion"?, "Client", "ClientVersion", "ClientType", "Tags"}` | Cancellation feedback. |
+| `POST /core/v4/reports/sentry/{projectId}` | Crash-report envelope | Crash-report relay endpoint. |
+| `POST /core/v4/nps/submit`, `POST /core/v4/nps/dismiss` | `{"Score": I, "Comment"?: S}` / — | Satisfaction survey answer or dismissal. |
+| `POST /mail/v4/onboarding-survey/submit`, `…/dismiss` | `{"Variant": "T1"\|"T2"\|"T3"\|"T4", "HeardFrom"?, "HeardFromDetail"?, "PlannedUse"?, "PlannedUseDetail"?, "JoinReasons"?: [S], "JoinReasonDetail"?, "PreviousProviders"?: [S], "PreviousProviderDetail"?}` / `{"Variant"}` | Mail onboarding survey submission or dismissal. |
+| `GET /core/v4/support/schedulecall` | — | `{"CalendlyLink": S}`: booking link for a support call (business plans). |
+| `POST /auth/v4/zendesk/jwt` | — | `{"JWT"}`: signed identity token for the support-chat provider. |
+| `GET /core/v4/resources/zendesk?Key=<S>&Version=2` | — | Support-chat iframe page paired with `POST /auth/v4/zendesk/jwt`. |
+| `GET /inapp/evaluate`, `POST /inapp/campaign/event` | — / `{"CampaignKey": S, "MessageKey": S, "Action": 1\|2\|3\|4\|5}` | Evaluates active in-app offer/campaign (`{"Code", "Campaign": {"CampaignKey", "MessageKey", "Cta", "MessageBody": {"Variant": "Banner"\|"Modal"\|"Minimizable", ...}, "StartTime", "EndTime"} \| null}`) and reports lifecycle events (`1` seen, `2` minimised, `3` maximised, `4` dismissed, `5` call-to-action clicked). |
+| `GET /core/v4/checklist/{type}`, `PUT /core/v4/checklist/check-item` (`{"Item", "Type"}`), `PUT /core/v4/checklist/update-display` (`{"Display", "Type"}`), `POST /core/v4/checklist/seen-completed-list/{type}` | see notes | Server-side onboarding progress. `type`: `1` free mail account, `2` paid mail account, `3` file-storage account, `4` bring-your-own-email account. `Item`: `SendMessage`, `RecoveryMethod`, `DriveUpload`, `DriveShare`, `Import`, `ProtectInbox`, `AccountLogin`, `MobileApp`, `ClaimAddress`. `Display`: `"Full"`, `"Reduced"`, `"Hidden"`. `GET` returns `{"Completed"?, "Code", "Items": [Item], "CreatedAt", "ExpiresAt", "UserWasRewarded", "Visible", "Display"}`. The user flag `onboard-checklist-storage-granted` records that the storage reward was granted. |
+
+Personal data in these requests (problem reports, feedback) is sent in
+clear to the Service. A client MUST obtain the user's consent before
+sending it.
+
+### 17.27 Core Change-Log Collections for Account Entities
+
+The core change log (§15.3) carries, besides `Users`, `UserSettings` and
+`Addresses` (§15.3.7), the collections below. Each entry has `ID` and
+`Action` (§15.3.2). For a create or update, the client fetches the object
+with the endpoint shown (or, where noted, re-fetches the whole model). For a
+delete, it removes the object locally. HTTP 422 on the fetch means the object
+is gone.
+
+**Read preconditions.** A client fetches or re-fetches a model only if the
+account may read it, and otherwise holds the model's empty or free default:
+
+| Model | Readable when |
+|---|---|
+| Organisation and its settings | The user is paid, or is an organisation administrator whose account is locked. |
+| Members | Permission `account.user.read` (or the administrator role). |
+| Domains | Any `account.domain.*` read permission (or the administrator role). |
+| Groups | Administrator, or owner of at least one group (§D.9.5). |
+| SSO configurations | The user is paid; directory provisioning only when `Organization.IsScimEnabled`. |
+| Subscription | The user is paid and an administrator (§17.24.3). |
+
+The preconditions are re-evaluated whenever the user, the organisation or the
+permissions change. If a fetch nevertheless fails with HTTP 403, the client
+MUST treat the model as not available to this account (empty default), not
+as an error, and MUST NOT retry it until the preconditions change.
+
+| Collection | Fetch | Section |
+|---|---|---|
+| `Organizations`, `OrganizationSettings` | `GET /core/v4/organizations` and `GET /core/v4/organizations/settings` | D.1 |
+| `Members` | `GET /core/v4/members/{ID}` | D.2 |
+| `Domains` | `GET /core/v4/domains/{ID}` | D.5 |
+| `Sso` | re-fetch `GET /core/v4/saml/configs` | D.6 |
+| `Groups` | `GET /core/v4/groups/{ID}` | D.9 |
+| `GroupMembers` | `GET /core/v4/groups/members/{ID}` | D.9 |
+| `GroupOwners` | re-fetch `GET /core/v4/groups/owners/invites` | D.9 |
+| `UserInvitations` | `GET /core/v4/users/invitations/{ID}` | 17.22.1 |
+| `OutgoingDelegatedAccess` | `GET /account/v1/access/outgoing/{ID}` | 17.21 |
+| `IncomingDelegatedAccess` | `GET /account/v1/access/incoming/{ID}` | 17.21 |
+| `AuthDevices` | `GET /auth/v4/devices/{ID}` | 17.20 |
+| `MemberAuthDevices` | `GET /core/v4/members/devices/{ID}` | D.4 |
+| `Subscriptions` | re-fetch the subscription (§17.24.3) | 17.24 |
+| `PaymentsMethods` | `GET /payments/v5/methods/{ID}` | 17.24.7 |
+| `Invoices` | re-fetch the invoice list | 17.24.8 |
+| `OrganizationEntitlements`, `MemberEntitlements` | re-fetch `GET /core/v5/entitlements` | 17.24.9 |
+
+A change of `Organizations` MUST also invalidate the cached organisation key
+(§D.8). Other collections in the core log (importer state, assistant
+credits) are out of scope.
+
+### 17.28 Sign-In, Sign-Up and Session Handling (Complete Profile)
+
+This subsection gathers everything a full client does to create, use and end
+sessions. It completes §5, §16.3, §16.4, §17.3, §17.19 and §17.20, and
+supersedes the informative sign-up summary of §16.4.8.
+
+#### 17.28.1 Session Lifecycle
+
+1. **Anonymous session.** Before any sign-in, sign-up or account recovery,
+   the client obtains an anonymous session (§16.3.2, §17.19.11). The Service
+   assigns it to the client installation (`Session-Id` cookie) and gives it a
+   `LocalID`.
+2. **Authentication on the anonymous session.** The authenticating request
+   (`POST /auth/v4`, `POST /auth/v4/mnemonic`, `POST /core/v4/member/reset`)
+   is sent with the anonymous session's `x-pm-uid`. On success the response
+   carries the authenticated session's `UID` and tokens. From the moment the
+   request is sent, the client MUST NOT reuse the anonymous session for
+   another flow, even if the request fails; it creates a new anonymous
+   session for the next attempt.
+3. **Partial session.** Until every step of the sign-in is complete (second
+   factor, key unlock, key setup), the session holds limited scopes. A
+   client that abandons a sign-in at this point MUST revoke the session
+   (`DELETE /auth/v4`) before starting over.
+4. **Full session.** After the steps of §17.28.4, the client persists the
+   session (§17.19.6) and uses it. Forked sessions (§17.19.7) follow the same
+   rules.
+5. **End.** Logout revokes the session (§5.5.2) and deletes local data
+   (§16.4.9). A client that holds several accounts and logs out of all of
+   them revokes each session.
+
+In browser cookie transport (§17.19.11), only a session that authenticated is
+refreshed; an expired anonymous session is replaced with a new one. Native
+token-transport clients MAY refresh anonymous sessions via
+`POST /auth/v4/refresh` (§16.3.2).
+
+#### 17.28.2 Request-Handling Rules
+
+These rules apply to every authenticated request and refine §4.5–§4.7.
+
+| Condition | Behaviour |
+|---|---|
+| HTTP 401 | Refresh the session (`POST /auth/refresh`, §17.19.11), then repeat the request; at most 5 attempts in total. Concurrent requests of the same session MUST share one refresh, and so SHOULD separate processes or contexts of the same installation (the reference client serialises refreshes per UID with a cross-context lock held for at most 15 s, and waits 50 ms after a refresh before reusing cookies). |
+| Refresh answered with 400, 401 or 422 | The session is dead. Fail every pending and later request of that session with "inactive session" and mark the account signed out. |
+| Refresh answered with 409, 429 or 5xx | Transient: fail the original request, keep the session. |
+| HTTP 401 with code 8002 on `POST /auth/v4/2fa` | Too many wrong second-factor attempts: the session was invalidated. Do not refresh; restart the sign-in. |
+| HTTP 403 with `Details.MissingScopes` | §17.3.2. |
+| HTTP 429 | Wait `Retry-After` seconds and repeat, if the value is below 10 s (interactive clients) or the limits of §4.5 (background clients); otherwise fail. Authentication requests SHOULD NOT be retried automatically. |
+| Code 5003 | The application version is no longer supported: stop sending requests and require an update. |
+| Code 9001 | Human verification (§17.28.3). |
+| Code 12100 | Restricted account: report the message. |
+| Network failure or timeout | The reference interactive client does not retry automatically and reports the failure; background clients follow §4.5. |
+
+#### 17.28.3 Human Verification (Complete)
+
+A request that needs proof of a human, or of ownership of a contact
+address, fails with code **9001** and
+`Details: {"HumanVerificationToken": S, "HumanVerificationMethods": [S], "Title"?: S}`.
+The client solves one of the offered methods and repeats the **same**
+request with:
+
+* `x-pm-human-verification-token: <token>`
+* `x-pm-human-verification-token-type: <method>`
+
+| Method | How the token is obtained |
+|---|---|
+| `captcha` | Load `GET /core/v4/captcha?Token=<HumanVerificationToken>&ForceWebMessaging=1[&Dark=true]` in a web view. When the user solves it, the page posts a message `{"type": "pm_captcha", "token": S}` to its embedder, which MUST check that the message comes from the captcha page's origin. The posted `token` is the verification token. |
+| `email` | Send `POST /core/v4/users/code` with `{"Type": "email", "Destination": {"Address": "<email>"}}`. The token is `<email>:<code>` with all white space removed. |
+| `sms` | Send `POST /core/v4/users/code` with `{"Type": "sms", "Destination": {"Phone": "<E.164 number>"}}`. The token is `<phone>:<code>` with all white space removed. |
+| `ownership-email`, `ownership-sms` | §17.3.3. The token is the returned `Token`. |
+| `invite` | `<selector>:<token>` from a sign-up invitation (§17.28.7). |
+| `payment` | A chargeable payment token (§17.24.5). |
+| `coupon` | A coupon code accepted for verification. |
+
+Code **12087** on the repeated request means the token is wrong or
+expired; the client lets the user try again (for codes, re-entering or
+requesting a new code). A client that cannot present a method MUST report
+that the request needs verification rather than repeat it.
+
+**Relaxed ownership checks.** The header `X-PM-OV: lax` asks the Service to
+defer ownership verification. Sign-up clients send it on availability
+checks (§17.28.7) and on external sign-up in deferred-verification mode, so
+that verification happens once, later in the flow.
+
+#### 17.28.4 Sign-In With a Password (Complete Algorithm)
+
+**Step 1 — Account type.** `POST /auth/v4/info` with
+`{"Username", "Intent": "Auto"}`.
+
+* `SSOChallengeToken` in the response → single sign-on (§17.28.5).
+* `Modulus` in the response → password sign-in (step 2).
+* Code 8100 → repeat with `Intent` = `SSO`; code 8101 → repeat with the
+  hosted-login intent (§16.4.13).
+* Code **10003** → the account is disabled; report it.
+
+The anti-abuse payload (§16.4.2) is collected while the user types the
+username and sent with the auth request of step 2.
+
+**Step 2 — Password-hash version fallback.** The info response's `Version`
+may be 0, which means "unknown legacy version". In that case the client
+tries the legacy versions in order until one is accepted:
+
+| Attempt | Version | Condition |
+|---|---|---|
+| 1 | 2 | — |
+| 2 | 1 | Only if the username with `-`, `.` and `_` removed, lower-cased, differs from the lower-cased username (otherwise versions 1 and 2 are identical). |
+| last | 0 | — |
+
+Each attempt is a full SRP exchange (§5.1); a fresh info request is needed
+for every attempt after the first, because an SRP session is consumed by
+its attempt. Only code **8002** moves to the next attempt; the error of the
+last attempt is final. For any other `Version`, there is exactly one
+attempt. The version that succeeded is remembered for step 8.
+
+**Step 3 — Claimed-address fallback.** If the password is rejected (8002)
+and the info response listed `ClaimedAddresses`, the client tries each
+identifier as in §17.19.2. A candidate whose info request fails, whose SRP
+parameters fail validation, or that answers 8100/8101 is skipped. A
+network failure, 429 or 9001 stops the whole attempt. If no candidate
+accepts the password, the sign-in fails with the last 8002.
+
+**Step 4 — Second factor.** If the auth response's `2FA.Enabled` ≠ 0:
+
+* TOTP (bit 1): `POST /auth/v4/2fa` with `{"TwoFactorCode": "<6 digits or a recovery code>"}`.
+* FIDO2 (bit 2): `POST /auth/v4/2fa` with `{"FIDO2": {...}}` (§5.2.2). The
+  relying-party identifier is bound to the operator's account portal; a
+  client running elsewhere can use FIDO2 only if it presents that relying
+  party. If only FIDO2 is enabled and the client cannot use it, it MUST
+  tell the user to sign in where security keys are supported.
+* A method bit the client does not know, without TOTP: fail with
+  "unsupported second factor".
+* HTTP 422: wrong code; the user MAY retry. HTTP 401 with 8002: see
+  §17.28.2.
+
+**Lost second factor.** On the partial session, the user may instead:
+
+1. enter a TOTP recovery code as `TwoFactorCode`;
+2. verify the recovery email or phone: `POST /core/v4/verify/reauth/email`
+   (or `…/phone`) → 9001 with an ownership method (§17.3.3); after the
+   repeated request succeeds, send `PUT /core/v4/settings/2fa` (removes every
+   second factor) and continue with step 5. Code 12087 means a wrong code;
+3. enter the recovery phrase: decode it (§17.5.3), run
+   `POST /auth/v4/mnemonic/info` and `POST /auth/v4/mnemonic/reauth`
+   (§17.5.5) with the phrase secret, then `PUT /core/v4/settings/2fa`. Code
+   8002 means a wrong phrase.
+
+**Step 5 — Account data.** `GET /core/v4/users` and `GET /core/v4/keys/salts`.
+
+**Step 6 — Routing.** In this order:
+
+| Condition | Next |
+|---|---|
+| The account was reached through a claimed address | §17.28.6, "claimed-address completion". |
+| No user keys **and** `TemporaryPassword` = 1 | Load the password policies (§17.23.1), ask for a new password, and set up keys with it (§17.28.6). |
+| No user keys and **password setup required** (below) | Set up the address and keys with the login password (§17.28.6). |
+| No user keys otherwise | Finish (step 8) without a key password. |
+| `PasswordMode` = 2 in the **auth response** | Ask for the mailbox password; unlock with it (step 7). |
+| Otherwise | Unlock with the login password (step 7). |
+
+**Password setup required** means: the user is private (`Private` = 1) and
+has no keys, and either (a) `Type` = 1 and `Services` is 0 or has the mail
+bit (1), or (b) the account is external (`Type` = 3, or the "no hosted
+address" flag), or (c) the client sets up VPN-only accounts (`Services` has
+the VPN bit 4 but not the mail bit) and wants keys for them.
+
+**Step 7 — Unlocking.** Take the **first** user key and the salt whose `ID`
+matches it. Derive the salted key passphrase (§6.2). If no salt matches
+(accounts from before key salts existed), the raw password is the
+passphrase. Unlock the key. A failure is a wrong mailbox password (the
+user MAY retry; the reference client waits 500 ms before each attempt).
+
+**Step 8 — Finalisation.**
+
+1. If the account has keys of format version below 3 (§17.6.9), upgrade
+   them; if address keys need migration (§17.6.8), migrate them. Failures of
+   either MUST NOT prevent the sign-in; they are retried at the next
+   sign-in. After a successful upgrade or migration, re-fetch the user and
+   addresses.
+2. If the version that succeeded in step 2 is below 4, upgrade the verifier
+   (`PUT /core/v4/settings/password/upgrade`, §17.3.2).
+3. If the installation already holds a valid session of the same user
+   (same password or single-sign-on source), the client MAY keep that one
+   and revoke the new session.
+4. If device recovery is enabled (§17.5.6), try to reactivate inactive keys
+   from a local recovery file, and refresh it; the session is then
+   **trusted**.
+5. Make sure no other stored session uses the same `LocalID`; if one does,
+   resume it to check whether it is still valid, and discard it otherwise.
+6. Persist the session (§17.19.6) and commit Key Transparency state
+   (§17.7.6).
+
+#### 17.28.5 Sign-In With Single Sign-On (Complete)
+
+After the token exchange of §17.19.3, the user has a session but no key
+password. With `User` and the auth response:
+
+1. **No user keys.**
+   1. `GET /core/v4/members/me/unprivatize` (§D.3.1). Code **10401** means
+      the organisation does not use key management for single sign-on; the
+      account is a VPN-only single-sign-on account and the sign-in finishes
+      without keys.
+   2. Otherwise create a device (§17.20.1, `POST /auth/v4/devices`, no
+      activation token) and store its secret.
+   3. Validate the unprivatization data (§D.3.3) without the revision check.
+   4. Choose a **backup password**: entered by the user, or, when
+      `SSOBackupPasswordDisabled` is true, a random 32-character string that
+      is never shown.
+   5. Generate the user key and address keys under the backup password and
+      send the key setup with the unprivatization extensions and
+      `EncryptedSecret` (§D.3.3), with an SRP verifier for the backup
+      password. Finish the sign-in (§17.28.4 step 8) with the backup
+      password as clear-text password only if the user chose it.
+2. **Keys and a stored device secret.** Associate the device (§17.20.3
+   step 4). If it is active, unlock and finish. If the user still has
+   `has-temporary-password`, first set a new backup password (step 5).
+   If the device is inactive (10301), wait for approval: poll the device
+   (the reference client every 10 s, less often in the background). A
+   device that is missing from `GET /auth/v4/devices`, or has no
+   `ActivationAddressID`, is invalid: delete it locally and continue with
+   step 3.
+3. **Keys and no usable device.** Create a device with an activation token
+   encrypted to the primary key of the first address (§17.20.3 step 1),
+   store it, and offer, in this order of preference: approval by another
+   active device of the user, approval by an administrator
+   (`PUT /auth/v4/devices/{id}/admin`), and the backup password (unless
+   disabled by the organisation or the user has a temporary password).
+4. **Backup password.** Unlock the keys with it as in §17.28.4 step 7.
+   Encrypt the key password with the device secret and activate the device
+   (`POST /auth/v4/devices/{id}`). Then finish, or go to step 5.
+5. **New backup password** (temporary password, or first sign-in after
+   conversion with `FirstLoginAfterConversion`): draw a new key salt,
+   re-protect the user keys under the new backup password (or a random one
+   when disabled), encrypt the new key password with the device secret, and
+   send `PUT /core/v4/keys/private` with
+   `{"KeySalt", "UserKeys", "EncryptedSecret"}` and an SRP verifier for the
+   backup password merged in. After conversion, the user enters the
+   password they had before conversion to unlock in step 4.
+
+A session created through single sign-on has session source 1 (§17.19.7.8).
+
+#### 17.28.6 Address and Key Setup for Accounts Without Keys
+
+**Setting up an address** (accounts without an address):
+
+1. `GET /core/v4/domains/available?Type=signup` → the first domain is used.
+2. If `User.Name` is empty: `GET /core/v4/users/available?Name=<username>`
+   and then `PUT /core/v4/settings/username` with `{"Username"}`. If
+   `User.Name` is set (and is not an email address), it is the username and
+   cannot change.
+3. `POST /core/v4/addresses/setup` with
+   `{"Domain", "DisplayName": "<username>", "Signature": "", "AddressList"?: [...], "MemberID"?: S, "RequesterMemberID"?: S}` → `{"Address"}`.
+
+**Setting up keys** (§16.4.3) uses every address of the account. The setup
+request (`POST /core/v4/keys/setup[?AsyncUserInitialization=<0|1>]`) carries
+the header `x-pm-product` (§17.28.7) and an SRP verifier for the password, and
+returns `{"Code": 1000, "User": User}`. Because a lost response
+may hide a successful setup, a client whose setup request failed SHOULD
+re-fetch the user and try to unlock the new primary key with the passphrase
+it derived; if that succeeds, the setup succeeded.
+
+**Adding an address to an account that has keys** (for example an external
+account claiming a hosted address): set up the username and address as
+above, then create an address key (§17.6.4) with the unlocked user keys; if
+the user keys are v6, also create a v6 address key. Accounts with legacy
+address keys create a legacy key instead.
+
+**Claimed-address completion** (after §17.28.4 step 3):
+
+* If the account still has any enabled address (external ones included),
+  it only learns where its data lives; finish normally.
+* If the account is managed (`Type` = 2), its organisation manages its
+  addresses; finish without creating one.
+* Otherwise the user must create a hosted address. Offer the claimed
+  address's local part (without `+tag`) on the first available domain if
+  `GET /core/v4/users/available?Name=<local>@<domain>&ParseDomain=1`
+  accepts it, or the existing username if set. Codes 2001, 12106 and 2011
+  mean the name is unavailable. With keys, unlock them first and add the
+  address as above; without keys, set up the address and keys with the
+  login password.
+
+#### 17.28.7 Sign-Up (Complete)
+
+**Sign-up types.**
+
+| Type | Request | Identity |
+|---|---|---|
+| Hosted | `POST /core/v4/users` | A username on a Service domain. |
+| External | `POST /core/v4/users/external` with `Email` | An existing email address elsewhere. |
+| Bring your own email | `POST /core/v4/users/external` without `Email` | A custom address connected later. |
+
+Both requests run on an anonymous session, carry an SRP verifier for the
+chosen password merged into the body (`Auth`, §16.4.3 step 4), and return
+`{"Code": 1000, "User": User}`.
+
+**Request properties.**
+
+| Property | Applies to | Meaning |
+|---|---|---|
+| `Type` | both | Client type: 1 mail, 2 VPN, 4 file storage, 5 password manager, 6 wallet, 7 workspace, 9 assistant, 10 authenticator. Generic sign-ups use 1. (Legacy mobile clients may send `UserType` on `/users/external`.) |
+| `Username` | hosted | The username (local part). |
+| `Domain` | hosted | One of the domains from `GET /core/v4/domains/available?Type=signup`. |
+| `Email` | both | External account address (required for `/users/external` except BYOE), or optional recovery email on hosted `/users`. |
+| `Phone` | hosted | Optional recovery phone number. |
+| `Referrer` | both | Optional referral/origin string. |
+| `Payload` | both | Anti-abuse payload (§16.4.2). |
+| `VisitorId` | both | Opaque marketing-attribution identifier, if the client has one. |
+| `TokenPayment` | both | A chargeable payment token when the sign-up includes a purchase. |
+| `Token`, `TokenType` | external | In deferred verification with a payment: the payment token, with `TokenType` = `payment`, instead of `TokenPayment`. |
+| `TokenPreVerifiedAddress` | external | A token from an invitation that already proved ownership of `Email` (for example a file share or vault invitation). |
+| `ReferralIdentifier`, `ReferralID` | hosted | §17.25. |
+| `Salt` | both | Optional; reserved. |
+
+**Headers.**
+
+| Header | When |
+|---|---|
+| `x-pm-product` | Account creation, key setup and purchases. Attributes the account to a product line: `mail`, `calendar`, `drive`, `pass`, `wallet`, `lumo`, `meet`, `vpn`, `spaces`, `business` or `generic` (value names are fixed wire strings). |
+| `x-pm-human-verification-token`, `…-type` | When repeating after 9001, or proactively with an `invite` token. |
+| `X-PM-Payment-Info-Token` | Availability checks during paid sign-up, and external sign-up in deferred-verification mode with a payment: the payment token. |
+| `X-PM-OV: lax` | Availability checks, and external sign-up in deferred-verification mode without a payment. |
+| `x-pm-browser` | Optional identifier of the browser vendor, sent only by browsers that integrate the password manager. |
+
+**Verification modes.** In **immediate** mode, the Service answers the
+creation request with 9001 and the client solves it (§17.28.3) before the
+account exists. In **deferred** mode (external sign-up), ownership is proved
+later: by a payment token, or by an ownership challenge after creation.
+
+**Invitations.** A generic sign-up invitation carries a selector and a
+token; the client sends them proactively as human verification
+`<selector>:<token>` with type `invite`. If the creation fails with 12087,
+the client repeats it without the invitation and lets the Service ask for
+verification. `POST /core/v4/invites/check` validates an invitation in
+advance (§17.26).
+
+**Availability checks** (before creation, all with `X-PM-OV: lax`):
+`GET /core/v4/users/available?Name=<username>@<domain>&ParseDomain=1`
+for hosted sign-up, and `GET /core/v4/users/availableExternal?Name=<email>`
+for external sign-up. Codes 2001, 12106 and 2011 mean "not available".
+
+**After creation**, in this order:
+
+1. **Sign in** with the new credentials: `POST /auth/v4/info` and the SRP
+   auth (§5.1) with the full address (hosted) or the email (external) as
+   `Username`.
+2. **Subscribe** (§17.24.6) if the sign-up includes a paid plan, before
+   setting up keys, so that the account is not restricted meanwhile. A
+   retried sign-up skips this step if the user is already paid. Sign-ups
+   through a referral skip it; the referral registration (step 8) creates
+   the subscription.
+3. **Locale**: `PUT /core/v4/settings/locale` (failures ignored).
+4. **Keys**: if the account has addresses (VPN-only sign-ups have none), set
+   up keys with the password (§17.28.6). A client MAY defer this step until
+   the user chooses a different password; it must then regain the `locked`
+   scope with `PUT /core/v4/users/unlock` and the SRP proof (§17.3.2) if
+   more than about 10 minutes have passed.
+5. **Persist** the session, with device recovery as in §17.28.4 step 8.
+6. **Recovery phrase**: generate a phrase and its request body (§17.5.3);
+   the body is sent with `PUT /core/v4/settings/mnemonic` once the user has
+   saved the phrase. Failure to generate it does not fail the sign-up.
+7. **Recovery methods**: `PUT /core/v4/settings/email` and
+   `PUT /core/v4/settings/phone` with the SRP proof for the password merged
+   in. For external sign-ups the Service sets the external address as
+   recovery email by default; if the user declines a recovery email, the
+   client sends an empty `Email`. Code 12007 (recovery email equals the
+   account's own address) is ignored for external sign-ups.
+8. **Referral**: `POST /core/v4/referrals/register` (§17.25), with the
+   payment token and plan when the referred sign-up includes a purchase.
+9. **Display name**: `PUT /core/v4/addresses/{firstAddressID}` with
+   `{"DisplayName", "Signature"}` (keeping the current signature).
+10. **Organisation** (business plans): see below.
+
+**Organisation set-up at sign-up.**
+
+1. List members (§D.2.1) and find the one with `Self` = 1.
+2. If the plan includes VPN, set that member's VPN connections to the
+   per-user default (`PUT /core/v4/members/{id}/vpn`) so that connections
+   remain for other members; on plans where storage is allocated per seat,
+   reduce the administrator's quota to one seat.
+3. `PUT /core/v4/organizations/name` with the organisation name, truncated
+   to the Service's maximum length.
+4. Create a passwordless organisation key (§D.8.4) with empty `Members`,
+   `AdminInvitations`, `AdminActivations` and `GroupAddressKeyTokens`, and
+   `IsKeyReset` = false, sending the SRP proof for the password in the same
+   request.
+
+A sales-provisioned sign-up carries a `ProvisioningToken` in the
+subscription request (§17.24.6).
+
+#### 17.28.8 Activating an Invited Member Account
+
+A person invited as a member (§D.2.2, invitation mode) receives a link whose
+URL fragment is `token=<signed token>`.
+
+1. `POST /auth/v4/jwt` with `{"Token"}` → a session for the new member
+   account (§17.19.4). Code **8005**: the link expired. Code **8006**: the
+   link was already used; the person must sign in normally.
+2. With that session: `GET /core/v4/users`, the member's addresses, the
+   organisation data and `GET /core/v4/members/me/unprivatize`.
+3. Validate the invitation (§D.3.3) **with** the revision check, for a new
+   member.
+4. The person chooses a password (subject to the organisation's policies).
+   Generate keys under it and send the key setup with the unprivatization
+   extensions (§D.3.3) and an SRP verifier.
+5. Start a new anonymous session and sign in with the first address and the
+   new password (§17.28.4). The key password is already known, so no
+   unlock prompt is needed.
+
+#### 17.28.9 Password Modes and Password Changes (Complete)
+
+The Service derives `Password.Mode` from the last key-password change:
+
+| Operation | Requests | Resulting mode |
+|---|---|---|
+| Elevate | `PUT /core/v4/users/password` with the SRP proof for the current login password (§16.4.7 step 1) | — |
+| Change the password, one-password mode | `PUT /core/v4/keys/private` with the re-protected keys **and** an `Auth` verifier for the new password | 1 |
+| Change the login password, two-password mode | `PUT /core/v4/settings/password` with `{"Auth", "PersistPasswordScope"}` | 2 (unchanged) |
+| Change the mailbox password, two-password mode | `PUT /core/v4/keys/private` with the re-protected keys and **no** `Auth` | 2 |
+| Switch to two-password mode | Change the login password with `PersistPasswordScope` = true, then change the mailbox password | 2 |
+| Switch to one-password mode | `PUT /core/v4/keys/private` with the re-protected keys and an `Auth` verifier for the (single) new password | 1 |
+
+**Key payload.** Draw a new key salt and derive the new salted key
+passphrase. With token-based address keys the body is
+`{"KeySalt", "UserKeys": [{"ID", "PrivateKey"}], "OrganizationKey"?}`; with
+legacy address keys it is `{"KeySalt", "Keys": [...], "OrganizationKey"?}`,
+where `Keys` contains every user key and every address key, re-protected
+(address keys with the address's user ID). `OrganizationKey` is included
+only for administrators of organisations with a legacy organisation key
+(§D.8.1). If none of a set of keys can be re-protected, the change MUST
+fail ("no decrypted keys").
+
+**Rules.**
+
+* An account whose user keys cannot be unlocked but that has no keys at all
+  changes only its login password.
+* Optionally, before a change made through a signed-in password reset, the
+  client removes all second factors (`PUT /core/v4/settings/2fa` with
+  `{"PersistPasswordScope": true}`).
+* After the change, the client replaces the stored key password, refreshes
+  the user, user settings, addresses and organisation key, and drops the
+  elevated scope (`PUT /core/v4/users/lock`).
+* A session forked from a managed-service-provider session (source 3)
+  MUST NOT change the password; the change must be made in the main session.
+* If persisting the new key password locally fails, the client MUST sign
+  out, because the stored session can no longer unlock the keys.
+
+#### 17.28.10 Password Reset of a Managed Member (Informative)
+
+`POST /core/v4/member/reset` with `{"Username", "Token"}` exchanges a reset
+code of a member whose keys are held by the organisation for a session
+(`{"UID", "LocalID", "Scopes"}`). It is sent on an anonymous session like a
+sign-in request (§17.28.1 step 2). The steps that follow are those of the
+organisation's key management (§D.2.5).
+
+### 17.29 Error Summary
 
 | Code | HTTP | Context | Meaning / behaviour |
 |---|---|---|---|
@@ -7766,6 +9762,19 @@ reply.
 | 12100 | 422 | any | Account restricted; report the message. |
 | — | 422 | KT proof | Stale epoch; refresh the latest epoch and retry once. |
 | — | 422 | KT single list / verified epoch | Revision or verified epoch does not exist. |
+| 2011 | 422 | device association | Device not allowed; delete the local device secret (§17.20.5). |
+| 10300–10303 | 422 | device-bound session | §16.4.12 step 3. |
+| — | 401 | claimed-address or SSO login | Session expired during the flow; restart from the info request. |
+| — | 409 | member address availability | Address taken (§D.2.1). |
+| — | 422 | member address availability | Not a valid address (§D.2.1). |
+| — | 422 | Service-provided object fetch after a change-log entry | The object is gone; remove it locally (§17.27). |
+| 10003 | 422 | info / sign-in | Account disabled; report it. |
+| 8002 | 401 | second factor | Too many wrong codes; the session is invalid; restart the sign-in (§17.28.2). |
+| 8005 / 8006 | 422 | token-based session | Link expired / already used (§17.28.8). |
+| 10401 | 422 | single sign-on key setup | Key management not enabled for the organisation; VPN-only sign-in (§17.28.5). |
+| 2001, 12106, 2011 | 422 | username availability | Name not available (§17.28.6, §17.28.7). |
+| 12007 | 422 | recovery email | Equals the account's own address; ignored after external sign-up. |
+| 12087 | 422 | account creation | Invalid verification or invitation token (§17.28.7). |
 
 ---
 
@@ -7910,7 +9919,9 @@ verified by SRP (§5.1) against a separate verifier.
   Compute the SRP proof (§5.1.3–§5.1.5) for the extra password, then send
   `POST /pass/v1/user/srp/auth` with
   `{"ClientEphemeral", "ClientProof", "SrpSessionID"}` → `{"ServerProof"}`.
-  `ServerProof` MUST equal M2.
+  `ServerProof` MUST equal M2. Code **2011** indicates an incorrect extra
+  password (retry allowed); code **2026** indicates too many failed attempts
+  and triggers forced sign-out.
 * **Disable:** verify as above, then `DELETE /pass/v1/user/srp`.
 
 When the extra password is enabled, a newly created session lacks the
@@ -7943,7 +9954,9 @@ code after a period of inactivity:
 * `StorageToken` is a Service-held secret that the client MAY use as key
   material for encrypting its locally persisted session. Because the token is
   released only after a correct PIN, a stolen device cannot decrypt that
-  state without it.
+  state without it. On unlock (`POST /pass/v1/user/session/lock/unlock`), the
+  client MUST verify that the returned `LockData.StorageToken` matches the
+  token stored with the persisted session; on a mismatch it MUST force sign-out.
 * Unlock answered with HTTP **400** and code 300008 means another client
   removed the lock. The client MUST treat the session as unlocked.
 * An organisation MAY impose a maximum lock delay (`ForceLockSeconds`,
@@ -8036,8 +10049,10 @@ member's address keys by proxy re-encryption (§17.12.4). The member:
 2. requires a valid signature by the **group's public keys**, looked up
    by the group email (§16.6.12, `InternalOnly=1`).
 
-The group record (`GET /core/v4/groups/{groupID}`) supplies the group email
-and the group address keys. A member that can unlock the group address key
+The group record (`GET /core/v4/groups/{groupID}`, or listed via
+`GET /core/v4/groups` and `GET /core/v4/groups/{groupID}/members`, §D.9)
+supplies the group email and the group address keys. A member that can unlock
+the group address key
 itself does so either through the organisation key (administrators), or
 through its primary user key with the required signature context
 `account.key-token.address` (§17.6.3). If a group share cannot be opened, the
@@ -8110,7 +10125,10 @@ The Service can request that a vault key be rotated. The schema defines
 
 `VaultKeyForShares` gives the new key encrypted to every other member's
 address key and signed with the rotator's address key. `ItemKeysForShares`
-does the same for the item key of each item share. Code **300005** means the
+does the same for the item key of each item share. On success
+`POST /pass/v1/share/{shareID}/key` returns
+`{"Code": 1000, "ShareKey": {"KeyRotation", "Key", "UserKeyID", "CreateTime"}}`.
+Code **300005** means the
 payload is incomplete. Keys distributed this way appear to each recipient as
 **pending share keys**: `GET /pass/v1/share/{shareID}/key/pending` →
 `{"PendingShareKeys": {"Pending": [{"PendingShareKeyID", "AddressID", "RotatorAddressID", "KeyRotation", "EncryptedKey"}]}}`.
@@ -8286,7 +10304,7 @@ delete the vault or transfer ownership.
 | `GET /pass/v1/share/{id}[?EventToken=]` | — | `{"Share"}`. `EventToken` echoes the token of a change event (§18.10.2). |
 | `DELETE /pass/v1/share/{id}` | — | Leave a share. |
 | `GET /pass/v1/share/{id}/key?Page=0` | — | Share keys (§18.4.3). |
-| `PUT /pass/v1/share/hide` | `{"SharesToHide": [...], "SharesToUnhide": [...]}` | `{"Shares": [...]}`. Hidden vaults are not shown or used for autofill by default. |
+| `PUT /pass/v1/share/hide` | `{"SharesToHide"?: [...], "SharesToUnhide"?: [...]}` | `{"Shares": [Share], "Total", "LastToken"}`. Hidden vaults are not shown or used for autofill by default. |
 | `PUT /pass/v1/share/{id}/hide`, `…/unhide` | — | `{"Share"}` |
 | `POST /pass/v1/vault` | §18.4.3 | `{"Share"}` |
 | `PUT /pass/v1/vault/{shareID}` | §18.4.3 | `{"Share"}` |
@@ -8325,13 +10343,13 @@ level), `KeyRotation`, `FolderKey`, `ContentFormatVersion` and `Content`
 
 | Method & path | Body | Response |
 |---|---|---|
-| `GET /pass/v1/share/{id}/folder[?Since=]` | — | `{"Folders": {"Folders": [FolderData], "Total", "LastToken"}}` |
+| `GET /pass/v1/share/{id}/folder[?Since=&PageSize=]` | — | `{"Folders": {"Folders": [FolderData], "Total", "LastToken"}}` |
 | `GET /pass/v1/share/{id}/folder/{folderID}` | — | `{"Folder": FolderData}` |
 | `POST /pass/v1/share/{id}/folder` | `{"ParentFolderID"?, "ContentFormatVersion": 1, "Content", "KeyRotation", "FolderKey"}` | `{"Folder"}` |
 | `PUT /pass/v1/share/{id}/folder/{folderID}` | `{"Content": {"ContentFormatVersion", "Content", "KeyRotation"} \| null}` | `{"Folder"}` |
 | `PUT /pass/v1/share/{id}/folder/{folderID}/move` | `{"ParentFolderID": <id or null>, "FolderKeys": [{"KeyRotation", "FolderKey"}]}` | `{"Folder"}` |
 | `DELETE /pass/v1/share/{id}/folder` | `{"FolderIDs": [...]}` | Deletes the folders with all sub-folders and items. |
-| `PUT /pass/v1/share/{id}/item/folder` | `{"FolderID": <id or null>, "Items": [{"ItemID", "ItemKeys": [{"KeyRotation", "Key"}]}]}` | `{"Items": [ItemRevision summary]}`. Moves items into a folder (null = vault root), with every rotation of each item key re-wrapped under the destination key. |
+| `PUT /pass/v1/share/{id}/item/folder` | `{"FolderID": <id or null>, "Items": [{"ItemID", "ItemKeys": [{"KeyRotation", "Key"}]}]}` | `{"Items": [item summary]}` (§18.8.1). Moves items into a folder (null = vault root), with every rotation of each item key re-wrapped under the destination key. |
 
 `KeyRotation` in a folder request names the vault-key rotation of the
 wrapping chain. Limits on folder count, children and depth come from the
@@ -8354,25 +10372,28 @@ descendants. The client MUST remove the descendants locally as well.
 | `AliasEmail`, `AliasOwner` | For alias items: the alias address, and whether this user may manage it. |
 | `CreateTime`, `ModifyTime`, `LastUseTime`, `RevisionTime` | Unix seconds. |
 
+**Item summary** (returned by folder-move, trash and untrash operations):
+`{"ItemID", "Revision", "State", "Flags", "FolderID"?: S|null, "ModifyTime", "RevisionTime"}`.
+
 #### 18.8.2 Endpoints
 
 | Method & path | Body | Response / meaning |
 |---|---|---|
-| `GET /pass/v1/share/{id}/item[?Since=&OnlyAlias=]` | — | `{"Items": {"RevisionsData": [ItemRevision], "Total", "LastToken"}}`. The latest revision of every item. |
+| `GET /pass/v1/share/{id}/item[?Since=&PageSize=&OnlyAlias=]` | — | `{"Items": {"RevisionsData": [ItemRevision], "Total", "LastToken"}}`. The latest revision of every item. |
 | `GET /pass/v1/share/{id}/item/{itemID}` | — | `{"Item"}` |
 | `POST /pass/v1/share/{id}/item` | `{"KeyRotation", "ContentFormatVersion": 8, "Content", "ItemKey", "FolderID"?}` | `{"Item"}` |
 | `PUT /pass/v1/share/{id}/item/{itemID}` | `{"KeyRotation", "LastRevision", "Content", "ContentFormatVersion"}` | `{"Item"}`. `LastRevision` is the revision the edit was based on. |
 | `PUT /pass/v1/share/{id}/item/share` | `{"ShareID": <destination>, "Items": [{"ItemID", "DestinationFolderID"?, "ItemKeys": [{"KeyRotation", "Key"}]}]}` | `{"Items": [ItemRevision]}`. Moves items to another vault. Every rotation of each item key is re-wrapped under the destination vault's latest key or under the destination folder's key. |
-| `POST /pass/v1/share/{id}/item/trash` | `{"Items": [{"ItemID", "Revision"}]}` | `{"Items": [summary]}` |
-| `POST /pass/v1/share/{id}/item/untrash` | same | same |
+| `POST /pass/v1/share/{id}/item/trash` | `{"Items": [{"ItemID", "Revision"}]}` | `{"Items": [item summary]}` |
+| `POST /pass/v1/share/{id}/item/untrash` | same | `{"Items": [item summary]}` |
 | `DELETE /pass/v1/share/{id}/item` | `{"Items": [{"ItemID", "Revision"}], "SkipTrash"?}` | Permanently deletes trashed items. With `SkipTrash` = true, active items too. |
 | `GET /pass/v1/share/{id}/item/{itemID}/revision?PageSize=&Since=` | — | `{"Revisions": {"RevisionsData": [...], "Total", "LastToken"}}`: the history, newest first. |
 | `DELETE /pass/v1/share/{id}/item/{itemID}/revisions` | — | `{"Item"}`: deletes the history and keeps the latest revision. |
 | `POST` / `DELETE /pass/v1/share/{id}/item/{itemID}/pin` | — | `{"Item"}` |
 | `PUT /pass/v1/share/{id}/item/{itemID}/flags` | `{"SkipHealthCheck"?, "SkipWeakPasswordCheck"?, "SkipCompromisedPasswordCheck"?, "SkipReusedPasswordCheck"?, "Skip2FACheck"?}` (null = unchanged) | `{"Item"}` |
 | `PUT /pass/v1/share/{id}/item/{itemID}/lastuse` | `{"LastUseTime"?}` (default: server time) | `{"Revision": ItemRevision}` |
-| `PUT /pass/v1/share/{id}/item/read` | `{"ItemTimes": [{"ItemID", "Timestamp"}]}` | Records when items were viewed (for activity logs). |
-| `POST /pass/v1/share/{id}/item/import/batch` | `{"Items": [{"Item": ItemCreateRequest, "AliasEmail"?, "Trashed"?, "CreateTime"?, "ModifyTime"?}]}` (≤ 100) | `{"Revisions": {"RevisionsData": [...]}}` |
+| `PUT /pass/v1/share/{id}/item/read` | `{"ItemTimes": [{"ItemID", "Timestamp"}]}` (≤ 100 entries) | Records when items were viewed (for activity logs). |
+| `POST /pass/v1/share/{id}/item/import/batch` | `{"Items": [{"Item": ItemCreateRequest, "AliasEmail"?, "Trashed"?, "CreateTime"?, "ModifyTime"?}]}` (≤ 100; reference client chunks at 50) | `{"Revisions": {"RevisionsData": [ItemRevision], "Total", "LastToken"}}` |
 
 **Restoring a revision** is an ordinary update whose content is the old
 revision's decrypted content, re-encrypted with the latest item key.
@@ -8417,8 +10438,8 @@ reference client sends at most 10 per request), or
 ```
 
 `POST /pass/v1/share/{id}/invite/check_address` with `{"Emails": [...]}`
-(≤ 10) returns the subset of addresses that may be invited under the
-organisation's sharing policy.
+(≤ 10) returns `{"Code": 1000, "Emails": [S]}` — the subset of addresses that
+may be invited under the organisation's sharing policy.
 
 #### 18.9.3 Inviting New Users
 
@@ -8476,15 +10497,17 @@ abort acceptance.
 **Rejecting:** `DELETE /pass/v1/invite/{InviteToken}`.
 
 **Group invitations.** `GET /pass/v1/invite/group` →
-`{"Invites": {"Invites": [...], "Total", "LastID"}}`. Each entry adds
-`InviteID`, `InvitedGroupID`, `InviterUserID` and `IsGroupOwner`; its keys
+`{"Invites": {"Invites": [...], "Total", "LastID"}}`. Each entry carries the
+fields of `InviteData` (omitting `FromNewUser`, with non-optional `VaultData`)
+plus `InviteID`, `InvitedGroupID`, `InviterUserID` and `IsGroupOwner`; its keys
 are encrypted to the group address. An accepting user unlocks the group
 address key (through the organisation key if `IsGroupOwner` is false,
 otherwise through its own primary user key with the required context
 `account.key-token.address`). It decrypts and verifies the invitation keys
 with that group key, re-encrypts and signs them **with the group key**, and
-sends `POST /pass/v1/invite/group/{InviteToken}` with `{"Keys"}`. Rejecting
-is `DELETE /pass/v1/invite/group/{InviteToken}`.
+sends `POST /pass/v1/invite/group/{InviteToken}` with `{"Keys"}` →
+`{"Code": 1000}` (unlike user-invite acceptance, no `Share` object is
+returned). Rejecting is `DELETE /pass/v1/invite/group/{InviteToken}`.
 
 #### 18.9.5 Managing Invitations
 
@@ -8494,7 +10517,7 @@ is `DELETE /pass/v1/invite/group/{InviteToken}`.
 | `POST /pass/v1/share/{id}/invite/{inviteID}/reminder` | Resend the notification email. |
 | `DELETE /pass/v1/share/{id}/invite/{inviteID}` | Revoke an invitation. |
 | `DELETE /pass/v1/share/{id}/invite/new_user/{newUserInviteID}` | Revoke a new-user invitation. |
-| `GET /pass/v1/share/{id}/invite/recommended_emails?PlanPageSize=&PlanSince=` | `{"Recommendation": {"RecommendedEmails", "PlanInternalName", "GroupDisplayName", "PlanRecommendedEmails", "PlanRecommendedEmailsNextToken"}}` |
+| `GET /pass/v1/share/{id}/invite/recommended_emails?PlanPageSize=&PlanSince=&StartsWith=` | `{"Recommendation": {"RecommendedEmails", "PlanInternalName", "GroupDisplayName", "PlanRecommendedEmails", "PlanRecommendedEmailsNextToken"}}` |
 | `GET /pass/v1/share/{id}/invite/recommended_emails/suggested?Contains=` | `{"Suggested": [{"Email", "AddressID", "IsGroup"}]}` |
 | `GET /pass/v1/share/{id}/invite/recommended_emails/organization?PlanPageSize=&PlanSince=&Contains=` | `{"Recommendation": {"GroupDisplayName", "NextToken", "Entries": [{"Email", "AlreadyHasAccess"}]}}` |
 
@@ -8597,10 +10620,11 @@ removed.
    request. Linking creates a new item revision.
 
 Metadata of a pending file can be replaced with
-`PUT /pass/v1/file/{FileID}/metadata` and `{"Metadata"}`. Metadata of a linked
-file is replaced with
-`PUT /pass/v1/share/{id}/item/{itemID}/file/{fileID}/metadata`, re-encrypted
-with the same file key.
+`PUT /pass/v1/file/{FileID}/metadata` and `{"Metadata": "<B64>"}` →
+`{"Code": 1000, "File": {"FileID"}}`. Metadata of a linked file is replaced
+with `PUT /pass/v1/share/{id}/item/{itemID}/file/{fileID}/metadata` and
+`{"Metadata": "<B64>"}` (re-encrypted with the same file key) →
+`{"Code": 1000, "File": File}`.
 
 **Listing.** `GET /pass/v1/share/{id}/item/{itemID}/files[?Since=]` lists the
 current files. `…/revisions/files` lists files of every revision. Both return
@@ -8614,9 +10638,10 @@ current files. `…/revisions/files` lists files of every revision. Both return
 **Download.** Unwrap `FileKey` with the item key of rotation
 `ItemKeyRotation`, then decrypt `Metadata`. Fetch each chunk in `Index`
 order with
-`GET /pass/v1/share/{id}/item/{itemID}/file/{fileID}/chunk/{ChunkID}` (binary
-response). Decrypt each chunk with its index and the total chunk count, and
-concatenate the results.
+`GET /pass/v1/share/{id}/item/{itemID}/file/{fileID}/chunk/{ChunkID}`
+(clients MAY send `Content-Type: application/octet-stream`; binary response).
+Decrypt each chunk with its index and the total chunk count, and concatenate
+the results.
 
 **Restore** files from older revisions: re-wrap each file key with the
 latest item key, then send
@@ -8672,9 +10697,11 @@ URL, and *S* is the B64URL decoding of the fragment.
 2. Decrypt `ItemKey` with *S* (tag `itemkey`), then `Contents` with the item
    key (tag `itemcontent`).
 3. If `FilesToken` is set: `GET /pass/v1/public_link/files/{FilesToken}` →
-   `{"Files": {"Files": [File]}}`. For each file, unwrap `FileKey` with the
-   item key (tag `filekey`) and decrypt `Metadata`. Fetch the chunks with
-   `GET /pass/v1/public_link/files/{FilesToken}/{FileID}/{ChunkID}`.
+   `{"Files": {"Files": [File], "Total", "LastID"?}}`. For each file, unwrap
+   `FileKey` with the item key (tag `filekey`) and decrypt `Metadata`. Fetch
+   the chunks with
+   `GET /pass/v1/public_link/files/{FilesToken}/{FileID}/{ChunkID}`
+   (`Content-Type: application/octet-stream`).
 
 A link is unavailable once it has expired, or once `ReadCount` has reached
 `MaxReadCount`.
@@ -8701,7 +10728,8 @@ To create a login and its alias together, send
 `POST /pass/v1/share/{id}/item/with_alias` with
 `{"Alias": <custom alias request>, "Item": <login ItemCreateRequest>}` →
 `{"Bundle": {"Alias", "Item"}}`. `POST …/alias/random` with an
-ItemCreateRequest creates an alias with a Service-chosen address.
+ItemCreateRequest creates an alias with a Service-chosen address and returns
+`{"Code": 1000, "Item": ItemRevision}`.
 
 #### 18.13.2 Alias Details and Contacts
 
@@ -8713,10 +10741,10 @@ ItemCreateRequest creates an alias with a Service-chosen address.
 | `POST /pass/v1/share/{id}/alias/{itemID}/mailbox` | `{"MailboxIDs": [I]}` | `{"Item": details}` |
 | `PUT /pass/v1/share/{id}/alias/{itemID}/name` | `{"Name"}` | Sender name used when replying through the alias. |
 | `PUT /pass/v1/share/{id}/alias/{itemID}/note` | `{"Note"}` | Note stored in the alias service (distinct from the encrypted item note). |
-| `GET /pass/v1/share/{id}/alias/{itemID}/contact[?Since=<LastID>]` | — | `{"Contacts": [{"ID", "Name", "Blocked", "ReverseAlias", "Email", "CreateTime", "RepliedEmails", "ForwardedEmails", "BlockedEmails"}], "Total", "LastID"}` |
-| `POST /pass/v1/share/{id}/alias/{itemID}/contact` | `{"Email", "Name"?}` | `{"Contact"}`. `ReverseAlias` is the address to write to, so that mail reaches the contact as coming from the alias. |
-| `GET` / `DELETE /pass/v1/share/{id}/alias/{itemID}/contact/{contactID}` | — | |
-| `PUT /pass/v1/share/{id}/alias/{itemID}/contact/{contactID}/blocked` | `{"Blocked": B}` | `{"Contact"}` |
+| `GET /pass/v1/share/{id}/alias/{itemID}/contact[?Since=<LastID>]` | — | `{"Contacts": [{"ID", "Name", "Blocked", "ReverseAlias", "Email", "CreateTime", "RepliedEmails", "ForwardedEmails", "BlockedEmails"}], "Total", "LastID"}`. `LastID` is an integer; **`LastID = 0`** (not `null`) terminates pagination. |
+| `POST /pass/v1/share/{id}/alias/{itemID}/contact` | `{"Email", "Name"?}` | `{"Contact": {"ID", "Name"?, "Blocked", "ReverseAlias", "Email", "CreateTime"}}` (without stats fields). `ReverseAlias` is the address to write to, so that mail reaches the contact as coming from the alias. |
+| `GET` / `DELETE /pass/v1/share/{id}/alias/{itemID}/contact/{contactID}` | — | `GET` returns `{"Contact": ...}` (including stats fields); `DELETE` removes the contact. |
+| `PUT /pass/v1/share/{id}/alias/{itemID}/contact/{contactID}/blocked` | `{"Blocked": B}` | `{"Contact"}` (without stats fields) |
 
 #### 18.13.3 Mailboxes
 
@@ -8727,8 +10755,8 @@ A mailbox is a real address that receives alias mail.
 | `GET /pass/v1/user/alias/mailbox` | — | `{"Mailboxes": [{"MailboxID", "Email", "PendingEmail", "Verified", "IsDefault", "AliasCount", "CanBeEdited"}]}` |
 | `POST /pass/v1/user/alias/mailbox` | `{"Email"}` | `{"Mailbox"}`; a verification code is sent to the address. |
 | `POST /pass/v1/user/alias/mailbox/{id}/verify` | `{"Code"}` | `{"Mailbox"}` |
-| `GET /pass/v1/user/alias/mailbox/{id}/verify` | — | Resends the code. |
-| `PUT /pass/v1/user/alias/mailbox/{id}/email` | `{"Email"}` | Starts an email change (pending until verified). |
+| `GET /pass/v1/user/alias/mailbox/{id}/verify` | — | `{"Mailbox"}`; resends the code. |
+| `PUT /pass/v1/user/alias/mailbox/{id}/email` | `{"Email"}` | `{"Mailbox"}`; starts an email change (pending until verified). |
 | `DELETE /pass/v1/user/alias/mailbox/{id}/email` | — | Cancels a pending change. |
 | `DELETE /pass/v1/user/alias/mailbox/{id}` | `{"TransferMailboxID"?}` | Deletes the mailbox, optionally moving its aliases. |
 | `PUT /pass/v1/user/alias/settings/default_mailbox_id` | `{"DefaultMailboxID"}` | `{"Settings"}` |
@@ -8738,19 +10766,23 @@ A mailbox is a real address that receives alias mail.
 * `GET /pass/v1/user/alias/domain` →
   `{"Domains": [{"Domain", "IsCustom", "IsPremium", "MXVerified", "IsDefault"}]}`.
 * `GET /pass/v1/user/alias/settings` → `{"Settings": {"DefaultAliasDomain", "DefaultMailboxID"}}`.
-  `PUT …/settings/default_alias_domain` takes `{"DefaultAliasDomain"}`.
+  `PUT …/settings/default_alias_domain` takes `{"DefaultAliasDomain": S | null}`
+  (`null` clears it) → `{"Settings": {"DefaultAliasDomain", "DefaultMailboxID"}}`.
 * **Custom domains.** `GET /pass/v1/user/alias/custom_domain[?LastID=]` →
   `{"CustomDomains": {"Domains": [{"ID", "Domain", "VerificationRecord", "OwnershipVerified", "MxVerified", "DkimVerified", "SpfVerified", "DmarcVerified", "AliasCount", "CreateTime"}], "LastID", "Total"}}`.
   The cursor MAY be non-null on the last page, so iteration stops once
   `Total` domains have been read. `POST …/custom_domain` with `{"Domain"}`
-  creates a domain. `POST …/custom_domain/{id}` re-runs DNS verification →
+  creates a domain → `{"CustomDomain": CustomDomain}`. `POST …/custom_domain/{id}`
+  re-runs DNS verification →
   `{"CustomDomainValidation": {"OwnershipVerified", "MxVerified", "MxErrors", "SpfVerified", "SpfErrors", "DkimVerified", "DkimErrors", "DmarcVerified", "DmarcErrors", "VerificationErrors"}}`.
-  `GET` and `DELETE …/custom_domain/{id}` are also available.
+  `GET …/custom_domain/{id}` → `{"CustomDomain": CustomDomain}` and
+  `DELETE …/custom_domain/{id}` are also available.
 * **Domain settings.** `GET …/custom_domain/{id}/settings` →
   `{"Settings": {"ID", "CatchAll", "Mailboxes", "DefaultDisplayName", "RandomPrefixGeneration"}}`.
-  The setters take `PUT …/settings/catch_all` with `{"CatchAll"}`,
+  The setters all return `{"Settings": ...}` and take:
+  `PUT …/settings/catch_all` with `{"CatchAll"}`,
   `…/settings/mailboxes` with `{"MailboxIDs"}`, `…/settings/name` with
-  `{"Name"}`, and `…/settings/random_prefix` with
+  `{"Name": S | null}`, and `…/settings/random_prefix` with
   `{"RandomPrefixGeneration"}`.
 * `GET /pass/v1/user/alias/count` → `{"AliasCount": {"Total"}}`.
 
@@ -8765,10 +10797,11 @@ synchronised:
 * `GET /pass/v1/alias_sync/pending[?Since=]` →
   `{"PendingAliases": {"Aliases": [{"PendingAliasID", "AliasEmail", "AliasNote"}], "Total", "LastToken"}}`.
 * For each pending alias, the client builds and encrypts an alias item
-  (name = the alias email, note = `AliasNote`) and sends
-  `POST /pass/v1/alias_sync/share/{shareID}/create` with
+  (name = the alias email; note = `AliasNote` or empty — the reference web
+  client leaves the encrypted item note empty and reads the note from the alias
+  service) and sends `POST /pass/v1/alias_sync/share/{shareID}/create` with
   `{"Items": [{"PendingAliasID", "Item": ItemCreateRequest}]}` (≤ 100) →
-  `{"Revisions": {"RevisionsData": [...]}}`.
+  `{"Revisions": {"RevisionsData": [ItemRevision], "Total", "LastToken"}}`.
 * `GET /pass/v1/user/alias/missing` → `{"MissingAlias": [{"Email", "Note"}]}`
   lists aliases that have lost their item.
 
@@ -8838,8 +10871,8 @@ Weak, reused and second-factor-less passwords are detected locally. A user
 can exclude an item from all checks or from individual ones with the item
 flags of §18.8.2. Business clients report aggregate counts to the
 organisation with `POST /pass/v1/organization/report/client_data` and
-`{"ReusedPasswords", "Inactive2FA", "ExcludedItems", "WeakPasswords"}`. No
-item data is sent.
+`{"ReusedPasswords", "Inactive2FA", "ExcludedItems", "WeakPasswords", "CompromisedPasswords"?: I}`.
+No item data is sent.
 
 ### 18.15 Personal Access Tokens
 
@@ -8862,13 +10895,14 @@ holder know.
    `{"ShareID": <user's share>, "TargetType": 1, "ShareRoleID": "3", "Keys": [{"KeyRotation", "Key"}]}`
    → `{"Access": {"ShareID"}}`. Item grants use `TargetType` 2 and
    `TargetID`.
-5. `GET /pass/v1/personal-access-token/{patID}/access` →
+5. `GET /pass/v1/personal-access-token/{patID}/access[?Since=&PageSize=]` →
    `{"Shares": [{"ShareID", "VaultID", "TargetID", "TargetType", "ShareRoleID", "ExpireTime", "CreateTime", "ParentShareID"}], "LastToken"}`.
    `DELETE …/access/{ShareID}` revokes one grant; the `ShareID` here is the
    token-scoped share from the list, not the user's own share.
 6. `GET /account/v4/personal-access-token?IncludeExpired=1&Product=<PAT_PRODUCT>`
-   lists tokens. `DELETE /account/v4/personal-access-token/{patID}` deletes
-   one.
+   → `{"Code": 1000, "PersonalAccessTokens": {"PersonalAccessTokens": [PersonalAccessToken], "Total": I, "LastToken": S | null}}`
+   (note the double-nested `PersonalAccessTokens` key; `TokenMask` is an
+   integer). `DELETE /account/v4/personal-access-token/{patID}` deletes one.
 
 **Audit records.** Token holders record their actions with
 `POST /pass/v1/pat/monitor` and
@@ -8901,25 +10935,25 @@ Clients MUST enforce these policies locally. The Service MAY additionally
 enforce the policies it can observe (for example, sharing and vault
 creation).
 
-| Method & path | Body | Notes |
+| Method & path | Body | Response / Notes |
 |---|---|---|
-| `PUT /pass/v1/organization/settings` | any subset of the settings above, except `PasswordPolicy` | Administrators |
-| `PUT /pass/v1/organization/settings/password_policy` | `PasswordPolicy` | Administrators |
-| `GET /pass/v1/organization/report?Page=&PageSize=` | — | `{"Report": {"MemberReports": [{"PrimaryEmail", "CustomEmailBreachCount", "AddressBreachCount", "ItemsReport": {"OwnedVaultCount", "OwnedItemCount", "AccessibleItemCount", "AccessibleVaultCount"}, "MonitorReport", "LastActivityTime"}], "TotalMemberCount"}}` |
-| `GET /pass/v1/organization/report/user_shares` | — | Per-member sharing usage report. |
+| `PUT /pass/v1/organization/settings` | any subset of the settings above, except `PasswordPolicy` | Administrators. Returns `{"Organization": {"CanUpdate": bool, "Settings": ...}}`. |
+| `PUT /pass/v1/organization/settings/password_policy` | `PasswordPolicy` | Administrators. Returns `{"Organization": {"CanUpdate": bool, "Settings": ...}}`. |
+| `GET /pass/v1/organization/report[?Page=&PageSize=]` | — | `{"Report": {"MemberReports": [{"PrimaryEmail", "CustomEmailBreachCount": {"BreachEmailCount", "TotalBreachCount"}, "AddressBreachCount": {"BreachEmailCount", "TotalBreachCount"}, "ItemsReport": {"OwnedVaultCount", "OwnedItemCount", "AccessibleItemCount", "AccessibleVaultCount"}, "MonitorReport": {"UserID", "OrganizationID", "ReusedPasswords", "Inactive2FA", "ExcludedItems", "WeakPasswords", "ReportTime", "ClientVersion"}\|null, "LastActivityTime"}], "TotalMemberCount"}}` |
+| `GET /pass/v1/organization/report/user_shares` | — | `{"Report": ...}`: per-member sharing usage report. |
 | `GET /pass/v1/organization/urlpause[?Since=]` | — | `{"Entries": {"Entries": [{"EntryID", "Url", "Values", "CreateTime"}], "Total", "LastID"}}` |
 | `POST /pass/v1/organization/urlpause` | `{"Url", "Values"}` | `{"Entry"}` |
-| `PUT` / `DELETE /pass/v1/organization/urlpause/{id}` | `Values` / — | |
+| `PUT` / `DELETE /pass/v1/organization/urlpause/{id}` | top-level `Values` fields directly (`{"AutofillEnabled", ...}`) / — | |
 
 URL-pause `Values`:
 `{"AutofillEnabled", "Autofill2faEnabled", "AutofillAutosuggestEnabled", "AutosaveEnabled", "PasskeysEnabled"}`.
 These organisation-wide switches disable local autofill features on matching
 sites.
 
-### 18.17 Notifications and Miscellaneous Endpoints
+### 18.17 Notifications, Cross-Profile Calls and Static Assets
 
-* **In-app notifications.** `GET /pass/v1/notification` →
-  `{"Notifications": {"Notifications": [{"ID", "NotificationKey", "StartTime", "EndTime", "State", "Priority", "Content": {"ImageUrl", "DisplayType", "Title", "Message", "Theme", "Cta": {"Text", "Type": "internal_navigation"|"external_link", "Ref"}, "PromoContents"}}], "Total", "LastID"}}`.
+* **In-app notifications.** `GET /pass/v1/notification[?CountryCode=<ISO>]` →
+  `{"Notifications": {"Notifications": [{"ID", "NotificationKey", "StartTime", "EndTime", "State", "Priority", "Content": {"ImageUrl", "DisplayType", "Title", "Message", "Theme", "Cta": {"Text", "Type": "internal_navigation"|"external_link", "Ref"}, "PromoContents": {"StartMinimized": bool, "ClosePromoText", "MinimizedPromoText", "LightThemeContents": {"BackgroundImageUrl", "ContentImageUrl", "ClosePromoTextColor"}, "DarkThemeContents": {"BackgroundImageUrl", "ContentImageUrl", "ClosePromoTextColor"}} | null}}], "Total", "LastID"}}`.
   `State`: 0 unread, 1 read, 2 dismissed. `DisplayType`: 0 banner, 1 modal,
   2 promotion. `PUT /pass/v1/notification/{id}` with `{"State"}`.
   `PUT /pass/v1/user/inapp_notifications_disabled` with
@@ -8927,18 +10961,30 @@ sites.
   inside [`StartTime`, `EndTime`), and MUST open `external_link` targets only
   over `https`.
 * **Coupons.** `POST /pass/v1/user/coupon/redeem` with `{"Coupon"}`.
-* **Feature flags** as §16.6.13.
+* **Cross-profile endpoints used by the Vault Client:**
+  * `GET /feature/v2/frontend` (§16.6.13; browser extensions pass `browserFamily` and `webExtensionId`);
+  * `GET /core/v4/images/logo?Domain=<domain>&Size=32&Mode=light&MaxScaleUpFactor=4` (§16.6.11) for item favicons;
+  * `POST` / `DELETE /core/v4/settings/highsecurity` (§17.4.2) from the security monitor;
+  * `GET /core/v4/groups`, `GET /core/v4/groups/{id}`, `GET /core/v4/groups/{id}/members` (§D.9) for group shares;
+  * `GET /payments/v5/methods` (§17.24.7) for business trial payment checks;
+  * `GET /account/organization/events/pass`, `…/pass/event-types`, `…/export/pass` (§D.13) for organisation activity logs.
+* **Unauthenticated static assets and client updates (OPTIONAL, under `PASS_STATIC_BASE_URL`, §3.1):**
+  * `GET <base>/pass/agent-data/agent-instructions.md` (web fallback `/assets/agent-instructions.md`): Markdown instructions for automated agents using personal access tokens (§18.15).
+  * `GET <base>/PassDesktop/{platform}/{arch}/version.json` → `{"Releases": [{"Version", "RolloutPercentage", "CategoryName": "Stable"|"Beta"|"EarlyAccess", "File"?: [{"Url"}]}]}` and `GET <base>/PassDesktop/{platform}/{arch}[/beta]/RELEASES.json` (macOS auto-update feed): desktop application update manifests.
+  * `GET <base>/pass/popular-services/services.json` → `[{"title", "urls"}]`: extension onboarding service list.
+  * *Extension autofill / passkey assets (out of scope per §18.1):* `HEAD`/`GET <base>/pass/auto-detection/public_suffix_list.dat`, `HEAD`/`GET <base>/pass/auto-detection/rules.json`, `HEAD`/`GET <base>/pass/model-registry/model-registry.json`, `GET <base>/pass/model-artifacts/{modelId}/model-artifact.zip`, and W3C Related Origin Requests `GET https://{rpId}/.well-known/webauthn` → `{"origins": [S]}`.
 
 ### 18.18 Error Summary
 
 | Code | HTTP | Meaning / behaviour |
 |---|---|---|
 | 2001 | 422 | Invalid value. |
-| 2011 | 422 | Not allowed (on the access request: password manager unavailable for this account). |
-| 2026 | 422 | SRP failure; treat the session as invalid. |
+| 2011 | 422 | Not allowed (on `/user/access`: password manager unavailable for this account; on `/user/srp/auth`: incorrect extra password, retry allowed). |
+| 2026 | 422 | SRP failure / too many failed extra-password attempts; treat the session as invalid and force sign-out. |
 | 2501 | 422 | Object or share does not exist; drop it locally. |
-| 8002 | 422 | Wrong password. |
+| 8002 | 422 / 401 | With 422: wrong password. With 401: session invalid; mark inactive immediately without refreshing. |
 | 9108 | — | Extra password required (§18.3.3). |
+| 10021 | 422 | Invalid cookies during cookie-auth upgrade; treat the session as inactive. |
 | 12100 | 422 | Organisation requires a second factor (on the access request). |
 | 300001 | 422 | Not the latest key rotation; refresh share keys and retry. |
 | 300002 | 422 | Not the latest revision; re-fetch and retry. |
@@ -9146,6 +11192,30 @@ sites.
 48. **Sensitive-content hiding.** The hidden-sensitive-content share flag
     (§18.6.1) is a client-enforced restriction. The member holds the item keys
     and can technically decrypt every field.
+49. **Delegated access.** An emergency contact holds a copy of every user key
+    (§17.21), protected only by its own address keys. A user SHOULD choose
+    contacts with care and SHOULD keep a non-zero waiting period. Every
+    token MUST be verified with the required signature context against
+    Key-Transparency-verified keys; a recovery that proceeds on an
+    unverified key MUST have the user's explicit consent.
+50. **Organisation key.** Whoever unlocks the organisation key can read
+    every non-private member's keys and every group key (§D.2.4, §D.9.2).
+    Members MUST verify the organisation identity signature (§D.8.5) and
+    the unprivatization invitation (§D.3.3) before handing over keys.
+51. **Device secrets.** A device secret (§17.20.1) unlocks the account's
+    keys together with the Service-held encrypted secret. It MUST be kept in
+    the platform's secure credential store. Activations MUST compare the
+    confirmation code, which protects against an attacker who registers a
+    rogue device.
+52. **Persisted sessions.** A stored session blob (§17.19.6) is useless
+    without the Service-held client key, and the client key is useless
+    without the blob. A client MUST NOT store the two together.
+53. **Fork payload keys.** The key that decrypts a fork payload (§17.19.7)
+    travels outside the API (QR code or URL fragment). It MUST NOT be
+    logged or sent to the Service.
+54. **Payment data.** Card data is tokenised by the payment processor; the
+    API client handles only payment tokens (§17.24.5). A client MUST NOT
+    send raw card numbers to the Service API.
 
 ---
 
@@ -9560,8 +11630,9 @@ Bit 16 = request read receipt, bit 17 = attach public key, bit 18 = sign.
 
 ### C.34 Change-Notification Loop Types (§17.3.4)
 
-`core`, `mail`, `contacts`, `calendar`, `legacy`; other product-specific
-values exist and MUST be ignored by clients that do not use them.
+`core`, `mail`, `contacts`, `calendar`, `lumo`, `meet`, `legacy`; other
+product-specific values exist and MUST be ignored by clients that do not use
+them.
 
 ### C.35 Additional Address Types and States (§17.8)
 
@@ -9649,47 +11720,242 @@ Low: 0.00 ≤ severity < 0.33; medium: 0.33 ≤ severity < 0.67; high:
 ## 23. Appendix D — Organisation and Business-Account Endpoints (Optional)
 
 These endpoints serve accounts that belong to an organisation, and the
-administrators of such organisations. They are defined in the shared client
-API description; a mail client needs them only for business features (for
-example device approval, custom domains or administrator key access). All
-are authenticated. Types are as in §7. The wire formats below are normative;
-statements about the cryptographic meaning of individual fields are
-informative and derived from their names and from the related flows of
-§6.3 and §16.4.12.
+administrators of such organisations. A mail client needs them only for
+business features (for example device approval, custom domains or
+administrator key access); an administration client needs all of them. All
+are authenticated. Types are as in §7. Write endpoints marked **(P)** require
+the `password` scope (§17.3.2).
+
+Some resources are exposed both with and without the `/core/v4` prefix
+(§17.19.1). Where the reference client uses the unprefixed form, it is shown
+in brackets.
+
+**Organisation roles.** `User.Role` (and `Member.Role`) is 0 (no
+organisation), 1 (member) or 2 (administrator). Finer-grained administrative
+rights are granted through organisation roles (§D.10).
 
 ### D.1 Organisation
 
-| Method & path | Response |
-|---|---|
-| `GET /core/v4/organizations` | `{"Organization": {"Name", "DisplayName", "PlanName", "PlanFlags", "TwoFactorGracePeriod", "Theme", "Email", "MaxDomains", "MaxAddresses", "MaxCalendars", "MaxSpace", "MaxMembers", "MaxVPN", "Features", "Flags", "UsedDomains", "UsedAddresses", "UsedSpace", "AssignedSpace", "UsedMembers", "UsedVPN", "HasKeys"}}` (all fields optional) |
-| `GET /core/v4/organizations/settings` | `{"ShowName"?, "LogoID"?, "ShowScribeWritingAssistant"?}` |
-| `GET /core/v4/organizations/logo/{LogoID}` | Image bytes. |
-| `GET /core/v4/organizations/keys` | `{"PrivateKey"?, "LegacyPrivateKey"?, "PublicKey"?, "Token"?, "Signature"?, "SignatureAddress"?, "EncryptionAddressID"?, "FingerprintSignature"?, "FingerprintSignatureAddress"?, "AccessToOrgKey", "Passwordless", "ParentOrgToken"?, "ParentOrgTokenSignature"?}` |
-| `GET /core/v4/organizations/keys/signature` | `{"PublicKey", "FingerprintSignature", "FingerprintSignatureAddress"}` |
-| `PUT /core/v4/organizations/keys/signature` | Body `{"Signature", "AddressID"}`; empty response. |
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /core/v4/organizations` | — | `{"Organization": Organization}` |
+| `GET /core/v4/organizations/settings` | — | `OrganizationSettings` (top level) |
+| `PUT /core/v4/organizations/settings` | any subset of the writable settings below | `OrganizationSettings` |
+| `PUT /core/v4/organizations/name` | `{"Name"}` | |
+| `GET /core/v4/organizations/logo/{LogoID}` | — | Image bytes. |
+| `POST /core/v4/organizations/settings/logo` | `{"Image": "<B64 image>"}` | Sets the logo; `LogoID` changes. |
+| `DELETE /core/v4/organizations/settings/logo` | — | |
+| `PUT /core/v4/organizations/settings/logauth` | `{"LogAuth": 0\|1\|2}` | Authentication logging for every member (§17.4.7). |
+| `POST` / `DELETE /core/v4/organizations/settings/highsecurity` | — | Enables / disables enhanced protection for every member. |
+| `PUT /core/v4/organizations/require2fa` | `{"Require": 1\|2}` | Second factor required for administrators (1) or everyone (2). |
+| `DELETE /core/v4/organizations/require2fa` | — | Removes the requirement. |
+| `POST /core/v4/organizations/2fa/remind` | — | Mails a reminder to members without a second factor. |
+| `GET /core/v4/organizations/members/without-recovery/count` | — | `{"Count": I}`: number of members without any recovery method. |
+| `POST /core/v4/organizations/members/without-recovery/remind` | — | Mails those members a reminder. |
+| `GET /core/v4/organizations/keys/signature` | — | `{"PublicKey", "FingerprintSignature", "FingerprintSignatureAddress"}` (the **organisation identity**, §D.8.5) |
+| `PUT /core/v4/organizations/keys/signature` | `{"Signature", "AddressID"}` | |
 
-`AccessToOrgKey`: 0 = no key, 1 = active, 2 = missing, 3 = pending.
+**Organization** (all fields optional): `ID`, `Name`, `DisplayName`
+(deprecated), `Email`, `PlanName`, `VPNPlanName`, `PlanFlags` (bitmask of
+products included: 1 mail, 2 file storage, 4 VPN, 8 password manager, 16
+wallet, 64 assistant), `State` (0 disabled, 1 active, 2 delinquent),
+`IsBusiness`, `IsSubsidiary` (§D.12), `TwoFactorRequired` (0 none, 1
+administrators, 2 everyone), `TwoFactorGracePeriod` (seconds or null),
+`Theme`, `ToMigrate` (0, 1, 2: the organisation key must be migrated to the
+passwordless form, §D.8), `BrokenSKL`, `RequiresKey` (> 0: an organisation
+key must be set up), `RequiresDomain` (> 0: a custom domain is required),
+`HasKeys`, `IsScimEnabled`, `Features` (bit 1: catch-all addresses), `Flags`
+(bitmask: 1 loyalty, 2 special programme, 8 no scheduled cycle, 64 dissident, 128
+operator-owned, 256 phone support, 512 organisation key must be migrated,
+2048 deletion allowed), `Permissions`, `CreateTime`, `LoyaltyCounter`,
+`LoyaltyIncrementTime`, `InvitationsRemaining`, and the quota triples
+`Max…`, `Used…` and `Bonus…` for `Domains`, `Addresses`, `Calendars`,
+`Space`, `Members`, `VPN`, `AI`, `Lumo` (assistant seats) and `Meet`
+(conferencing seats), plus `AssignedSpace`, `MaxWallets`, `MaxSubWallets`
+and `MaxDedicatedIPs`.
 
-The organisation key is protected like an address key (§6.3): `Token` is
-encrypted to and signed by a key the member holds. `FingerprintSignature` is a
-signature by an administrator address over the organisation key fingerprint;
-members SHOULD verify it before trusting the organisation public key.
+**OrganizationSettings:** `ShowName`, `LogoID`, `ShowScribeWritingAssistant`,
+`VideoConferencingEnabled`, `MailCategoryViewEnabled`,
+`SSOBackupPasswordDisabled`, `PersonalAccessTokenCreationDisabled`,
+`PasswordReminderEnforced`, `LumoApiEnabled`,
+`ImpersonationDisabledForPasswordChange`, `AdminOptionalForPasswordChange`
+(booleans); `AllowedProducts` (product names, or `All`); `InvoiceEmail`
+(S|null) and `InvoiceEmailState` (0 disabled, 1 enabled, 2 bounced);
+`PasswordPolicies` (`[{"PolicyName", "State": 1 enabled|2 optional, "Parameters": {"MinimumCharacters"}|null}]`,
+§17.23.1); `LogAuth`; `HighSecurity` (0|1); and `OrganizationPolicy`
+(`{"Enforced": 0|1}`). All except `LogoID`, `LogAuth`, `HighSecurity` and
+`OrganizationPolicy` are writable through `PUT /core/v4/organizations/settings`.
+
+`AccessToOrgKey` (on the organisation key and on members): 0 no access
+(and none expected), 1 active, 2 missing (the member lacks the current
+copy), 3 pending (the member must activate an invitation, §D.8.3).
 
 ### D.2 Members
 
-`GET /core/v4/members` → `{"Members": [Member], "Total"?}`.
+#### D.2.1 Member Object and Queries
 
 **Member**: `ID`, `Role`, `State` (0 disabled, 1 enabled, 2 invited),
-`Private` (I), `Type`, `MaxSpace`, `MaxVPN`, `Name`, `UsedSpace`, `Self`
-(I), `ToMigrate`, `BrokenSKL`, `Subscriber`, `SSO`, `TwoFactorRequiredTime`
-(nullable), `2faStatus`, `Keys` (user keys, §7.1), `PublicKey` (nullable),
-`Permissions`, `AccessToOrgKey`, `NumAI`, `NumLumo` (nullable),
-`Unprivatization` (nullable, see D.3), `Addresses`
+`Private` (0 the organisation can read the member's keys, 1 it cannot),
+`Type` (0 own account that joined, 1 managed account created by the
+organisation), `Name`, `Self` (IntBool: the member is the requesting user),
+`Subscriber`, `SSO` (IntBool), `MaxSpace`, `UsedSpace`, `MaxVPN`, `NumAI`,
+`NumLumo`, `ToMigrate` (0|1|2), `BrokenSKL`, `TwoFactorRequiredTime`
+(nullable), `2faStatus` (bitmask: 1 TOTP, 2 FIDO2), `Keys` (user keys,
+§D.2.4), `PublicKey` (nullable), `Permissions`, `AccessToOrgKey`,
+`Unprivatization` (nullable, §D.3), `Flags` (bit 8: temporarily privatized
+during an organisation-key reset, §D.8.6) and `Addresses`
 (`[{"ID", "Email", "Status", "Type", "Permissions"}]`).
 
-`GET /core/v4/members/{memberID}/addresses[?Handles]` →
-`{"Addresses": [Address], "Total"?}`. `Handles` is a presence-only flag
-(sent without a value).
+| Method & path | Query / body | Response |
+|---|---|---|
+| `GET /core/v4/members` | `Page`, `PageSize`, `IncludeAddresses=1` | `{"Members": [Member], "Total"}`. Paged (§17.3.1). Large organisations need a generous timeout (the reference client allows 2 minutes per page). |
+| `GET /core/v4/members/{memberID}` | — | `{"Member"}`. `me` denotes the requesting user. |
+| `GET /core/v4/members/search` | `q` | `{"Members", "Total", "More"}` matching the keywords. When `More` is false, `Total` may be inaccurate for large results and the length of `Members` is authoritative. |
+| `GET /core/v4/members/search/summary` | `q`, `limit`?, `excludeGroupId`? | `{"MemberSummaries": [{"Name", "Email", "ID"}]}`: short member summaries, for example to add to a group. |
+| `GET /core/v4/members/{memberID}/addresses` | `Page`, `PageSize`, `Handles` (presence-only flag) | `{"Addresses": [Address], "Total"}`. Paged. |
+| `POST /core/v4/members/addresses/available` | `{"Local", "Domain"}` | Code 1000 if free. HTTP 409: taken. HTTP 422: not a valid address. |
+
+#### D.2.2 Creating Members
+
+`POST /core/v4/members` creates a member. Three modes exist:
+
+| Mode | Body | Notes |
+|---|---|---|
+| Password | `{"Name", "Private": 0\|1, "MaxSpace", "MaxVPN", "MaxAI", "MaxLumo", "TemporaryPassword": false}` plus an SRP verifier `Auth` for the initial password | The verifier is merged into the body as for any SRP-verified request. |
+| Joining link | the same with `"TemporaryPassword": true` and no `Auth` | The member activates the account through a joining link (§17.22.3). |
+| Invitation | `{"Name", "MaxSpace", "MaxVPN", "MaxAI", "MaxLumo", "Invitation": {"Email", "Data", "Signature", "PrivateIntent"}}` | The person at `Email` sets up the account. `Data` and `Signature` are the unprivatization invitation (§D.3.2). |
+
+Response: `{"Member"}`. Then, for each address:
+`POST /core/v4/members/{memberID}/addresses` with
+`{"Local", "Domain", "DisableE2EE"?}` → `{"Address"}`.
+
+For a non-private member created with a password or joining link, the
+administrator then generates the member's keys (§D.2.4). Private members
+generate their own keys at first login (§16.4.3). An invited member's keys
+are generated by the member when accepting (§D.3).
+
+The reference client first checks every requested address with
+`…/addresses/available`.
+
+#### D.2.3 Member Management
+
+| Method & path | Body | Notes |
+|---|---|---|
+| `PUT /core/v4/members/{id}/name` | `{"Name"}` | |
+| `PUT /core/v4/members/{id}/quota` | `{"MaxSpace"}` | Bytes. |
+| `PUT /core/v4/members/{id}/vpn` | `{"MaxVPN"}` | |
+| `PUT /core/v4/members/{id}/ai`, `…/lumo` | `{"MaxAI"}`, `{"MaxLumo"}` | Assistant seats (0 or 1). |
+| `GET /core/v4/members/lumo-api` | query `Page`, `PageSize` (≤ 150) | `{"Total": I, "Members": [{"MemberID": S, "LumoApiEnabled": bool}]}`. |
+| `PUT /core/v4/members/{id}/lumo-api`, `PUT /core/v4/members/lumo-api` | `{"LumoApiEnabled": bool}` / `{"LumoApiEnabled": bool, "AllMembers": true}` | Per-member or organisation-wide AI API access toggle. |
+| `PUT /core/v4/members/{id}/role` | `{"Role"}` plus, in passwordless organisations, `OrganizationKeyActivation` or `OrganizationKeyInvitation` (§D.8.3) when promoting | Promotion to administrator (2) or demotion to member (1). |
+| `POST /core/v4/members/org-key-demotions` | `{"MemberIDs": [...]}` | Removes the organisation-key copy of up to 1 000 members that no longer need it, except the requesting administrator. Runs asynchronously. |
+| `PUT /core/v4/members/{id}/disable`, `…/enable` | — | |
+| `DELETE /core/v4/members/{id}` | — | Deletes the member account (or cancels an invitation). |
+| `PUT /core/v4/members/{id}/privatize` | `{"OrgKeyResetPrivatization"?: bool}` | Removes the organisation's copy of the member's keys; the member becomes private. Irreversible without the member's consent (§D.3). |
+| `POST` / `DELETE /core/v4/members/{id}/saml` | — | Switches the member to / from SSO login. |
+| `DELETE /core/v4/members/{id}/sessions` [`/members/{id}/sessions`] | — | Revokes every session of the member. |
+| `POST /core/v4/members/invitations` | `{"Email", "MaxSpace", "MaxAI"?, "MaxLumo"?, "MaxVPN"?}` | Invites an existing account to join (it receives a user invitation, §17.22.1). |
+| `PUT /core/v4/members/invitations/{memberID}` | `{"MaxSpace", "MaxVPN"?}` | Edits a pending invitation. |
+
+#### D.2.4 Member Keys (Non-Private Members)
+
+The organisation holds a copy of every key of a non-private member, through
+**member tokens**:
+
+* A **member token** is 128 random octets, B64-encoded. Its encrypted form is
+  an armored OpenPGP message of the token text (trailing spaces stripped),
+  encrypted to **and** signed with the organisation key. When decrypting, a
+  valid signature by the organisation key is REQUIRED.
+* The member's user key exists twice: `PrivateKey` (protected with the
+  member's salted key passphrase, as for any user) and an organisation copy
+  protected with a member token, whose encrypted form is the user key's
+  `Token`.
+* Address keys use the token scheme of §6.3. Their `Token` is encrypted to
+  **both** the member's primary user key and the organisation key, and
+  carries two detached signatures over the token: `Signature` (by the
+  member's primary user key) and `OrgSignature` (by the organisation key),
+  both created at the same time as the encryption.
+
+**Unlocking as an administrator.** Decrypt each user key's `Token` with the
+organisation key (signature REQUIRED), and unlock the organisation copy with
+the result. For address keys, decrypt `Token` with the member's user keys
+and verify `Signature`, as in §6.3. Legacy address keys without `Signature`
+store a member token in `Token`, decrypted with the organisation key.
+
+**Setting up a member's keys.** Administrators only, with the organisation
+key unlocked, for a member with `Private` = 0, no keys, and not `SSO`:
+
+1. Draw a key salt and derive the member's salted key passphrase from the
+   initial password (§6.2). Generate the user key protected with it.
+2. Draw a member token *m*; export the user key protected with *m*
+   (`OrgPrivateKey`) and encrypt *m* (`OrgToken`).
+3. For every member address: draw a 32-octet hex token, encrypt it to the
+   new user key and the organisation key, sign it with both, generate the
+   address key protected with it, and build a signed key list (§17.6.3)
+   with that key as primary.
+4. `POST /core/v4/members/{memberID}/keys/setup` [`/members/{memberID}/keys/setup`]:
+
+```json
+{ "KeySalt": "<B64>",
+  "UserKey": { "PrivateKey": "<armored>", "OrgPrivateKey": "<armored>", "OrgToken": "<armored>" },
+  "AddressKeys": [ { "AddressID", "PrivateKey", "Token", "Signature", "OrgSignature", "SignedKeyList" } ] }
+```
+
+   with an SRP verifier for the initial password merged in. For a
+   joining-link member (§D.2.2), the verifier is omitted. Response:
+   `{"Member"}`.
+
+An older body form (`PrimaryKey: {"UserKey", "MemberKey", "Token"}` and
+address entries `{"AddressID", "UserKey", "MemberKey", "Token", "SignedKeyList"}`)
+exists for legacy organisations and SHOULD NOT be produced.
+
+**Adding an address key to a member.**
+`POST /core/v4/members/{memberID}/keys` [`/members/{memberID}/keys`] with
+`{"AddressID", "PrivateKey", "Token", "Signature", "OrgSignature", "Primary", "SignedKeyList"}`
+→ `{"MemberKey": {"ID", ...}}`. The legacy form sends `Activation` (a member
+token encrypted to the member's user key), `UserKey`, `MemberKey` and
+`Token` instead. While `Activation` is set on an address key, the member's
+own client unlocks it with the activation token (§17.6.1).
+
+**Migrating a member's legacy address keys.**
+`POST /core/v4/members/{memberID}/keys/migrate` [`/members/{memberID}/keys/migrate`]
+with `{"AddressKeys": [{"ID", "PrivateKey", "Token", "Signature", "OrgSignature"}], "SignedKeyLists": {"<addressID>": SKL}}`
+(the administrator counterpart of §17.6.8).
+
+#### D.2.5 Acting as a Member
+
+`POST /core/v4/members/{memberID}/auth` with `{"Unlock"?: bool}` →
+`{"UID", "LocalID"}` creates a session on the member's account for the
+administrator (non-private members only). `Unlock` = true also grants the
+scopes needed for the member's sensitive changes. In that session the User
+object carries `OrganizationPrivateKey`: the organisation key, protected
+with the organisation-key passphrase (§D.8.2). The administrator unlocks it,
+then the member's keys as in §D.2.4. Such a session lacks the `self` scope
+and MUST NOT perform key-format upgrades (§17.6.9), delegated-access grants
+or recovery-phrase changes.
+
+**Changing a member's password.** In a member session obtained with
+`Unlock` = true:
+
+1. Unlock the member's user and address keys through the organisation key
+   (§D.2.4).
+2. Draw a new key salt, derive the new salted key passphrase and build the
+   key payload of §17.28.9:
+   * token-based address keys: only the user keys are re-protected
+     (`UserKeys`); the address keys are untouched, because their tokens are
+     encrypted to the user keys;
+   * legacy address keys: `Keys` contains the user keys and every address
+     key that could be unlocked, re-protected. Legacy keys whose `Token` is
+     a member token are unlocked through the organisation key and are
+     included. Address keys with neither `Token` nor `Signature` cannot be
+     reached by an administrator; they are omitted and stay protected by the
+     member's previous password;
+   * `OrganizationKey` is never sent here in passwordless organisations.
+3. If the member has a second factor, the reference client first removes
+   it with `PUT /core/v4/settings/2fa` and `{"PersistPasswordScope": true}`,
+   so that the member can sign in with the new password alone.
+4. Send `PUT /core/v4/keys/private` (§16.4.7) with an SRP verifier for the
+   new password merged in.
 
 ### D.3 Administrator Key Access ("Unprivatization")
 
@@ -9697,83 +11963,619 @@ An organisation can hold copies of a member's keys, so that administrators
 can recover the member's data. Turning a private member into a managed one
 is called **unprivatization**; it requires the member's consent.
 
-**State** values: 0 = declined, 1 = pending, 2 = ready.
+#### D.3.1 Endpoints
 
 | Method & path | Body | Response |
 |---|---|---|
-| `GET /core/v4/members/me/unprivatize` | — | `{"State", "InvitationData"?, "InvitationSignature"?, "InvitationEmail"?, "AdminEmail", "OrgKeyFingerprintSignature"?, "OrgPublicKey"?, "PrivateIntent"}` |
-| `POST /core/v4/members/{memberID}/unprivatize` | `{"InvitationData", "InvitationSignature"}` | `{}` |
-| `POST /core/v4/members/{memberID}/keys/unprivatize` | see below | — |
+| `GET /core/v4/members/me/unprivatize` | — | `{"State", "InvitationData", "InvitationSignature", "InvitationEmail", "AdminEmail", "OrgKeyFingerprintSignature", "OrgPublicKey", "PrivateIntent"}` |
+| `POST /core/v4/members/me/unprivatize` | `{"OrgUserKeys": [armored], "OrgActivationToken"}` | Member accepts. |
+| `DELETE /core/v4/members/me/unprivatize` | — | Member declines. |
+| `POST /core/v4/members/{memberID}/unprivatize` | `{"InvitationData", "InvitationSignature"}` | Administrator asks. |
+| `DELETE /core/v4/members/{memberID}/unprivatize` | — | Administrator withdraws the request. |
+| `POST /core/v4/members/{memberID}/unprivatize/resend` | — | Resends the request email. |
+| `POST /core/v4/members/{memberID}/keys/unprivatize` | see §D.3.4 | Administrator stores the organisation copies. |
 
-Key upload body:
+**State** values: 1 = pending (waiting for the member), 2 = ready (the
+member accepted; the administrator must finish). The `Member.Unprivatization`
+object carries `State`, `PrivateKeys` (armored array, null until accepted;
+older servers/clients MAY carry singular `PrivateKey`), `ActivationToken`,
+`PrivateIntent`, `InvitationData`, `InvitationSignature` and `InvitationEmail`.
+
+When `PrivateIntent` is true the member asked to stay private; the response
+then carries null `InvitationData`, `InvitationSignature`,
+`OrgKeyFingerprintSignature` and `OrgPublicKey`, and the member's client
+MUST NOT upload keys.
+
+#### D.3.2 Invitation Data
+
+`InvitationData` is the compact JSON text `{"Address": S, "Revision": I, "Admin"?: true}`:
+the member address the invitation is for, the signed-key-list revision that
+address is expected to have, and whether the member will be an
+administrator. `Revision` is the latest revision of the address's signed key
+lists (§17.7.2) plus 1 when keys are about to be created (new member), or 1
+if no list exists yet.
+
+`InvitationSignature` is an armored detached signature over the
+`InvitationData` text, made with the **organisation key**, with the critical
+signature context `account.unprivatization-invitation-data`.
+
+#### D.3.3 Member Side
+
+1. `GET /core/v4/members/me/unprivatize`. If `PrivateIntent`: stop.
+2. Import `OrgPublicKey`. Fetch the administrator's verified public keys
+   by `AdminEmail` (§17.7.7). `OrgKeyFingerprintSignature` MUST verify with
+   them as an organisation identity signature (§D.8.5).
+3. If `InvitationData` is null (organisations with single sign-on), the
+   invitation address is the user's first address and steps 4–5 are skipped.
+4. `InvitationSignature` MUST verify over `InvitationData` with
+   `OrgPublicKey` (context `account.unprivatization-invitation-data`).
+5. The invitation address MUST be one of the user's addresses. Where the
+   revision is checked, the address's current `SignedKeyList.Revision` (plus
+   1 for a member creating keys now) MUST equal `Revision`.
+6. Draw an activation token *a*: 32 random octets, lower-case hex.
+   `OrgActivationToken` = *a* encrypted to `OrgPublicKey` and signed with the
+   primary key of the invitation address, critical signature context
+   `account.key-token.user-unprivatization`. `OrgUserKeys` = every unlocked
+   user key protected with *a*.
+7. Accept: `POST /core/v4/members/me/unprivatize`.
+
+**During first key setup** (invited member, §D.2.2), the member instead
+generates its keys (§16.4.3) and sends the setup request with three extra
+properties: `OrgActivationToken`, `OrgPrimaryUserKey` (the new primary user
+key protected with *a*) and, for device-bound sessions, `EncryptedSecret`.
+
+#### D.3.4 Administrator Side
+
+When `Member.Unprivatization.State` = 2:
+
+1. If `InvitationData` is present, verify `InvitationSignature` with the
+   organisation key, parse it, and fetch the verified public keys of
+   `Address` (§17.7.7). The activation token MUST be signed by those keys.
+   With null `InvitationData` (single sign-on), signature verification of
+   the activation token is skipped.
+2. Decrypt `ActivationToken` with the organisation key (signature
+   requirement as in step 1, context `account.key-token.user-unprivatization`)
+   → *a*. Unlock each of `PrivateKeys` with *a*.
+3. Draw a member token *m* (§D.2.4). Re-protect each user key with *m*.
+4. For each address key of the member: decrypt the `Token` key packet with
+   the member's user keys, re-encrypt the same session key to the
+   organisation key (`OrgTokenKeyPacket`, B64 binary PKESK), and sign the
+   token plaintext with the organisation key (`OrgSignature`).
+5. If the member is to be an administrator in a passwordless organisation,
+   add `OrganizationKeyActivation` (§D.8.3) made for the member's primary
+   user key.
+6. `POST /core/v4/members/{memberID}/keys/unprivatize`:
 
 ```json
 {
-  "UserKeys": [ { "OrgPrivateKey": "<armored>", "OrgToken": "<armored>" } ],
+  "UserKeys": [ { "OrgPrivateKey": "<armored, protected with m>", "OrgToken": "<m encrypted to and signed by the org key>" } ],
   "AddressKeys": [ { "AddressKeyID": "...", "OrgTokenKeyPacket": "<B64>", "OrgSignature": "<armored>" } ],
   "OrganizationKeyActivation": { "TokenKeyPacket": "<B64>", "Signature": "<armored>" }
 }
 ```
 
-* `OrgPrivateKey` is the member's user key re-protected with a token, and
-  `OrgToken` is that token encrypted to the organisation key.
-* For address keys, `OrgTokenKeyPacket` re-encrypts the existing token's
-  session key to the organisation key; `OrgSignature` signs the token.
-* `OrganizationKeyActivation` is optional.
-
-A member MUST verify `InvitationSignature` over `InvitationData` and
-`OrgKeyFingerprintSignature` over the organisation key fingerprint before
-accepting. `PrivateIntent` = true indicates that the member asked to remain
-private; a client SHOULD require explicit confirmation before uploading keys
-in that case.
+A member in state 2 without `InvitationData` (manual approval) SHOULD be
+completed before the administrator acts on the member (signing in as the
+member, password change, device approval).
 
 ### D.4 Member Devices
 
-Administrator counterparts of §16.4.12:
+Administrator counterparts of §16.4.12 and §17.20:
 
 | Method & path | Body | Response |
 |---|---|---|
-| `GET /core/v4/members/devices/pending` | — | `{"MemberAuthDevices": [AuthDevice]}` |
+| `GET /core/v4/members/devices/pending` | — | `{"MemberAuthDevices": [AuthDevice + MemberID]}` |
+| `GET /core/v4/members/devices/{deviceID}` | — | `{"MemberAuthDevice"}` |
 | `GET /core/v4/members/{memberID}/devices` | — | `{"AuthDevices": [AuthDevice]}` |
 | `POST /core/v4/members/{memberID}/devices/reset` | `{"AuthDeviceID", "EncryptedSecret", "UserKeys": [{"ID", "PrivateKey"}]}` | — |
+| `POST /core/v4/members/{memberID}/recovery/devices/reset` | same | — (recovery devices, `IsRecovery` = true) |
 | `PUT /core/v4/members/{memberID}/devices/{deviceID}/reject` | — | — |
 | `DELETE /core/v4/members/{memberID}/devices/{deviceID}` | — | — |
 | `DELETE /core/v4/members/{memberID}/devices` | — | — (all devices of the member) |
 
-The reset operation activates a member device: the administrator, holding the
-member's keys through the organisation, re-protects the member's user keys
-and provides the device's `EncryptedSecret`.
+**Activating a member device** (organisation key unlocked):
+
+1. Complete a pending manual unprivatization of the member first (§D.3.4).
+2. Unlock the member's user and address keys (§D.2.4).
+3. Decrypt the device's `ActivationToken` with the keys of address
+   `ActivationAddressID` → device secret *D* (§17.20.1).
+4. The administrator MUST obtain the device's confirmation code from the
+   member and compare it with the code computed from *D*. A mismatch MUST
+   abort.
+5. Draw a random 16-character password, derive a salted key passphrase *p*
+   from it with a fresh salt (§6.2; neither the password nor the salt is
+   sent), and re-protect every member user key with *p*.
+6. `EncryptedSecret` = *p* encrypted with *D* (§17.20.1). Send the reset
+   request (the `recovery/…` form for recovery devices).
 
 ### D.5 Custom Domains
 
-**Domain** object: `ID`, `DomainName`, `Type`, `State`, `LastActiveTime`,
-`CheckTime`, `WarnTime`, `VerifyCode`, `VerifyState` (0 default, 1 exists,
-2 good), `MxState`, `SpfState`, `DmarcState`, `DKIM`
-(`{"State", "Config": [{"Hostname", "CNAME"?, "Key"?: {"ID", "Selector", "PublicKey", "Algorithm", "State", "DNSState", "CreateTime"}}]}`)
-and `Flags` (`{"mail-intent": bool, "sso-intent": bool, "dark-web-monitoring": bool}`).
+**Domain** object: `ID`, `DomainName`, `Type` (I), `State` (0 default, 1 verified, 2
+warning: DNS changed after verification), `CheckTime`, `LastActiveTime`,
+`WarnTime`, `VerifyCode` (the TXT record value proving ownership),
+`VerifyState` (0 none, 1 record present but wrong, 2 good), `MxState` (0
+none, 1 set without the Service, 2 includes the Service with wrong priority,
+3 good, 4 backup MX highest), `SpfState` (0 none, 1 record without the
+Service, 2 several records, 3 good), `DmarcState` (0 none, 1 wrong format,
+2 several records, 3 good, 4 good with relaxed alignment), `DKIM`
+(`{"State": 0 default|3 error|4 good|5 delegated|6 warning, "Config": [{"Hostname", "CNAME", "Key": {"ID", "Selector", "PublicKey", "Algorithm", "State": I, "DNSState", "CreateTime"}|null}]}`)
+and `Flags` (`{"mail-intent", "sso-intent", "dark-web-monitoring": bool}`).
 
 | Method & path | Body | Response |
 |---|---|---|
-| `GET /core/v4/domains` | — | `{"Domains": [Domain], "Total"}` |
-| `GET /core/v4/domains/{id}[?Refresh=0\|1]` | — | `{"Domain": Domain}` (`Refresh=1` re-checks DNS) |
-| `POST /core/v4/domains` | `{"Name", "AllowedForMail"?, "AllowedForSSO"?}` | `{"Domain": Domain}` |
-| `PUT /core/v4/domains/{id}` | `{"AllowedForMail"?, "AllowedForSSO"?}` | `{"Domain": Domain}` |
-| `PUT /core/v4/domains/{id}/flags` | `{"AllowedForMail"?, "AllowedForSSO"?}` | `{"Domain": Domain}` |
+| `GET /core/v4/domains` [`/domains`] | `Page`, `PageSize` | `{"Domains": [Domain], "Total"}` |
+| `GET /core/v4/domains/{id}[?Refresh=0\|1]` | — | `{"Domain"}` (`Refresh=1` re-checks DNS now) |
+| `POST /core/v4/domains` | `{"Name", "AllowedForMail"?, "AllowedForSSO"?}` | `{"Domain"}` |
+| `PUT /core/v4/domains/{id}` | `{"AllowedForMail"?, "AllowedForSSO"?}` | `{"Domain"}` |
+| `PUT /core/v4/domains/{id}/flags` | `{"AllowedForMail"?, "AllowedForSSO"?}` | `{"Domain"}` |
+| `DELETE /core/v4/domains/{id}` | — | |
+| `GET /core/v4/domains/{id}/addresses` | `Page`, `PageSize` | `{"Addresses", "Total"}` |
+| `PUT /core/v4/domains/{id}/catchall` | `{"AddressID": S\|null}` | Sets or clears the catch-all address. |
+| `GET /core/v4/domains/{id}/registrar` | — | `{"RegistrarID": I\|null}`: the registrar, if known, so DNS set-up help can be targeted. |
+| `GET /core/v4/domains/available[?Type=]` | — | `{"Domains": [S]}`: Service-hosted domains available for new addresses. |
+| `GET /core/v4/domains/premium` | — | `{"Domains": [S]}`: premium short domains. |
 
-### D.6 SAML
+### D.6 Single Sign-On (SAML) and Directory Provisioning
 
-* `POST /core/v4/saml/setup/fields` with
-  `{"DomainID", "SSOURL", "SSOEntityID", "Certificate", "Type": 1|2}`
-  (1 = default, 2 = academic federation) →
-  `{"SSO": {"ID", "SSOURL", "SSOEntityID", "IssuerID", "Certificate", "DomainID", "SCIMOauthClientID"?, "CallbackURL", "AllowedDomain", "SendSubject", "Enabled", "Type", "EdugainAffiliations": [...]}}`.
-* `POST /core/v4/members/{memberID}/saml` with an empty object switches the
-  member to SSO login; response `{}`.
+**SSO** configuration: `ID`, `DomainID`, `Type` (1 default, 2 academic
+federation), `SSOURL`, `SSOEntityID`, `IssuerID`, `Certificate`,
+`CallbackURL`, `AllowedDomain`, `SendSubject`, `Enabled`,
+`SCIMOauthClientID` (S|null) and `EdugainAffiliations` (subset of
+`student`, `faculty`, `staff`, `alum`, `affiliate`, `employee`,
+`library-walk-in`).
+
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /core/v4/saml/configs` | — | `{"Configs": [SSO]}` |
+| `GET /core/v4/saml/sp/info` | — | `{"EntityID", "CallbackURL"}`: the Service-provider values to enter at the identity provider. |
+| `GET /core/v4/saml/edugain/info` | — | Organisations of the academic federation (`[{"EntityId", "Name"}]`). |
+| `POST /core/v4/saml/setup/url` | `{"DomainID", "MetadataURL"}` | `{"SSO"}`: configuration from the IdP metadata URL. |
+| `POST /core/v4/saml/setup/xml` | `{"DomainID", "XML"}` | `{"SSO"}`: from IdP metadata XML. |
+| `POST /core/v4/saml/setup/fields` | `{"DomainID", "SSOURL", "SSOEntityID", "Certificate", "Type": 1}` or `{"DomainID", "SSOEntityID", "EdugainAffiliations", "Type": 2}` | `{"SSO"}` |
+| `PUT /core/v4/saml/configs/{id}/fields` | `{"DomainID", "SSOURL", "SSOEntityID", "Certificate"}` | |
+| `PUT /core/v4/saml/configs/{id}/delete` | — | Removes the configuration. |
+| `POST` / `DELETE /core/v4/members/{memberID}/saml` | — | Member to / from SSO (§D.2.3). |
+
+A configuration can be tested by running the SSO flow (§16.4.13,
+§17.19.3) and sending the resulting token to `POST /auth/v4`; the
+response proves the configuration works.
+
+**Directory provisioning (SCIM 2.0).**
+`GET /core/v4/organizations/scim` → `{"SCIMBaseURL", "State": 0|1}`;
+`POST /core/v4/organizations/scim` with `{"Password"}` sets it up;
+`PUT /core/v4/organizations/scim` with `{"State": 1, "Password"}` or
+`{"State": 0}` rotates the credential or disables it. Groups and members
+created by provisioning carry the SCIM flag (§D.9).
 
 ### D.7 Address Settings
 
 `PUT /core/v4/addresses/{id}` with `{"DisplayName"?, "Signature"?}` updates
 an address's display name and HTML signature. (This endpoint is not specific
-to organisations.)
+to organisations.) Administrators create member addresses with
+`POST /core/v4/members/{memberID}/addresses` (§D.2.2) and set their
+encryption flags with `PUT /core/v4/addresses/{id}/encryption` (§17.6.5).
+
+### D.8 Organisation Keys
+
+The **organisation key** is an OpenPGP key pair whose user ID is the fixed
+value `not_for_email_use@domain.tld` (name and email). It decrypts member
+tokens (§D.2.4) and group-address tokens (§D.9.2).
+
+#### D.8.1 Key Object
+
+`GET /core/v4/organizations/keys` →
+`{"PrivateKey"?, "LegacyPrivateKey"?, "PublicKey"?, "Token"?, "Signature"?, "SignatureAddress"?, "EncryptionAddressID"?, "FingerprintSignature"?, "FingerprintSignatureAddress"?, "AccessToOrgKey", "Passwordless", "ParentOrgToken"?, "ParentOrgTokenSignature"?}`.
+
+Two protection forms exist:
+
+* **Legacy (password-based):** `PrivateKey` is protected with the salted key
+  passphrase of the administrator who set it up; every administrator shares
+  that passphrase. A **backup** copy protected with a separate backup
+  password exists: `GET /core/v4/organizations/keys/backup` →
+  `{"PrivateKey", "KeySalt"}`.
+* **Passwordless:** `Passwordless` is true, or `Token`, `Signature` and
+  `PrivateKey` are all present. `PrivateKey` is protected with an
+  **organisation token** (32 random octets, lower-case hex). `Token` is that
+  token encrypted to the administrator's primary user key; `Signature` is a
+  detached signature over it with the critical context
+  `account.key-token.organization`.
+
+`LegacyPrivateKey`, when present, is the legacy copy and is unlocked with
+the administrator's key password.
+
+#### D.8.2 Unlocking
+
+* Legacy: unlock `LegacyPrivateKey` (if present) or `PrivateKey` with the
+  administrator's salted key passphrase.
+* Passwordless: decrypt `Token` with the user keys, verify `Signature` with
+  them (context `account.key-token.organization`, REQUIRED), and unlock
+  `PrivateKey` with the token.
+
+The resulting passphrase (salted key passphrase or organisation token) is
+the **organisation-key passphrase**. It also unlocks
+`User.OrganizationPrivateKey` in member sessions (§D.2.5).
+
+#### D.8.3 Sharing the Key With Administrators (Passwordless)
+
+The organisation token is shared by re-encrypting its session key, without
+changing the token's data packet:
+
+* **Activation** (`OrganizationKeyActivation`), for a member whose keys the
+  organisation can read: `{"TokenKeyPacket": "<B64 PKESK to the member's primary user key>", "Signature": "<detached signature over the token by that same key>"}`.
+* **Invitation** (`OrganizationKeyInvitation`), for a private member:
+  `{"TokenKeyPacket": "<B64 PKESK to the public key of one of the member's addresses>", "Signature": "<signature by an address key of the inviting administrator>", "SignatureAddressID", "EncryptionAddressID"}`.
+
+Both signatures carry the critical context `account.key-token.organization`.
+
+**Accepting an invitation** (`AccessToOrgKey` = 3). The invited
+administrator:
+
+1. Reads `Token`, `Signature`, `SignatureAddress` (email of the inviting
+   administrator) and `EncryptionAddressID` from the key object.
+2. Fetches the verified public keys of `SignatureAddress` (§17.7.7). If
+   there are none, it cannot proceed yet.
+3. Decrypts the session key of `Token` with the keys of
+   `EncryptionAddressID`, decrypts the token, and verifies `Signature` with
+   the inviter's keys (context REQUIRED).
+4. Re-encrypts the session key to its own primary user key and signs the
+   token with it, then sends `PUT /core/v4/organizations/keys/activate`
+   with `{"TokenKeyPacket", "Signature"}`.
+
+For legacy organisations, `PUT /core/v4/organizations/keys/activate` with
+`{"PrivateKey"}` stores the key re-protected with the administrator's own
+key passphrase.
+
+#### D.8.4 Creating and Replacing the Key
+
+**Legacy:** generate the key, protect it with the administrator's key
+passphrase, protect a copy with a backup password (fresh key salt, §6.2),
+and send `POST /core/v4/organizations/keys` with
+`{"PrivateKey", "BackupPrivateKey", "BackupKeySalt", "Members", "GroupAddressKeyTokens"}`
+(or the older `Tokens: [{"ID", "Token"}]` instead of `Members`).
+`POST /core/v4/organizations/keys/backup` with `{"PrivateKey", "KeySalt"}`
+replaces only the backup copy.
+
+**Passwordless:** generate an organisation token, encrypt it to the primary
+user key and sign it (context `account.key-token.organization`), generate
+the key protected with the token, and send `POST /core/v4/organizations/keys`
+(creation or reset) or `PUT /core/v4/organizations/keys` (rotation):
+
+```json
+{ "PrivateKey": "<armored>", "Token": "<armored>", "Signature": "<armored>",
+  "Members": [ { "ID": "<memberID>",
+                 "UserKeyTokens": [ { "ID": "<user key id>", "Token": "<member token re-encrypted>" } ],
+                 "AddressKeyTokens": [ { "ID", "Token", "Signature", "OrgSignature" } ] } ],
+  "AdminInvitations": [ { "MemberID", "TokenKeyPacket", "Signature", "SignatureAddressID", "EncryptionAddressID" } ],
+  "AdminActivations": [ { "MemberID", "TokenKeyPacket", "Signature" } ],
+  "GroupAddressKeyTokens": [ { "ID", "Token", "OrgSignature" } ],
+  "IsKeyReset": false }
+```
+
+* `Members` re-wraps every non-private member's keys to the new key: each
+  user key's member token is decrypted with the old organisation key and
+  re-encrypted with the new one; each address-key token is re-encrypted to
+  the member's primary user key and the new organisation key and signed by
+  both (§D.2.4).
+* `AdminActivations` and `AdminInvitations` share the new token with every
+  other administrator (§D.8.3).
+* `GroupAddressKeyTokens` re-wraps the group-address tokens (§D.9.2) on
+  rotation: each group's primary key token is decrypted with the old
+  organisation key and re-encrypted to and signed by the new one. On reset
+  it is empty (§D.8.6).
+
+**Migration** from legacy to passwordless:
+`POST /core/v4/organizations/keys/migrate` with
+`{"PrivateKey", "Token", "Signature", "AdminActivations", "AdminInvitations"}`,
+where the existing key is re-protected with a new organisation token (the
+key material is kept; it is reformatted with the fixed user ID). Every
+administrator invitation in this request has the activation shape.
+
+#### D.8.5 Organisation Identity
+
+The organisation identity binds the organisation key to an administrator
+address. `FingerprintSignature` is a detached signature over the text of the
+organisation key's first SHA-256 fingerprint (lower-case hex), made with an
+address key of the administrator named by `FingerprintSignatureAddress`,
+with the critical context `account.organization-fingerprint`. Members and
+invitees MUST verify it against the Key-Transparency-verified keys of that
+address before trusting the organisation key. An administrator (re)creates
+it with `PUT /core/v4/organizations/keys/signature`.
+
+#### D.8.6 Key Reset
+
+If no administrator can unlock the organisation key, an administrator can
+reset it. Every non-private member is first privatized with
+`OrgKeyResetPrivatization` = true (§D.2.3), a new key is created with
+`IsKeyReset` = true, and those members are then unprivatized again
+(§D.3), which clears the flag.
+
+Group keys cannot be carried over, since the old organisation key cannot be
+unlocked:
+
+* system groups (flag 1) are excluded from the reset request; the Service
+  recreates them after the reset, and the first administrator client that
+  sees a system group without keys creates its key (§D.9.2);
+* any other group blocks the reset: the client MUST refuse to reset while
+  such groups exist, and they must be deleted first.
+
+The reset request therefore carries an empty `GroupAddressKeyTokens`. After
+it, the client re-fetches the groups instead of updating them locally.
+
+### D.9 Groups
+
+A **group** is an organisation address shared by several members. Mail to
+the group address is delivered to every member through proxy
+re-encryption, in the same way as encrypted forwarding (§17.12.4).
+
+#### D.9.1 Model and Endpoints
+
+**Group:** `ID`, `Name`, `Description`, `Address` (a full Address object of
+type 6), `CreateTime`, `Permissions` (who may send to the group: 0 nobody, 1
+group members, 3 everyone), `Flags` (bitmask: 1 system group, 4 provisioned
+by SCIM) and `MemberCount`.
+
+**GroupMember:** `ID`, `GroupID`, `Type` (0 internal, 1 external, 2
+internal account of the "external" kind, i.e. an account without a hosted
+address), `AddressID`, `Email`, `State` (0 pending, 1 active, 3 paused, 4
+rejected, 5 pending keys), `Permissions` (bitmask: 1 may send as the group,
+2 may leave, 4 owner) and `GroupMemberAddressPendingKey`
+(`{"PrivateKey", "ActivationToken"}`, while pending).
+
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /core/v4/groups` | — | `{"Groups": [Group]}` |
+| `GET /core/v4/groups/{id}` | — | `{"Group"}` |
+| `POST /core/v4/groups` | `{"Name", "Email", "Description", "Permissions", "Flags", "ParentGroup"?}` | `{"Group"}`; then create the group key (§D.9.2). |
+| `PUT /core/v4/groups/{id}` | any subset of the creation body | `{"Group"}` |
+| `DELETE /core/v4/groups/{id}` | — | |
+| `GET /core/v4/groups/{id}/members` | — | `{"Members": [GroupMember]}` |
+| `GET /core/v4/groups/members/{groupMemberID}` | — | `{"GroupMember"}` |
+| `POST /core/v4/groups/members` | §D.9.3 | |
+| `POST /core/v4/groups/members/{groupMemberID}/keys` | §D.9.3 | Supplies keys for a member in state 5. |
+| `PUT /core/v4/groups/members/{groupMemberID}` | `{"GroupID", "Permissions"}` | |
+| `DELETE /core/v4/groups/members/{groupMemberID}` | — | Removes a member (or the member leaves). |
+| `PUT /core/v4/groups/members/{groupMemberID}/resume` | — | Resumes a paused member. |
+| `PUT /core/v4/groups/{groupMemberID}/reinvite` | — | Resends an invitation. |
+| `GET /core/v4/groups/members/internal` | — | Member's own view: `{"Memberships": [{"ID", "GroupID", "Group": {"Name", "Address"}, "AddressID", "State", "Permissions", "ForwardingKeys": {"PrivateKey", "ActivationToken"}}]}` |
+| `GET /core/v4/groups/members/external/{jwt}` | — | *Anonymous.* External member's view of its invitations. |
+| `PUT` / `DELETE /core/v4/groups/external/{jwt}[?GroupID=]` | — | *Anonymous.* External member accepts / declines. |
+| `GET /core/v4/groups/owners/invites` | — | `{"Invites": [{"GroupOwnerInviteID", "EncryptionAddressID", "SignatureAddress", "Token", "TokenSignaturePacket"}]}` |
+| `POST /core/v4/groups/owners/invites` | `{"GroupMemberID", "EncryptionAddress", "TokenKeyPacket", "TokenSignaturePacket"}` | |
+| `POST /core/v4/groups/owners/accept/{inviteID}` | `{"TokenKeyPacket", "TokenSignaturePacket"}` | |
+| `POST /core/v4/groups/owners/add/{groupMemberID}` | `{"MemberID", "TokenKeyPacket", "TokenSignaturePacket"}` | |
+
+#### D.9.2 Group-Address Key
+
+Groups support only v4 keys. The group address key is protected with a
+**group token** (32 random octets, lower-case hex):
+
+1. Encrypt the token to the organisation key (`OrgToken`) and sign it with
+   the organisation key (`OrgSignature`), both created at the same instant.
+2. Generate the address key for the group address, protected with the
+   token, with default flags (§17.6.1) and as primary. Build its signed key
+   list (§17.6.3).
+3. `POST /core/v4/keys/group` with
+   `{"AddressID", "PrivateKey", "OrgToken", "OrgSignature", "SignedKeyList"}`
+   → `{"Key"}`.
+
+Administrators unlock the group key by decrypting the primary key's `Token`
+with the organisation key and verifying `Signature` with it. **Group
+owners** who are not administrators hold the token re-encrypted to their
+primary user key, signed with the critical context
+`account.key-token.address`; they verify with that context REQUIRED. System
+groups (flag 1) without keys SHOULD be given keys by the first
+administrator client that sees them.
+
+#### D.9.3 Adding Members
+
+1. Unlock the group key (§D.9.2).
+2. Look up the candidate's public keys (and, separately, its internal keys
+   with `InternalOnly=1`, §16.6.12). A catch-all result cannot be a member.
+   The candidate is **external** if it is external for mail and has no
+   internal key; otherwise **internal**.
+3. If any candidate is external for mail and the group address still has
+   end-to-end encryption enabled, disable it first
+   (`PUT /core/v4/addresses/{id}/encryption`, §17.6.5), because the Service
+   must read the mail to deliver it to external members.
+4. `AddressSignaturePacket` = a detached signature over the candidate's
+   **canonical** email (§15.4.10; always canonicalised) by the group key,
+   critical context `account.key-token.address`.
+5. External member: `POST /core/v4/groups/members` with
+   `{"Type": 1, "GroupID", "Email", "AddressSignaturePacket"}`.
+6. Internal member: derive forwarding material from the group key exactly as
+   in §17.12.4, with the forwardee user ID equal to the email of the
+   candidate's primary public key (or the entered email). The proxy
+   instances are renamed:
+   `{"PgpVersion", "GroupAddressKeyFingerprint", "GroupMemberAddressKeyFingerprint", "ProxyParam"}`.
+   * If the candidate is a **non-private member** of the organisation and
+     the organisation key is unlocked: protect the forwardee key with the
+     **same token as the candidate's primary address key** (decrypted
+     through the organisation key, §D.2.4), and send
+     `{"Type": 0, "GroupID", "Email", "AddressSignaturePacket", "GroupMemberAddressPrivateKey", "ProxyInstances", "Token", "Signature"}`,
+     where `Token` and `Signature` are copied from that primary address key.
+     The member becomes active immediately.
+   * Otherwise: protect the forwardee key with a random passphrase *p*
+     (32 octets, hex), encrypt *p* to the candidate's public key and sign it
+     with the group key (`ActivationToken`), and send
+     `{"Type": 0, "GroupID", "Email", "AddressSignaturePacket", "GroupMemberAddressPrivateKey", "ProxyInstances", "ActivationToken"}`.
+     The member must accept (§D.9.4).
+
+`POST /core/v4/groups/members/{id}/keys` takes the same bodies without
+`Type` and `GroupID`, for members in state 5.
+
+If the group holds organisation roles that require the organisation key
+(§D.10), each internal member added SHOULD also receive organisation-key
+access (§D.8.3).
+
+#### D.9.4 Accepting a Membership
+
+The member's own client, for a membership whose state is pending:
+
+1. Decrypt the token of its primary address key (§6.3).
+2. Fetch the group address's internal keys, verified by Key Transparency.
+3. Decrypt `ForwardingKeys.ActivationToken` with its address keys,
+   requiring a valid signature by the group's keys; unlock
+   `ForwardingKeys.PrivateKey` with the result.
+4. If the key's user ID differs from the member address (exact comparison),
+   replace it with `<address> <address>`.
+5. Re-protect the key with the primary address key's token and store it
+   with `POST /core/v4/keys/address` using the primary key's `Token` and
+   `Signature`, `"Primary": 0`, `"GroupMemberID": <membership ID>` and an
+   (unchanged) signed key list.
+
+Declining: `DELETE /core/v4/groups/members/{id}`.
+
+#### D.9.5 Group Owners
+
+A group owner can manage the group without being an administrator. To make
+a member an owner, an administrator decrypts the group token's session key
+with the organisation key and then:
+
+* if the organisation can read the member's keys: re-encrypts the session
+  key to the member's primary user key (`TokenKeyPacket`, B64 binary PKESK),
+  signs the token with that user key (`TokenSignaturePacket`, critical
+  context `account.key-token.address`), and sends
+  `POST /core/v4/groups/owners/add/{groupMemberID}` with `MemberID`;
+* otherwise: re-encrypts the session key to the public key of the member's
+  address (`EncryptionAddress`), signs the token with the **group key**
+  (critical context `account.key-token.group-owner-invite`), and sends
+  `POST /core/v4/groups/owners/invites`.
+
+The invited owner fetches its invites, decrypts the session key with the
+keys of `EncryptionAddressID`, decrypts `Token`, verifies
+`TokenSignaturePacket` with the Key-Transparency-verified keys of
+`SignatureAddress` (context `account.key-token.group-owner-invite`
+REQUIRED), then re-encrypts the session key to its own primary user key,
+signs the token with it (context `account.key-token.address`) and sends
+`POST /core/v4/groups/owners/accept/{inviteID}`.
+
+### D.10 Organisation Roles and Permissions
+
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /permissions/v1/me` | — | `{"Roles": [Role], "Permissions": [S], "ShowAdminRolesUI": bool}` |
+| `GET /permissions/v1/roles` | — | `{"Roles": [Role]}` |
+| `GET /permissions/v1/members/{memberID}/roles` | — | `{"RoleAssignments": [Assignment], "RequiresOrgKeyPromotion": bool}` |
+| `POST /permissions/v1/members/roles` | `{"MemberIDs": [...]}` | `{"Members": [{"MemberID", "RoleAssignments", "RequiresOrgKeyPromotion", "RequiresOrgKeyDemotion", "HasScheduledOrgKeyDemotion"}]}` |
+| `PUT /permissions/v1/members/{memberID}/roles` | `{"Add": [roleID], "Remove": [roleID]}` | |
+| `GET /permissions/v1/groups/{groupID}/roles` | — | `{"RoleAssignments"}` |
+| `PUT /permissions/v1/groups/{groupID}/roles` | `{"Add", "Remove"}` | Every group member holds the group's roles. |
+
+**Role:** `OrganizationRoleID`, `OrganizationID`, `Name`, `Description`,
+`Flags`, `CreateTime`, `UpdateTime`. Predefined roles include an owner role,
+a user-administration role and a security-administration role.
+
+**Assignment:** `OrganizationID`, `AssignmentTime`, `Role`, `Source`
+(`user` or `group`), `SourceID`, `SourceGroupName`.
+
+**Permissions** are strings `<product>.<resource>.<action>`. The account
+permissions are `account.<r>.<a>` for the resources `user`, `group`,
+`security_policy`, `data_retention`, `sso_config`, `domain`, `gateway`,
+`service_account` (actions `create`, `read`, `update`, `delete`),
+`activity_log` (`read`, `export`) and `shared_server` (`read`, `update`).
+A client MUST treat every permission not listed as absent.
+
+**Organisation-key promotion.** Roles that administer users require the
+organisation key. When `RequiresOrgKeyPromotion` is true, the client
+assigning the role MUST also share the organisation key with the member
+(§D.8.3). When `RequiresOrgKeyDemotion` is true, the member's copy is no
+longer needed and SHOULD be removed with `…/org-key-demotions` (§D.2.3).
+
+### D.11 Service Accounts
+
+A **service account** is a managed member without login credentials, used
+by automated tools. Human **managers** reach it through delegated access
+(§17.21) of type 4.
+
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /account/v1/service-accounts` | — | `{"ServiceAccounts": [ServiceAccount]}` |
+| `POST /account/v1/service-accounts` | `{"Name", "Email", "Local", "Domain"}` | `{"ServiceAccount"}` |
+| `DELETE /account/v1/service-accounts/{memberID}` | — | |
+| `POST /account/v1/service-accounts/{memberID}/access` | `{"TargetEmail", "SourceAddressID", "UserKeyToken", "UserKeys": [{"UserKeyID", "PrivateKey"}]}` | Adds a manager. |
+| `DELETE /account/v1/service-accounts/{memberID}/access/{delegatedAccessID}` | — | Removes a manager. |
+
+**ServiceAccount:** `MemberID`, `UserID`, `AddressID`, `Name`, `Email`,
+`State` (0 disabled, 1 active, 2 no tokens, 3 no manager), `CreateTime` and
+`Managers` (`[{"MemberID", "DelegatedAccessID"}]`).
+
+**Procedure** (permission `account.service_account.*` and the organisation
+key unlocked):
+
+1. Choose an address on a verified custom domain; check it with
+   `…/members/addresses/available` (§D.2.1), appending 2, 3, … to the local
+   part while it is taken (HTTP 409), at most 20 attempts.
+2. Create the account. It starts with state 3.
+3. Set up its keys as a non-private member (§D.2.4) with a random
+   32-octet hex password and **no** SRP verifier. If the user key exists but
+   the address key is missing, add only the address key.
+4. For each manager: unlock the service account's user keys through the
+   organisation key — every active user key MUST unlock, otherwise abort —
+   and its primary address key. Build the grant of §17.21.3 with that
+   address as source and the manager's email as target, and send it to
+   `…/{memberID}/access`.
+5. Add new managers before removing old ones, so that the account always
+   keeps at least one manager. Renaming uses `PUT /core/v4/members/{id}/name`.
+
+### D.12 Managed Subsidiaries
+
+A managed-service provider (MSP) organisation can create and manage
+**subsidiary** organisations.
+
+| Method & path | Body / query | Response |
+|---|---|---|
+| `GET /core/v4/organizations/subsidiaries` | `Page`, `PageSize` | `{"Organizations": [Subsidiary], "Total"}` |
+| `POST /core/v4/organizations/subsidiaries` | below | `{"Organization"}` |
+| `PUT /core/v4/organizations/subsidiaries/{id}` | `{"Name", "MaxMembers"}` | |
+| `POST /core/v4/organizations/subsidiaries/{id}/enable`, `…/disable` | — | |
+| `GET /organizations/subsidiaries/{id}/members` | — | `{"DelegatedManagers": [{"ID", "Name", "PublicKey"}]}` |
+| `POST /organizations/subsidiaries/{id}/delegated-managers/{memberID}` | `{"OrganizationKeyActivation": {"TokenKeyPacket", "Signature"}}` | Gives an MSP member access to the subsidiary's key. |
+| `DELETE /organizations/subsidiaries/{id}/members/{memberID}` | — | Removes it. |
+| `GET /core/v4/organizations/{mspID}/subsidiaries/billing-summary/cost` | — | `{"BillingPeriod", "ManagedCompanies", "TotalBilledLicenses", "TotalCost", "TotalCostCurrency", "CostPerLicense", "CostPerLicenseCurrency"}` |
+| `GET /core/v4/organizations/{mspID}/subsidiaries/billing-periods` | `Page`, `PageSize` | `{"BillingPeriods": [{"BillingPeriod", "Period": "YYYY-MM", "ManagedCompanies", "BillableLicenses", "TotalCost", "Currency"}], "Total"}` |
+| `GET /core/v4/organizations/{mspID}/subsidiaries/daily-usage` | — | `{"BillingPeriod", "PeriodStart", "DataThroughDate", "DaysInPeriod", "Days": [{"UsageDate", "Total", "Licenses": [{"LicenseType", "Amount"}]}]}` |
+| `GET /core/v4/organizations/{mspID}/subsidiaries/{billing-summary\|daily-usage}/csv` | `Month`, `Year` | CSV document (`Accept: text/csv`). |
+
+**Subsidiary:** `ID`, `Name`, `Status` (0 disabled, 1 active), `MaxMembers`,
+`ActiveMembers`, `ParentOrgToken` and `DelegatedManagers`.
+
+**Creating a subsidiary.** Body:
+`{"Name", "MaxMembers", "PrivateKey", "ParentOrgToken", "ParentOrgSignature", "OrganizationIdentitySignature", "OrganizationIdentityAddressID"}`.
+
+1. Draw a token *t* (32 random octets, lower-case hex). `ParentOrgToken` =
+   *t* encrypted to the MSP's organisation key; `ParentOrgSignature` = a
+   detached signature over *t* by the MSP's organisation key, critical
+   context `account.key-token.organization`.
+2. Generate the subsidiary's organisation key (fixed user ID, §D.8),
+   protected with *t* (`PrivateKey`).
+3. `OrganizationIdentitySignature` = an organisation identity signature
+   (§D.8.5) over the new key, made with the MSP's identity address key;
+   `OrganizationIdentityAddressID` names that address.
+
+The subsidiary key object then carries `ParentOrgToken` and
+`ParentOrgTokenSignature`, through which MSP administrators unlock it.
+
+### D.13 Organisation Activity Logs and B2B Telemetry
+
+| Method & path | Query / Body | Response |
+|---|---|---|
+| `GET /account/organization/events/auth?<query>` | Query: `Emails[]`, `IP`, `Page`, `PageSize`, `StartTime`, `EndTime` | `{"Items": [{"Data": <AuthLog plus "User"?: {"Name", "Email"}>}], "Total": I}` (§17.4.7). |
+| `DELETE /logs/organization/auth` | — | Clears organisation sign-in events. |
+| `GET /account/organization/events/organization` | Query: `Page` (0-based), `Event`, `EventTypes[]`, `Email`, `Ip`, `StartTime`, `EndTime`, `Sort` (`asc`\|`desc`) | `{"Items": [{"Time", "User": {"Name", "Email"}, "EventType", "EventTypeName", "Ip", "EventData"?}], "Total": I}` |
+| `GET /account/organization/events/organization/event-types` | — | `{"Items": [{"EventType", "EventTypeName"}]}` |
+| `GET /account/organization/events/{pass\|vpn}` and `…/{pass\|vpn}/event-types` | same | Same item/catalogue shape (for `pass`, `EventData` carries optional `VaultID`, `ItemID`, `InviteID`, `InvitedEmail`, `ShareEmail`, `Email`; `EventTypeName` is localised via `x-pm-locale`). |
+| `GET /account/organization/events/export/{organization\|pass\|vpn}` | same | CSV export (`Accept: text/csv`). Response header `x-pm-code ≠ "1000"` signals the 10 000-record export limit was reached. |
+| `GET /vpn/v1/business/settings` | — | `{"GatewayMonitoring": bool, "GatewayMonitoringLastUpdate"?: I\|null}` |
+| `PUT /vpn/v1/business/settings` | `{"GatewayMonitoring": bool}` | `{"Code": 1000}` |
+| `POST /vpn/v1/business/members/usage` | `{"MemberIDs": [S]}` | `{"Code": 1000, "ColumnDisplay": {"Activity", "Connection": "data"\|"upsell"\|"enable"}, "UsageByMemberID": {"<memberID>": {"LastActivity": I\|null, "LastConnection": {"LastConnectionTime": I, "Gateway": S}\|null}}}` |
+
+Reading activity logs requires the permission `account.activity_log.read`;
+exporting requires `account.activity_log.export` (§D.10).
+
+### D.14 Retention Rules, Organisation Sender Rules and Migration
+
+See §17.18.2 (retention rules), §17.18.3 (organisation sender rules) and
+§17.18.5 (organisation migration and joining-link storage).
 
 ---
 

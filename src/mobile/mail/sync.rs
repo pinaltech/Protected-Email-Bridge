@@ -483,13 +483,16 @@ impl UnifiedItem {
     }
 }
 
-/// `GET /core/v5/events/{id}?ConversationCounts=1&MessageCounts=1`.
+/// `GET /core/v5/events/{id}?ConversationCounts=1&MessageCounts=1&OnlyInInboxForCategoriesCounts=1`:
+/// the category counters count only items also in the Inbox, as the
+/// counters of §16.6.3.
 pub async fn get_unified_event(session: &MobileSession, id: &str) -> Result<Value> {
     crate::mobile::get_json(
         &session.api,
         crate::api::client::Request::get(format!("/core/v5/events/{id}"))
             .query("ConversationCounts", 1)
-            .query("MessageCounts", 1),
+            .query("MessageCounts", 1)
+            .query("OnlyInInboxForCategoriesCounts", 1),
     )
     .await
 }

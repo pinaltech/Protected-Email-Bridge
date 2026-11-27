@@ -87,9 +87,19 @@ impl Notification {
 
 /// Every notification.
 pub async fn list(api: &ApiClient) -> Result<Vec<Notification>> {
+    list_for_country(api, None).await
+}
+
+/// Every notification, optionally targeted at a country (ISO code,
+/// `CountryCode`).
+pub async fn list_for_country(api: &ApiClient, country_code: Option<&str>) -> Result<Vec<Notification>> {
+    let mut r = Request::get("/pass/v1/notification");
+    if let Some(c) = country_code {
+        r = r.query("CountryCode", c);
+    }
     paginate(
         api,
-        Request::get("/pass/v1/notification"),
+        r,
         "/Notifications/Notifications",
         "/Notifications/LastID",
         "Since",

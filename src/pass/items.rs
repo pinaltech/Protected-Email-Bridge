@@ -83,6 +83,37 @@ impl ItemRevision {
     pub fn is_trashed(&self) -> bool {
         self.state == item_state::TRASHED
     }
+
+    /// Apply an item summary returned by a folder move, trash or untrash.
+    pub fn apply_summary(&mut self, s: &ItemSummary) {
+        self.revision = s.revision;
+        self.state = s.state;
+        self.flags = s.flags;
+        self.folder_id = s.folder_id.clone();
+        self.modify_time = s.modify_time;
+        self.revision_time = s.revision_time;
+    }
+}
+
+/// The item summary returned by folder-move, trash and untrash operations
+/// (§18.8.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ItemSummary {
+    #[serde(rename = "ItemID")]
+    pub item_id: String,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub state: i64,
+    #[serde(default)]
+    pub flags: i64,
+    #[serde(rename = "FolderID", default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub modify_time: i64,
+    #[serde(default)]
+    pub revision_time: i64,
 }
 
 /// The item key of a revision: the share key for item shares; otherwise
@@ -489,18 +520,40 @@ impl VaultClient {
 
     /// Move items (ID, revision) to the trash.
     pub async fn trash_items(&self, share_id: &str, items: &[(String, i64)]) -> Result<()> {
-        self.item_batch(share_id, items, "trash", false, false)
+        let out = self.item_batch(share_id, items, "trash", false, false)
             .await?;
         self.set_states(share_id, items, item_state::TRASHED);
+        self.apply_summaries(share_id, &out);
         Ok(())
     }
 
     /// Restore items from the trash.
     pub async fn untrash_items(&self, share_id: &str, items: &[(String, i64)]) -> Result<()> {
-        self.item_batch(share_id, items, "untrash", false, false)
+        let out = self.item_batch(share_id, items, "untrash", false, false)
             .await?;
         self.set_states(share_id, items, item_state::ACTIVE);
+        self.apply_summaries(share_id, &out);
         Ok(())
+    }
+
+    /// Apply the item summaries of a batch response to the open items.
+    pub(crate) fn apply_summaries(&self, share_id: &str, summaries: &[Value]) {
+        let parsed: Vec<ItemSummary> = summaries
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect();
+        if parsed.is_empty() {
+            return;
+        }
+        self.with_state(|s| {
+            if let Some(m) = s.items.get_mut(share_id) {
+                for sum in &parsed {
+                    if let Some(i) = m.get_mut(&sum.item_id) {
+                        i.revision.apply_summary(sum);
+                    }
+                }
+            }
+        });
     }
 
     fn set_states(&self, share_id: &str, items: &[(String, i64)], state: i64) {
@@ -627,21 +680,25 @@ impl VaultClient {
     }
 
     /// Record when items were viewed (activity logs).
+    /// At most 100 entries go in one request.
     pub async fn mark_read(&self, share_id: &str, item_times: &[(String, i64)]) -> Result<()> {
-        let list: Vec<Value> = item_times
-            .iter()
-            .map(|(id, t)| json!({"ItemID": id, "Timestamp": t}))
-            .collect();
-        get_json(
-            &self.api,
-            Request::put(format!("/pass/v1/share/{share_id}/item/read"))
-                .json(json!({"ItemTimes": list})),
-        )
-        .await
-        .map(|_| ())
+        for chunk in item_times.chunks(limits::ITEM_BATCH) {
+            let list: Vec<Value> = chunk
+                .iter()
+                .map(|(id, t)| json!({"ItemID": id, "Timestamp": t}))
+                .collect();
+            get_json(
+                &self.api,
+                Request::put(format!("/pass/v1/share/{share_id}/item/read"))
+                    .json(json!({"ItemTimes": list})),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
-    /// Import items (≤ 100 per request).
+    /// Import items (≤ 100 per request; sent in chunks of 50 like the
+    /// reference client).
     pub async fn import_items(
         &self,
         share_id: &str,
@@ -650,7 +707,7 @@ impl VaultClient {
         let share = self.open_share(share_id)?;
         let sealer = self.sealer();
         let mut out = Vec::new();
-        for chunk in items.chunks(limits::ITEM_BATCH) {
+        for chunk in items.chunks(limits::IMPORT_CHUNK) {
             let mut list = Vec::new();
             for it in chunk {
                 let (req, _) = create_request(&it.item, &share, None, &sealer)?;

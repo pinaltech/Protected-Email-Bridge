@@ -162,7 +162,7 @@ impl EoSession {
         opened: &EoOpened,
         body: &str,
         attachments: &[ReplyAttachment],
-    ) -> Result<()> {
+    ) -> Result<Value> {
         if body.trim().is_empty() && attachments.is_empty() {
             return Err(Error::Invalid("a reply must not be empty".into()));
         }
@@ -203,12 +203,13 @@ impl EoSession {
                 dp,
             ));
         }
-        get_json(
+        // → `{"Reply": {"Attachments", "Body", "Time"}}`.
+        let v = get_json(
             &self.api,
             self.req(Request::post("/mail/v4/eo/reply").multipart(parts)),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        Ok(v.get("Reply").cloned().unwrap_or(Value::Null))
     }
 }
 
