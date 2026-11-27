@@ -69,7 +69,7 @@ pub async fn info(
 
 /// Extract the redirect URL from the SSO HTML (`<meta http-equiv="refresh"
 /// content="0;url='<URL>'">`), replacing `&amp;`. It MUST be `https` and
-/// the HTML is never rendered (§17 item 29).
+/// the HTML is never rendered (§19 item 29).
 pub fn redirect_url(html: &str) -> Result<String> {
     let lower = html.to_ascii_lowercase();
     let mut from = 0;

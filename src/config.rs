@@ -1,6 +1,7 @@
 //! Deployment constants (§3.1), local artifacts (§3.2) and default values
 //! and limits (Appendix B).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Values fixed by the Service operator (§3.1). The specification refers to
@@ -123,6 +124,9 @@ pub struct MobileConfig {
     /// `MOBILE_FOOTER_SIGNATURE` — the operator footer. Listed in §3.1; no
     /// procedure of the current specification uses it.
     pub mobile_footer_signature: String,
+    /// `SIG_CONTEXT_NOTATION` — when set, signed key lists made during key
+    /// setup carry the `key-transparency.key-list` context (§17.6.3).
+    pub sig_context_notation: String,
     /// The mobile platform token of `x-pm-appversion` (`android` or `ios`).
     pub platform: String,
     /// The product token of `x-pm-appversion` (`mail` for this profile).
@@ -181,6 +185,109 @@ pub fn platform_token() -> &'static str {
     } else {
         "linux"
     }
+}
+
+/// Key Transparency activation mode (§17.7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KtMode {
+    /// No checks run.
+    #[default]
+    Disabled,
+    /// Checks run; failures are recorded but have no user-visible effect.
+    LogOnly,
+    /// Checks run and, when the mail setting `KT` = 1, are shown.
+    Enforced,
+}
+
+/// A Certificate Transparency log trusted for epoch certificates
+/// (`KT_CT_LOGS`, §17.7.3).
+#[derive(Debug, Clone, Default)]
+pub struct CtLog {
+    /// Log operator name; valid SCTs must come from distinct operators.
+    pub operator: String,
+    /// The 32-octet log ID (SHA-256 of the log key).
+    pub log_id: Vec<u8>,
+    /// DER `SubjectPublicKeyInfo` of the log key (ECDSA P-256 or RSA).
+    pub public_key: Vec<u8>,
+}
+
+/// Key Transparency deployment constants (§3.1, §17.7).
+#[derive(Debug, Clone, Default)]
+pub struct KtConfig {
+    pub mode: KtMode,
+    /// `KT_VRF_PUBLIC_KEY` — the 32-octet Ed25519 VRF public key.
+    pub vrf_public_key: Vec<u8>,
+    /// `KT_BASE_DOMAIN`.
+    pub base_domain: String,
+    /// `KT_ROOT_CERTIFICATES` — DER root certificates by `CertificateIssuer`.
+    pub root_certificates: BTreeMap<i64, Vec<Vec<u8>>>,
+    /// `KT_CT_LOGS`.
+    pub ct_logs: Vec<CtLog>,
+    /// `KT_EXEMPT_DOMAINS` (compared case-insensitively).
+    pub exempt_domains: Vec<String>,
+}
+
+impl KtConfig {
+    pub fn is_exempt_domain(&self, domain: &str) -> bool {
+        self.exempt_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(domain.trim()))
+    }
+}
+
+/// The OpenPGP key profile of new v6 keys (§17.6.2: "the post-quantum
+/// profile of the deployment").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum V6KeyProfile {
+    /// ML-DSA-65+Ed25519 primary key, ML-KEM-768+X25519 subkey.
+    #[default]
+    PostQuantum,
+    /// Ed25519 primary key, X25519 subkey (RFC 9580).
+    Curve25519,
+}
+
+/// Deployment constants of the Management Client (§3.1, §17).
+#[derive(Debug, Clone, Default)]
+pub struct ManagementConfig {
+    /// `SIG_CONTEXT_NOTATION` — notation name carrying signature contexts.
+    pub sig_context_notation: String,
+    /// `TOTP_ISSUER`.
+    pub totp_issuer: String,
+    /// `SIEVE_SPAM_ENV`.
+    pub sieve_spam_env: String,
+    /// `SERVICE_SMTP_HOST`.
+    pub service_smtp_host: String,
+    pub kt: KtConfig,
+    pub v6_profile: V6KeyProfile,
+}
+
+/// Deployment constants of the Vault Client (§3.1, §18).
+#[derive(Debug, Clone, Default)]
+pub struct PassConfig {
+    /// `SIG_CONTEXT_NOTATION` (§17.6.3).
+    pub sig_context_notation: String,
+    /// `AAD_FOLDER_KEY`.
+    pub aad_folder_key: String,
+    /// `AAD_FOLDER_CONTENT`.
+    pub aad_folder_content: String,
+    /// `AAD_FILE_METADATA_V2`.
+    pub aad_file_metadata_v2: String,
+    /// `AAD_FILE_DATA_V2`, containing `{chunkIndex}` and `{totalChunks}`.
+    pub aad_file_data_v2: String,
+    /// `AAD_ACTION_PAYLOAD`.
+    pub aad_action_payload: String,
+    /// `CTX_INVITE_EXISTING_USER`.
+    pub ctx_invite_existing_user: String,
+    /// `CTX_INVITE_NEW_USER`.
+    pub ctx_invite_new_user: String,
+    /// `PROP_MONITOR_HOSTED`.
+    pub prop_monitor_hosted: String,
+    /// `PAT_PRODUCT`.
+    pub pat_product: String,
+    /// `PROP_PAT_AGENT_FLAG`.
+    pub prop_pat_agent_flag: String,
+    /// `CREDENTIAL_CHECK_BASE_URL`.
+    pub credential_check_base_url: String,
 }
 
 /// Identifiers visible only between the Gateway and its Clients (§3.2).
@@ -319,6 +426,73 @@ pub mod limits {
     pub const SRP_LEN: usize = 256;
 
     pub const BCRYPT_COST: u32 = 10;
+
+    /// Management Client profile values (§17, Appendix B).
+    pub mod manage {
+        use std::time::Duration;
+
+        pub const PAGE_SIZE: usize = 50;
+        pub const PAGES_PER_CHUNK: usize = 10;
+        pub const PAGE_CHUNK_PAUSE: Duration = Duration::from_millis(100);
+        pub const NOTIFIER_FIBONACCI: [u64; 7] = [1, 1, 2, 3, 5, 8, 13];
+        pub const NOTIFIER_RECONNECT_UNIT: Duration = Duration::from_secs(2);
+        pub const NOTIFIER_JITTER: Duration = Duration::from_secs(1);
+        pub const NOTIFIER_MAX_ATTEMPTS: usize = 7;
+        pub const NOTIFIED_POLL_FACTOR: u32 = 60;
+        pub const TOTP_DIGITS: u32 = 6;
+        pub const TOTP_PERIOD: u32 = 30;
+        pub const RECOVERY_PHRASE_ENTROPY: usize = 16;
+        pub const RECOVERY_SECRET_OCTETS: usize = 32;
+        pub const FORWARDING_PASSPHRASE_OCTETS: usize = 32;
+        pub const KT_EPOCH_INTERVAL: Duration = Duration::from_secs(4 * 3600);
+        pub const KT_MAX_EPOCH_AGE: i64 = 72 * 3600;
+        pub const KT_CERT_THRESHOLD: i64 = 90 * 24 * 3600;
+        pub const KT_TREE_DEPTH: usize = 256;
+        pub const KT_EPOCH_CHAIN_VERSION: u32 = 1;
+        pub const KT_MIN_CT_OPERATORS: usize = 1;
+        pub const KT_AUDIT_INTERVAL: Duration = Duration::from_secs(4 * 3600);
+        pub const KT_AUDIT_MAX_FAILURES: u32 = 6;
+        pub const CANONICAL_EMAIL_BATCH: usize = 100;
+        pub const CONTACT_EXPORT_PAGE: usize = 50;
+        pub const NEWSLETTER_PAGE: usize = 100;
+        pub const EO_MAX_REPLIES: usize = 5;
+        pub const EO_MAX_REPLY_ATTACHMENTS: usize = 10;
+        pub const FILTER_VERSION: i64 = 2;
+        pub const USER_KEY_ID: &str = "not_for_email_use@domain.tld";
+    }
+
+    /// Vault Client profile values (§18, Appendix B).
+    pub mod pass {
+        pub const KEY_OCTETS: usize = 32;
+        pub const IV_OCTETS: usize = 12;
+        pub const TAG_OCTETS: usize = 16;
+        pub const ITEM_CONTENT_MAX_B64: usize = 53_248;
+        pub const ITEM_UUID_HEX: usize = 8;
+        pub const VAULT_FORMAT_VERSION: i64 = 1;
+        pub const FOLDER_FORMAT_VERSION: i64 = 1;
+        pub const ITEM_FORMAT_VERSION: i64 = 8;
+        pub const LIST_PAGE: usize = 100;
+        pub const ITEM_BATCH: usize = 100;
+        pub const MOVE_BATCH: usize = 10;
+        pub const FETCH_BATCH: usize = 10;
+        pub const INVITE_CHECK: usize = 10;
+        pub const INVITE_BATCH: usize = 10;
+        pub const ALIAS_BULK: usize = 100;
+        pub const ALIAS_SUFFIX_VALIDITY_SECS: i64 = 600;
+        pub const FILE_CHUNK: usize = 4 * 1024 * 1024;
+        pub const FILE_ENCRYPTION_VERSION: i64 = 2;
+        pub const FILE_LINK_ADD: usize = 10;
+        pub const FILE_LINK_REMOVE: usize = 100;
+        pub const FILE_RESTORE: usize = 50;
+        pub const LINK_MIN_EXPIRY: i64 = 3600;
+        pub const LINK_MAX_EXPIRY: i64 = 2_592_000;
+        pub const PIN_DIGITS: usize = 6;
+        pub const PIN_ATTEMPTS: u32 = 3;
+        pub const PAT_AUDIT_PAGE: usize = 100;
+        pub const LEAK_PREFIX_LEN: usize = 6;
+        pub const DEFAULT_VAULT_NAME: &str = "Personal";
+        pub const DEFAULT_VAULT_DESCRIPTION: &str = "Personal vault";
+    }
 
     /// Mobile Client profile values (§15, §16, Appendix B).
     pub mod mobile {

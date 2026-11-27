@@ -108,7 +108,7 @@ pub struct ReceivedNotification {
 }
 
 /// Receives every successfully decrypted and parsed notification. Fields
-/// are advisory and MUST NOT be interpreted as markup (§17 item 12).
+/// are advisory and MUST NOT be interpreted as markup (§19 item 12).
 pub trait NotificationHandler: Send + Sync {
     fn handle(&self, notification: &ReceivedNotification);
 }

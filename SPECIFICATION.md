@@ -43,9 +43,26 @@ The document covers:
   password-protected-mail construction for sending, alternative routing,
   device-bound sessions and single sign-on, and in-app subscription
   purchase (§16),
+* the account, key and mail-management client profile: re-authentication
+  scopes and the change-notification channel, account security settings,
+  account recovery (ownership-code reset, recovery phrase, recovery file and
+  session-based recovery), the full key-management lifecycle with signed key
+  lists, Key Transparency verification and self-audit, address, label,
+  mail-setting, filter and forwarding management (including proxy
+  re-encryption), further message operations, newsletter subscriptions,
+  SMTP submission tokens, and recipient-side access to password-protected
+  messages (§17),
+* the password-manager client profile: the vault, folder and item key
+  hierarchy with AES-256-GCM and associated-data tags, the binary content
+  formats of vaults, folders and items, sharing with users, new users and
+  groups, change-log synchronisation, file attachments, secure links,
+  aliases, breach monitoring and leaked-password checks, personal access
+  tokens, PIN lock and extra password, and organisation policies (§18),
 * optional organisation and business-account endpoints (Appendix D),
 * test vectors for SRP, key passphrases, alternative routing, QR sign-in,
-  MIME bodies, encryption headers and send packages (Appendix E).
+  MIME bodies, encryption headers, send packages, recovery phrases,
+  Key Transparency hashing, filter trees, auto-responder times, and
+  password-manager item encoding, encryption and links (Appendix E).
 
 ## Table of Contents
 
@@ -65,12 +82,14 @@ The document covers:
 14. Mobile Push-Notification Client Profile
 15. Mobile Calendar, Contacts and Event-Synchronisation Client Profile
 16. Mobile Mail Client Profile
-17. Security Considerations
-18. Appendix A — Message Fingerprint Algorithm
-19. Appendix B — Default Values and Limits
-20. Appendix C — Status and Error Code Tables
-21. Appendix D — Organisation and Business-Account Endpoints (Optional)
-22. Appendix E — Test Vectors
+17. Account, Key and Mail-Management Client Profile
+18. Password-Manager Client Profile
+19. Security Considerations
+20. Appendix A — Message Fingerprint Algorithm
+21. Appendix B — Default Values and Limits
+22. Appendix C — Status and Error Code Tables
+23. Appendix D — Organisation and Business-Account Endpoints (Optional)
+24. Appendix E — Test Vectors
 
 ---
 
@@ -173,6 +192,24 @@ not reproduce their values.
 | `INTENT_HOSTED` | The value of `Intent` in the info request that asks for the Service's own password login (§16.4.13). |
 | `MOBILE_FOOTER_SIGNATURE` | The operator footer appended to drafts written on the mobile platform when the branded-footer setting is enabled (§16.10.1). |
 | `PROP_INTERNAL_INVITE_FLAG` | The JSON property name of the IntBool on a calendar event that says the event is an invitation between two Service users (§15.5.1). |
+| `SIG_CONTEXT_NOTATION` | The OpenPGP notation name that carries a signature context (§17.6.3). |
+| `TOTP_ISSUER` | The issuer label placed in TOTP enrolment URIs (§17.4.3). |
+| `SIEVE_SPAM_ENV` | The Sieve `environment` item name through which the Service exposes its spam threshold to filters (§17.11.3). |
+| `SERVICE_SMTP_HOST` | Host name of the Service's own SMTP submission server for token-authenticated clients (§17.15). |
+| `KT_VRF_PUBLIC_KEY` | The 32-octet Ed25519 public key of the Key Transparency VRF (§17.7.4). |
+| `KT_BASE_DOMAIN` | The DNS domain under which epoch certificates are issued (§17.7.3). |
+| `KT_ROOT_CERTIFICATES` | Trusted root certificates for epoch certificate chains, grouped by issuer code (§17.7.3). |
+| `KT_CT_LOGS` | Certificate Transparency log operators, log IDs and log public keys used to verify SCTs (§17.7.3). |
+| `KT_EXEMPT_DOMAINS` | Mail domains for which an absent signed key list is not proof-checked (§17.7.7). |
+| `AAD_FOLDER_KEY`, `AAD_FOLDER_CONTENT` | Associated-data strings for folder keys and folder content (§18.4.1). |
+| `AAD_FILE_METADATA_V2` | Associated-data string for file metadata, encryption version 2 (§18.4.1). |
+| `AAD_FILE_DATA_V2` | Associated-data template for file chunks, encryption version 2. It contains the literal substrings `{chunkIndex}` and `{totalChunks}`, which are replaced by decimal integers (§18.11). |
+| `AAD_ACTION_PAYLOAD` | Associated-data string for access-token audit payloads (§18.15). |
+| `CTX_INVITE_EXISTING_USER`, `CTX_INVITE_NEW_USER` | Signature-context values (§17.6.3) for invitation keys and new-user invitation signatures (§18.9). |
+| `PROP_MONITOR_HOSTED` | The JSON property name of the boolean that enables breach monitoring for the account's hosted addresses (§18.3.2, §18.14). |
+| `PAT_PRODUCT` | The product identifier of the password manager in personal-access-token requests (§18.15). |
+| `PROP_PAT_AGENT_FLAG` | The JSON property name, inside a personal access token's `Flags`, of the boolean that marks tokens used by automated agents (§18.15). |
+| `CREDENTIAL_CHECK_BASE_URL` | HTTPS base URL of the k-anonymity leaked-password corpus (§18.14.2). |
 
 ### 3.2 Local Artifacts
 
@@ -984,6 +1021,27 @@ ones require the authenticated headers of §4.2.
 | POST | `/payments/v5/subscription` | Create or change a subscription | 16.11.4 |
 | PUT | `/core/v4/addresses/{id}` | Address display name and signature | D.7 |
 | various | `/core/v4/organizations…`, `/core/v4/members…`, `/core/v4/domains…`, `/core/v4/saml/setup/fields` | Organisation endpoints | Appendix D |
+| GET | `/core/v4/auth/scopes` | Session scopes | 17.3.2 |
+| PUT | `/core/v4/users/unlock`, `/core/v4/users/lock` | Unlock / drop elevated scopes | 17.3.2 |
+| GET, POST | `/core/v4/verification/{method}/{token}[/{code}]` | Ownership verification | 17.3.3 |
+| POST | `/event-notifier/v1/connection-token`, `/event-notifier/v1/connection/{id}/loops`; GET `/event-notifier/v1/events` | Change-notification channel | 17.3.4 |
+| various | `/core/v4/settings/…`, `/core/v4/verify/…`, `/core/v4/logs/auth`, `/auth/v4/reminder`, `/core/v4/users/delete` | Account security | 17.4 |
+| various | `/core/v4/users/reset`, `/core/v4/reset…`, `/core/v4/keys/reset`, `/auth/v4/mnemonic…`, `/core/v4/settings/mnemonic…`, `/account/v1/recovery/session…` | Account recovery | 17.5 |
+| various | `/core/v4/keys…` (address, primary, flags, active, tokens, migrate, private/upgrade, signedkeylists) | Key management | 17.6 |
+| GET, PUT | `/kt/epochs…`, `/kt/v1/epochs/{id}/proof`, `/kt/v1/verifiedepoch/{addressID}`, `/keys/signedkeylist` | Key Transparency | 17.7 |
+| various | `/core/v4/addresses…`, `/core/v4/labels/order…`, `/mail/v4/settings/…` | Address, label and mail-settings management | 17.8–17.10 |
+| various | `/mail/v4/filters…`, `/mail/v4/messages/apply-filters` | Filters | 17.11 |
+| various | `/mail/v4/forwardings…` | Forwarding | 17.12 |
+| various | `/mail/v4/messages/batch…`, `/expire`, `/{id}/force_send`, `/{id}/receipt`, `/{id}/unsubscribe` | Message operations | 17.13 |
+| various | `/mail/v4/newsletter-subscriptions…`, `/mail/v4/smtptokens…` | Subscriptions, SMTP tokens | 17.14, 17.15 |
+| GET, POST | `/mail/v4/eo/…` | Password-protected message access | 17.16 |
+| various | `/pass/v1/user/access…`, `/pass/v1/user/srp…`, `/pass/v1/user/session/lock…` | Password-manager access, extra password, PIN lock | 18.3 |
+| various | `/pass/v1/share…`, `/pass/v1/vault…`, `/pass/v1/share/{id}/folder…`, `/pass/v1/share/{id}/item…` | Shares, vaults, folders and items | 18.6–18.8 |
+| various | `/pass/v1/invite…`, `/pass/v1/share/{id}/invite…` | Sharing and invitations | 18.9 |
+| GET | `/pass/v1/user/sync_event[/{id}]`, `/pass/v1/share/{id}/event[/{id}]` | Password-manager change logs | 18.10 |
+| various | `/pass/v1/file…`, `/pass/v1/public_link…` | Files and secure links | 18.11, 18.12 |
+| various | `/pass/v1/share/{id}/alias…`, `/pass/v1/user/alias…`, `/pass/v1/alias_sync…` | Aliases | 18.13 |
+| various | `/pass/v1/breach…`, `/pass/v1/personal-access-token…`, `/pass/v1/pat/monitor…`, `/pass/v1/organization…`, `/pass/v1/notification…` | Monitor, access tokens, organisation, notifications | 18.14–18.17 |
 
 ### 8.2 Users and Addresses
 
@@ -2160,7 +2218,7 @@ status codes.
 | `STARTTLS` | `220 2.0.0 Ready to start TLS`. If already in TLS → `502 5.5.1`. A failed handshake → `550 5.0.0`. |
 | `AUTH PLAIN` | RFC 4616. An initial response is allowed. An authorization identity, if present, MUST equal the authentication identity; otherwise `454 4.7.0 Identities not supported`. |
 | `AUTH LOGIN` | Legacy LOGIN mechanism: username and password exchanged as B64 334 challenges. |
-| `MAIL FROM:<a>` | Records the reverse path. Accepted parameters: `SIZE=`, `BODY=7BIT|8BITMIME`, `AUTH=<…>`. `SMTPUTF8`, `REQUIRETLS`, `BODY=BINARYMIME` → `504 5.5.4` (not implemented). Reply: `250 2.0.0 Roger, accepting mail from <a>`. |
+| `MAIL FROM:<a>` | Records the reverse path. Accepted parameters: `SIZE=`, `BODY=7BIT\|8BITMIME`, `AUTH=<…>`. `SMTPUTF8`, `REQUIRETLS`, `BODY=BINARYMIME` → `504 5.5.4` (not implemented). Reply: `250 2.0.0 Roger, accepting mail from <a>`. |
 | `RCPT TO:<a>` | Appends a recipient; an empty address is ignored. Reply: `250 2.0.0 I'll make sure <a> gets this`. |
 | `DATA` | `354 2.0.0 Go ahead. End your data with <CR><LF>.<CR><LF>`. Then runs submission (§13.5). |
 | `BDAT <n> [LAST]` | RFC 3030 chunking. Intermediate chunks → `250 2.0.0 Continue`. `LAST` triggers submission. |
@@ -5063,7 +5121,7 @@ Message bulk actions use `"IDs"` with at most **150** IDs per request (§4.9).
 | `PUT /mail/v4/messages/mark/unsubscribed` | `{"IDs"}` | — | Records that the user unsubscribed (sets flag 19). |
 | `POST /mail/v4/messages/{id}/relabel` | `{"LabelIDs": [...]}` | `{"Message": MessageMetadata}` | Replaces the label set. |
 | `DELETE /mail/v4/messages/empty?LabelID=<id>` | — | — | Empties a label (Trash, Spam, Drafts or a user folder/label) asynchronously (§16.8.7). |
-| `POST /core/v4/reports/phishing` | `{"MessageID", "MIMEType", "Body"}` | — | Reports phishing. `Body` is the **decrypted** message body (§17, item 23). |
+| `POST /core/v4/reports/phishing` | `{"MessageID", "MIMEType", "Body"}` | — | Reports phishing. `Body` is the **decrypted** message body (§19, item 23). |
 
 `SpamAction` = 1 on a move to Spam asks the Service to also perform a
 one-click unsubscribe when the message supports it.
@@ -5555,7 +5613,7 @@ The deleted items are removed from the replica by the change log.
   (concurrently).
 * **Report phishing:** a move to Spam, followed by an action that sets flag
   31 locally and sends the report of §16.6.5. The report includes the
-  decrypted body (§17, item 23).
+  decrypted body (§19, item 23).
 * **Block sender:** create an incoming default with `Location` = 14 for the
   sender address (`POST`), or update the existing one for that address
   (`PUT`). **Unblock:** `PUT /mail/v4/incomingdefaults/delete` with its ID.
@@ -5572,7 +5630,7 @@ The deleted items are removed from the replica by the change log.
    the Service). A non-success status is an error. Retry at most 3 times.
 5. On success, `PUT /mail/v4/messages/mark/unsubscribed` with the message ID.
 
-Step 4 reveals the device's network address to the list operator (§17,
+Step 4 reveals the device's network address to the list operator (§19,
 item 23).
 
 #### 16.8.10 Category Seen Marker
@@ -5821,7 +5879,7 @@ these differences:
   not 1.
 * **Pinned-key mismatch.** If the contact pins keys but none matches a key
   served by the Service, sending MUST NOT proceed until one of the served keys
-  is explicitly trusted (§17, item 24).
+  is explicitly trusted (§19, item 24).
 * **Password protection (EO).** If the draft has a message password and the
   recipient is external with *e* = false, the scheme is **2**; then *e* =
   true and *s* = true.
@@ -6102,7 +6160,2798 @@ Appendix C.23.
 
 ---
 
-## 17. Security Considerations
+## 17. Account, Key and Mail-Management Client Profile
+
+This section specifies the rest of a full-featured API client, here called the
+**Management Client**. It covers re-authentication scopes, account security
+settings, account recovery, the complete key-management lifecycle, Key
+Transparency, address, label, filter and forwarding management, further
+message operations, newsletter subscriptions, SMTP submission tokens,
+recipient-side access to password-protected messages, and the change-notification
+channel.
+
+The section builds on §§4–9, §15 and §16. Where this section says nothing
+about a behaviour, §16 applies. All paths are relative to `API_BASE_URL`.
+Requests are authenticated unless marked *anonymous*. Anonymous requests use
+an anonymous session (§16.3.2).
+
+### 17.1 Overview and Scope
+
+| Capability | Summary | Section |
+|---|---|---|
+| Transport additions | Paged collections, missing-scope handling and re-authentication, API-driven ownership verification, the change-notification channel. | 17.3 |
+| Account security | User settings, second-factor enrolment, recovery email and phone, authentication log, password reminders, account deletion. | 17.4 |
+| Account recovery | Recovery methods, password reset by ownership code, recovery phrase, recovery file and secret, session-based recovery. | 17.5 |
+| Key management | Key flags, key versions, signed key lists, key creation, import, primary and flag changes, deletion, rotation, reactivation, migration and format upgrade. | 17.6 |
+| Key Transparency | Epoch, VRF and Merkle-proof verification, outbound key verification, pending commitments and self-audit. | 17.7 |
+| Addresses and labels | Address creation, ordering, enabling, renaming and type changes; label ordering and availability. | 17.8, 17.9 |
+| Mail settings | Update endpoints and the auto-responder. | 17.10 |
+| Filters | The filter object, the simple model, tree construction and retroactive application. | 17.11 |
+| Forwarding | Unencrypted and end-to-end encrypted forwarding through proxy re-encryption. | 17.12 |
+| Message operations | Batch body retrieval, context-wide batch actions, expiration, forced send, read receipts and one-click unsubscribe. | 17.13 |
+| Newsletter subscriptions | Listing, unsubscribing and sender-wide filters. | 17.14 |
+| SMTP submission tokens | Per-address credentials for the Service's own submission server. | 17.15 |
+| Password-protected messages | Recipient-side retrieval, decryption and reply. | 17.16 |
+| Contacts | Group membership, export and bulk deletion. | 17.17 |
+| Optional services | Breach alerts, retention rules and organisation-wide sender rules. | 17.18 |
+
+**Out of scope:** user-interface behaviour; local search indexing; calendar
+management beyond §15 (sharing, subscriptions, booking pages); the password
+manager (specified separately in §18); file storage, VPN, wallet,
+conferencing and assistant products;
+third-party mailbox importers and their OAuth connections; billing beyond
+§16.11; and organisation administration beyond Appendix D.
+
+### 17.2 Additional Terminology
+
+| Term | Meaning |
+|---|---|
+| **Scope** | A capability attached to a session by the Service. Some operations require a scope that a session only holds for a short time after re-authentication. |
+| **Elevated session** | A session that currently holds the `password` scope (§17.3.2). |
+| **Address-key token** | The random passphrase of an address key, stored encrypted to and signed by the user key (§6.3, §16.4.3). |
+| **Legacy address key** | An address key protected directly with the salted key passphrase (no `Token`/`Signature`). |
+| **v4 key / v6 key** | An OpenPGP key of version 4 (RFC 4880) or version 6 (RFC 9580). |
+| **Signed key list (SKL)** | A signed statement of an address's active keys, their flags and which key is primary (§17.6.3). |
+| **Epoch** | One published state of the Key Transparency tree (§17.7). |
+| **Verified epoch** | The latest epoch at which the user's own client fully audited an address (§17.7.9). |
+| **Recovery phrase** | A 12-word mnemonic that can unlock a copy of the user keys (§17.5.3). |
+| **Recovery secret / recovery file** | A random secret registered with the Service, and a file containing the user keys encrypted with that secret (§17.5.6). |
+| **Forwarder / forwardee** | The user whose incoming mail is forwarded, and the recipient of the forwarded copies (§17.12). |
+| **Proxy instance** | The parameters that let the Service transform a message encrypted to the forwarder's key into one that the forwardee's key can decrypt, without decrypting it (§17.12.4). |
+| **EO recipient** | An external recipient of a password-protected message (§16.10.6, §17.16). |
+
+### 17.3 Transport Additions
+
+#### 17.3.1 Paged Collections
+
+Many collections are paged with `Page` (0-based) and `PageSize` and return a
+`Total`. Unless an endpoint states otherwise, the Management Client fetches
+page 0, computes ⌈`Total` / `PageSize`⌉ pages, and fetches the remaining pages.
+It MAY fetch them concurrently. The reference profile uses a page size of
+50, issues pages in chunks of 10 with a 100 ms pause between chunks, and
+abandons the whole collection on the first failed page.
+
+#### 17.3.2 Scopes and Re-authentication
+
+`GET /core/v4/auth/scopes` → `{"Scopes": [S]}` lists the scopes the session
+holds. The scope names that affect client behaviour are:
+
+| Scope | Meaning |
+|---|---|
+| `self` | The session belongs to the user itself, not to an administrator acting on the user's behalf. |
+| `password` | Recently re-authenticated with the password (and second factor). Required for sensitive changes. |
+| `locked` | Granted by unlocking. Required for some operations of accounts in a locked state. |
+| `delinquent` | Reported as *missing* when an operation requires an account without unpaid invoices. |
+
+**Missing scope.** A request that needs a scope the session lacks fails with
+HTTP **403**. `Details.MissingScopes` lists the missing scopes. The
+Management Client MUST handle the response as follows:
+
+1. `delinquent` listed: report the unpaid-account condition. Do not retry.
+2. Otherwise, `locked` listed: run the re-authentication procedure below
+   with scope `locked`, sending the proof to `PUT /core/v4/users/unlock`.
+   On success, repeat the original request once.
+3. Otherwise, `password` listed: run the re-authentication procedure with
+   scope `password`. Send the proof **inside the original request**: repeat
+   the original request with `ClientEphemeral`, `ClientProof`, `SRPSession`
+   and, when a second factor is required, `TwoFactorCode` or `FIDO2`
+   (§5.2.2) merged into its JSON body. The response MUST carry a
+   `ServerProof` equal to the expected M2. Otherwise the client MUST treat the
+   call as failed.
+
+Error code **9100** (HTTP 403) means a scope is missing in a way that
+re-authentication cannot fix. It MUST be reported, not retried.
+
+**Re-authentication procedure.**
+
+1. `POST /auth/v4/info` with `{"Intent": "Auto", "ReauthScope": "password"|"locked"}`.
+   No `Username` is sent; the session identifies the user. The response is the
+   SRP challenge of §5.1.1. It also carries a `2FA` object (`Enabled` bitmask:
+   1 = TOTP, 2 = FIDO2, plus the FIDO2 assertion options of §5.2.2).
+2. If the response carries `SSOChallengeToken`, or is code **8100** (in which
+   case repeat with `Intent` = `SSO` to obtain the token), the account uses
+   single sign-on. Complete the identity-provider
+   flow of §16.4.13 to obtain an SSO re-authentication token, and send the
+   original request (or the unlock request) with `"SsoReauthToken": "<token>"`
+   merged into its body instead of SRP fields. Code **9107** means that this
+   token is invalid or expired; the flow MUST restart from step 1.
+3. Otherwise compute the SRP proof for the user's login password (§5.1.3 –
+   §5.1.5).
+4. A second factor is required only for scope `password`, and only when
+   `2FA.Enabled` ≠ 0. It is never required for scope `locked`.
+5. Code **8002** means a wrong password. The procedure MAY be repeated.
+
+**Explicit elevation and locking.**
+
+* `PUT /core/v4/users/password` with SRP proof fields only (§16.4.7 step 1)
+  grants the `password` scope without changing anything. The Service decides
+  how long it lasts.
+* Write endpoints marked **(P)** in this section require the `password`
+  scope. Many of them accept `"PersistPasswordScope": true`, which asks the
+  Service to keep the scope after the call. Without it, the Service MAY
+  consume the scope.
+* `PUT /core/v4/users/lock` drops all elevated scopes. A client SHOULD call it
+  after finishing a sensitive operation. A failure of this call MUST be
+  ignored.
+
+**Restricted account.** Code **12100** means the account is in a restricted
+state. The client MUST report the `Error` text and MUST NOT retry.
+
+**Password-hash upgrade at login.** If the SRP challenge of a successful
+login used a password-hash version below 4 (§5.1.3), the client SHOULD send
+`PUT /core/v4/settings/password/upgrade` with an SRP verifier (`Auth`,
+§16.4.3 step 4) for the same password, computed with version 4.
+
+#### 17.3.3 Ownership Verification Without a Browser
+
+A human-verification challenge (code 9001, §16.3.4) whose
+`HumanVerificationMethods` include `ownership-email` or `ownership-sms` can
+be solved through the API:
+
+1. `GET /core/v4/verification/{method}/{token}` →
+   `{"ChallengeType", "ChallengeText", "ChallengeDestination"}`. The
+   destination is shown redacted.
+2. `POST /core/v4/verification/{method}/{token}` sends a one-time code to the
+   destination. Repeating the call sends a new code.
+3. `POST /core/v4/verification/{method}/{token}/{code}` → `{"Token": S}`.
+   Code **12087** means a wrong code.
+4. Repeat the original request once with
+   `x-pm-human-verification-token: <Token>` and
+   `x-pm-human-verification-token-type: <method>`.
+
+A captcha that was solved outside the Service page is submitted with
+`POST /core/v4/verification/captcha/{token}` and `{"CaptchaToken": S}`.
+
+#### 17.3.4 Change-Notification Channel
+
+The Service can push a hint that new change-log entries exist, so that
+clients need not wait for the next poll. The channel is an optimisation only.
+Polling (§12.2, §15.3, §16.7) remains the source of truth, and every failure
+of the channel MUST be handled silently.
+
+**Connection.**
+
+1. `POST /event-notifier/v1/connection-token` →
+   `{"ConnectionToken": {"Token": S}}`. The token is valid for about two
+   minutes. A fresh token MUST be fetched for every connection attempt.
+2. Open `GET /event-notifier/v1/events?ConnectionToken=<token>` either as a
+   Server-Sent Events stream (`text/event-stream`), or as a WebSocket on the
+   same URL with the `wss` scheme. The session cookies, if any, accompany the
+   request; no other credential is needed.
+3. Frames carry an event name and data. Over SSE these are the `event` and
+   `data` fields. Over WebSocket each message is a JSON object
+   `{"event": S, "data": S|object}`; object data is treated as its JSON
+   serialisation.
+
+| Event | Data | Client action |
+|---|---|---|
+| `Hello` | JSON `{"id": S}` | Subscribe the connection (below). |
+| `Ping` | JSON `{"type": S, "identifier": S}` | Poll the matching change log now. |
+| `Goodbye` | — | Reconnect. |
+| `Error` | text | Log only. |
+
+Unknown events and malformed data MUST be ignored.
+
+**Subscription.** After `Hello`, send
+`POST /event-notifier/v1/connection/{id}/loops` with
+`{"Add": [{"Type": S, "Identifier": S}], "Remove": []}`. `Type` is one of
+`core`, `mail`, `contacts`, `calendar` or `legacy` (§15.3.10, §16.7.4); other
+product-specific values exist. `Identifier` is the user ID for user-scoped
+change logs and the calendar ID for per-calendar change logs. Pings arrive
+only after a successful subscription.
+
+**Polling while connected.** While the channel is subscribed, a client MAY
+lengthen its polling interval. It MUST NOT exceed 60 times its normal
+interval (30 minutes for the 30-second web default).
+
+**Reconnection.** After a dropped connection or a `Goodbye`, the client closes
+the connection and reconnects after 2 s × *F*(*n*) + U[0, 1 s], where *F* =
+1, 1, 2, 3, 5, 8, 13 and *n* is the number of consecutive failures. After
+seven failed attempts it stops until the network comes back or the
+application becomes active again; it then retries at once with *n* reset. The
+counter is reset after a connection has stayed up for one polling interval.
+
+### 17.4 Account Security Settings
+
+#### 17.4.1 User Settings (Extensions)
+
+In addition to §16.5.10, `GET /core/v4/settings` returns:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `2FA.Enabled`, `2FA.Allowed` | I | Bitmask: 1 = TOTP, 2 = FIDO2. `Allowed` lists the methods the user may enable. |
+| `2FA.ExpirationTime` | I | Nullable. If set, a second factor must be enabled before this time. |
+| `Password.Mode` | I | 1 = one-password mode, 2 = two-password mode (separate mailbox password). |
+| `Password.ExpirationTime` | I | Nullable. If set, the password must be changed before this time. |
+| `Email`, `Phone` | object | `{"Value", "Status": 0 unverified \| 1 verified, "Notify": B, "Reset": B, "UpdateTime": ISO 8601 string or null}`. `Reset` = 1 allows password reset through this channel. |
+| `LogAuth` | I | Authentication log: 0 disabled, 1 basic, 2 advanced (records network addresses). |
+| `HighSecurity` | object | `{"Eligible": B, "Value": B, "SummaryEmail": B}`. Enhanced account protection. |
+| `BreachAlerts` | object | `{"Eligible": B, "Value": B, "EmailNotifications": B}` (§17.18). |
+| `Mnemonic` | object | `{"UpdateTime": I or null}`: when the recovery phrase was last set. |
+| `DeviceRecovery` | B | Allows automatic local recovery files (§17.5.6). |
+| `DateFormat` | I | 0 locale default, 1 DD/MM/YYYY, 2 MM/DD/YYYY, 3 YYYY/MM/DD. |
+| `TimeFormat` | I | 0 locale default, 1 24-hour, 2 12-hour. |
+| `News` | I | Bitmask of newsletter subscriptions. |
+| `InvoiceText` | S | Free text printed on invoices. |
+| `EarlyAccess` | B | Opt-in to pre-release client versions. |
+| `Flags` | object | `{"Welcomed", "SupportPgpV6Keys": B, "EdmOptOut", "PasswordReminderOptOut", "Fido2CredentialsPinOptIn", ...}`. `SupportPgpV6Keys` = 1 means the user accepts v6 keys (§17.6.2). |
+| `AIAssistantFlags` | I | 0 unset, 1 off, 2 server-side, 3 on-device. |
+
+#### 17.4.2 Settings Endpoints
+
+Each endpoint below takes `PUT` unless shown otherwise, with the body shown.
+On success the Service returns `{"Code": 1000, "UserSettings": {...}}`, or
+the change arrives through the core change log (§15.3.7).
+
+| Path (`/core/v4/settings/…`) | Body | Notes |
+|---|---|---|
+| `username` | `{"Username"}` | Only for accounts without a username. |
+| `locale` | `{"Locale"}` | BCP 47 tag. |
+| `logauth` | `{"LogAuth"}` | |
+| `email` | `{"Email", "PersistPasswordScope"?}` | **(P)** Recovery email. |
+| `email/reset` | `{"Reset": 0\|1, "PersistPasswordScope"?}` | **(P)** |
+| `phone` | `{"Phone", "PersistPasswordScope"?}` | **(P)** Recovery phone. |
+| `phone/reset` | `{"Reset": 0\|1, "PersistPasswordScope"?}` | **(P)** |
+| `password` | `{"Auth", "PersistPasswordScope"?}` | **(P)** §16.4.7. |
+| `password/upgrade` | `{"Auth"}` | §17.3.2. |
+| `weekstart` | `{"WeekStart"}` | Appendix C.14. |
+| `dateformat`, `timeformat` | `{"DateFormat"}`, `{"TimeFormat"}` | |
+| `flags` | any subset of `Flags`, plus `"PersistPasswordScope"?` | |
+| `telemetry`, `crashreports` | `{"Telemetry": 0\|1}`, `{"CrashReports": 0\|1}` | |
+| `earlyaccess` | `{"EarlyAccess": 0\|1}` | |
+| `invoicetext` | `{"InvoiceText"}` | |
+| `news` (`PATCH`) | partial bitmask object | |
+| `highsecurity` (`POST` / `DELETE`) | `{}` | Enable / disable. |
+| `highsecurity/summary/email` (`POST` / `DELETE`) | `{}` | |
+| `breachalerts` (`POST` / `DELETE`) | `{}` | |
+| `loginidentifierpolicy` | `{"LoginIdentifierPolicy": 1 \| 6}` | Bitmask of identifiers accepted at sign-in: 1 all, 2 username, 4 primary address. Only 1 and 6 are accepted. |
+| `product-disabled` | `{"Product": I, "Disabled": 0\|1}` | |
+| `ai-assistant-flags` | `{"AIAssistantFlags"}` | |
+| `sessionaccountrecovery` | `{"SessionAccountRecovery": 0\|1, "PersistPasswordScope"?}` | **(P)** §17.5.7. |
+| `devicerecovery` | `{"DeviceRecovery": 0\|1}` | §16.4.14. |
+
+#### 17.4.3 TOTP Enrolment
+
+1. Elevate the session (§17.3.2).
+2. `GET /core/v4/settings/2fa/totp/secret` → `{"Secret": "<Base32>"}`.
+3. Give the secret to an authenticator, normally as the URI
+   `otpauth://totp/<identifier>?secret=<Secret>&issuer=<TOTP_ISSUER>&algorithm=SHA1&digits=6&period=30`,
+   where `<identifier>` is the primary email, or the username if there is
+   none.
+4. `POST /core/v4/settings/2fa/totp` with `{"TOTPConfirmation": "<current code>"}`
+   → `{"TwoFactorRecoveryCodes": [S], "UserSettings": {...}}`. Code **12060**
+   means a wrong code.
+5. Show the recovery codes to the user **once**. Each one can be used as a
+   `TwoFactorCode` at login (§5.2.1).
+
+**Disabling.** `PUT /core/v4/settings/2fa/totp` (no body) removes TOTP
+only. `PUT /core/v4/settings/2fa` with `{"PersistPasswordScope"?}` **(P)**
+removes every second factor.
+
+#### 17.4.4 Security Keys
+
+Registration is specified in §16.4.14. The registration-options request
+accepts `CrossPlatform=0|1` (1 = roaming authenticator). Registered keys
+appear in `2FA.RegisteredKeys`.
+
+* Rename: `PUT /core/v4/settings/2fa/{CredentialID}/rename` with `{"Name"}`.
+* Remove: `POST /core/v4/settings/2fa/{CredentialID}/remove` with
+  `{"PersistPasswordScope"?}` **(P)**.
+
+#### 17.4.5 Recovery Email and Phone Verification
+
+* `POST /core/v4/verify/send` with `{"Type": "recovery_email"}` sends a
+  verification link to the recovery email. For an account identified by an
+  external email, `{"Type": "external_email", "Destination": "<email>"}`
+  verifies that email instead.
+* The link carries a JWT. `POST /core/v4/verify/validate` with `{"JWT"}`
+  marks the address verified (this request MAY be anonymous).
+  `DELETE /core/v4/verify/validate` with the same body withdraws it.
+* `POST /core/v4/verify/email` and `POST /core/v4/verify/phone` start an
+  ownership check of the current recovery email or phone. The Service
+  answers with a 9001 challenge offering `ownership-email` or
+  `ownership-sms`. The client solves it as in §17.3.3.
+
+#### 17.4.6 Re-authentication Through Recovery Methods
+
+A user who has lost a second factor can obtain the `password` scope another
+way:
+
+* `POST /core/v4/verify/reauth/email` or `POST /core/v4/verify/reauth/phone`
+  answers with a 9001 ownership challenge. After the challenge is solved and
+  the request repeated (§17.3.3), the session holds the `password` scope.
+* With the recovery phrase: §17.5.5.
+
+The client can then disable the lost factor (§17.4.3).
+
+#### 17.4.7 Authentication Log
+
+`GET /core/v4/logs/auth?Page=&PageSize=` →
+`{"Logs": [AuthLog], "Total": I}`. `DELETE /core/v4/logs/auth` clears the log.
+
+**AuthLog:** `Time` (I), `Event` (I, Appendix C.33), `Status` (`attempt` or
+`failure`, nullable), `Description` (S), `IP` (S), `InternetProvider` (S,
+nullable), `Location` (S, nullable), `Device` (S), `AppVersion` (S,
+nullable), `Protection` (I, nullable; 5 = evaluated as safe by anti-abuse
+checks) and `ProtectionDesc` (S, nullable). Unknown event codes MUST be shown
+generically.
+
+#### 17.4.8 Password Reminder
+
+To confirm periodically that the user still remembers the password:
+`POST /auth/v4/info` (re-authentication form, §17.3.2), then
+`POST /auth/v4/reminder` with the SRP proof fields (and second factor, if
+enabled) → `{"ServerProof"}`, which MUST equal M2. `DELETE /auth/v4/reminder`
+dismisses future reminders.
+
+#### 17.4.9 Account Deletion
+
+* `GET /core/v4/users/delete` returns code 1000 if the account may be deleted
+  now, or an error that explains why not.
+* `PUT /core/v4/users/delete` with `{"Reason"?, "Feedback"?, "Email"?}`
+  **(P)** deletes the account. The session is then invalid, and the client
+  MUST delete every local artefact of the account (§16.4.9).
+
+### 17.5 Account Recovery
+
+#### 17.5.1 Recovery Methods
+
+*Anonymous.* `GET /core/v4/users/reset?Username=<name>` →
+
+```json
+{ "Type": "internal" | "external",
+  "Methods": [ "email", "sms", "login", "mnemonic" ],
+  "Email": "<redacted>", "Phone": "<redacted>",
+  "HasEmergencyContacts": false }
+```
+
+`login` applies to externally identified accounts and `mnemonic` is the
+recovery phrase. Code **2029** means that no method is available.
+
+#### 17.5.2 Password Reset With an Ownership Code
+
+This flow replaces all keys. Data encrypted to the old keys stays
+unreadable until those keys are reactivated (§17.6.7).
+
+1. *Anonymous.* `POST /core/v4/reset` with
+   `{"Username", "Method": "email"|"phone"}`. The Service sends a reset code to
+   the recovery channel. An older form,
+   `{"Username", "Email"|"Phone": "<value>"}`, requires the caller to restate
+   the recovery value.
+2. `GET /core/v4/reset/{Username}/{Code}` returns the reset context:
+
+   | Field | Meaning |
+   |---|---|
+   | `UserID` | |
+   | `UserKeys` | User Key objects, including `RecoverySecret` and `RecoverySecretSignature` (§17.5.6). |
+   | `Addresses` | The addresses that need new keys. |
+   | `ToMigrate` | B. Legacy address keys exist. |
+   | `SupportPgpV6Keys` | B. New keys MAY use the v6 profile. |
+   | `PasswordPolicies` | As §16.4.8. |
+   | `PasswordMode` | 1 or 2. |
+   | `Sessions` | `[{"CreateTime", "LocalizedClientName"}]`: other signed-in sessions, which may still hold unlocked keys (§17.5.7). |
+   | `2FA` | `{"Enabled"}`. |
+   | `DelegatedAccesses` | Emergency-access grants (informative). |
+
+   HTTP 422 with code 2001 means an invalid code.
+3. If the device holds a recovery file whose keys cover the user keys
+   (§17.5.6), the client MAY tell the user that data can be fully or
+   partially restored after the reset.
+4. Generate a new key salt and the salted key passphrase for the new
+   password. Generate a new user key (§16.4.3 step 1) and, for every address,
+   an address key with a token and signed key list (§16.4.3 steps 2–3).
+5. `POST /core/v4/keys/reset`:
+
+```json
+{ "Username": "<name>", "Token": "<reset code>",
+  "KeySalt": "<B64>", "PrimaryKey": "<armored user key>",
+  "AddressKeys": [ { "AddressID", "PrivateKey", "Token", "Signature", "SignedKeyList" } ],
+  "Auth": { "Version": 4, "ModulusID", "Salt", "Verifier" } }
+```
+
+   This request is the only one that consumes the code.
+6. Sign in with the new password (§5.1). If the user still has no keys,
+   run the key setup of §16.4.3.
+7. Record the new signed key lists for Key Transparency (§17.7.8). Reset the
+   self-audit state. Verified epochs signed with the old user key no longer
+   verify, and are treated as absent (§17.7.9).
+
+#### 17.5.3 Recovery Phrase
+
+**Generation.**
+
+1. Draw 16 random octets *E*.
+2. The **phrase** is the BIP-39 mnemonic of *E* with the English word list
+   (128 bits of entropy plus a 4-bit SHA-256 checksum, 12 words).
+3. The **phrase secret** is *P* = B64(*E*), a 24-character string.
+4. Draw a 16-octet **phrase key salt** *S*ₚ. The phrase key passphrase is the
+   salted key passphrase of §6.2 computed with password *P* and salt *S*ₚ.
+
+**Setting.** `PUT /core/v4/settings/mnemonic` **(P)**:
+
+```json
+{ "MnemonicUserKeys": [ { "ID": "<user key id>", "PrivateKey": "<armored, protected with the phrase key passphrase>" } ],
+  "MnemonicSalt": "<B64(Sp)>",
+  "MnemonicAuth": { "Version": 4, "ModulusID", "Salt", "Verifier" },
+  "PersistPasswordScope": true }
+```
+
+`MnemonicUserKeys` contains every unlocked user key. `MnemonicAuth` is an
+SRP verifier (§16.4.3 step 4) for the password *P*.
+
+* `PUT /core/v4/settings/mnemonic/reactivate` with the same body (without
+  `PersistPasswordScope`) replaces an outdated phrase copy.
+* `POST /core/v4/settings/mnemonic/disable` disables the phrase.
+* `GET /core/v4/settings/mnemonic` →
+  `{"MnemonicUserKeys": [{"ID", "PrivateKey", "Salt"}]}`.
+
+**Status.** `MnemonicStatus` on the User object is one of:
+
+| Value | Meaning |
+|---|---|
+| 0 | Disabled by the user. |
+| 1 | Enabled but not set. |
+| 2 | Outdated. The stored copy can recover older keys, but not the current ones. |
+| 3 | Set and current. |
+| 4 | Not set; the user should be prompted. |
+
+The phrase is offered only to accounts that use token-based address keys
+and are signed in as themselves (`self` scope) with a private account.
+
+**Input validation.** A phrase entered by the user MUST decode to exactly
+16 octets with a valid BIP-39 checksum before any request is made.
+
+#### 17.5.4 Signing In With the Recovery Phrase
+
+This flow keeps the user keys, and therefore the data.
+
+1. Decode the phrase to *E*; *P* = B64(*E*).
+2. *Anonymous.* `POST /auth/v4/mnemonic/info` with `{"Username"}` → an SRP
+   challenge for the phrase verifier (§5.1.1).
+3. `POST /auth/v4/mnemonic` with `{"Username", "PersistentCookies": 0|1}` plus
+   the SRP proof fields computed with password *P*. The response is the auth
+   response of §5.1.6. `ServerProof` MUST be checked. Code 8002 means a wrong
+   phrase.
+4. `GET /core/v4/settings/mnemonic/reset` →
+   `{"MnemonicStatus", "MnemonicUserKeys": [{"ID", "PrivateKey", "Salt"}]}`.
+   Unlock each key with the passphrase §6.2(*P*, `Salt`). If no key
+   unlocks, fail.
+5. For the new password: draw a new key salt, re-protect every unlocked key,
+   create an SRP verifier and send `POST /core/v4/settings/mnemonic/reset`
+   with `{"UserKeys": [{"ID", "PrivateKey"}], "KeysSalt": "<B64>", "Auth": {...}}`.
+6. Continue with the session. Derive the salted key passphrase from the new
+   password.
+
+With status 2 (outdated), only the keys that were current when the phrase was
+set are restored. Newer keys remain inactive.
+
+#### 17.5.5 Re-authenticating With the Recovery Phrase
+
+On an existing session: `POST /auth/v4/mnemonic/info` with `{"Username"}`, then
+`POST /auth/v4/mnemonic/reauth` with `{"Username", "PersistentCookies": 0|1}`
+plus the SRP proof for *P*. Success grants the `password` scope (for
+example, to disable a lost second factor).
+
+#### 17.5.6 Recovery Secret and Recovery File
+
+**Recovery secret.** *R* is the B64 text of 32 random octets. Its signature
+is an armored detached signature over the text *R* (trailing whitespace
+stripped), made with the primary user key. Registration is
+`POST /core/v4/settings/recovery/secret` with
+`{"RecoverySecret", "Signature", "PersistPasswordScope"?}` **(P)**.
+`DELETE /core/v4/settings/recovery/secret` removes every registered secret.
+The Service attaches `RecoverySecret` and `RecoverySecretSignature` to the
+user Key object that was primary at registration. A client MUST verify the
+signature with the user's public keys before it uses a secret.
+
+**Recovery file.** Serialise every unlocked user private key in binary
+without passphrase protection, concatenate the results, and encrypt the
+concatenation symmetrically (SKESK) with password *R*. The armored result is
+the recovery file. The user keeps it outside the Service. A recovery file is
+**outdated** when some user key carries a recovery secret but the primary key
+does not.
+
+**Restoring.** For each available recovery secret (from the user's own keys,
+or from the reset context of §17.5.2), try to decrypt the file. Split the
+plaintext into keys, and reactivate the inactive keys whose fingerprints match
+(§17.6.7).
+
+**Device recovery.** When `DeviceRecovery` = 1, a client MAY keep a recovery
+file on the device and refresh it automatically. During a password reset, the
+recovery is **full** if the file's keys cover every active user key,
+**partial** if they cover at least one user key, and **none** otherwise.
+
+The recovery file and recovery secret are offered only under the conditions
+of the recovery phrase (§17.5.3).
+
+#### 17.5.7 Session-Based Account Recovery
+
+A signed-in session whose keys are unlocked can replace a forgotten password
+after a waiting period.
+
+* Enabling: `PUT /core/v4/settings/sessionaccountrecovery` **(P)**.
+* `POST /account/v1/recovery/session` starts the recovery.
+  `User.AccountRecovery` then reads
+  `{"State", "StartTime", "EndTime", "Reason", "UID", "IsCurrentSession"}`.
+
+  | `State` | Meaning |
+  |---|---|
+  | 0 | None |
+  | 1 | Grace period; ends at `EndTime` |
+  | 2 | Cancelled (`Reason`: 1 by the user, 2 by a successful authentication) |
+  | 3 | Grace period elapsed; the password may be replaced |
+
+* `POST /account/v1/recovery/session/abort` cancels the recovery.
+* When `State` = 3 and `IsCurrentSession` is true, the session can set a new
+  password. Draw a new key salt and re-protect the current user keys (and
+  the organisation key, for administrators). Send
+  `POST /account/v1/recovery/session/consume` with
+  `{"UserKeys": [{"ID", "PrivateKey"}], "KeySalt", "OrganizationKey"?, "Auth": {...}}`.
+  Then lock the session (§17.3.2).
+
+This flow is not available while legacy address keys exist.
+
+#### 17.5.8 Username Reminder
+
+*Anonymous.* `POST /core/v4/reset/username` with `{"Email"}` or `{"Phone"}`
+sends the usernames associated with that recovery value.
+
+### 17.6 Key Management
+
+#### 17.6.1 Key Object (Extensions)
+
+In addition to §7.1, a Key carries:
+
+| Field | Meaning |
+|---|---|
+| `Version` | Key-format version. Values below 3 denote legacy keys (§17.6.9). |
+| `Fingerprint` | Hex fingerprint of the primary key. |
+| `Fingerprints` | Hex fingerprints of the primary key and its subkeys. |
+| `Activation` | Armored activation token. It is set on address keys that an organisation administrator created for a member and that the member has not yet activated. Until activation, the key passphrase is this token decrypted with the user keys. |
+| `RecoverySecret`, `RecoverySecretSignature` | User keys only (§17.5.6). |
+| `AddressForwardingID` | Address keys only: set on keys that receive forwarded mail (§17.12). |
+| `GroupMemberID` | Address keys only: set on keys of a group membership. |
+
+**Key flags** (the `Flags` of address keys and of signed-key-list entries):
+
+| Bit | Meaning when set |
+|---|---|
+| 1 | Not compromised: signatures by this key may be trusted. |
+| 2 | Not obsolete: mail may be encrypted to this key. |
+| 4 | Not for mail encryption (for example, an address of a product without mail, an external address, or E2EE disabled for forwarding). |
+| 8 | Signatures from this address are not expected. |
+
+The default flags of a new address key are 3, plus 4 if the address flag 16
+is set, plus 8 if the address flag 32 is set.
+
+Flag changes:
+
+| Change | Rule |
+|---|---|
+| Mark obsolete / not obsolete | Clear / set bit 2. |
+| Mark compromised | Clear bits 1 and 2. |
+| Mark not compromised | Set bit 1. |
+| Disable / enable mail encryption | Set / clear bit 4. |
+| Disable / enable expected signatures | Set / clear bit 8. |
+
+**Address flags** (`Address.Flags`): 16 = end-to-end encryption disabled,
+32 = signatures not expected, 64 = external mailbox connected to the Service.
+
+#### 17.6.2 Key Versions and Primary Keys
+
+* A user has exactly one primary user key, of either version.
+* An address has exactly one primary v4 key and at most one primary v6
+  key. A v6 key can be primary only alongside a primary v4 key, so that
+  senders without v6 support can still encrypt to the address.
+* v6 keys are created only when the user setting `Flags.SupportPgpV6Keys` = 1.
+  They use the post-quantum profile of the deployment. v6 keys do not
+  support forwarding (§17.12).
+* The **active keys** of an address are its unlocked keys. For each one, the
+  primary and flag values are taken from the signed-key-list entry whose
+  `SHA256Fingerprints` match the key, or from the Key object if there is no
+  such entry.
+* Within each version, active keys are ordered with the primary key first.
+
+#### 17.6.3 Signed Key List Construction
+
+Every request that changes an address's active keys, their flags or the
+primary key carries a new signed key list for that address. A client
+constructs it from the active keys **as they will be after the change**:
+
+1. Order: all v4 keys, then all v6 keys. Then stable-sort by primary
+   (primary first). The result starts with the primary v4 key, followed by the
+   primary v6 key if there is one.
+2. Exclude forwarding keys (§17.12.4).
+3. `Data` is the compact JSON array (no insignificant whitespace) of one
+   object per key, with properties in this order:
+   `{"Primary": 0|1, "Flags": I, "Fingerprint": "<hex>", "SHA256Fingerprints": ["<hex>", ...]}`.
+   `Fingerprint` is the lower-case hex fingerprint of the primary key.
+   `SHA256Fingerprints` holds, for the primary key and then each subkey in
+   key order, the lower-case hex SHA-256 digest of the octets hashed for the
+   OpenPGP fingerprint of that key (0x99, two-octet length and packet body for
+   v4; 0x9B, four-octet length and packet body for v6).
+4. `Signature` is an armored detached text-mode signature over `Data`
+   (trailing whitespace of each line removed), made with the primary v4
+   address key and, when present, also with the primary v6 key. It carries
+   the signature context `key-transparency.key-list` as a **non-critical**
+   notation (see below).
+5. After the Service accepts the change, the client records the new list
+   for Key Transparency verification (§17.7.8).
+
+If no active key would remain, `SignedKeyList` is `null`.
+
+**Signature contexts.** A signature context is an OpenPGP notation-data
+subpacket whose name is `SIG_CONTEXT_NOTATION` (§3.1) and whose value is the
+context string. A verifier that requires a context MUST reject a signature
+that lacks a matching notation. Contexts used in this document:
+
+| Context | Critical | Used for |
+|---|---|---|
+| `key-transparency.key-list` | no | Signed key lists |
+| `key-transparency.verified-epoch.1` | yes | Verified epochs (§17.7.9) |
+| `account.key-token.address` | yes | Address-key tokens of group addresses (an organisation feature; informative) |
+
+**SKL object** as returned by the Service:
+`{"Data", "Signature", "Revision", "MinEpochID", "MaxEpochID", "ExpectedMinEpochID", "ObsolescenceToken"}`.
+`Revision` increases by one with every change. `MinEpochID` and `MaxEpochID`
+delimit the epochs that include the revision; both are null until the
+revision is included. `ExpectedMinEpochID` predicts the first epoch that
+will include it. An **obsolete** list has no `Data` or `Signature`, and an
+`ObsolescenceToken` instead (for example, for a disabled address).
+
+#### 17.6.4 Creating and Importing Address Keys
+
+**New key.**
+
+1. Generate a token (32 random octets, hex). Encrypt it to the primary user
+   key and sign it with that key (§16.4.3 step 2).
+2. Generate the key pair with user ID `<email> <email>` (name and email both
+   equal to the address), protected with the token. The client SHOULD check
+   that the key can encrypt and decrypt a test message before using it.
+3. The new key becomes the primary key of its version; the other keys of that
+   version lose primary status. Build the signed key list (§17.6.3).
+4. `POST /core/v4/keys/address`:
+
+```json
+{ "AddressID": "<id>", "Primary": 1, "PrivateKey": "<armored>",
+  "Token": "<armored>", "Signature": "<armored>", "SignedKeyList": { "Data", "Signature" },
+  "AddressForwardingID": "<optional, §17.12>", "GroupMemberID": "<optional>" }
+```
+
+   → `{"Key": {"ID", ...}}`.
+
+For accounts that still use legacy address keys, the key is protected with
+the salted key passphrase and sent to `POST /core/v4/keys` with
+`{"AddressID", "Primary", "PrivateKey", "SignedKeyList"}`.
+
+**Import.** The user supplies an armored private key and its passphrase. The
+client unlocks it locally and re-protects it with a fresh token as above. The
+key becomes primary only if the address has no active key of the same
+version, and an imported v6 key is never made primary automatically. Flags
+are the defaults (§17.6.1). The request is the same.
+
+#### 17.6.5 Primary, Flags, Activation and Deletion
+
+| Operation | Request |
+|---|---|
+| Make a key primary | `PUT /core/v4/keys/{id}/primary` with `{"SignedKeyList", "Primary": 1}`. |
+| Remove primary status from a v6 key | Same, with `"Primary": 0`. Required before end-to-end encrypted forwarding can be set up (§17.12.4). |
+| Change flags | `PUT /core/v4/keys/{id}/flags` with `{"Flags", "SignedKeyList"}`. |
+| Delete an address key | `POST /core/v4/keys/address/{id}/delete` with `{"SignedKeyList"}` (the list without the key, or `null`). A primary key cannot be deleted. |
+| Delete a user key | `DELETE /core/v4/keys/user/{id}`. |
+| Set which keys are active | `PUT /core/v4/keys/address/active` with `{"AddressID", "Keys": [{"AddressKeyID", "Active": 0\|1}], "SignedKeyList"}`. |
+| Address-wide encryption switch | `PUT /core/v4/addresses/{id}/encryption` with `{"Encrypt": 0\|1, "Sign": 0\|1, "SignedKeyList"}`. In the list, every active key has bit 4 set if `Encrypt` = 0 and bit 8 set if `Sign` = 0, and those bits cleared otherwise. |
+
+In each case the signed key list reflects the state after the change.
+
+#### 17.6.6 User-Key Rotation and Token Re-wrapping
+
+A new user key is added with `POST /core/v4/keys/user` (§16.4.15),
+normally as primary. The address-key tokens SHOULD then be re-wrapped so that
+the new primary user key can decrypt them:
+
+1. For each address key whose `Token` the new primary key cannot decrypt:
+   decrypt the token's session key with any user key, and encrypt the same
+   session key to the new primary key (a new PKESK, binary, then B64).
+2. Make a detached signature over the token plaintext with the new primary
+   key.
+3. `PUT /core/v4/keys/tokens` with
+   `{"AddressKeyTokens": [{"AddressKeyID", "KeyPacket", "Signature"}]}`.
+
+The data packet of each token does not change; the Service replaces only the
+key packet and the signature. A client SHOULD perform this check at sign-in
+whenever the user has more than one user key and token-based address keys.
+
+#### 17.6.7 Inactive Keys and Reactivation
+
+A key is **inactive** when `Active` = 0, or when it cannot be unlocked with
+the current credentials (for example, after a password reset). Key material
+for reactivation can come from:
+
+1. **A previous password:** derive the salted passphrase from the old
+   password and the key's own salt (§6.1; the Service keeps salts for
+   inactive keys).
+2. **An exported private key** that the user supplies with its passphrase.
+3. **A recovery file** (§17.5.6).
+4. **The recovery phrase** (§17.5.3).
+
+The supplied keys are matched to Key objects by fingerprint.
+
+**User key.**
+
+1. Check that the key can encrypt and decrypt. Its user ID MUST be the fixed
+   user-key ID `not_for_email_use@domain.tld`; if not, replace it.
+2. Re-protect the key with the current salted key passphrase.
+3. Find the inactive address keys whose tokens the reactivated key can
+   decrypt (or, for legacy keys, that the passphrase unlocks). For every
+   affected address, build a signed key list that adds those keys with their
+   stored flags (or the defaults) **minus bit 2**. Reactivated keys serve to
+   decrypt old data and are not used for new encryption until marked not
+   obsolete.
+4. `PUT /core/v4/keys/user/{id}` with
+   `{"PrivateKey", "AddressKeyFingerprints": ["<hex>", ...], "SignedKeyLists": {"<addressID>": SKL}}`.
+
+**Address key** (when its token cannot be recovered): generate a new token,
+re-protect the key and send `PUT /core/v4/keys/address/{id}` with
+`{"PrivateKey", "Token", "Signature", "SignedKeyList"}`. For legacy keys, send
+`PUT /core/v4/keys/{id}/activate` with `{"PrivateKey", "SignedKeyList"}`.
+
+Before reactivating an address key from user-supplied material, the client
+SHOULD check through Key Transparency that the key appeared in a past signed
+key list of the address and was not marked compromised (§17.7.7). A failed
+check is a warning that the user MAY override.
+
+If a re-authentication prompt is cancelled (HTTP 403) during a batch of
+reactivations, the remaining keys MUST NOT be attempted.
+
+#### 17.6.8 Address-Key Migration
+
+An account must migrate legacy address keys to token-based keys when
+`User.ToMigrate` = 1, the user has keys, and no address key has a `Token`
+and `Signature`. Members of an organisation whose keys the organisation can
+read are migrated by an organisation administrator instead; that procedure is
+out of scope.
+
+1. Unlock every address key with the salted key passphrase.
+2. For each key, generate a token, re-protect the key with it, and encrypt
+   and sign the token with the primary user key.
+3. For each address that has no signed key list, or whose list is obsolete,
+   build a new list (§17.6.3). Before replacing an existing list, the client
+   SHOULD verify it with Key Transparency.
+4. `POST /core/v4/keys/migrate` with
+   `{"AddressKeys": [{"ID", "PrivateKey", "Token", "Signature"}], "SignedKeyLists": {"<addressID>": SKL}}`.
+
+#### 17.6.9 Legacy Key-Format Upgrade
+
+Keys with `Version` < 3 MUST be reformatted when the plaintext password is
+available, typically at login. Reformatting keeps the key material and
+issues new self-signatures and user IDs (the fixed user-key ID for user keys,
+`<email> <email>` for address keys).
+
+With token-based address keys: draw a new key salt, derive the new salted
+key passphrase, re-protect the user keys with it, re-protect each address key
+with a new token wrapped to the new primary user key, and send
+`POST /core/v4/keys/private/upgrade` with
+`{"KeySalt", "UserKeys": [{"ID", "PrivateKey"}], "AddressKeys": [{"ID", "PrivateKey", "Token", "Signature"}], "OrganizationKey"?, "SignedKeyLists": {...}}`.
+
+With legacy address keys the body is
+`{"KeySalt", "Keys": [{"ID", "PrivateKey"}], "OrganizationKey"?}`, with all
+keys protected with the new salted key passphrase.
+
+In one-password mode the request also carries `Auth`, an SRP verifier for the
+(unchanged) login password. An administrator signed in to a member account
+MUST NOT perform the upgrade.
+
+### 17.7 Key Transparency
+
+#### 17.7.1 Model
+
+The Service maintains a verifiable log of every signed key list. Each epoch
+it publishes the root (`TreeHash`) of a sparse Merkle tree of depth 256. Each
+leaf commits to one revision of one address's signed key list. Leaf positions
+are derived from a verifiable random function (VRF) of the address, so the
+tree does not reveal which addresses exist. Epochs are hash-chained, and each
+chain value is embedded in an X.509 certificate that is published in public
+Certificate Transparency logs. Anyone can therefore detect a Service that
+shows different keys to different users.
+
+A client uses the log in two ways:
+
+* **Outbound verification:** it checks the keys of a recipient before
+  encrypting to them (§17.7.7).
+* **Self-audit:** it checks that the log shows the keys the user actually
+  owns (§17.7.9).
+
+**Activation.** The deployment enables Key Transparency in one of three
+modes: *disabled*, *log-only* (checks run, failures are recorded but have no
+user-visible effect) or *enforced*. In enforced mode, the mail setting `KT`
+(0 = off, 1 = on, §17.10) selects whether results are shown to the user.
+A client MUST NOT refuse to send solely because of a verification failure in
+log-only mode.
+
+**Constants** (§3.1): `KT_VRF_PUBLIC_KEY`, `KT_BASE_DOMAIN`,
+`KT_ROOT_CERTIFICATES`, `KT_CT_LOGS`, `KT_EXEMPT_DOMAINS`.
+
+| Parameter | Value |
+|---|---|
+| Expected epoch interval | 4 h |
+| Maximum epoch interval | 72 h |
+| Certificate-expiry threshold | 90 days |
+| Required CT log operators | ≥ 1 distinct operator with a valid SCT |
+| Epoch-chain version | 1 |
+
+#### 17.7.2 Endpoints
+
+| Method & path | Response / meaning |
+|---|---|
+| `GET /kt/epochs` (optional `SinceEpochID`, `Page`, `PageSize`) | `{"Epochs": [Epoch]}`, newest first. |
+| `GET /kt/epochs/{EpochID}` | `Epoch`. |
+| `GET /kt/v1/epochs/{EpochID}/proof?Identifier=<id>&Revision=<n>` | `{"Proof": Proof}`. HTTP 422 means the epoch is stale: fetch the latest epoch and retry once. |
+| `GET /core/v4/keys/signedkeylists?Identifier=<email>&AfterRevision=<n>` | `{"SignedKeyLists": [SKL]}`, every revision after *n*. |
+| `GET /keys/signedkeylist?Identifier=<email>&Revision=<n>` | `{"SignedKeyList": SKL}`. HTTP 422 means that the revision does not exist. |
+| `POST /core/v4/keys/signedkeylists` | `{"AddressID", "SignedKeyList"}` → `{"SignedKeyList": SKL}`. Uploads a missing list. |
+| `PUT /core/v4/keys/signedkeylists/signature` | `{"AddressID", "Revision", "Signature"}`. Replaces the signature of an existing revision. |
+| `GET /kt/v1/verifiedepoch/{AddressID}` | `{"Data", "Signature"}`. HTTP 422 means none was ever uploaded. |
+| `PUT /kt/v1/verifiedepoch/{AddressID}` | `{"Data", "Signature"}`. |
+
+Identifiers in KT requests are canonicalised with the Service scheme of
+§15.4.10, whatever the domain. A catch-all identifier is `@` followed by the
+domain.
+
+**Epoch:** `EpochID` (I), `TreeHash` (hex, 32 octets), `ChainHash` (hex),
+`PrevChainHash` (hex), `Certificate` (PEM chain, leaf first, certificates
+separated by a blank line), `CertificateIssuer` (I, selects a root set in
+`KT_ROOT_CERTIFICATES`), `ClaimedTime` (I), `CertificateTime` (I) and `Domain`.
+
+**Proof:** `Neighbors` (256 entries, each hex or null), `Verifier` (hex VRF
+proof, 80 octets), `Type` (0 absence, 1 existence, 2 obsolescence) and
+`ObsolescenceToken` (hex or null). The first 16 hex digits of an obsolescence
+token encode its creation time.
+
+#### 17.7.3 Epoch Verification
+
+An epoch is valid at verification time *t* if all of the following hold:
+
+1. `Certificate` parses as a chain that validates at time *t* up to a root in
+   the set selected by `CertificateIssuer`. The validated path MUST start at
+   the first (leaf) certificate and end at one of those roots.
+2. The leaf carries embedded Signed Certificate Timestamps (extension OID
+   1.3.6.1.4.1.11129.2.4.2). Each SCT is verified against the issuer
+   certificate and the log keys in `KT_CT_LOGS`. Valid SCTs MUST come from at
+   least one distinct log operator.
+3. `ChainHash` = hex(SHA-256(hexdecode(`PrevChainHash` ‖ `TreeHash`))).
+4. Among the leaf's subject-alternative DNS names, the longest one MUST equal
+   `<ChainHash[0..32)>.<ChainHash[32..64)>.<CertificateTime>.<EpochID>.1.<KT_BASE_DOMAIN>`
+   (hex digits split into two labels; decimal integers).
+5. The certificate time is the leaf's `notBefore`.
+
+**Latest epoch.** The first entry of `GET /kt/epochs`. It is verified at the
+current server time (§4.3), and its certificate time MUST be no more than 72 h
+old. Clients MAY cache it, and refresh it on a stale-epoch response.
+
+**A specific epoch.** `GET /kt/epochs/{EpochID}`. Its `ClaimedTime` MUST be
+less than 90 days old, and the epoch is verified at time `ClaimedTime`.
+
+#### 17.7.4 VRF
+
+The VRF is ECVRF-EDWARDS25519-SHA512-TAI as specified in
+draft-irtf-cfrg-vrf-10 (suite octet 0x03), with public key `KT_VRF_PUBLIC_KEY`:
+
+* α = the octets of the canonical identifier (each character's code unit
+  modulo 256, which equals ASCII for ASCII input).
+* π = `Verifier`: Γ (32 octets) ‖ *c* (16 octets) ‖ *s* (32 octets). *s* MUST
+  be less than the field prime.
+* Hash-to-curve uses try-and-increment over
+  SHA-512(0x03 ‖ 0x01 ‖ Y ‖ α ‖ ctr ‖ 0x00), with *ctr* = 0…255. The first
+  32 octets are decoded as a point, and the result is multiplied by the
+  cofactor 8.
+* Verification recomputes *U* = *s*·B − *c*·Y and *V* = *s*·H − *c*·Γ, and
+  checks *c* = the first 16 octets (little-endian) of
+  SHA-512(0x03 ‖ 0x02 ‖ H ‖ Γ ‖ U ‖ V ‖ 0x00).
+* β = SHA-512(0x03 ‖ 0x03 ‖ 8·Γ ‖ 0x00), 64 octets.
+
+A failed check is a verification failure.
+
+#### 17.7.5 Merkle Proofs
+
+**Leaf position.** *K* = β[0..28) ‖ BE32(*Revision*), 32 octets.
+
+> Interoperability note: the reference client computes the second octet of
+> BE32(*Revision*) as (*Revision* >> 18) mod 256 instead of
+> (*Revision* >> 16) mod 256. The two agree for revisions below 2¹⁶.
+> Implementations SHOULD use true big-endian encoding, and SHOULD treat a
+> revision ≥ 2¹⁶ as unverifiable.
+
+**Leaf value.**
+
+* For a signed key list: *L* = SHA-256(SHA-256(`Data`) ‖ BE32(`MinEpochID`)).
+* For an obsolete list: *L* = SHA-256(SHA-256(`ObsolescenceToken`) ‖ BE32(`MinEpochID`)).
+  `ObsolescenceToken` MUST match `^[a-f0-9]+$`.
+* For absence: *L* = 32 zero octets.
+
+`Data` and `ObsolescenceToken` are hashed as their character octets: the hex
+text itself, not its decoding.
+
+**Root computation.** `Neighbors` MUST have exactly 256 entries. Set
+*h* = *L*. For *i* = 255 down to 0:
+
+* *b* = bit *i* of *K*, counting from the most significant bit of octet 0;
+* *n* = hexdecode(`Neighbors[i]`), or 32 zero octets if the entry is null;
+* *h* = SHA-256(*n* ‖ *h*) if *b* = 1, else SHA-256(*h* ‖ *n*).
+
+For **absence** proofs, the null entries at the high-index end are skipped
+until the first non-null entry, and hashing starts there. Existence and
+obsolescence proofs hash all 256 levels. The final *h* MUST equal the
+epoch's `TreeHash`.
+
+**Proof checks.**
+
+| Check | Requirements |
+|---|---|
+| Existence of revision *r* | `Type` = 1; the SKL has `Data`, `MinEpochID` and `Revision`; VRF valid; root matches. |
+| Obsolescence of revision *r* | `Type` = 2; the SKL has `ObsolescenceToken`, `MinEpochID` and `Revision`; VRF valid; root matches. |
+| Absence of revision *r* | `Type` = 0; VRF valid; root matches. |
+| Absence of all revisions | Absence check with *r* = 0, and `Neighbors[224..255]` all null. |
+
+#### 17.7.6 Local Pending Commitments
+
+A client records a signed key list for later verification when:
+
+* it publishes the list itself (every operation of §17.6), or
+* it sees a list whose `MinEpochID` is null (not yet included).
+
+The record is `{creation time, email, data (Data or ObsolescenceToken), revision, expected MinEpochID, catch-all flag}`.
+Records are grouped per user and address, encrypted to the primary user key,
+and stored locally. For another user's address, the grouping key is the
+pseudonym B64URL-NP(SHA-256(*userID* ‖ *email*)), so that the email does not
+appear in clear.
+
+At each self-audit (§17.7.9), each record is checked against the latest
+epoch:
+
+1. If the record is less than 72 h old and its expected `MinEpochID` is
+   greater than the latest `EpochID`: keep it for later.
+2. Fetch the proof for (identifier, revision) at the latest epoch.
+3. Absence: success if the record is more than 90 days old (the revision may
+   have been garbage-collected); failure if it is more than 72 h old; keep it
+   otherwise.
+4. Otherwise fetch the list by revision. Its `Data` or `ObsolescenceToken`
+   MUST equal the recorded data, and the existence or obsolescence proof MUST
+   verify.
+
+Records that are kept are re-encrypted and stored again; the others are
+removed and reported.
+
+#### 17.7.7 Outbound Verification
+
+Applied to the `Address` part, and to the `CatchAll` part (when present or
+when `Address.Keys` is empty), of the public-key response of §16.6.12:
+
+1. If the list is absent or has no `Signature`, and the recipient's domain
+   is in `KT_EXEMPT_DOMAINS` (mail context only): result **unverified**,
+   without a proof.
+2. `Revision` = 0: **failure**.
+3. If the list has `Data`, the served keys MUST match it. Both lists MUST
+   have the same non-zero length. After sorting both by `Fingerprint`, each
+   pair MUST have equal `Fingerprint`, equal `SHA256Fingerprints` (same
+   order), equal `Flags`, and equal `Primary` (a missing value counts as 0).
+   The signature of another user's list is **not** verified.
+4. If `MinEpochID` is null: `ExpectedMinEpochID` and either `Data` or
+   `ObsolescenceToken` MUST be present. Record the list (§17.7.6). The result
+   is **verified** (with `Data`) or **unverified** (obsolete), marked
+   *recently changed*.
+5. Otherwise take the latest epoch, and fetch the proofs for revision *r* and
+   *r* + 1 (or for revision 1 when there is no list). On a stale-epoch
+   response, refresh the epoch once.
+6. No list: absence of all revisions → **unverified**.
+7. Absence of *r* + 1 MUST verify. With a `Signature`, existence of *r* MUST
+   verify → **verified**. Otherwise obsolescence of *r* MUST verify →
+   **unverified**.
+8. Any failed check → **failure**.
+
+**Recipient selection.** The keys of §16.6.12 are used in this order, and
+the corresponding KT result travels with them:
+
+1. `Address.Keys` without flag 4;
+2. if none, and every address key has flag 4 while the hosted-MX flag is
+   set: treat the recipient as external (the result is failure if the
+   address check failed, else unverified);
+3. `Unverified.Keys` with `Source` = 0 (Service) and without flag 4;
+4. `CatchAll.Keys` without flag 4;
+5. the first `Unverified.Keys` entry with another source (for example WKD)
+   and without flag 4, as an external recipient.
+
+In enforced mode, the client MUST NOT present a failed result as verified.
+It SHOULD warn the user before encrypting to keys whose verification failed.
+
+**Checking a key to recover (§17.6.7).** The address's list for the
+relevant revision MUST have `Data`, `Signature` and `MaxEpochID`. Otherwise
+the result is an overridable warning. Find the entry whose
+`SHA256Fingerprints` equal the key's. It MUST exist and MUST have bit 1. The
+list's signature MUST verify with the key being recovered. The existence
+proof at epoch `MaxEpochID` (fetched and verified as a specific epoch) MUST
+verify.
+
+#### 17.7.8 Verified Epochs
+
+A **verified epoch** records how far the user's own client has audited an
+address: `Data` is the JSON
+`{"EpochID": I, "Revision": I, "SKLCreationTime": I}` (Unix seconds), and
+`Signature` is a detached signature over `Data` by the primary user key with
+the critical context `key-transparency.verified-epoch.1`. When reading, a
+signature that does not verify with the user keys (expected after a password
+reset) is treated as if no verified epoch existed.
+
+#### 17.7.9 Self-Audit
+
+The self-audit runs every 4 h. After a failure, the next run is scheduled
+after min(2ⁿ minutes, 4 h), where *n* is the number of consecutive failures.
+After 6 failures it falls back to 4 h. Each run verifies the pending
+commitments (§17.7.6) and audits every address with unlocked keys against
+the latest epoch *e*:
+
+1. **No keys.** Without a list, absence of all revisions MUST verify. With a
+   list, it MUST have an `ObsolescenceToken`. If its `MinEpochID` is null,
+   record it. Otherwise obsolescence of *r* and absence of *r* + 1 MUST
+   verify. Result: warning *address without keys*.
+2. **No list.** Build one from the active keys (§17.6.3), upload it
+   (`POST /core/v4/keys/signedkeylists`) and record it. Result: success.
+3. Fetch the verified epoch *VE* (§17.7.8).
+4. **Early end.** If *VE*.`EpochID` = *e*: success. If *VE*.`Revision` equals
+   the current revision *r*: verify absence of *r* + 1 at *e*, upload
+   {*e*, *r*, *VE*.`SKLCreationTime`}, and succeed.
+5. Fetch the lists after *VE*.`Revision` (or 0). The *last included revision*
+   is the highest `Revision` among them with `MinEpochID` ≤ *e*, or
+   *VE*.`Revision` if there is none.
+6. For each revision in (*VE*.`Revision`, last included], fetch the proof at
+   *e*:
+   * missing list: absence MUST verify (status *deleted*);
+   * otherwise existence or obsolescence MUST verify. If the list has `Data`
+     and `Signature`, verify the signature with the address's public keys
+     that have bit 1 (context `key-transparency.key-list`). The status is
+     *verified* (creation time = signature time) or *unverified*. Without
+     `Data`, the status is *obsolete*.
+7. The non-null `MinEpochID` values MUST be non-decreasing, starting from
+   *VE*.`EpochID`. The creation times of verified revisions MUST be
+   non-decreasing, starting from *VE*.`SKLCreationTime`.
+8. Absence of (last included + 1) MUST verify.
+9. **Current list.** If it was audited in step 6, its `Data` MUST equal the
+   audited one. If it was not audited, verify its signature now and record
+   it (§17.7.6). In either case, if the signature is not valid: for revision
+   1 only, if the signature verifies when evaluated at time 2³² − 1 s
+   (creation time in the future), re-sign `Data` with the primary address key
+   and send it with `PUT /core/v4/keys/signedkeylists/signature`. Otherwise
+   the audit fails.
+10. The address's active keys, without forwarding keys, MUST match the
+    current `Data` (§17.7.7 step 3).
+11. If the highest audited revision is *verified*, upload the verified epoch
+    {*e*, that revision, its creation time}.
+12. **Result:** success, or warning *unverifiable history* when an audited
+    revision was obsolete (the address was disabled), or when more than one
+    signature was unverified (or exactly one that the step-9 repair does not
+    explain).
+
+Any failed check above gives the address the result *failure*. Network and
+server errors abort the run and count towards the retry back-off.
+
+### 17.8 Address Management
+
+**Address (extensions to §7.2 and §16.5.9).** `Priority` (I), `HasKeys` (B),
+`ConfirmationState` (0 not confirmed, 1 confirmed, 2 invalid), `Permissions`
+(bitmask: 1 receive all, 2 send all, 4 auto-responder, 8 receive from the
+organisation, 16 send to the organisation), `Flags` (§17.6.1). The address
+`Type` table of §7.2 is extended with 6 = group and 7 = handle.
+
+| Method & path | Body | Notes |
+|---|---|---|
+| `GET /core/v4/addresses?Page=&PageSize=` | — | `{"Addresses", "Total"}`; paged (§17.3.1). |
+| `GET /core/v4/addresses/{id}` | — | `{"Address"}`. |
+| `POST /core/v4/addresses` | `{"Local", "Domain", "DisplayName"?, "Signature"?, "MemberID"?}` | `{"Address"}`. Then create a key (§17.6.4). |
+| `PUT /core/v4/addresses/{id}` | `{"DisplayName"?, "Signature"?}` | |
+| `PUT /core/v4/addresses/order` | `{"AddressIDs": [...]}` | The first address becomes the default sender. |
+| `PUT /core/v4/addresses/{id}/enable` | — | |
+| `PUT /core/v4/addresses/{id}/disable` | — | The Service makes the address's list obsolete. |
+| `PUT /core/v4/addresses/{id}/delete` | — | Only for disabled addresses. |
+| `GET /core/v4/addresses/allowAddressDeletion` | — | Whether the account may delete addresses. |
+| `PUT /core/v4/addresses/{id}/rename/internal` | `{"Local", "AddressKeys": [{"ID", "PrivateKey"}]}` | |
+| `PUT /core/v4/addresses/{id}/rename/external` | `{"Local", "Domain", "AddressKeys": [...]}` | |
+| `PUT /core/v4/addresses/{id}/type` | `{"Type", "SignedKeyList"}` | |
+| `GET /core/v4/addresses/canonical?Emails[]=<e1>&Emails[]=<e2>…` | — | `{"Code": 1001, "Responses": [{"Email", "Response": {"Code", "CanonicalEmail"}}]}`. At most 100 percent-encoded emails per request. |
+
+**Renaming.** Every address key is re-issued with the user ID
+`<new email> <new email>`, keeping the key material and the same protection
+(the token does not change). The keys are sent in `AddressKeys`.
+
+### 17.9 Label Management (Extensions)
+
+Labels additionally carry `Notify` (B), `Expanded` (B), `Sticky` (B),
+`Display` (B, system folders only) and `Order` (I).
+
+| Method & path | Body | Notes |
+|---|---|---|
+| `PUT /core/v4/labels/order` | `{"LabelIDs": [...], "ParentID"?, "Type"}` | Orders siblings. `Type` 1 labels, 3 folders, 4 system folders (no `ParentID`). |
+| `PUT /core/v4/labels/order/tree` | — | The Service sorts all folders alphabetically at every level. |
+| `GET /core/v4/labels/available?Name=&Type=&ParentID=` | — | Code 1000 if the name is free at that level. |
+| `DELETE /core/v4/labels` | `{"LabelIDs": [...]}` | Bulk deletion. |
+| `PUT /core/v4/labels/{id}` (system folder) | `{"Name", "Color", "Display"}` | Only these properties can change on system folders. |
+
+Contact groups are labels of `Type` 2 and use the same create, update and
+delete endpoints (§17.17).
+
+### 17.10 Mail Settings Updates
+
+Each endpoint below is `PUT /mail/v4/settings/<path>` with the body shown, and
+returns `{"Code", "MailSettings"}`. Settings that only affect presentation
+(fonts, layout, swipe actions, colours, favicon, shortcuts) also exist; a
+client MUST preserve them (§16.5.7) but need not offer them.
+
+| Path | Body | Effect |
+|---|---|---|
+| `autocontacts` | `{"AutoSaveContacts": 0\|1}` | §16.6.8. |
+| `drafttype` | `{"MIMEType": "text/html"\|"text/plain"}` | Sets `DraftMIMEType`. |
+| `righttoleft` | `{"RightToLeft": 0\|1}` | Default text direction of new drafts. |
+| `sign` | `{"Sign": 0\|1}` | §13.12. |
+| `attachpublic` | `{"AttachPublicKey": 0\|1}` | |
+| `pgpscheme` | `{"PGPScheme": 8\|16}` | |
+| `promptpin` | `{"PromptPin": 0\|1}` | Ask before pinning keys received in mail. |
+| `kt` | `{"KT": 0\|1}` | §17.7.1. |
+| `delaysend` | `{"DelaySendSeconds": I}` | Undo window. |
+| `hide-remote-images`, `hide-embedded-images`, `hide-sender-images` | `{"HideRemoteImages"}` and so on | §16.9.7, §16.9.8. |
+| `imageproxy` | `{"ImageProxy": I, "Action": 1\|0}` | Adds (1) or removes (0) the given bit. |
+| `remove-image-metadata` | `{"RemoveImageMetadata": true\|false}` | Strip metadata from attached images before upload. |
+| `viewmode` | `{"ViewMode": 0\|1}` | Conversation or message mode. |
+| `moved` | `{"ShowMoved": I}` | Whether moved sent messages and drafts still appear in Sent and Drafts. |
+| `almost-all-mail` | `{"AlmostAllMail": 0\|1}` | §16.5.1. |
+| `stickylabels` | `{"StickyLabels": 0\|1}` | Labels applied to a conversation also apply to its future messages. |
+| `pagesize` | `{"PageSize": I}` | Listing page size. |
+| `spam-action` | `{"SpamAction": 0\|1\|null}` | §16.5.7. |
+| `block-sender-confirmation` | `{"BlockSenderConfirmation": I\|null}` | |
+| `auto-delete-spam-and-trash-days` | `{"Days": I\|null}` | Service-side retention for Spam and Trash; 0 or null disables it. |
+| `confirmlink` | `{"ConfirmLink": 0\|1}` | |
+| `pmsignature`, `pmsignature-referral` | value of the property named by `PROP_BRAND_FOOTER` / `PROP_BRAND_FOOTER_REFERRAL` | |
+| `mail-category-view`, `next-message-on-move` | §16.6.9 | |
+| `mail-category-view-counters-enabled` | `{"MailCategoryViewCountersEnabled": true\|false}` | |
+| `autoresponder` | `{"AutoResponder": AutoResponder}` | See below. |
+
+**AutoResponder:**
+
+| Field | Meaning |
+|---|---|
+| `IsEnabled` | boolean |
+| `Subject` | Reply subject |
+| `Message` | HTML body |
+| `Repeat` | 0 fixed period, 1 daily, 2 weekly, 3 monthly, 4 permanent |
+| `DaysSelected` | Weekdays (0 = Sunday … 6) on which a daily reply is active |
+| `Zone` | IANA time-zone name |
+| `StartTime`, `EndTime` | Encoding depends on `Repeat` (below) |
+
+| `Repeat` | `StartTime` / `EndTime` |
+|---|---|
+| 0 fixed | Absolute Unix times. |
+| 1 daily | Seconds after midnight. |
+| 2 weekly | *d* × 86 400 + seconds after midnight, with *d* = weekday 0–6. |
+| 3 monthly | *d* × 86 400 + seconds after midnight, with *d* = day of month. |
+| 4 permanent | 0. |
+
+Times of day are interpreted in `Zone`.
+
+### 17.11 Mail Filters
+
+Filters run on the Service when mail is delivered. They are stored as Sieve
+scripts (RFC 5228). The client can describe a filter in three forms: a
+**simple** form (a fixed condition/action model), a **tree** form (a JSON
+syntax tree from which the Service generates the Sieve text), and raw
+**Sieve** text for advanced filters.
+
+#### 17.11.1 Filter Object and Endpoints
+
+**Filter:** `ID`, `Name`, `Status` (0 disabled, 1 enabled), `Priority` (I;
+evaluation order), `Version` (1 or 2; new filters use 2), `Simple`
+(optional), `Tree` (optional) and `Sieve` (S).
+
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /mail/v4/filters` | — | `{"Filters": [Filter]}` |
+| `GET /mail/v4/filters/{id}` | — | `{"Filter"}` |
+| `POST /mail/v4/filters[?Source=AutoLabel\|AutoFolder]` | `{"Name", "Status", "Version", "Simple"?, "Tree"?, "Sieve"?}` | `{"Filter"}` |
+| `PUT /mail/v4/filters/{id}` | same | `{"Filter"}` |
+| `PUT /mail/v4/filters/{id}/enable`, `…/disable` | — | |
+| `DELETE /mail/v4/filters/{id}` | — | |
+| `PUT /mail/v4/filters/order` | `{"FilterIDs": [...]}` | Sets `Priority` by position. |
+| `PUT /mail/v4/filters/check` | `{"Sieve", "Version"}` | `{"Issues": [{"line", "column", "message"}]}`; empty means valid. |
+| `POST /mail/v4/messages/apply-filters` | see §17.11.5 | |
+
+A simple or tree filter is sent with both `Simple` and `Tree`. An advanced
+filter is sent with `Sieve` only, after a successful check. `Source` marks
+filters that the client created automatically when the user moved or
+labelled messages from a sender.
+
+#### 17.11.2 Simple Model
+
+```json
+{ "Operator":   { "label": "...", "value": "all" | "any" },
+  "Conditions": [ { "Type": { "value": "subject" | "sender" | "recipient" | "attachments", "label": "..." },
+                    "Comparator": { "value": "<comparator>", "label": "..." },
+                    "Values": [ "..." ] } ],
+  "Actions":    { "FileInto": [ "<folder path, label path, or archive|inbox|spam|trash>" ],
+                  "Mark": { "Read": false, "Starred": false },
+                  "Vacation": "<HTML auto-reply or empty>",
+                  "Redirects": [ { "Address": "<email>", "Copy": false } ] } }
+```
+
+Comparators: `contains`, `is`, `starts`, `ends`, `matches`, and their
+negations `!contains`, `!is`, `!starts`, `!ends`, `!matches`. The `label`
+members are free display text. They MUST be present and non-empty, but are
+otherwise ignored.
+
+A simple filter is **valid** if `Operator`, `Conditions` and `Actions` are
+present, every condition has `Values`, every comparator is one of the above,
+`FileInto` is an array, and both `Mark` members are present. System folders
+are named in lower case (`archive`, `inbox`, `spam`, `trash`). Other folders
+and labels are named by their `Path` (§7.3).
+
+#### 17.11.3 Tree Construction
+
+The tree is a JSON array of nodes. For `Version` 2 it is built in this order:
+
+1. `{"List": ["include", "environment", "variables", "relational", "comparator-i;ascii-numeric", "spamtest"], "Type": "Require"}`.
+2. `{"List": ["fileinto", "imap4flags", <"vacation" if a vacation action exists>], "Type": "Require"}`.
+   (For `Version` 1, only this node precedes the condition.)
+3. The spam guard, which stops the script for messages the Service rates as
+   spam:
+   * `{"Text": "# Generated: Do not run this script on spam messages", "Type": "Comment"}`;
+   * an `If` node whose `AllOf` tests are an `Environment` test
+     (`Name` = `SIEVE_SPAM_ENV`, `Keys` = `["*"]`, `Match` `Matches`, `Format`
+     null) and a `SpamTest` test (`Value` = variable string `${1}`, `Format`
+     `ASCIINumeric`, `Match` `GreaterEqualsValue` with comparator `ge`,
+     `Flags` empty), and whose `Then` is `[{"Type": "Return"}]`.
+4. Only if any value or action contains a Sieve variable reference (below):
+   `{"Name": "dollar", "Value": "$", "Flags": [], "Type": "Set"}`.
+5. A comment node with `Text` = `/**` CRLF ` * @type and|or` followed, for
+   each condition, by CRLF ` * @comparator <c>`, then CRLF ` */`. `<c>` is the
+   positive comparator with a `!` prefix if negated; for attachment conditions
+   it is `default`.
+6. `{"If": {"Tests": [...], "Type": "AllOf"|"AnyOf"}, "Then": [...], "Type": "If"}`,
+   with `AllOf` for `all` and `AnyOf` for `any`.
+
+**Tests**, one per condition:
+
+| Condition | Test node |
+|---|---|
+| `sender` | `{"Headers": ["From"], "Keys": V, "Match": {"Type": M}, "Format": {"Type": "UnicodeCaseMap"}, "Type": "Address", "AddressPart": {"Type": "All"}}` |
+| `recipient` | As `sender`, with `"Headers": ["To", "Cc", "Bcc"]` |
+| `subject` | `{"Headers": ["Subject"], "Keys": V, "Match": {"Type": M}, "Format": {"Type": "UnicodeCaseMap"}, "Type": "Header"}` |
+| `attachments` | `{"Headers": ["X-Attached"], "Type": "Exists"}` |
+
+A negated comparator wraps the test as `{"Test": <test>, "Type": "Not"}` and
+uses the positive comparator. *M* is `Contains`, `Is` or `Matches`; `starts`
+and `ends` use `Matches`. For `starts` and `ends`, each value is first
+escaped (prefix every `*` and `?` with `\`, then double every `\`), and then
+suffixed (`starts`) or prefixed (`ends`) with `*`. Other comparators use the
+values unchanged.
+
+**Variable escaping.** A string that contains `${name}` (with *name* made of
+letters, digits, `_` and `.`) is replaced by
+`{"Value": <string with each "${name}" replaced by "${dollar}{name}">, "Type": "VariableString"}`.
+This applies to condition values, `FileInto` names and the vacation message.
+
+**Actions** (`Then`), in this order:
+
+1. one `{"Name": <folder or label>, "Type": "FileInto"}` per `FileInto` entry;
+2. if `Read` or `Starred`: `{"Flags": [<"\\Seen" if Read>, <"\\Flagged" if Starred>], "Type": "AddFlag"}`
+   followed by `{"Type": "Keep"}`;
+3. if `Vacation` is non-empty:
+   `{"Message": <escaped message>, "Args": {"MIMEType": "text/html"}, "Type": "Vacation"}`
+   (`"Vacation\\Vacation"` for `Version` 1);
+4. one `{"Address": <email>, "Type": "Redirect"}` per redirect.
+
+**Reading filters back.** A stored filter can be shown in simple form only
+if converting its tree to simple form and back reproduces the stored tree,
+ignoring comment nodes. Otherwise it MUST be treated as an advanced
+(Sieve-only) filter.
+
+#### 17.11.4 Example
+
+Appendix E.12 gives the tree for "sender contains `news@example.com` →
+archive and mark read".
+
+#### 17.11.5 Applying Filters to Existing Mail
+
+`POST /mail/v4/messages/apply-filters` with:
+
+```json
+{ "SearchContext": { "LabelIDs": [ "<label>" ] } | null,
+  "Version": 2 | null, "Sieve": "<script>" | null,
+  "AllFilters": 0 | 1, "FilterIDs": [ "<id>" ],
+  "AllowList": 0 | 1, "BlockList": 0 | 1, "SpamList": 0 | 1 }
+```
+
+Either named filters (`FilterIDs`), all filters (`AllFilters` = 1), an ad-hoc
+script (`Sieve` with `Version`), or the sender allow, block or spam lists
+(§16.5.8) are applied to the messages in `SearchContext` (all mail if null).
+The Service runs the job asynchronously, and the results arrive through the
+change log.
+
+### 17.12 Address Forwarding
+
+#### 17.12.1 Model
+
+A **forwarding** copies mail received by one of the forwarder's addresses to
+a forwardee, optionally filtered by a Sieve tree.
+
+| `Type` | Meaning |
+|---|---|
+| 0 | Internal, unencrypted (historical) |
+| 1 | Internal, end-to-end encrypted (proxy re-encryption) |
+| 2 | External, unencrypted |
+| 3 | External, encrypted (reserved) |
+
+| `State` | Meaning |
+|---|---|
+| 0 | Pending (the forwardee has not accepted) |
+| 1 | Active |
+| 2 | Outdated (the forwarder's key changed; must be re-enabled) |
+| 3 | Paused |
+| 4 | Rejected |
+
+**Outgoing forwarding** (forwarder's view): `ID`, `CreateTime`, `State`,
+`Type`, `ForwarderAddressID`, `ForwardeeEmail` and `Filter`
+(`{"Tree", "Version", "Sieve"}` or null).
+
+**Incoming forwarding** (forwardee's view): `ID`, `CreateTime`, `State`,
+`Type`, `ForwardeeAddressID`, `ForwarderEmail`, `Filter`, and
+`ForwardingKeys` (`[{"PrivateKey", "ActivationToken"}]`, present while the
+forwarding awaits acceptance).
+
+#### 17.12.2 Endpoints
+
+| Method & path | Body | Notes |
+|---|---|---|
+| `GET /mail/v4/forwardings/outgoing?Page=&PageSize=&AddressID=` | — | `{"OutgoingAddressForwardings", "Total"}` |
+| `GET /mail/v4/forwardings/outgoing/{id}` | — | |
+| `GET /mail/v4/forwardings/incoming?Page=&PageSize=&AddressID=` | — | `{"IncomingAddressForwardings", "Total"}` |
+| `GET /mail/v4/forwardings/incoming/{id}` | — | |
+| `POST /mail/v4/forwardings` | §17.12.3 | `{"OutgoingAddressForwarding"}` |
+| `PUT /mail/v4/forwardings/{id}` | `{"ForwardeePrivateKey", "ActivationToken", "ProxyInstances"}` | Re-enables an outdated encrypted forwarding. No body is returned. |
+| `PUT /mail/v4/forwardings/{id}/filter` | `{"Tree", "Version"}` | |
+| `PUT /mail/v4/forwardings/{id}/pause`, `…/resume` | — | |
+| `PUT /mail/v4/forwardings/{id}/reinvite` | — | Resends the invitation. |
+| `DELETE /mail/v4/forwardings/{id}` | — | Deletes (forwarder) or rejects (forwardee). |
+| `GET /mail/v4/forwardings/external/{jwt}` | — | *Anonymous.* `{"Type", "State", "ForwarderEmail", "ForwardeeEmail"}` for an external invitation link. |
+| `PUT` / `DELETE /mail/v4/forwardings/external/{jwt}` | — | *Anonymous.* Accepts / rejects an external invitation. |
+
+The filter tree uses the node vocabulary of §17.11.3, typically without
+`FileInto` actions.
+
+#### 17.12.3 Setting Up a Forwarding
+
+Common body: `{"Type", "ForwarderAddressID", "ForwardeeEmail", "Tree", "Version": 2}`.
+
+* **External** (`Type` 2): before creating it, the client MUST disable
+  end-to-end encryption for the forwarder address
+  (`PUT /core/v4/addresses/{id}/encryption` with `Encrypt` = 0, §17.6.5),
+  because the Service has to read the mail in order to forward it.
+* **Internal encrypted** (`Type` 1): the forwardee must have internal keys.
+  Look them up with `InternalOnly=1` (§16.6.12), verified by Key Transparency.
+  The forwarder's primary v4 address key is used; a primary v6 key MUST first
+  lose primary status (§17.6.5). Add the parameters of §17.12.4:
+  `"ForwardeePrivateKey"`, `"ActivationToken"` and `"ProxyInstances"`.
+
+**Deleting** the last outgoing forwarding of an address: the client SHOULD
+re-enable encryption on the address if it was disabled for forwarding, and
+SHOULD restore a v6 primary key if one was demoted.
+
+#### 17.12.4 Proxy Re-encryption Parameters
+
+End-to-end encrypted forwarding follows the OpenPGP forwarding scheme of
+draft-wussler-openpgp-forwarding:
+
+1. Generate a passphrase *p*: 32 random octets, hex-encoded.
+2. From the forwarder's primary v4 address key, derive a **forwardee key**:
+   a new key pair whose Curve25519 encryption subkey(s) carry the forwarding
+   KDF parameters, with user ID `<forwardee email> <forwardee email>`,
+   protected with *p*. For each forwarder encryption subkey there is one
+   **proxy instance**:
+   `{"PgpVersion": 4, "ForwarderKeyFingerprint": "<hex>", "ForwardeeKeyFingerprint": "<hex>", "ProxyParam": "<hex>"}`.
+   `ProxyParam` is the scalar that transforms the ephemeral ECDH point of a
+   PKESK addressed to the forwarder subkey into one that the forwardee subkey
+   can use.
+3. `ActivationToken` = *p*, encrypted to the forwardee's public keys and
+   signed with the forwarder's address key (armored message).
+4. `ForwardeePrivateKey` = the armored forwardee key.
+
+The Service applies the proxy parameter to each forwarded message's key
+packet. It never sees *p*, the forwardee key or the plaintext.
+
+A **forwarding key** is any key whose encryption subkeys carry the forwarding
+KDF parameters. Forwarding keys are never listed in signed key lists, and
+are ignored when comparing served keys with a list.
+
+#### 17.12.5 Accepting an Encrypted Forwarding
+
+The forwardee:
+
+1. Unlocks the token of its primary address key (§6.3).
+2. Fetches the forwarder's internal keys, verified by Key Transparency.
+3. For each `ForwardingKeys` entry, decrypts `ActivationToken` with its own
+   address keys and requires a valid signature by the forwarder's keys. It then
+   unlocks `PrivateKey` with the result *p*.
+4. If the key's user ID differs from the forwardee address (exact,
+   case-sensitive comparison), replaces it with `<address> <address>`.
+5. Re-protects the key with the **same token as the primary address key**,
+   and stores it with `POST /core/v4/keys/address`, using the primary key's
+   `Token` and `Signature`, `"Primary": 0`, `"AddressForwardingID": <forwarding ID>`
+   and a signed key list (which is unchanged, since forwarding keys are
+   excluded).
+
+The forwarding becomes active once the keys are stored. Rejection is
+`DELETE /mail/v4/forwardings/{id}`.
+
+### 17.13 Additional Message Operations
+
+| Method & path | Body | Meaning |
+|---|---|---|
+| `POST /mail/v4/messages/batch` | `{"MessageIDs": [...]}` | `{"Messages": [...]}`: for each ID, `ID`, `ToList`, `CCList`, `BCCList`, `Time`, `Size`, `LabelIDs`, `NumAttachments`, `Subject`, `MIMEType`, `CategoryID`, `Sender` (nullable), `ExternalID` (nullable), `Unread` (**boolean**) and `Body`. `Body` is the encrypted body as **B64 of the binary** OpenPGP message, not armored. Intended for bulk indexing. |
+| `POST /mail/v4/messages/batch/read`, `…/batch/unread` | `{"SearchContext": {"LabelIDs": [...]}}` | Marks every message in the given labels. |
+| `POST /mail/v4/messages/batch/label` | `{"SearchContext", "AddLabelIDs": [...], "RemoveLabelIDs": [...]}` | |
+| `POST /mail/v4/messages/batch/move` | `{"SearchContext", "DestinationLabelID"}` | |
+| `PUT /mail/v4/messages/expire` | `{"IDs": [...], "ExpirationTime": I \| null}` | Sets or clears the self-destruct time of received or sent messages. |
+| `POST /mail/v4/messages/{id}/force_send` | — | Sends a scheduled message now. |
+| `POST /mail/v4/messages/{id}/receipt` | — | Sends the read receipt requested by the sender. The Service composes it. |
+| `POST /mail/v4/messages/{id}/unsubscribe` | — | Service-side one-click unsubscribe (RFC 8058). |
+| `PUT /mail/v4/messages/delete` | `{"IDs", "CurrentLabelID"?}` | As §8.7. `CurrentLabelID` restricts the deletion to the location shown. |
+
+**Context-wide batch actions.** These run asynchronously on the Service.
+When the Inbox is split into categories, the context includes the Inbox
+and the selected category labels. While the job runs, listings of the
+affected labels may be incomplete. A client SHOULD refresh them after the
+change log reports the effects, or after a timeout.
+
+**Unsubscribe methods.** A full message MAY carry `UnsubscribeMethods`:
+`{"OneClick": "OneClick"?, "HttpClient": "<URL>"?, "Mailto": {"ToList": [S], "Subject"?, "Body"?}?}`.
+If `OneClick` is present, the client SHOULD prefer the Service-side endpoint
+above, which does not expose the device (compare §16.8.9). `Mailto`
+describes a message the client may send on the user's behalf. `HttpClient`
+is a page that the user opens.
+
+**Read receipts.** A received message whose sender requested a receipt
+carries `Disposition-Notification-To` in `ParsedHeaders`. Receipts MUST be
+sent only with the user's consent.
+
+### 17.14 Newsletter Subscriptions
+
+The Service groups received bulk mail by sender into **subscriptions**:
+
+| Field | Meaning |
+|---|---|
+| `ID`, `AddressId`, `ListId` | |
+| `Name`, `SenderAddress`, `BimiSelector` | Sender identity and logo selector (§16.9.8). |
+| `ReceivedMessageCount`, `UnreadMessageCount`, `ReceivedMessages` | `ReceivedMessages` = `{"Total", "Last30Days", "Last90Days"}`. |
+| `FirstReceivedTime`, `LastReceivedTime` | Time strings. |
+| `LastReadTime` | Unix seconds, or null if nothing from the sender was read. |
+| `UnsubscribedTime`, `Unsubscribed` | |
+| `UnsubscribeMethods` | As §17.13. |
+| `FilterID`, `MarkAsRead`, `MoveToFolder` | The sender-wide filter, if any. |
+| `TrackersCount` | Optional. |
+| `Spam`, `Hidden`, `DiscussionsGroup` | Booleans. |
+
+| Method & path | Body | Notes |
+|---|---|---|
+| `GET /mail/v4/newsletter-subscriptions?<query>` | — | `{"NewsletterSubscriptions", "PageInfo": {"Total", "NextPage": {"QueryString"} \| null}}` |
+| `POST /mail/v4/newsletter-subscriptions/{id}/unsubscribe` | — | The Service performs the unsubscription. |
+| `POST /mail/v4/newsletter-subscriptions/{id}` | `{"Unsubscribed": true\|false}` | Marks the subscription without unsubscribing. |
+| `POST /mail/v4/newsletter-subscriptions/{id}/filter` | `{"ApplyTo": "All"\|"Existing"\|"New", "DestinationFolder"?, "MarkAsRead"?}` | Moves and/or marks the sender's mail. |
+| `DELETE /mail/v4/newsletter-subscriptions/{id}` | — | |
+
+The query uses `PageSize`, `Active` (0 or 1), `Spam` (0 or 1) and one or more
+sort keys `Sort[<field>]=ASC|DESC`, where the field is one of
+`UnreadMessageCount`, `Name`, `LastReceivedTime`, `LastReadTime`,
+`MostFrequent` or `ID`. The next page is requested with the returned
+`QueryString` verbatim.
+
+### 17.15 SMTP Submission Tokens
+
+The Service can also act as an SMTP submission server (`SERVICE_SMTP_HOST`)
+for software that cannot run an end-to-end client. A token is a per-address
+password for that server:
+
+* `GET /mail/v4/smtptokens` →
+  `{"SmtpTokens": [{"SmtpTokenID", "AddressID", "Name", "CreateTime", "LastUsedTime"}]}`.
+* `POST /mail/v4/smtptokens` with `{"AddressID", "Name"}` →
+  `{"SmtpTokenCode": S}`. The code is returned **only once**.
+* `DELETE /mail/v4/smtptokens/{id}`.
+
+The SMTP username is the address, and the password is the token code. Mail
+submitted this way is encrypted by the Service, not end to end.
+
+### 17.16 Password-Protected Messages: Recipient Side
+
+An EO recipient receives a notification containing a link with a message
+identifier *id*. All requests below are *anonymous*.
+
+1. `GET /mail/v4/eo/token/{id}` → `{"Token": "<armored>"}`. This is the
+   `EncToken` of §16.10.6.
+2. Decrypt `Token` with the message password (SKESK). The result *t* is the
+   B64 token text.
+3. `GET /mail/v4/eo/message` with headers `Authorization: <t>` and
+   `x-eo-uid: <id>` →
+   `{"Message": EOMessage, "PublicKey": "<armored sender public key>"}`.
+4. Decrypt `Message.Body` with the password. Signatures, if present, are
+   verified with `PublicKey`.
+5. Attachments: `GET /mail/v4/eo/attachment/{attachmentID}` with the same
+   headers returns the data packet. The attachment's `KeyPackets` are a SKESK
+   for the password. Decrypt the session key with the password, then the data.
+
+**EOMessage:** `Subject`, `Sender`, `SenderName`, `SenderAddress`,
+`Recipient`, `ToList`, `CCList`, `Time`, `ExpirationTime`, `NumAttachments`,
+`Attachments` (as §7.4, with `KeyPackets`), `MIMEType`, `Body` (armored,
+password-encrypted) and `Replies` (earlier replies of this recipient).
+
+**Reply.** `POST /mail/v4/eo/reply` (`multipart/form-data`, same headers):
+
+| Part | Content |
+|---|---|
+| `Body` | The reply, encrypted to `PublicKey` (armored). |
+| `ReplyBody` | The same reply, encrypted with the message password (armored), so the recipient can read it later. |
+| `Filename[]`, `MIMEType[]`, `ContentID[]` | Per attachment. |
+| `KeyPackets[]`, `DataPacket[]` | Per attachment: the file encrypted to `PublicKey`, split into key and data packets (binary). |
+
+Inline images quoted from the original message are re-encrypted to
+`PublicKey` like attachments. A reply MUST NOT be empty. The reference
+profile allows at most **5** replies per message and **10** attachments per
+reply.
+
+### 17.17 Contacts (Extensions)
+
+| Method & path | Body | Meaning |
+|---|---|---|
+| `PUT /contacts/v4/contacts/label` | `{"LabelID", "ContactIDs": [...]}` | Adds all emails of the contacts to a contact group. |
+| `PUT /contacts/v4/contacts/emails/label` | `{"LabelID", "ContactEmailIDs": [...]}` | Adds specific contact emails to a group. |
+| `PUT /contacts/v4/contacts/emails/unlabel` | `{"LabelID", "ContactEmailIDs": [...]}` | Removes them from a group. |
+| `GET /contacts/v4/contacts/export?Page=&PageSize=&LabelID=` | — | `{"Contacts": [{"ID", "Cards": [...]}]}`, at most 50 per page. Cards are decrypted and verified as in §15.4.5, and merged into vCards. |
+| `DELETE /contacts/v4/contacts` | — | Deletes every contact. |
+
+### 17.18 Optional Account Services
+
+* **Breach alerts.** `GET /account/v4/breaches[?Recent=true]` lists exposures
+  of the user's addresses in third-party breaches.
+  `GET /account/v4/breaches/unread/count`. `PUT /account/v4/breaches/state`
+  with `{"ID", "State"}` marks one as read or resolved.
+  `PATCH /account/v1/breaches/email-notifications` toggles notification mail.
+  For organisations, `PUT` (enable) and `PATCH` (disable)
+  `/account/v1/breaches/domains/{domainID}/breach-alerts`.
+* **Retention rules** (organisations). `GET`/`POST /account/retention/v1/rule`,
+  `PUT`/`DELETE /account/retention/v1/rule/{id}`, with
+  `{"Name", "Products", "Lifetime": I|null, "Action", "Scopes": [{"ID"|null, "EntityType", "EntityID"}]}`.
+* **Organisation sender rules.** As §16.6.10, at the organisation level:
+  `GET /mail/v4/orgincomingdefaults?Location=&Page=&PageSize=&Keyword=`,
+  `POST /mail/v4/orgincomingdefaults[?Overwrite=1]` with
+  `{"Email"|"Domain", "Location"}`, `PUT /mail/v4/orgincomingdefaults/{id}`,
+  and `PUT /mail/v4/orgincomingdefaults/delete` with `{"IDs"}`.
+
+### 17.19 Error Summary
+
+| Code | HTTP | Context | Meaning / behaviour |
+|---|---|---|---|
+| 2001 | 422 | password reset | Invalid reset code. |
+| 2029 | 422 | recovery methods | No recovery method available. |
+| 8002 | 422 | re-authentication, phrase sign-in | Wrong password or phrase; MAY retry. |
+| 8100 / 8101 | 422 | info request | Switch to SSO / to SRP (§16.4.13). |
+| 9001 | 422 | any | Human or ownership verification (§16.3.4, §17.3.3). |
+| 9100 | 403 | any | Scope missing in a way re-authentication cannot fix; report. |
+| — | 403 | any | `Details.MissingScopes`: handle as §17.3.2. |
+| 9107 | 422 | SSO re-authentication | SSO re-authentication token invalid; restart. |
+| 12060 | 422 | TOTP enrolment | Wrong confirmation code. |
+| 12087 | 422 | ownership verification | Wrong verification code. |
+| 12100 | 422 | any | Account restricted; report the message. |
+| — | 422 | KT proof | Stale epoch; refresh the latest epoch and retry once. |
+| — | 422 | KT single list / verified epoch | Revision or verified epoch does not exist. |
+
+---
+
+## 18. Password-Manager Client Profile
+
+This section specifies an API client for the Service's end-to-end encrypted
+password manager, called the **Vault Client** below. The password manager
+stores credentials and other secrets as encrypted **items** inside
+**vaults**. Vaults and items can be shared with other users, with groups, or
+through anonymous links. Related features are also covered: email aliases,
+breach monitoring, file attachments and personal access tokens.
+
+The Vault Client authenticates as an ordinary Service account (§5, §16.4)
+and uses the account's user and address keys (§6, §17.6). All
+password-manager endpoints live under `/pass/v1/`. This profile does not use
+the mail data model, except where it says so.
+
+### 18.1 Overview and Scope
+
+| Capability | Section |
+|---|---|
+| Access registration, extra password, PIN lock and error handling | 18.3 |
+| Key hierarchy and symmetric encryption | 18.4 |
+| Binary content formats | 18.5 |
+| Shares and vaults | 18.6 |
+| Folders | 18.7 |
+| Items and revisions | 18.8 |
+| Sharing and invitations | 18.9 |
+| Synchronisation | 18.10 |
+| File attachments | 18.11 |
+| Secure links | 18.12 |
+| Aliases | 18.13 |
+| Security monitor | 18.14 |
+| Personal access tokens | 18.15 |
+| Organisation policies | 18.16 |
+| Notifications and miscellaneous endpoints | 18.17 |
+| Error summary | 18.18 |
+
+**Out of scope:** form detection, autofill and autosave heuristics;
+password and passphrase generation; one-time-code computation from stored
+TOTP URIs; import parsers for third-party export formats; export file
+formats; local caching and offline unlock; browser-extension, desktop
+and SSH-agent integration; and every user-interface behaviour. These are
+local features that do not affect the protocol.
+
+### 18.2 Additional Terminology
+
+| Term | Meaning |
+|---|---|
+| **Share** | A user's (or group's) access grant to a vault or to a single item. Every API path that addresses content goes through a share ID. |
+| **Vault** | A container of folders and items, with its own encrypted name and description. |
+| **Vault share / item share** | A share whose target is a vault (`TargetType` 1) or a single item (`TargetType` 2). |
+| **Share key** | A random 256-bit symmetric key. For a vault share it is the **vault key**; for an item share it is the item key of the shared item. Each new value of the key is a **rotation**, numbered by `KeyRotation`. |
+| **Folder key** | A random 256-bit key per folder, wrapped by its parent folder key or by the vault key. |
+| **Item key** | A random 256-bit key per item, wrapped by its folder key or by the vault key. |
+| **Revision** | One stored version of an item. Every update creates a new revision. |
+| **Group share** | A share granted to a group address. Members reach it through their own address keys (§18.4.3). |
+| **Secure link** | An anonymous, expiring, read-limited link to one item (§18.12). |
+| **Alias** | A forwarding email address managed by the Service's alias service, represented by an item of type alias (§18.13). |
+| **Extra password** | An optional second password that protects password-manager access (§18.3.3). |
+| **PAT** | A personal access token for command-line and automation clients (§18.15). |
+
+### 18.3 Access, Session Protection and Transport
+
+#### 18.3.1 Conventions
+
+* **Cursor pagination.** Most lists take `Since` (the previous response's
+  `LastToken`, or `LastID` where stated; omitted for the first page) and
+  optionally `PageSize` (default 100). Iteration stops when the cursor is
+  null or empty.
+* **Batch limits.** Item trash, untrash, delete, import and move requests
+  carry at most **100** items. The reference client sends at most **10**
+  items per move request and fetches changed objects in batches of 10.
+* **Revision checks.** Writes that change an item carry the item's latest
+  known revision. Code **300002** means the revision is not the latest; the
+  client MUST re-fetch the item and retry.
+* **Key checks.** Code **300001** means the request used an outdated key
+  rotation; the client MUST refresh the share keys (§18.6.2) and retry.
+* **Removed shares.** Codes **300004** (share disabled) and **2501** (share
+  does not exist) mean the share is gone. The client MUST drop the share and
+  everything beneath it from its local state.
+
+#### 18.3.2 Access Registration and Plan
+
+`GET /pass/v1/user/access` → `{"Access": {...}}`:
+
+| Field | Meaning |
+|---|---|
+| `Plan` | Plan capabilities (below). |
+| `Monitor` | `{"<PROP_MONITOR_HOSTED>": B, "Aliases": B}`: whether breach monitoring is on for hosted addresses and for aliases. |
+| `PendingInvites` | Number of invitations awaiting this user. |
+| `WaitingNewUserInvites` | Number of new-user invitations ready for promotion by this user (§18.9.3). |
+| `MinVersionUpgrade` | Nullable. If set, the client SHOULD ask the user to upgrade to at least this version. |
+| `UserData` | `{"DefaultShareID", "AliasSyncEnabled", "PendingAliasToSync"}`. |
+
+`POST /pass/v1/user/access` (no body) registers the account for the
+password manager and returns the same object. `GET /pass/v1/user/access/check`
+→ `{"Data": {"ActivationTime"} | null}`.
+
+**Plan** (`Access.Plan`): `Type` (`free`, `plus` or `business`),
+`InternalName`, `DisplayName`, `ManageSubscription`, `SubscriptionEnd`,
+`SubscriptionCycle`, `SubscriptionRenewal`, `SubscriptionCoupon`,
+`SubscriptionOffer`, `HideUpgrade` and `TrialEnd`, plus these capability
+fields:
+
+| Field | Meaning |
+|---|---|
+| `VaultLimit`, `AliasLimit`, `TotpLimit` | Nullable caps; null means unlimited. |
+| `ManageAlias` | Alias management (§18.13) is allowed. |
+| `StorageAllowed`, `StorageMaxFileSize`, `StorageUsed`, `StorageQuota` | File attachments (§18.11). Sizes in octets. |
+| `FolderAllowed`, `FolderMaxCount`, `FolderMaxChildren`, `FolderMaxDepth` | Folders (§18.7). The depth of a top-level folder is 1. |
+| `CustomFields` | Custom fields may be added; when false, existing custom fields are read-only. |
+| `CreditCardType` | Credit-card items may be created; existing ones stay readable. |
+| `ItemHistory` | Previous revisions may be listed and restored. |
+| `ItemSharing`, `FolderSharing` | Single items or folders may be shared. |
+| `PublicLinkCreationAllowed` | Secure links may be created; existing ones keep working. |
+| `CliAllowed`, `SshAgentAllowed`, `AutoTypeAllowed` | Local integrations. |
+| `OrganizationPolicies`, `OrganizationActivityLog`, `OrganizationUserReports` | Organisation features (§18.16). |
+| `MonitorDarkWeb`, `MonitorMaxCustomEmails`, `MonitorCompromisedPasswords`, `MonitorDeduplication`, `MonitorInactive2FA` | Security-monitor features (§18.14). |
+
+A client MUST NOT offer a feature whose capability is false. It MUST still
+display existing data covered by a disabled capability, unless the field
+says otherwise.
+
+**Restricted access.** Codes **12100** (the organisation requires a second
+factor that the user has not enabled) and **2011** (not allowed) on the
+access request mean that the account may not use the password manager.
+The client MUST stop and report the condition.
+
+#### 18.3.3 Extra Password
+
+A user can protect password-manager access with an additional password,
+verified by SRP (§5.1) against a separate verifier.
+
+* **Enable** (requires a re-authenticated session): `GET /auth/v4/modulus`,
+  compute an SRP verifier for the extra password (§16.4.3 step 4), then
+  `POST /pass/v1/user/srp` with
+  `{"SrpModulusID": "<id>", "SrpVerifier": "<B64>", "SrpSalt": "<B64>"}`.
+* **Status:** `GET /pass/v1/user/srp` → `{"HasSRP": B}`.
+* **Verify:** `GET /pass/v1/user/srp/info` →
+  `{"SRPData": {"Modulus", "ServerEphemeral", "SrpSessionID", "SrpSalt", "Version"}}`.
+  Compute the SRP proof (§5.1.3–§5.1.5) for the extra password, then send
+  `POST /pass/v1/user/srp/auth` with
+  `{"ClientEphemeral", "ClientProof", "SrpSessionID"}` → `{"ServerProof"}`.
+  `ServerProof` MUST equal M2.
+* **Disable:** verify as above, then `DELETE /pass/v1/user/srp`.
+
+When the extra password is enabled, a newly created session lacks the
+password-manager scope. Password-manager requests fail with code **9108**
+until the verification above succeeds. On code 9108 the client MUST ask for
+the extra password and verify it before retrying.
+
+The extra password is never used for key derivation. The account's key
+passphrase (§6.2) still unlocks the user keys.
+
+#### 18.3.4 PIN Lock
+
+A session can carry a Service-enforced lock that requires a short numeric
+code after a period of inactivity:
+
+| Request | Body | Response |
+|---|---|---|
+| `POST /pass/v1/user/session/lock` | `{"LockCode": "<PIN>", "UnlockedSecs": I}` | `{"LockData": {"StorageToken"}}` |
+| `DELETE /pass/v1/user/session/lock` | `{"LockCode"}` | `{"LockData": {"StorageToken"}}` |
+| `POST /pass/v1/user/session/lock/unlock` | `{"LockCode"}` | `{"LockData": {"StorageToken"}}` |
+| `GET /pass/v1/user/session/lock/check` | — | `{"LockInfo": {"Exists": B, "UnlockedSecs": I \| null}}`. While the lock is active, this call also extends the unlocked period. |
+| `POST /pass/v1/user/session/lock/force_lock` | — | Locks immediately. |
+
+* The reference PIN is **6 decimal digits**, sent as typed. Its secrecy
+  rests on the Service's attempt limit, not on cryptographic strength.
+* While the session is locked, password-manager requests fail with HTTP
+  **422** and code **300008**. The client MUST then require the PIN.
+* After **3** failed unlock attempts, the Service revokes the session, and
+  further requests fail with HTTP 401.
+* `StorageToken` is a Service-held secret that the client MAY use as key
+  material for encrypting its locally persisted session. Because the token is
+  released only after a correct PIN, a stolen device cannot decrypt that
+  state without it.
+* Unlock answered with HTTP **400** and code 300008 means another client
+  removed the lock. The client MUST treat the session as unlocked.
+* An organisation MAY impose a maximum lock delay (`ForceLockSeconds`,
+  §18.16).
+
+#### 18.3.5 Re-authentication
+
+Destructive or sensitive operations (for example, disabling the extra
+password or exporting data) are confirmed locally by one of: the extra
+password (§18.3.3), the account password through the `locked` re-authentication
+of §17.3.2 (`PUT /core/v4/users/unlock`), or a local offline verifier, which is
+out of scope.
+
+### 18.4 Cryptographic Model
+
+#### 18.4.1 Symmetric Primitive
+
+All password-manager symmetric encryption is AES-256-GCM:
+
+* the key is 32 random octets;
+* the IV is 12 random octets, freshly drawn for each encryption;
+* the authentication tag is 16 octets;
+* the serialised ciphertext is IV ‖ ciphertext ‖ tag. In JSON it is B64.
+
+Every encryption carries an **associated-data tag** (UTF-8) that binds the
+ciphertext to its purpose. Decryption with any other tag fails.
+
+| Purpose | Associated data |
+|---|---|
+| Vault content | `vaultcontent` |
+| Item content | `itemcontent` |
+| Item key (wrapped by a vault, folder or link key) | `itemkey` |
+| Folder key (wrapped by a parent folder or vault key) | `AAD_FOLDER_KEY` (§3.1) |
+| Folder content | `AAD_FOLDER_CONTENT` |
+| Secure-link key (wrapped by an item or vault key) | `linkkey` |
+| Share key wrapped for a personal access token | `sharekey` |
+| File key (wrapped by an item key) | `filekey` |
+| File metadata and chunks, encryption version 1 | `filedata` |
+| File metadata, encryption version 2 | `AAD_FILE_METADATA_V2` |
+| File chunk, encryption version 2 | `AAD_FILE_DATA_V2`, with `{chunkIndex}` and `{totalChunks}` replaced by decimal integers (§18.11) |
+| Access-token audit payload | `AAD_ACTION_PAYLOAD` |
+
+#### 18.4.2 Key Hierarchy
+
+```
+user key (OpenPGP) ──encrypts+signs──▶ vault key (rotation r)
+                                         ├──AES-GCM "itemkey"────────▶ item key ──"itemcontent"──▶ item content
+                                         └──AES-GCM folder-key tag──▶ folder key ──▶ sub-folder keys …
+                                                                          └──"itemkey"──▶ item key
+item key ──"filekey"──▶ file key ──▶ file metadata, file chunks
+item key ──"linkkey"──▶ secure-link key ──"itemkey"──▶ item key   (§18.12)
+```
+
+The user key and address keys are the OpenPGP keys of §6.3. They protect
+only share keys, invitation keys and access-token keys. Everything else is
+symmetric.
+
+#### 18.4.3 Share Keys
+
+**Creating a vault.** Draw a vault key *K*. Encrypt the vault content
+(§18.5.1) with *K* and tag `vaultcontent`. Encrypt *K* as binary OpenPGP data
+to the **primary user key** and sign it with the same key (binary output,
+then B64). Send `POST /pass/v1/vault`:
+
+```json
+{ "AddressID": "<owner address>", "ContentFormatVersion": 1,
+  "Content": "<B64 AES-GCM>", "EncryptedVaultKey": "<B64 OpenPGP message>" }
+```
+
+→ `{"Share": Share}`. The vault key starts at rotation 0. Vault content MUST
+NOT be empty.
+
+**Listing share keys.** `GET /pass/v1/share/{shareID}/key?Page=0` →
+`{"ShareKeys": {"Keys": [{"KeyRotation", "Key", "UserKeyID", "CreateTime"}], "Total"}}`.
+The list is not paginated in practice.
+
+**Opening a user share key.** `Key` is the B64 binary OpenPGP message.
+Decrypt it with the user keys, and require a valid signature by the user
+keys. A key whose signature does not verify MUST be rejected. A share can be
+opened only if the user holds the user key named by `UserKeyID` on the
+latest rotation. Otherwise the share is **inactive** (typical after a
+password reset, §17.5.2), and the client MUST skip it without error.
+
+**Opening a group share key.** When the share has a `GroupID`, its keys
+are encrypted to the group's address key. The Service forwards them to each
+member's address keys by proxy re-encryption (§17.12.4). The member:
+
+1. decrypts with its own address keys for `AddressID`, accepting messages
+   transformed by forwarding;
+2. requires a valid signature by the **group's public keys**, looked up
+   by the group email (§16.6.12, `InternalOnly=1`).
+
+The group record (`GET /core/v4/groups/{groupID}`) supplies the group email
+and the group address keys. A member that can unlock the group address key
+itself does so either through the organisation key (administrators), or
+through its primary user key with the required signature context
+`account.key-token.address` (§17.6.3). If a group share cannot be opened, the
+client SHOULD refresh the user's addresses and keys once, and retry; a newly
+added member may have just received the needed address key.
+
+**Opening share content.** For a vault share, decrypt `Content` with the
+vault key whose rotation equals `ContentKeyRotation`, using tag
+`vaultcontent`. Item shares carry no content.
+
+**Updating a vault.** `PUT /pass/v1/vault/{shareID}` with
+`{"ContentFormatVersion": 1, "Content": "<B64>", "KeyRotation": <latest>}` →
+`{"Share"}`. The content is encrypted with the latest vault key.
+
+#### 18.4.4 Folder Keys
+
+**Creating.** Draw a folder key *F*. Encrypt the folder content (§18.5.2)
+with *F* (tag `AAD_FOLDER_CONTENT`). Encrypt *F* with the parent folder key, or
+with the latest vault key for a top-level folder (tag `AAD_FOLDER_KEY`).
+
+**Opening.** Decrypt `FolderKey` with the parent key: the parent folder's
+key if `ParentFolderID` is set, otherwise the vault key of rotation
+`KeyRotation`. Then decrypt `Content` with *F*. A parent MUST be opened
+before its children. A client that receives several folders at once MUST
+order them so that parents come first.
+
+**Moving** a folder re-wraps only the moved folder's key under the new
+parent. Its sub-folders and items are wrapped by the folder key itself,
+which does not change.
+
+#### 18.4.5 Item Keys and Content
+
+**Creating.** Draw an item key *I*. Encrypt the item content (§18.5.3) with
+*I* (tag `itemcontent`). Wrap *I* with the folder key of the target folder,
+or with the latest vault key for items at the vault root (tag `itemkey`).
+The B64 content MUST NOT exceed **53 248** characters (about 40 KiB of
+ciphertext). Larger content MUST be rejected locally.
+
+**Opening an item of a vault share.** If `FolderID` is set, unwrap
+`ItemKey` with that folder's key. Otherwise unwrap it with the vault key of
+rotation `KeyRotation`. Then decrypt `Content`.
+
+**Opening an item of an item share.** The share key of rotation
+`KeyRotation` **is** the item key. `ItemKey` is absent.
+
+**Updating.** Fetch the latest item key first:
+`GET /pass/v1/share/{shareID}/item/{itemID}/key/latest` →
+`{"Key": {"KeyRotation", "Key"}}`. The key is wrapped as above. For item
+shares, use the latest share key. Encrypt the new content with it.
+
+**All rotations.** `GET /pass/v1/share/{shareID}/item/{itemID}/key` →
+`{"Keys": {"Keys": [{"KeyRotation", "Key"}], "Total"}}` lists every wrapped
+rotation of the item key, as needed for moves and invitations.
+
+The rotation of the decrypted key MUST equal the item revision's
+`KeyRotation`. Otherwise the item MUST be treated as undecryptable.
+
+#### 18.4.6 Key Rotation
+
+The Service can request that a vault key be rotated. The schema defines
+`POST /pass/v1/share/{shareID}/key`:
+
+```json
+{ "CurrentKeyRotation": <r>,
+  "VaultKey": "<B64: new key encrypted and signed with the primary user key>",
+  "ItemKeys": [ { "ItemID", "ItemKey": "<B64: item key wrapped with the new vault key>" } ],
+  "VaultKeyForShares": [ { "ShareID", "AddressID", "EncryptedKeyForAddress": "<B64>" } ],
+  "ItemKeysForShares": [ { "ShareID", "AddressID", "EncryptedKeyForAddress": "<B64>" } ] }
+```
+
+`VaultKeyForShares` gives the new key encrypted to every other member's
+address key and signed with the rotator's address key. `ItemKeysForShares`
+does the same for the item key of each item share. Code **300005** means the
+payload is incomplete. Keys distributed this way appear to each recipient as
+**pending share keys**: `GET /pass/v1/share/{shareID}/key/pending` →
+`{"PendingShareKeys": {"Pending": [{"PendingShareKeyID", "AddressID", "RotatorAddressID", "KeyRotation", "EncryptedKey"}]}}`.
+The recipient decrypts each with its address key and verifies the signature
+of `RotatorAddressID`'s keys. It then promotes the keys with
+`POST /pass/v1/share/{shareID}/key/pending` and
+`{"Keys": [{"KeyRotation", "EncryptedKey"}]}` → `{"ShareKeys": {...}}`. The
+schema does not state what the promoted keys are encrypted to. By analogy
+with invitation acceptance (§18.9.4), they SHOULD be encrypted to and signed
+with the primary user key.
+
+The reference web client does not initiate rotations. It consumes every
+rotation listed by the share-key endpoint.
+
+### 18.5 Content Formats
+
+Vault, folder, item and file-metadata plaintexts are Protocol Buffers
+version 3 binary messages. A writer SHOULD preserve unknown fields when it
+re-encodes an item. The tables give each field's number, type and meaning.
+
+#### 18.5.1 Vault Content (format version 1)
+
+| # | Type | Meaning |
+|---|---|---|
+| 1 | string | Name |
+| 2 | string | Description |
+| 3 | message | Display preferences: field 1 icon (enum: 0 unspecified, 1 custom, 2–31 predefined icons 1–30); field 2 colour (enum: 0 unspecified, 1 custom, 2–11 predefined colours 1–10). |
+
+The default vault created at first sync (§18.10.1) is named `Personal`, with
+description `Personal vault`.
+
+#### 18.5.2 Folder Content (format version 1)
+
+| # | Type | Meaning |
+|---|---|---|
+| 1 | string | Name |
+
+#### 18.5.3 Item Content (format version 8)
+
+**Item** (top level):
+
+| # | Type | Meaning |
+|---|---|---|
+| 1 | Metadata | Name, note and identifier |
+| 2 | Content | Type-specific data |
+| 3 | PlatformSpecific | Platform data |
+| 4 | repeated ExtraField | Custom fields |
+
+**Metadata:** 1 name (string), 2 note (string), 3 item identifier (string;
+8 random lower-case hex characters, assigned at creation and never changed).
+
+**Content** is a one-of. There is no case 1, so that an empty message is
+never a valid default:
+
+| # | Item type | Message |
+|---|---|---|
+| 2 | Note | empty |
+| 3 | Login | Login |
+| 4 | Alias | empty (the alias data lives in the alias service, §18.13) |
+| 5 | Credit card | CreditCard |
+| 6 | Identity | Identity |
+| 7 | SSH key | SshKey |
+| 8 | Wi-Fi | Wifi |
+| 9 | Custom | Custom |
+
+**Login:**
+
+| # | Type | Meaning |
+|---|---|---|
+| 1 | string | Email |
+| 2 | string | Password |
+| 3 | repeated string | URLs (legacy; see below) |
+| 4 | string | TOTP URI (`otpauth://…`) or bare secret |
+| 5 | repeated Passkey | Passkeys |
+| 6 | string | Username |
+| 7 | repeated AutofillUrl | URLs with matching modes |
+
+`AutofillUrl`: 1 URL (string), 2 mode (enum: 0 default, 1 exact, 2 never,
+3 starts-with, 4 pattern, 5 regular expression, 6 exact path). Field 7 is
+authoritative. For compatibility with older readers, writers MUST also put
+the URLs of mode 0 (default) into field 3, and only those. Readers MUST
+ignore field 3 when field 7 is non-empty, and otherwise treat every field-3
+URL as mode 0.
+
+`Passkey`: 1 key ID (string), 2 content (bytes; the authenticator's
+credential record), 3 domain, 4 relying-party ID, 5 relying-party name,
+6 user name, 7 user display name, 8 user ID (bytes), 9 creation time
+(uint32, Unix seconds), 10 note, 11 credential ID (bytes), 12 user handle
+(bytes), 13 creation data (message: 1 OS name, 2 OS version, 3 device name,
+4 application version).
+
+**CreditCard:** 1 cardholder name, 2 card type (enum: 0 unspecified,
+1 other, 2 Visa, 3 Mastercard, 4 American Express), 3 number, 4 verification
+number, 5 expiration date (`YYYY-MM`, month always two digits), 6 PIN.
+
+**Identity:** strings 1 full name, 2 email, 3 phone number, 4 first name,
+5 middle name, 6 last name, 7 birthdate, 8 gender, 10 organisation,
+11 street address, 12 ZIP or postal code, 13 city, 14 state or province,
+15 country or region, 16 floor, 17 county, 19 social-security number,
+20 passport number, 21 licence number, 22 website, 23 X handle, 24 second
+phone number, 25 LinkedIn, 26 Reddit, 27 Facebook, 28 Yahoo, 29 Instagram,
+31 company, 32 job title, 33 personal website, 34 work phone number, 35 work
+email. Repeated ExtraField: 9 personal, 18 address, 30 contact and 36 work
+details. 37: repeated CustomSection.
+
+**SshKey:** 1 private key (string, OpenSSH format), 2 public key (string),
+3 repeated CustomSection.
+
+**Wifi:** 1 SSID, 2 password, 3 security (enum: 0 unspecified, 1 WPA,
+2 WPA2, 3 WPA3, 4 WEP), 4 repeated CustomSection.
+
+**Custom:** 1 repeated CustomSection.
+
+**CustomSection:** 1 section name (string), 2 repeated ExtraField.
+
+**ExtraField:** 1 field name (string), then a one-of: 2 TOTP (message:
+1 URI), 3 text (message: 1 content), 4 hidden (message: 1 content),
+5 timestamp (message: 1 `google.protobuf.Timestamp`; the reference client
+stores a calendar date as midnight UTC).
+
+**PlatformSpecific:** 1 Android data (message: 1 repeated allowed app,
+each with 1 package name, 2 repeated signing-certificate hashes, 3 app name).
+
+#### 18.5.4 File Metadata
+
+| # | Type | Meaning |
+|---|---|---|
+| 1 | string | File name |
+| 2 | string | MIME type |
+
+#### 18.5.5 Access-Token Audit Payload
+
+A one-of with case 1 = agent action (message: 1 reason, 2 vault name,
+3 item name, 4 folder name; all strings). Unknown cases MUST be shown as
+unknown actions.
+
+#### 18.5.6 Format Versions
+
+Requests carry `ContentFormatVersion`: **1** for vaults and folders and
+**8** for items. A reader MUST accept item content of lower versions. It
+SHOULD NOT rewrite an item whose version is higher than it understands.
+
+### 18.6 Shares and Vaults
+
+#### 18.6.1 Share Object
+
+| Field | Meaning |
+|---|---|
+| `ShareID`, `VaultID` | |
+| `AddressID` | The address through which the user holds the share (and, for group shares, the member address). |
+| `TargetType`, `TargetID` | 1 vault, 2 item (3 folder in invitations). `TargetID` is the vault or item ID. |
+| `Owner`, `Primary` | The user owns the vault; `Primary` is legacy. |
+| `ShareRoleID` | `"1"` manager, `"2"` write, `"3"` read. |
+| `Permission` | Service-computed permission bitmask; informative. |
+| `Shared`, `TargetMembers`, `TargetMaxMembers`, `PendingInvites`, `NewUserInvitesReady` | Sharing state. |
+| `CanAutoFill` | Whether items of this share may be used for autofill (false for shares that duplicate access the user already has through another share). |
+| `Flags` | 1 = hidden, 2 = sensitive content hidden (read-only members cannot reveal passwords and similar secrets). |
+| `GroupID` | Non-null for a group share. |
+| `ExpireTime` | Nullable. Access ends at this time. |
+| `Content`, `ContentKeyRotation`, `ContentFormatVersion` | Vault shares only (§18.4.3). |
+| `CreateTime` | |
+
+**Roles.** *Read* members can view items. *Write* members can also create,
+update, move, trash and delete items and folders. *Managers* can also
+invite, change roles, remove members and edit the vault. Only the owner can
+delete the vault or transfer ownership.
+
+#### 18.6.2 Endpoints
+
+| Method & path | Body | Response / meaning |
+|---|---|---|
+| `GET /pass/v1/share` | — | `{"Shares": [Share], "Total", "LastToken"}` |
+| `GET /pass/v1/share/{id}[?EventToken=]` | — | `{"Share"}`. `EventToken` echoes the token of a change event (§18.10.2). |
+| `DELETE /pass/v1/share/{id}` | — | Leave a share. |
+| `GET /pass/v1/share/{id}/key?Page=0` | — | Share keys (§18.4.3). |
+| `PUT /pass/v1/share/hide` | `{"SharesToHide": [...], "SharesToUnhide": [...]}` | `{"Shares": [...]}`. Hidden vaults are not shown or used for autofill by default. |
+| `PUT /pass/v1/share/{id}/hide`, `…/unhide` | — | `{"Share"}` |
+| `POST /pass/v1/vault` | §18.4.3 | `{"Share"}` |
+| `PUT /pass/v1/vault/{shareID}` | §18.4.3 | `{"Share"}` |
+| `DELETE /pass/v1/vault/{shareID}` | — | Deletes the vault and all its content (owner only). |
+| `PUT /pass/v1/vault/{shareID}/owner` | `{"NewOwnerShareID"}` | Transfers ownership to a member who holds a manager share. |
+| `PUT /pass/v1/vault/{shareID}/primary` | — | Legacy primary-vault marker. |
+| `PUT /pass/v1/user/default_share/{shareID}` | — | Default vault for new items created outside a vault context (for example, aliases synchronised from the alias service). |
+| `GET /pass/v1/vault/share/{vaultID}` | — | `{"Share": Share \| null}`: the user's share for a vault. |
+| `GET /pass/v1/vault/usage/{shareID}` | — | `{"VaultFileStorageInfo": {"VaultID", "TotalSize", "LargestFiles": [{"ItemID", "TotalSize"}]}}` |
+| `GET /pass/v1/share/{id}/user` | — | Members of a vault: `{"Shares": [{"ShareID", "UserName", "UserEmail", "Owner", "TargetType", "TargetID", "Permission", "ShareRoleID", "ExpireTime", "CreateTime", "IsGroupShare"}], "Total", "LastToken"}` |
+| `GET /pass/v1/share/{id}/user/item/{itemID}` | — | Members with access to one item (same shape). |
+| `GET /pass/v1/share/{id}/user/{memberShareID}` | — | `{"Share": member}` |
+| `PUT /pass/v1/share/{id}/user/{memberShareID}` | `{"ShareRoleID"?, "ExpireTime"?}` | Change a member's role or expiry. |
+| `DELETE /pass/v1/share/{id}/user/{memberShareID}` | — | Remove a member. |
+
+**Duplicate access.** A user can reach the same target through several
+shares (for example, directly and through a group). The client SHOULD show
+only one share per (`VaultID`, `TargetType`, `TargetID`), selected as
+follows:
+
+1. A non-group share on which the user is the vault owner always wins.
+2. Otherwise the higher role wins (manager > write > read).
+3. On equal roles, a non-group share beats a group share. Between shares
+   of the same kind, the older one (lower `CreateTime`) wins.
+
+An item share is shown only if there is no vault share for the same vault,
+or if its role is higher than that vault share's role. When hidden shares
+are filtered out, every share of a vault that has at least one hidden share
+is excluded.
+
+### 18.7 Folders
+
+**FolderData:** `VaultID`, `FolderID`, `ParentFolderID` (null at the top
+level), `KeyRotation`, `FolderKey`, `ContentFormatVersion` and `Content`
+(§18.4.4).
+
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /pass/v1/share/{id}/folder[?Since=]` | — | `{"Folders": {"Folders": [FolderData], "Total", "LastToken"}}` |
+| `GET /pass/v1/share/{id}/folder/{folderID}` | — | `{"Folder": FolderData}` |
+| `POST /pass/v1/share/{id}/folder` | `{"ParentFolderID"?, "ContentFormatVersion": 1, "Content", "KeyRotation", "FolderKey"}` | `{"Folder"}` |
+| `PUT /pass/v1/share/{id}/folder/{folderID}` | `{"Content": {"ContentFormatVersion", "Content", "KeyRotation"} \| null}` | `{"Folder"}` |
+| `PUT /pass/v1/share/{id}/folder/{folderID}/move` | `{"ParentFolderID": <id or null>, "FolderKeys": [{"KeyRotation", "FolderKey"}]}` | `{"Folder"}` |
+| `DELETE /pass/v1/share/{id}/folder` | `{"FolderIDs": [...]}` | Deletes the folders with all sub-folders and items. |
+| `PUT /pass/v1/share/{id}/item/folder` | `{"FolderID": <id or null>, "Items": [{"ItemID", "ItemKeys": [{"KeyRotation", "Key"}]}]}` | `{"Items": [ItemRevision summary]}`. Moves items into a folder (null = vault root), with every rotation of each item key re-wrapped under the destination key. |
+
+`KeyRotation` in a folder request names the vault-key rotation of the
+wrapping chain. Limits on folder count, children and depth come from the
+plan (§18.3.2). A deleted folder is reported by the Service without its
+descendants. The client MUST remove the descendants locally as well.
+
+### 18.8 Items
+
+#### 18.8.1 Item Revision Object
+
+| Field | Meaning |
+|---|---|
+| `ItemID`, `Revision` | `Revision` increases with every change. |
+| `ContentFormatVersion`, `Content`, `KeyRotation`, `ItemKey` | §18.4.5. |
+| `State` | 1 active, 2 trashed. |
+| `Flags` | Bitmask, Appendix C.38. |
+| `FolderID` | Nullable. |
+| `Pinned`, `PinTime` | Per-user pin. |
+| `ShareCount` | Number of shares that give access to this item. |
+| `AliasEmail`, `AliasOwner` | For alias items: the alias address, and whether this user may manage it. |
+| `CreateTime`, `ModifyTime`, `LastUseTime`, `RevisionTime` | Unix seconds. |
+
+#### 18.8.2 Endpoints
+
+| Method & path | Body | Response / meaning |
+|---|---|---|
+| `GET /pass/v1/share/{id}/item[?Since=&OnlyAlias=]` | — | `{"Items": {"RevisionsData": [ItemRevision], "Total", "LastToken"}}`. The latest revision of every item. |
+| `GET /pass/v1/share/{id}/item/{itemID}` | — | `{"Item"}` |
+| `POST /pass/v1/share/{id}/item` | `{"KeyRotation", "ContentFormatVersion": 8, "Content", "ItemKey", "FolderID"?}` | `{"Item"}` |
+| `PUT /pass/v1/share/{id}/item/{itemID}` | `{"KeyRotation", "LastRevision", "Content", "ContentFormatVersion"}` | `{"Item"}`. `LastRevision` is the revision the edit was based on. |
+| `PUT /pass/v1/share/{id}/item/share` | `{"ShareID": <destination>, "Items": [{"ItemID", "DestinationFolderID"?, "ItemKeys": [{"KeyRotation", "Key"}]}]}` | `{"Items": [ItemRevision]}`. Moves items to another vault. Every rotation of each item key is re-wrapped under the destination vault's latest key or under the destination folder's key. |
+| `POST /pass/v1/share/{id}/item/trash` | `{"Items": [{"ItemID", "Revision"}]}` | `{"Items": [summary]}` |
+| `POST /pass/v1/share/{id}/item/untrash` | same | same |
+| `DELETE /pass/v1/share/{id}/item` | `{"Items": [{"ItemID", "Revision"}], "SkipTrash"?}` | Permanently deletes trashed items. With `SkipTrash` = true, active items too. |
+| `GET /pass/v1/share/{id}/item/{itemID}/revision?PageSize=&Since=` | — | `{"Revisions": {"RevisionsData": [...], "Total", "LastToken"}}`: the history, newest first. |
+| `DELETE /pass/v1/share/{id}/item/{itemID}/revisions` | — | `{"Item"}`: deletes the history and keeps the latest revision. |
+| `POST` / `DELETE /pass/v1/share/{id}/item/{itemID}/pin` | — | `{"Item"}` |
+| `PUT /pass/v1/share/{id}/item/{itemID}/flags` | `{"SkipHealthCheck"?, "SkipWeakPasswordCheck"?, "SkipCompromisedPasswordCheck"?, "SkipReusedPasswordCheck"?, "Skip2FACheck"?}` (null = unchanged) | `{"Item"}` |
+| `PUT /pass/v1/share/{id}/item/{itemID}/lastuse` | `{"LastUseTime"?}` (default: server time) | `{"Revision": ItemRevision}` |
+| `PUT /pass/v1/share/{id}/item/read` | `{"ItemTimes": [{"ItemID", "Timestamp"}]}` | Records when items were viewed (for activity logs). |
+| `POST /pass/v1/share/{id}/item/import/batch` | `{"Items": [{"Item": ItemCreateRequest, "AliasEmail"?, "Trashed"?, "CreateTime"?, "ModifyTime"?}]}` (≤ 100) | `{"Revisions": {"RevisionsData": [...]}}` |
+
+**Restoring a revision** is an ordinary update whose content is the old
+revision's decrypted content, re-encrypted with the latest item key.
+
+**Trash semantics.** Trashed items keep their keys and content. Deleting
+from the trash is irreversible. Emptying the trash deletes every trashed
+item, grouped by share, in batches of at most 100.
+
+### 18.9 Sharing and Invitations
+
+#### 18.9.1 Invitation Keys
+
+An invitation carries the target keys (every rotation) encrypted to the
+invitee:
+
+* **Vault invitation** (`TargetType` 1): every vault-key rotation.
+* **Item invitation** (`TargetType` 2): every rotation of the item key.
+  From a vault share, the keys come from §18.4.5 "all rotations", unwrapped.
+  From an item share, they are its share keys.
+
+Each key is encrypted as binary OpenPGP data to the invitee's primary
+**address** public key, and signed with the inviter's primary address key
+for the share's `AddressID`. The signature carries the critical signature
+context `CTX_INVITE_EXISTING_USER` (§3.1). The invitee's public keys are
+fetched with `GET /core/v4/keys/all?Email=<invitee>&InternalOnly=1`
+(§16.6.12). Codes 33102 and 33103 mean the invitee is not a Service user, in
+which case a new-user invitation applies (§18.9.3).
+
+#### 18.9.2 Inviting Existing Users
+
+`POST /pass/v1/share/{id}/invite/batch` with `{"Invites": [Invite]}` (the
+reference client sends at most 10 per request), or
+`POST /pass/v1/share/{id}/invite` with one Invite:
+
+```json
+{ "Keys": [ { "KeyRotation": 0, "Key": "<B64>" } ],
+  "Email": "<invitee>", "TargetType": 1 | 2 | 3, "ShareRoleID": "1" | "2" | "3",
+  "ItemID": "<for item invitations>", "FolderID": "<for folder invitations>",
+  "SourceNewUserInviteID": "<when promoting, §18.9.3>",
+  "Data": "<optional B64 message encrypted with the target key>",
+  "ExpirationTime": <optional>, "HideSensitiveContent": <optional; read role only> }
+```
+
+`POST /pass/v1/share/{id}/invite/check_address` with `{"Emails": [...]}`
+(≤ 10) returns the subset of addresses that may be invited under the
+organisation's sharing policy.
+
+#### 18.9.3 Inviting New Users
+
+For an invitee without an account, no public key exists yet. The inviter
+sends `POST /pass/v1/share/{id}/invite/new_user/batch` with
+`{"NewUserInvites": [...]}`, or `…/invite/new_user` with one entry:
+
+```json
+{ "Email": "<invitee>", "TargetType": 1, "ShareRoleID": "3",
+  "Signature": "<B64 detached signature>", "ItemID"?, "FolderID"?, "Data"?,
+  "ExpirationTime"?, "HideSensitiveContent"? }
+```
+
+`Signature` is a binary detached signature, made with the inviter's primary
+address key for the share's `AddressID` and carrying the critical context
+`CTX_INVITE_NEW_USER`. It covers the octets of the string
+`<invitee email>|<B64(latest share key)>`. It lets the eventual invitee
+verify that the inviter invited exactly this address to this key.
+
+New-user invitations have `State` 1 (waiting for the invitee to register)
+or 2 (registered, ready). Once ready, a manager promotes the invitation by
+encrypting every share-key rotation to the new user's address key (§18.9.1)
+and sending `POST /pass/v1/share/{id}/invite/new_user/{newUserInviteID}/keys`
+with `{"Keys": [...]}`. Clients learn about ready invitations through
+`WaitingNewUserInvites` (§18.3.2), `NewUserInvitesReady` on the share, and
+the `SharesWithInvitesToCreate` event (§18.10.2).
+
+#### 18.9.4 Receiving Invitations
+
+`GET /pass/v1/invite` → `{"Invites": [InviteData]}`:
+
+| Field | Meaning |
+|---|---|
+| `InviteToken` | Identifies the invitation in the accept and reject requests. |
+| `InviterEmail`, `InvitedEmail`, `InvitedAddressID` | |
+| `TargetType`, `TargetID` | |
+| `Keys` | Encrypted share keys (§18.9.1). |
+| `VaultData` | Vault invitations: `{"Content", "ContentKeyRotation", "ContentFormatVersion", "MemberCount", "ItemCount"}`. |
+| `Data` | Optional encrypted message. |
+| `FromNewUser` | The invitation was promoted from a new-user invitation. |
+| `RemindersSent`, `CreateTime` | |
+
+**Previewing a vault invitation.** Decrypt the key of rotation
+`ContentKeyRotation` with the invited address key. Require the inviter's
+signature, verified with the inviter's internal public keys and the
+required context `CTX_INVITE_EXISTING_USER`. Then decrypt `VaultData.Content`
+(tag `vaultcontent`).
+
+**Accepting.** Decrypt and verify every key as above. Re-encrypt each one
+to the **primary user key** and sign it with the same key (no context).
+Then send `POST /pass/v1/invite/{InviteToken}` with
+`{"Keys": [{"KeyRotation", "Key"}]}` → `{"Share"}`. A signature failure MUST
+abort acceptance.
+
+**Rejecting:** `DELETE /pass/v1/invite/{InviteToken}`.
+
+**Group invitations.** `GET /pass/v1/invite/group` →
+`{"Invites": {"Invites": [...], "Total", "LastID"}}`. Each entry adds
+`InviteID`, `InvitedGroupID`, `InviterUserID` and `IsGroupOwner`; its keys
+are encrypted to the group address. An accepting user unlocks the group
+address key (through the organisation key if `IsGroupOwner` is false,
+otherwise through its own primary user key with the required context
+`account.key-token.address`). It decrypts and verifies the invitation keys
+with that group key, re-encrypts and signs them **with the group key**, and
+sends `POST /pass/v1/invite/group/{InviteToken}` with `{"Keys"}`. Rejecting
+is `DELETE /pass/v1/invite/group/{InviteToken}`.
+
+#### 18.9.5 Managing Invitations
+
+| Method & path | Meaning |
+|---|---|
+| `GET /pass/v1/share/{id}/invite` | `{"Invites": [{"InviteID", "InvitedEmail", "InviterEmail", "ShareRoleID", "TargetType", "TargetID", "RemindersSent", "CreateTime", "ModifyTime"}], "NewUserInvites": [{"NewUserInviteID", "State", "TargetType", "TargetID", "ShareRoleID", "InvitedEmail", "InviterEmail", "Signature", "CreateTime", "ModifyTime"}]}` |
+| `POST /pass/v1/share/{id}/invite/{inviteID}/reminder` | Resend the notification email. |
+| `DELETE /pass/v1/share/{id}/invite/{inviteID}` | Revoke an invitation. |
+| `DELETE /pass/v1/share/{id}/invite/new_user/{newUserInviteID}` | Revoke a new-user invitation. |
+| `GET /pass/v1/share/{id}/invite/recommended_emails?PlanPageSize=&PlanSince=` | `{"Recommendation": {"RecommendedEmails", "PlanInternalName", "GroupDisplayName", "PlanRecommendedEmails", "PlanRecommendedEmailsNextToken"}}` |
+| `GET /pass/v1/share/{id}/invite/recommended_emails/suggested?Contains=` | `{"Suggested": [{"Email", "AddressID", "IsGroup"}]}` |
+| `GET /pass/v1/share/{id}/invite/recommended_emails/organization?PlanPageSize=&PlanSince=&Contains=` | `{"Recommendation": {"GroupDisplayName", "NextToken", "Entries": [{"Email", "AlreadyHasAccess"}]}}` |
+
+### 18.10 Synchronisation
+
+#### 18.10.1 Initial Synchronisation
+
+A client MUST perform these steps in order. That way no change that happens
+during the sync is lost.
+
+1. `GET /pass/v1/user/sync_event` → `{"EventID"}`. Keep it as the cursor.
+2. Fetch the access state (§18.3.2) and, for business plans, the
+   organisation settings (§18.16).
+3. List all shares (§18.6.2), fetch their keys, and open each one
+   (§18.4.3). Skip inactive shares and tell the user.
+4. If the user owns no active, writable vault and the organisation policy
+   allows vault creation (`VaultCreateMode` ≠ 1), create the default vault
+   (§18.5.1).
+5. For every active share, list all folders and then all items. Open
+   folders parents-first, then items.
+6. List invitations (§18.9.4), including group invitations if the user
+   belongs to groups.
+7. Fetch the breach summary (§18.14).
+
+#### 18.10.2 User Change Log
+
+`GET /pass/v1/user/sync_event/{EventID}` → `{"Events": {...}}`:
+
+| Field | Meaning / client action |
+|---|---|
+| `LastEventID` | The new cursor. |
+| `FullRefresh` | Redo §18.10.1 entirely. |
+| `SharesCreated` | `[{"ShareID", "EventToken"}]`: fetch the share, open it, then fetch all its folders and items. Discard any stale local data for that share first. |
+| `SharesUpdated` | Re-fetch and re-open each share. |
+| `SharesDeleted` | Remove each share, its folders, items and keys. |
+| `FoldersUpdated` | `[{"ShareID", "FolderID", "EventToken"}]`: fetch each folder (created, renamed or moved), and open them parents-first. |
+| `FoldersDeleted` | Remove each folder and its descendants. |
+| `ItemsUpdated` | `[{"ShareID", "ItemID", "EventToken"}]`: fetch and open each item. |
+| `ItemsDeleted` | Remove each item. |
+| `AliasNoteChanged` | Re-fetch the alias details of each item (§18.13). |
+| `InvitesChanged`, `GroupInvitesChanged` | Non-null: re-list invitations. |
+| `PendingAliasToCreateChanged` | Non-null: re-read the alias-sync state (§18.13.5). |
+| `BreachUpdate` | Non-null: re-fetch the breach summary. |
+| `OrganizationInfoChanged` | Non-null: re-fetch the organisation settings and apply `ForceLockSeconds`. |
+| `SharesWithInvitesToCreate` | Shares with new-user invitations ready for promotion (§18.9.3). |
+| `RefreshUser` | Re-fetch the access state. |
+| `EventsPending` | More events follow; poll again at once with `LastEventID`. |
+
+**Processing rules.**
+
+* Apply created shares first, then updated folders, then all other
+  changes. Opening an item requires its folder key, which requires the vault
+  key.
+* Fetches happen in batches (10 per batch in the reference client).
+* An object that no longer exists (codes 300004 or 2501), or that cannot
+  be decrypted, is skipped without blocking the cursor.
+* If any other fetch fails, the client MUST NOT advance the cursor. The
+  same events are then retried on the next poll.
+* If a created share cannot be opened, refresh the user's addresses and
+  keys once and retry (§18.4.3).
+
+The reference client polls the change log periodically and after its own
+writes. It does not subscribe to the change-notification channel of
+§17.3.4.
+
+#### 18.10.3 Per-Share Change Log (Legacy)
+
+Older clients poll each share separately:
+`GET /pass/v1/share/{id}/event` → `{"EventID"}`, then
+`GET /pass/v1/share/{id}/event/{EventID}` →
+`{"Events": {"UpdatedShare", "UpdatedItems": [ItemRevision], "DeletedItemIDs": [...], "AliasNoteChangedItemsIDs": [...], "LastUseItems": [{"ItemID", "LastUseTime"}], "NewKeyRotation", "LatestEventID", "EventsPending", "FullRefresh"}}`.
+`NewKeyRotation` non-null means the share keys must be re-fetched before
+the updated items are opened. New clients SHOULD use §18.10.2.
+
+### 18.11 File Attachments
+
+Files are stored encrypted in chunks and linked to items. A file belongs to
+the revisions between the one where it was added and the one where it was
+removed.
+
+**Upload.**
+
+1. Draw a file key *L*. Encode the file metadata (§18.5.4) and encrypt it with
+   *L*. For encryption version 2 (current) the tag is `AAD_FILE_METADATA_V2`;
+   for version 1 it is `filedata`.
+2. Split the plaintext into chunks of **4 MiB** (the last one may be
+   shorter). *n* is the number of chunks.
+3. `POST /pass/v1/file` with
+   `{"Metadata": "<B64>", "ChunkCount": n, "EncryptionVersion": 2}` →
+   `{"File": {"FileID"}}`. The file is now **pending**.
+4. For each chunk *i* = 0 … *n*−1: encrypt it with *L*. Version 2 uses
+   `AAD_FILE_DATA_V2` with `{chunkIndex}` = *i* and `{totalChunks}` = *n*;
+   version 1 uses `filedata`. Send `POST /pass/v1/file/{FileID}/chunk` as
+   `multipart/form-data` with the parts `ChunkIndex` (decimal) and
+   `ChunkData` (the binary ciphertext).
+5. Link the pending files to an item revision:
+   `POST /pass/v1/share/{id}/item/{itemID}/link_files` with
+   `{"ItemRevision": <latest revision>, "FilesToAdd": [{"FileID", "FileKey": "<B64: L wrapped with the latest item key, tag filekey>"}], "FilesToRemove": [<FileID>, ...]}`
+   → `{"Item"}`. At most **10** files are added and **100** removed per
+   request. Linking creates a new item revision.
+
+Metadata of a pending file can be replaced with
+`PUT /pass/v1/file/{FileID}/metadata` and `{"Metadata"}`. Metadata of a linked
+file is replaced with
+`PUT /pass/v1/share/{id}/item/{itemID}/file/{fileID}/metadata`, re-encrypted
+with the same file key.
+
+**Listing.** `GET /pass/v1/share/{id}/item/{itemID}/files[?Since=]` lists the
+current files. `…/revisions/files` lists files of every revision. Both return
+`{"Files": {"Files": [File], "Total", "LastID"}}` (cursor: `LastID`).
+
+**File:** `FileID`, `Size`, `Metadata`, `FileKey`, `ItemKeyRotation`,
+`Chunks` (`[{"ChunkID", "Index", "Size"}]`), `EncryptionVersion`,
+`RevisionAdded`, `RevisionRemoved` (null while present), `PersistentFileUID`
+(stable across restores), `CreateTime` and `ModifyTime`.
+
+**Download.** Unwrap `FileKey` with the item key of rotation
+`ItemKeyRotation`, then decrypt `Metadata`. Fetch each chunk in `Index`
+order with
+`GET /pass/v1/share/{id}/item/{itemID}/file/{fileID}/chunk/{ChunkID}` (binary
+response). Decrypt each chunk with its index and the total chunk count, and
+concatenate the results.
+
+**Restore** files from older revisions: re-wrap each file key with the
+latest item key, then send
+`POST /pass/v1/share/{id}/item/{itemID}/file/restore` with
+`{"FilesToRestore": [{"FileID", "FileKey"}], "ItemKeyRotation"}` (≤ 50) →
+`{"Result": {"Item", "Files"}}`. For a single file, send
+`POST …/file/{fileID}/restore` with `{"FileKey", "ItemKeyRotation"}` →
+`{"Result": {"Item", "File"}}`.
+
+Item flag 8 is set while the item has files, and flag 16 once it has had
+any. Upload size and quota are limited by the plan (§18.3.2).
+
+### 18.12 Secure Links
+
+A secure link gives anonymous, read-only access to one item. The decryption
+key travels in the URL fragment, so the Service never receives it.
+
+**Creating.**
+
+1. Obtain the latest item key *I* (§18.4.5).
+2. Draw a link key *S*. Encrypt *I* with *S* (tag `itemkey`) →
+   `EncryptedItemKey`. Encrypt *S* with *I* (tag `linkkey`) →
+   `EncryptedLinkKey`.
+3. `POST /pass/v1/share/{id}/item/{itemID}/public_link`:
+
+```json
+{ "Revision": <latest>, "ExpirationTime": <duration in seconds, 3600 … 2592000>,
+  "MaxReadCount": <optional>, "EncryptedItemKey": "<B64>", "EncryptedLinkKey": "<B64>",
+  "LinkKeyShareKeyRotation": <item key rotation>, "LinkKeyEncryptedWithItemKey": true }
+```
+
+   → `{"PublicLink": {"Url", "PublicLinkID", "ExpirationTime"}}`.
+4. The shareable link is `<Url>#<B64URL-NP(S)>`.
+
+Older links have `LinkKeyEncryptedWithItemKey` = false. For those,
+`EncryptedLinkKey` is wrapped with the **vault key** of rotation
+`LinkKeyShareKeyRotation` instead of the item key.
+
+**Managing.** `GET /pass/v1/public_link` →
+`{"PublicLinks": [{"LinkID", "ReadCount", "MaxReadCount", "ExpirationTime", "ShareID", "ItemID", "LinkURL", "EncryptedLinkKey", "LinkKeyShareKeyRotation", "Active", "LinkKeyEncryptedWithItemKey", "Flags"}]}`.
+The owner can rebuild a full link by unwrapping `EncryptedLinkKey`.
+`DELETE /pass/v1/public_link/{LinkID}` removes one link;
+`DELETE /pass/v1/public_link/inactive` removes all expired and exhausted
+links. `Flags` bits: 1 = link key wrapped with the item key, 2 = the link's
+author is a business customer.
+
+**Opening** (*anonymous*). The token is the last path segment of the link
+URL, and *S* is the B64URL decoding of the fragment.
+
+1. `GET /pass/v1/public_link/content/{token}` →
+   `{"PublicLinkContent": {"Contents", "ItemKey", "FilesToken", "ContentFormatVersion", "ReadCount", "MaxReadCount", "ExpirationTime", "LinkKeyEncryptedWithItemKey", "Flags"}}`.
+   `ReadCount` is the number of times the content has been read.
+2. Decrypt `ItemKey` with *S* (tag `itemkey`), then `Contents` with the item
+   key (tag `itemcontent`).
+3. If `FilesToken` is set: `GET /pass/v1/public_link/files/{FilesToken}` →
+   `{"Files": {"Files": [File]}}`. For each file, unwrap `FileKey` with the
+   item key (tag `filekey`) and decrypt `Metadata`. Fetch the chunks with
+   `GET /pass/v1/public_link/files/{FilesToken}/{FileID}/{ChunkID}`.
+
+A link is unavailable once it has expired, or once `ReadCount` has reached
+`MaxReadCount`.
+
+### 18.13 Aliases
+
+Aliases are forwarding addresses run by the Service's alias service. An
+alias is represented by an item of type alias, whose `AliasEmail` holds the
+address. Alias settings live in the alias service, not in the item content.
+
+#### 18.13.1 Creating Aliases
+
+1. `GET /pass/v1/share/{id}/alias/options` →
+   `{"Options": {"Suffixes": [{"Suffix", "SignedSuffix", "IsCustom", "IsPremium", "Domain"}], "Mailboxes": [{"ID", "Email"}], "CanCreateAlias"}}`.
+   Signed suffixes are valid for **10 minutes**. `IsCustom` marks the user's
+   own domains, and `IsPremium` marks domains reserved for paid plans.
+2. Build an alias item (§18.5.3, content case 4; the name and note go in
+   the metadata). Encrypt it as in §18.4.5.
+3. `POST /pass/v1/share/{id}/alias/custom` with
+   `{"Prefix": "<local part prefix>", "SignedSuffix": "<from options>", "MailboxIDs": [I], "AliasName"?, "Item": ItemCreateRequest}`
+   → `{"Item"}`. The resulting address is prefix ‖ suffix.
+
+To create a login and its alias together, send
+`POST /pass/v1/share/{id}/item/with_alias` with
+`{"Alias": <custom alias request>, "Item": <login ItemCreateRequest>}` →
+`{"Bundle": {"Alias", "Item"}}`. `POST …/alias/random` with an
+ItemCreateRequest creates an alias with a Service-chosen address.
+
+#### 18.13.2 Alias Details and Contacts
+
+| Method & path | Body | Response / meaning |
+|---|---|---|
+| `GET /pass/v1/share/{id}/alias/{itemID}` | — | `{"Alias": {"Email", "Modify", "Mailboxes", "AvailableMailboxes", "Note", "Name", "DisplayName", "Stats": {"ForwardedEmails", "RepliedEmails", "BlockedEmails"}, "ContactCount"}}`. Statistics cover the last 14 days. |
+| `POST /pass/v1/share/{id}/alias/bulk/get` | `{"ItemIDs": [...]}` (≤ 100) | `{"Aliases": [...]}` |
+| `PUT /pass/v1/share/{id}/alias/{itemID}/status` | `{"Enable": B}` | `{"Item"}`. Disabled aliases carry item flag 4. |
+| `POST /pass/v1/share/{id}/alias/{itemID}/mailbox` | `{"MailboxIDs": [I]}` | `{"Item": details}` |
+| `PUT /pass/v1/share/{id}/alias/{itemID}/name` | `{"Name"}` | Sender name used when replying through the alias. |
+| `PUT /pass/v1/share/{id}/alias/{itemID}/note` | `{"Note"}` | Note stored in the alias service (distinct from the encrypted item note). |
+| `GET /pass/v1/share/{id}/alias/{itemID}/contact[?Since=<LastID>]` | — | `{"Contacts": [{"ID", "Name", "Blocked", "ReverseAlias", "Email", "CreateTime", "RepliedEmails", "ForwardedEmails", "BlockedEmails"}], "Total", "LastID"}` |
+| `POST /pass/v1/share/{id}/alias/{itemID}/contact` | `{"Email", "Name"?}` | `{"Contact"}`. `ReverseAlias` is the address to write to, so that mail reaches the contact as coming from the alias. |
+| `GET` / `DELETE /pass/v1/share/{id}/alias/{itemID}/contact/{contactID}` | — | |
+| `PUT /pass/v1/share/{id}/alias/{itemID}/contact/{contactID}/blocked` | `{"Blocked": B}` | `{"Contact"}` |
+
+#### 18.13.3 Mailboxes
+
+A mailbox is a real address that receives alias mail.
+
+| Method & path | Body | Response / meaning |
+|---|---|---|
+| `GET /pass/v1/user/alias/mailbox` | — | `{"Mailboxes": [{"MailboxID", "Email", "PendingEmail", "Verified", "IsDefault", "AliasCount", "CanBeEdited"}]}` |
+| `POST /pass/v1/user/alias/mailbox` | `{"Email"}` | `{"Mailbox"}`; a verification code is sent to the address. |
+| `POST /pass/v1/user/alias/mailbox/{id}/verify` | `{"Code"}` | `{"Mailbox"}` |
+| `GET /pass/v1/user/alias/mailbox/{id}/verify` | — | Resends the code. |
+| `PUT /pass/v1/user/alias/mailbox/{id}/email` | `{"Email"}` | Starts an email change (pending until verified). |
+| `DELETE /pass/v1/user/alias/mailbox/{id}/email` | — | Cancels a pending change. |
+| `DELETE /pass/v1/user/alias/mailbox/{id}` | `{"TransferMailboxID"?}` | Deletes the mailbox, optionally moving its aliases. |
+| `PUT /pass/v1/user/alias/settings/default_mailbox_id` | `{"DefaultMailboxID"}` | `{"Settings"}` |
+
+#### 18.13.4 Domains and Settings
+
+* `GET /pass/v1/user/alias/domain` →
+  `{"Domains": [{"Domain", "IsCustom", "IsPremium", "MXVerified", "IsDefault"}]}`.
+* `GET /pass/v1/user/alias/settings` → `{"Settings": {"DefaultAliasDomain", "DefaultMailboxID"}}`.
+  `PUT …/settings/default_alias_domain` takes `{"DefaultAliasDomain"}`.
+* **Custom domains.** `GET /pass/v1/user/alias/custom_domain[?LastID=]` →
+  `{"CustomDomains": {"Domains": [{"ID", "Domain", "VerificationRecord", "OwnershipVerified", "MxVerified", "DkimVerified", "SpfVerified", "DmarcVerified", "AliasCount", "CreateTime"}], "LastID", "Total"}}`.
+  The cursor MAY be non-null on the last page, so iteration stops once
+  `Total` domains have been read. `POST …/custom_domain` with `{"Domain"}`
+  creates a domain. `POST …/custom_domain/{id}` re-runs DNS verification →
+  `{"CustomDomainValidation": {"OwnershipVerified", "MxVerified", "MxErrors", "SpfVerified", "SpfErrors", "DkimVerified", "DkimErrors", "DmarcVerified", "DmarcErrors", "VerificationErrors"}}`.
+  `GET` and `DELETE …/custom_domain/{id}` are also available.
+* **Domain settings.** `GET …/custom_domain/{id}/settings` →
+  `{"Settings": {"ID", "CatchAll", "Mailboxes", "DefaultDisplayName", "RandomPrefixGeneration"}}`.
+  The setters take `PUT …/settings/catch_all` with `{"CatchAll"}`,
+  `…/settings/mailboxes` with `{"MailboxIDs"}`, `…/settings/name` with
+  `{"Name"}`, and `…/settings/random_prefix` with
+  `{"RandomPrefixGeneration"}`.
+* `GET /pass/v1/user/alias/count` → `{"AliasCount": {"Total"}}`.
+
+#### 18.13.5 Synchronising Aliases Created Elsewhere
+
+Aliases created directly in the alias service have no item until they are
+synchronised:
+
+* `GET /pass/v1/alias_sync/status` → `{"SyncStatus": {"Enabled", "PendingAliasCount"}}`.
+* `POST /pass/v1/alias_sync/sync` with `{"DefaultShareID"?}` enables
+  synchronisation into the given vault.
+* `GET /pass/v1/alias_sync/pending[?Since=]` →
+  `{"PendingAliases": {"Aliases": [{"PendingAliasID", "AliasEmail", "AliasNote"}], "Total", "LastToken"}}`.
+* For each pending alias, the client builds and encrypts an alias item
+  (name = the alias email, note = `AliasNote`) and sends
+  `POST /pass/v1/alias_sync/share/{shareID}/create` with
+  `{"Items": [{"PendingAliasID", "Item": ItemCreateRequest}]}` (≤ 100) →
+  `{"Revisions": {"RevisionsData": [...]}}`.
+* `GET /pass/v1/user/alias/missing` → `{"MissingAlias": [{"Email", "Note"}]}`
+  lists aliases that have lost their item.
+
+### 18.14 Security Monitor
+
+#### 18.14.1 Breach Alerts
+
+| Method & path | Body | Response / meaning |
+|---|---|---|
+| `GET /pass/v1/breach` | — | `{"Breaches": {"EmailsCount", "DomainsPeek": [{"Domain", "BreachTime"}], "Addresses": [{"AddressID", "Email", "Flags", "BreachCounter", "LastBreachTime"}], "CustomEmails": [CustomEmail], "HasCustomDomains"}}`. Address and custom-email `Flags` bit 1 = monitoring disabled. |
+| `GET /pass/v1/breach/address/{addressID}/breaches` | — | `{"Breaches": BreachList}` |
+| `PUT /pass/v1/breach/address/{addressID}/monitor` | `{"Monitor": B}` | |
+| `POST /pass/v1/breach/address/{addressID}/resolved` | — | Marks all of the address's breaches resolved. |
+| `GET /pass/v1/breach/custom_email` | — | `{"Emails": {"CustomEmails": [CustomEmail]}}` |
+| `POST /pass/v1/breach/custom_email` | `{"Email"}` | `{"Email": CustomEmail}`; a verification code is sent. |
+| `PUT /pass/v1/breach/custom_email/{id}/verify` | `{"Code"}` | `{"Email"}` |
+| `POST /pass/v1/breach/custom_email/{id}/resend_verification` | — | |
+| `PUT /pass/v1/breach/custom_email/{id}/monitor` | `{"Monitor": B}` | `{"Email"}` |
+| `PUT /pass/v1/breach/custom_email/{id}/resolved` | — | `{"Email"}` |
+| `PUT /pass/v1/breach/custom_email/{id}/breaches/{breachID}/resolve` | — | |
+| `GET /pass/v1/breach/custom_email/{id}/breaches` | — | `{"Breaches": BreachList}` |
+| `DELETE /pass/v1/breach/custom_email/{id}` | — | |
+| `GET /pass/v1/share/{id}/alias/{itemID}/breaches` | — | `{"Breaches": BreachList}` |
+| `POST /pass/v1/share/{id}/alias/{itemID}/breaches/resolved` | — | |
+| `POST /pass/v1/share/{id}/alias/{itemID}/breaches/{breachID}/resolve` | — | |
+| `PUT /pass/v1/user/monitor` | `{"<PROP_MONITOR_HOSTED>"?: B, "Aliases"?: B}` | `{"Monitor"}` |
+
+**CustomEmail:** `CustomEmailID`, `Email`, `Verified`, `BreachCounter`,
+`Flags`, `LastCheckTime`, `LastBreachTime`.
+
+**BreachList:** `{"IsEligible", "Count", "Breaches": [Breach], "Samples": [Sample]}`.
+Users without dark-web monitoring receive only `Samples` (ID, email, state,
+severity, name, creation time and source).
+
+**Breach:** `ID`, `Email` (as it appeared in the breach), `ResolvedState`
+(1 unread, 2 read, 3 resolved), `Severity` (0.0–1.0: below 0.33 low, below
+0.67 medium, otherwise high), `Name`, `CreatedAt` and `PublishedAt` (ISO
+8601), `Source` (`{"IsAggregated", "Domain", "Category": {"Code", "Name"}, "Country": {"Code", "Name", "FlagEmoji"}}`),
+`Size`, `ExposedData` (`[{"Code", "Name", "Values"?}]`), `PasswordLastChars`,
+`Actions` (`[{"Code", "Name", "Desc", "Urls"}]`; codes include `stay_alert`,
+`password_exposed`, `password_source`, `passwords_all`, `2fa` and `aliases`)
+and `BreachedCombos` (`[{"ID", "Domain", "Username", "PasswordLastChars"}]`).
+
+Item flag 2 marks items whose login email appears in a breach.
+
+#### 18.14.2 Compromised-Password Check
+
+The client checks stored passwords against a corpus of known-leaked
+passwords without revealing them (k-anonymity). The requests go to
+`CREDENTIAL_CHECK_BASE_URL` (§3.1) without credentials:
+
+1. *H* = upper-case hex SHA-1 of the UTF-8 password. *P* = *H*[0..6),
+   *T* = *H*[6..40).
+2. `GET <base>/split/sha1/<P[0..2)>/<P[2..4)>/<P[4..6)>/<P>.gz` with header
+   `Add-Padding: true` and, if known, `If-None-Match` with the previous ETag.
+3. 304: unchanged. 404: no entry with this prefix. 200: a gzip-compressed
+   text body of one entry per line, `<suffix>[:<count>]`.
+4. The password is compromised if the upper-cased suffix set contains *T*.
+5. `GET <base>/split/sha1/last_change` returns a decimal timestamp of the last
+   corpus change. A client MAY use it to skip re-checking unchanged buckets.
+
+Only the 6-character prefix leaves the device.
+
+#### 18.14.3 Local Health Checks
+
+Weak, reused and second-factor-less passwords are detected locally. A user
+can exclude an item from all checks or from individual ones with the item
+flags of §18.8.2. Business clients report aggregate counts to the
+organisation with `POST /pass/v1/organization/report/client_data` and
+`{"ReusedPasswords", "Inactive2FA", "ExcludedItems", "WeakPasswords"}`. No
+item data is sent.
+
+### 18.15 Personal Access Tokens
+
+Personal access tokens (PATs) let non-interactive clients read selected
+vaults. The token key is a symmetric key that only the user and the token
+holder know.
+
+1. Draw a 32-octet token key *A*. Encrypt *A* as binary OpenPGP data to the
+   primary user key and sign it with that key.
+2. `POST /account/v4/personal-access-token` with
+   `{"Name", "Products": ["<PAT_PRODUCT>"], "PersonalAccessTokenKey": "<B64>", "ExpireTime": <Unix seconds>, "Flags": {"<PROP_PAT_AGENT_FLAG>": true} | null}`
+   → `{"PersonalAccessToken": {"PersonalAccessTokenID", "Name", "PersonalAccessTokenKey", "ExpireTime", "CreateTime", "ModifyTime", "TokenMask", "Token", "Flags"}}`.
+   `Token` is returned only at creation. The agent flag marks tokens used by
+   automated agents, whose actions are audited.
+3. The credential handed to the token holder is
+   `<Token>::<B64URL-NP(A)>`. The Service never sees *A* in clear.
+4. **Grant vault access:** wrap every rotation of the vault key with *A*
+   (tag `sharekey`), then send
+   `POST /pass/v1/personal-access-token/{patID}/access` with
+   `{"ShareID": <user's share>, "TargetType": 1, "ShareRoleID": "3", "Keys": [{"KeyRotation", "Key"}]}`
+   → `{"Access": {"ShareID"}}`. Item grants use `TargetType` 2 and
+   `TargetID`.
+5. `GET /pass/v1/personal-access-token/{patID}/access` →
+   `{"Shares": [{"ShareID", "VaultID", "TargetID", "TargetType", "ShareRoleID", "ExpireTime", "CreateTime", "ParentShareID"}], "LastToken"}`.
+   `DELETE …/access/{ShareID}` revokes one grant; the `ShareID` here is the
+   token-scoped share from the list, not the user's own share.
+6. `GET /account/v4/personal-access-token?IncludeExpired=1&Product=<PAT_PRODUCT>`
+   lists tokens. `DELETE /account/v4/personal-access-token/{patID}` deletes
+   one.
+
+**Audit records.** Token holders record their actions with
+`POST /pass/v1/pat/monitor` and
+`{"Records": [{"VaultID", "ObjectID"?, "Action", "Payload"}]}`. `Action` is an
+event code (Appendix C.43), and `Payload` is the B64 AES-GCM encryption under
+*A* (tag `AAD_ACTION_PAYLOAD`) of an audit payload (§18.5.5). The owner reads
+them with `GET /pass/v1/pat/monitor/{patID}?PageSize=100[&Since=]` →
+`{"Actions": {"Records": [{"PatMonitorRecordID", "VaultID", "ObjectID", "Action", "Payload", "ActionTime"}], "NextSince"}}`,
+after unwrapping *A* from `PersonalAccessTokenKey` with the user keys (a
+valid signature is required). A page shorter than `PageSize` is the last
+one, even if `NextSince` is non-null.
+
+### 18.16 Organisation Policies
+
+`GET /pass/v1/organization` → `{"Organization": {"CanUpdate", "Settings": {...}}}`:
+
+| Setting | Values |
+|---|---|
+| `ShareMode` | 0 unrestricted, 1 only inside the organisation |
+| `ShareAcceptMode` | Same values; who may accept invitations from outside |
+| `ItemShareMode`, `PublicLinkMode` | 0 disabled, 1 allowed |
+| `ExportMode` | 0 unrestricted, 1 administrators only |
+| `VaultCreateMode` | 0 allowed, 1 administrators only, 2 administrators only, plus the personal vault |
+| `AliasCreateMode` | 0 all members, 1 nobody |
+| `CanStoreTotp`, `CanStorePasskey` | 0 allowed, 1 disabled |
+| `ForceLockSeconds` | Maximum PIN-lock delay (§18.3.4); 0 = not enforced |
+| `PasswordPolicy` | `{"RandomPasswordAllowed", "RandomPasswordMinLength", "RandomPasswordMaxLength", "RandomPasswordMustIncludeNumbers", "RandomPasswordMustIncludeSymbols", "RandomPasswordMustIncludeUppercase", "MemorablePasswordAllowed", "MemorablePasswordMinWords", "MemorablePasswordMaxWords", "MemorablePasswordMustCapitalize", "MemorablePasswordMustIncludeNumbers"}`. For the `Must…` fields, true requires the property, false forbids it, and null leaves it to the user. |
+
+Clients MUST enforce these policies locally. The Service MAY additionally
+enforce the policies it can observe (for example, sharing and vault
+creation).
+
+| Method & path | Body | Notes |
+|---|---|---|
+| `PUT /pass/v1/organization/settings` | any subset of the settings above, except `PasswordPolicy` | Administrators |
+| `PUT /pass/v1/organization/settings/password_policy` | `PasswordPolicy` | Administrators |
+| `GET /pass/v1/organization/report?Page=&PageSize=` | — | `{"Report": {"MemberReports": [{"PrimaryEmail", "CustomEmailBreachCount", "AddressBreachCount", "ItemsReport": {"OwnedVaultCount", "OwnedItemCount", "AccessibleItemCount", "AccessibleVaultCount"}, "MonitorReport", "LastActivityTime"}], "TotalMemberCount"}}` |
+| `GET /pass/v1/organization/report/user_shares` | — | Per-member sharing usage report. |
+| `GET /pass/v1/organization/urlpause[?Since=]` | — | `{"Entries": {"Entries": [{"EntryID", "Url", "Values", "CreateTime"}], "Total", "LastID"}}` |
+| `POST /pass/v1/organization/urlpause` | `{"Url", "Values"}` | `{"Entry"}` |
+| `PUT` / `DELETE /pass/v1/organization/urlpause/{id}` | `Values` / — | |
+
+URL-pause `Values`:
+`{"AutofillEnabled", "Autofill2faEnabled", "AutofillAutosuggestEnabled", "AutosaveEnabled", "PasskeysEnabled"}`.
+These organisation-wide switches disable local autofill features on matching
+sites.
+
+### 18.17 Notifications and Miscellaneous Endpoints
+
+* **In-app notifications.** `GET /pass/v1/notification` →
+  `{"Notifications": {"Notifications": [{"ID", "NotificationKey", "StartTime", "EndTime", "State", "Priority", "Content": {"ImageUrl", "DisplayType", "Title", "Message", "Theme", "Cta": {"Text", "Type": "internal_navigation"|"external_link", "Ref"}, "PromoContents"}}], "Total", "LastID"}}`.
+  `State`: 0 unread, 1 read, 2 dismissed. `DisplayType`: 0 banner, 1 modal,
+  2 promotion. `PUT /pass/v1/notification/{id}` with `{"State"}`.
+  `PUT /pass/v1/user/inapp_notifications_disabled` with
+  `{"InAppNotificationsDisabled": B}`. A client MUST show only notifications
+  inside [`StartTime`, `EndTime`), and MUST open `external_link` targets only
+  over `https`.
+* **Coupons.** `POST /pass/v1/user/coupon/redeem` with `{"Coupon"}`.
+* **Feature flags** as §16.6.13.
+
+### 18.18 Error Summary
+
+| Code | HTTP | Meaning / behaviour |
+|---|---|---|
+| 2001 | 422 | Invalid value. |
+| 2011 | 422 | Not allowed (on the access request: password manager unavailable for this account). |
+| 2026 | 422 | SRP failure; treat the session as invalid. |
+| 2501 | 422 | Object or share does not exist; drop it locally. |
+| 8002 | 422 | Wrong password. |
+| 9108 | — | Extra password required (§18.3.3). |
+| 12100 | 422 | Organisation requires a second factor (on the access request). |
+| 300001 | 422 | Not the latest key rotation; refresh share keys and retry. |
+| 300002 | 422 | Not the latest revision; re-fetch and retry. |
+| 300003 | 422 | Invalid signature. |
+| 300004 | 422 | Share disabled; drop it locally. |
+| 300005 | 422 | Key-rotation payload incomplete. |
+| 300006 | 422 | Missing keys. |
+| 300007 | 422 | Plan resource limit exceeded (vaults, aliases, TOTP, folders, storage). |
+| 300008 | 422 / 400 | Session locked (§18.3.4); with 400 on unlock, the lock was removed elsewhere. |
+
+---
+
+## 19. Security Considerations
 
 1. **Loopback only.** Both listeners MUST bind to 127.0.0.1. They speak
    plaintext by default. Exposing them on other interfaces would leak
@@ -6222,9 +9071,85 @@ Appendix C.23.
     credentials for the purchase and MUST NOT be logged. Growth measurements
     carry an installation identifier and MUST respect the user's opt-out.
 
+31. **Scope handling.** Re-authentication proofs embedded in a retried
+    request (§17.3.2) MUST be verified through `ServerProof` like any login.
+    A client SHOULD drop elevated scopes as soon as a sensitive operation is
+    finished, and MUST NOT keep the plaintext password longer than needed to
+    compute the proof.
+32. **Recovery material.** The recovery phrase, the recovery secret and the
+    recovery file each unlock the user keys. They MUST NOT be sent to the
+    Service in clear, logged or stored outside the user's control. The
+    Service only receives an SRP verifier for the phrase secret and keys
+    protected under it (§17.5.3), and a signed recovery secret that it cannot
+    use without the file (§17.5.6).
+33. **Password reset.** A reset by ownership code (§17.5.2) gives the holder
+    of the recovery channel control of the account but **not** of its past
+    data. Clients MUST NOT present the reset as preserving data, unless key
+    material for reactivation is available.
+34. **Signed key lists.** Every key change MUST carry a list that exactly
+    reflects the resulting active keys (§17.6.3). Publishing a list that omits
+    a key, or that marks a compromised key as trusted, defeats both
+    Key Transparency and recipient key selection.
+35. **Key Transparency limits.** Outbound verification proves that the
+    served keys are those committed in the log; it does not prove that they
+    belong to the intended person. Lists whose revisions are not yet included
+    are accepted provisionally and re-checked later (§17.7.6). A client MUST
+    keep the pending records until they are resolved, including across
+    restarts.
+36. **Self-audit repairs.** The only automatic repair a client makes to its
+    own log entries is re-signing a revision-1 list whose signature time lies
+    in the future (§17.7.9 step 9). Any other inconsistency MUST be reported,
+    not silently fixed.
+37. **Forwarding.** External forwarding requires disabling end-to-end
+    encryption for the address (§17.12.3). The user MUST be told this. In
+    encrypted forwarding, the Service holds proxy parameters that let it
+    redirect future messages for the forwarder's current key to the
+    forwardee. Deleting the forwarding, or rotating the forwarder key,
+    revokes this ability.
+38. **Password-protected messages.** The EO token (§17.16) is a bearer
+    credential for the message. It MUST NOT be logged or persisted beyond the
+    reading session. Replies are encrypted to the sender's key served by the
+    Service, without Key Transparency verification.
+39. **SMTP tokens.** Mail submitted with an SMTP token (§17.15) is visible to
+    the Service in clear. Token codes are passwords and MUST be handled as
+    such.
+40. **Change-notification channel.** The connection token is short-lived
+    and passed in the URL (§17.3.4). It MUST NOT be logged. Notifications
+    carry no content and MUST NOT trigger anything other than a poll.
+
+41. **Password-manager keys.** Share keys are trusted only when their
+    OpenPGP signature verifies with the holder's own user keys (or, for group
+    shares, with the group's public keys) (§18.4.3). An unsigned or
+    wrongly-signed share key would let the Service substitute a key it
+    controls and read everything written afterwards.
+42. **Associated data.** Every symmetric ciphertext is bound to its purpose
+    by its associated-data tag (§18.4.1). Implementations MUST use the exact
+    tags. Reusing a tag across purposes allows ciphertext substitution between
+    object types.
+43. **Invitations.** Invitation keys MUST be verified against the inviter's
+    keys with the required signature context before they are accepted
+    (§18.9.4). The inviter's public keys come from the Service and are subject
+    to the Key Transparency checks of §17.7.
+44. **Secure links.** The link key is carried only in the URL fragment
+    (§18.12), so whoever holds the full URL can read the item until expiry or
+    the read limit. Users SHOULD share links over a confidential channel. Link
+    URLs MUST NOT be logged.
+45. **Access tokens.** The credential `<Token>::<key>` grants read access to
+    every vault granted to it, without a second factor. It MUST be stored as a
+    secret. The token key never reaches the Service in clear (§18.15).
+46. **PIN lock.** A 6-digit PIN is protected only by the Service's attempt
+    limit (§18.3.4). It does not protect data against an attacker who already
+    holds the decrypted local state. The PIN MUST NOT be stored.
+47. **Leaked-password checks.** Only a 6-character SHA-1 prefix is
+    disclosed, and responses are padded (§18.14.2). The corpus host still
+    learns the client's network address and the times it checks.
+48. **Sensitive-content hiding.** The hidden-sensitive-content share flag
+    (§18.6.1) is a client-enforced restriction. The member holds the item keys
+    and can technically decrypt every field.
+
 ---
 
-## 18. Appendix A — Message Fingerprint Algorithm
+## 20. Appendix A — Message Fingerprint Algorithm
 
 This fingerprint identifies "the same message" across SMTP submission and a
 subsequent IMAP APPEND, even though header ordering, boundaries and
@@ -6257,7 +9182,7 @@ fingerprint = B64( h.digest() )
 
 ---
 
-## 19. Appendix B — Default Values and Limits
+## 21. Appendix B — Default Values and Limits
 
 | Parameter | Value |
 |---|---|
@@ -6348,10 +9273,47 @@ fingerprint = B64( h.digest() )
 | Alternative-routing name | `d<BASE32-NOPAD(host)>.<ALT_ROUTING_DOMAIN>` |
 | Server selection | Race direct and indirect hosts; first TLS handshake wins; pooled |
 | Device-bound session states | 0 inactive … 5 no session (§16.4.12) |
+| Paged collection default (management) | 50 per page, 10 pages per chunk, 100 ms between chunks |
+| Change-notification reconnect delay | 2 s × 1, 1, 2, 3, 5, 8, 13 + U[0, 1 s); give up after 7 attempts |
+| Change-notification token lifetime | ≈ 2 min; one per connection attempt |
+| Extended polling cap while notified | 60 × normal interval |
+| TOTP parameters | SHA-1, 6 digits, 30 s |
+| Recovery-phrase entropy | 16 octets → 12 BIP-39 English words |
+| Recovery-phrase secret | B64 of the entropy (24 characters) |
+| Recovery secret | 32 random octets, B64 |
+| Forwarding passphrase | 32 random octets, hex |
+| KT expected / maximum epoch interval | 4 h / 72 h |
+| KT certificate threshold | 90 days |
+| KT tree depth / neighbours | 256 |
+| KT self-audit interval | 4 h; on failure min(2ⁿ min, 4 h), 6 tries |
+| Canonical-address batch | 100 emails |
+| Contact export page | 50 |
+| Newsletter subscription page | 100 |
+| EO replies per message / attachments per reply | 5 / 10 |
+| Filter version for new filters | 2 |
+| Password-manager symmetric cipher | AES-256-GCM, 12-octet random IV, 16-octet tag, IV ‖ ciphertext ‖ tag |
+| Share, folder, item, file and link keys | 32 random octets |
+| Item content limit | 53 248 B64 characters (≈ 40 KiB) |
+| Item identifier | 8 random lower-case hex characters |
+| Content format versions | vault 1, folder 1, item 8 |
+| Password-manager list page | 100 (`Since` / `LastToken` cursors) |
+| Item batch (trash, delete, import, alias sync) | ≤ 100 |
+| Change-fetch and move batch (reference) | 10 |
+| Invitation check | ≤ 10 addresses |
+| Bulk alias details | ≤ 100 item IDs |
+| Alias suffix validity | 10 min |
+| File chunk size | 4 MiB; encryption version 2 |
+| File link per request | ≤ 10 added, ≤ 100 removed; restore ≤ 50 |
+| Secure-link expiry | 1 h … 30 days (duration in seconds) |
+| PIN | 6 digits; 3 failed attempts revoke the session |
+| Personal-access-token key | 32 random octets; credential `<Token>::<B64URL-NP(key)>` |
+| Access-token audit page | 100 |
+| Leaked-password prefix | 6 hex characters of SHA-1 |
+| Default vault | name `Personal`, description `Personal vault` |
 
 ---
 
-## 20. Appendix C — Status and Error Code Tables
+## 22. Appendix C — Status and Error Code Tables
 
 ### C.1 SMTP Replies Used
 
@@ -6519,9 +9481,172 @@ Bit 16 = request read receipt, bit 17 = attach public key, bit 18 = sign.
 | Device state | 0 inactive, 1 active, 2 pending activation, 3 pending admin activation, 4 rejected, 5 no session |
 | Password-policy state | 0 disabled, 1 enabled, 2 optional |
 
+### C.25 Key Flags (§17.6.1)
+
+| Bit | Meaning when set |
+|---|---|
+| 1 | Not compromised (signatures trusted) |
+| 2 | Not obsolete (may be encrypted to) |
+| 4 | Not for mail encryption |
+| 8 | Signatures not expected |
+
+### C.26 Address Flags (§17.6.1)
+
+| Bit | Meaning |
+|---|---|
+| 16 | End-to-end encryption disabled |
+| 32 | Signatures not expected |
+| 64 | External mailbox connected |
+
+### C.27 Recovery-Phrase Status (§17.5.3)
+
+0 disabled, 1 enabled but not set, 2 outdated, 3 set, 4 prompt.
+
+### C.28 Session-Recovery States (§17.5.7)
+
+`State`: 0 none, 1 grace period, 2 cancelled, 3 insecure (may proceed).
+`Reason`: 0 none, 1 cancelled by the user, 2 cancelled by an authentication.
+
+### C.29 Key Transparency Proof Types (§17.7.2)
+
+0 absence, 1 existence, 2 obsolescence.
+
+### C.30 Forwarding Types and States (§17.12.1)
+
+`Type`: 0 internal unencrypted, 1 internal encrypted, 2 external unencrypted,
+3 external encrypted (reserved).
+`State`: 0 pending, 1 active, 2 outdated, 3 paused, 4 rejected.
+
+### C.31 Filter Comparators and Sieve Match Types (§17.11)
+
+| Comparator | Negation | Sieve match | Value transformation |
+|---|---|---|---|
+| `contains` | `!contains` | `Contains` | none |
+| `is` | `!is` | `Is` | none |
+| `matches` | `!matches` | `Matches` | none |
+| `starts` | `!starts` | `Matches` | escape, then append `*` |
+| `ends` | `!ends` | `Matches` | escape, then prepend `*` |
+
+### C.32 Auto-Responder Repeat Codes (§17.10)
+
+0 fixed, 1 daily, 2 weekly, 3 monthly, 4 permanent.
+
+### C.33 Authentication-Log Event Codes (§17.4.7)
+
+| Code | Event | Code | Event |
+|---|---|---|---|
+| 0 | Login failed (password) | 30 | Mailbox password enabled |
+| 1 | Login succeeded | 31 | Mailbox password disabled |
+| 2 | Logout | 32 | TOTP enabled |
+| 3 | Login failed (second factor) | 33 | TOTP disabled |
+| 4 | Login succeeded, awaiting second factor | 34 | Security key added |
+| 5 | Login succeeded, access forbidden | 35 | Security key removed |
+| 6 | Login with recovery phrase succeeded | 36 | Recovery phrase disabled |
+| 7 | Login with recovery phrase failed | 37 | Recovery secret reset |
+| 8 | Administrator login succeeded | 40 | User key created |
+| 9 | Login blocked | 41 | User key deleted |
+| 10 | Re-authentication failed (password) | 42 | User key reactivated |
+| 11 | Re-authentication failed (second factor) | 50 | Address key created |
+| 12 | Re-authentication succeeded | 51 | Address key deleted |
+| 20 | Account password changed | 52 | Address key reactivated |
+| 21 | Mailbox password changed | 60 | Email recovery enabled |
+| 22 | Account reset | 61 | Phone recovery enabled |
+| 23 | Recovery phrase changed | 62 | Email recovery disabled |
+| 24 | Account reset with recovery phrase | 63 | Phone recovery disabled |
+| 25 | Recovery email changed | 70 | All sessions revoked |
+| 26 | Recovery phone changed | 71 | One session revoked |
+| 27 | Enhanced protection enabled | 80 | Login succeeded, awaiting verification |
+| 28 | Enhanced protection disabled | 81 | Login attempt |
+
+### C.34 Change-Notification Loop Types (§17.3.4)
+
+`core`, `mail`, `contacts`, `calendar`, `legacy`; other product-specific
+values exist and MUST be ignored by clients that do not use them.
+
+### C.35 Additional Address Types and States (§17.8)
+
+`Type` 6 group, 7 handle. `ConfirmationState`: 0 not confirmed, 1 confirmed,
+2 invalid. `Permissions` bits: 1 receive all, 2 send all, 4 auto-responder,
+8 receive from the organisation, 16 send to the organisation.
+
+### C.36 Password-Manager Share Roles and Target Types (§18.6)
+
+`ShareRoleID`: `"1"` manager, `"2"` write, `"3"` read. `TargetType`: 1 vault,
+2 item, 3 folder (invitations only).
+
+### C.37 Share Flags (§18.6.1)
+
+| Bit | Meaning |
+|---|---|
+| 1 | Hidden |
+| 2 | Sensitive content hidden from read-only members |
+
+### C.38 Item Flags (§18.8.1)
+
+| Bit | Meaning |
+|---|---|
+| 1 | Excluded from all health checks |
+| 2 | Login email found in a breach |
+| 4 | Alias disabled |
+| 8 | Item has files |
+| 16 | Item has had files |
+| 32 | Excluded from the weak-password check |
+| 64 | Excluded from the compromised-password check |
+| 128 | Excluded from the reused-password check |
+| 256 | Excluded from the second-factor check |
+
+### C.39 Item States and Content Cases (§18.5.3, §18.8.1)
+
+`State`: 1 active, 2 trashed. Content cases: 2 note, 3 login, 4 alias,
+5 credit card, 6 identity, 7 SSH key, 8 Wi-Fi, 9 custom.
+
+### C.40 Login URL Modes (§18.5.3)
+
+0 default, 1 exact, 2 never, 3 starts-with, 4 pattern, 5 regular expression,
+6 exact path.
+
+### C.41 Invitation States (§18.9)
+
+New-user invitation `State`: 1 waiting for registration, 2 ready for
+promotion. In-app notification `State`: 0 unread, 1 read, 2 dismissed.
+Breach `ResolvedState`: 1 unread, 2 read, 3 resolved.
+
+### C.42 Organisation Policy Values (§18.16)
+
+| Setting | 0 | 1 | 2 |
+|---|---|---|---|
+| `ShareMode`, `ShareAcceptMode` | unrestricted | inside organisation only | — |
+| `ItemShareMode`, `PublicLinkMode` | disabled | allowed | — |
+| `ExportMode` | unrestricted | administrators only | — |
+| `VaultCreateMode` | allowed | administrators only | administrators, plus the personal vault |
+| `AliasCreateMode` | all members | nobody | — |
+| `CanStoreTotp`, `CanStorePasskey` | allowed | disabled | — |
+
+### C.43 Password-Manager Activity Codes (§18.15)
+
+Codes that a token holder may record: 2 vault update, 20 item create,
+21 item update, 22 item trash, 23 item untrash, 24 item delete, 31 item read.
+
+Codes that may appear when records are read:
+
+| Range | Codes |
+|---|---|
+| Vault | 1 create, 2 update, 3 delete, 4 ownership transfer, 5 restore |
+| Item | 20 create, 21 update, 22 trash, 23 untrash, 24 delete, 25 last-use update, 26 pin, 27 unpin, 28 flags update, 29 old revisions removed, 30 key rotation, 31 read, 122 restore |
+| Invitations | 40 created, 41 accepted, 42 rejected, 43 deleted, 44 new-user created, 45 new-user address created, 46 new-user deleted; group 80 created, 81 accepted, 82 rejected, 83 deleted |
+| User | 50 activated, 51 onboarded, 120 refresh |
+| Links and files | 60 link created, 61 link deleted; 71 pending file created, 72 chunk uploaded, 73 pending file removed, 74 file added, 75 file removed, 76 file deleted, 77 metadata updated, 78 file restored |
+| Shares and folders | 100 share created, 101 updated, 102 deleted, 103 group share deleted; 130 folder created, 131 moved, 132 updated, 133 item moved to folder, 134 folder deleted |
+| Other | 0 unknown, 121 alias note changed, 150 pending alias created, 151 breach address change, 152 breach custom-email change, 153 organisation data updated, 160 token access granted, 9999 full sync |
+
+### C.44 Breach Severity (§18.14.1)
+
+Low: 0.00 ≤ severity < 0.33; medium: 0.33 ≤ severity < 0.67; high:
+0.67 ≤ severity ≤ 1.00.
+
 ---
 
-## 21. Appendix D — Organisation and Business-Account Endpoints (Optional)
+## 23. Appendix D — Organisation and Business-Account Endpoints (Optional)
 
 These endpoints serve accounts that belong to an organisation, and the
 administrators of such organisations. They are defined in the shared client
@@ -6652,7 +9777,7 @@ to organisations.)
 
 ---
 
-## 22. Appendix E — Test Vectors
+## 24. Appendix E — Test Vectors
 
 All values in this appendix were computed independently from the algorithms
 in this document. Unless marked *illustrative*, they are exact. B64 values
@@ -6866,6 +9991,162 @@ body, one attachment with ID `att1`:
 
 `Type` = 1 | 4 = 5. The clear recipient causes `BodyKey` and
 `AttachmentKeys` to be present.
+
+### E.8 Recovery Phrase (§17.5.3)
+
+The phrases are the BIP-39 reference vectors for the given entropy. The
+passphrases use the salt of E.2 (hex `000102…0f`).
+
+| Entropy *E* (hex) | Phrase | Phrase secret *P* = B64(*E*) | Phrase key passphrase §6.2(*P*, salt) |
+|---|---|---|---|
+| `00000000000000000000000000000000` | `abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about` | `AAAAAAAAAAAAAAAAAAAAAA==` | `s4IdhXHJZTxl6Rw8L/.v76Uek8YgMQW` |
+| `7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f` | `legal winner thank year wave sausage worth useful legal winner thank yellow` | `f39/f39/f39/f39/f39/fw==` | `8/60ncR/lvFqLv3GvfSM4NUvkQ5LqmS` |
+
+The full bcrypt outputs are
+`$2y$10$..CA.uOD/eaGAOmJB.yMBus4IdhXHJZTxl6Rw8L/.v76Uek8YgMQW` and
+`$2y$10$..CA.uOD/eaGAOmJB.yMBu8/60ncR/lvFqLv3GvfSM4NUvkQ5LqmS`.
+
+### E.9 Key Transparency Hashing (§17.7.5, §17.7.3)
+
+*Inputs.* The VRF output β is given directly (it is *illustrative*, not
+derived from a real proof). Every other value is exact.
+
+| Item | Value |
+|---|---|
+| SKL `Data` | `[{"Primary":1,"Flags":3,"Fingerprint":"aa","SHA256Fingerprints":["bb","cc"]}]` |
+| `MinEpochID` | 1234 |
+| β (64 octets) | `745c69b5afddbb9a88513402fe299bfda9b03c56ffd1cfa3920e1cacff5f0294aad0f40b95d27786bd9849fe2e2e53bbe90ec493d95090746d24b7956cb41dbc` |
+| `Neighbors[0]` | `820d5d8baf762ec66dcd56fed15c78bf2798d4f9bd492f4553e99b4684865498` (= SHA-256(`n0`)) |
+| `Neighbors[255]` | `3a94d0bbce618aee1d8e56bc313da835bb180e4382b6d28b9f655342e0419cd0` (= SHA-256(`n255`)) |
+| `Neighbors[1..254]` | null |
+
+*Outputs.*
+
+| Item | Value |
+|---|---|
+| Leaf *L* | `6d5d70fb75ae58a06afa85091eb7564eda125d1a2a5f7025ba4aa9cc46bada7e` |
+| Key path *K*, revision 3 | `745c69b5afddbb9a88513402fe299bfda9b03c56ffd1cfa3920e1cac00000003` |
+| Root, existence of revision 3 | `df5536c2fb1f51ba6e86e0cd8ba8513cf5a69f75ca113cda4e94ca4e30f07cb7` |
+| Key path *K*, revision 4 | `745c69b5afddbb9a88513402fe299bfda9b03c56ffd1cfa3920e1cac00000004` |
+| Root, absence of revision 4 (same neighbours) | `c262a6f74813b40b3373c7d1c4e77198bebc1695f53b2c1c8b723fdf84093cae` |
+| `ChainHash` for `PrevChainHash` = 32 zero octets and `TreeHash` = existence root | `f2ea4783493000a22c500fac7d607f6ecb41ea8db1282f0eff98ffbd8fcd1041` |
+| Expected certificate name for `CertificateTime` 1767225600, `EpochID` 42 | `f2ea4783493000a22c500fac7d607f6e.cb41ea8db1282f0eff98ffbd8fcd1041.1767225600.42.1.<KT_BASE_DOMAIN>` |
+
+Bit 0 of *K* is 0 and bit 255 is 1. At the leaf level, the hash is therefore
+SHA-256(`Neighbors[255]` ‖ *L*).
+
+### E.10 Pending-Commitment Pseudonym (§17.7.6)
+
+For user ID `user-1` and email `alice@example.com`:
+B64URL-NP(SHA-256(`user-1alice@example.com`)) =
+`CDrC508EI58fg9AYKh3JdTWsUEF22XoaGS1gLtVnCwg`.
+
+### E.11 Filter Value Escaping (§17.11.3)
+
+| Input value | Comparator | Key placed in the test |
+|---|---|---|
+| `50%*off?` | `starts` | `50%\\*off\\?*` (each `*` and `?` first gets a `\`, then every `\` is doubled, then `*` is appended) |
+| `report` | `ends` | `*report` |
+| `invoice ${id}` | `contains` | `{"Value": "invoice ${dollar}{id}", "Type": "VariableString"}`, and the `dollar` `Set` node is added |
+
+### E.12 Filter Tree (§17.11.3)
+
+Simple filter: operator `all`; one condition `sender` / `contains` /
+`news@example.com`; actions `FileInto` = [`archive`], `Read` = true,
+`Starred` = false, no vacation, no redirects; `Version` 2. The tree is shown
+compactly; `<SIEVE_SPAM_ENV>` stands for the deployment constant.
+
+```json
+[
+  {"List": ["include","environment","variables","relational","comparator-i;ascii-numeric","spamtest"], "Type": "Require"},
+  {"List": ["fileinto","imap4flags"], "Type": "Require"},
+  {"Text": "# Generated: Do not run this script on spam messages", "Type": "Comment"},
+  {"If": {"Tests": [
+      {"Name": "<SIEVE_SPAM_ENV>", "Keys": ["*"], "Format": null, "Match": {"Type": "Matches"}, "Type": "Environment"},
+      {"Value": {"Value": "${1}", "Type": "VariableString"}, "Flags": [], "Format": {"Type": "ASCIINumeric"},
+       "Match": {"Comparator": "ge", "Type": "GreaterEqualsValue"}, "Type": "SpamTest"}],
+    "Type": "AllOf"},
+   "Then": [{"Type": "Return"}], "Type": "If"},
+  {"Text": "/**\r\n * @type and\r\n * @comparator contains\r\n */", "Type": "Comment"},
+  {"If": {"Tests": [
+      {"Headers": ["From"], "Keys": ["news@example.com"], "Match": {"Type": "Contains"},
+       "Format": {"Type": "UnicodeCaseMap"}, "Type": "Address", "AddressPart": {"Type": "All"}}],
+    "Type": "AllOf"},
+   "Then": [{"Name": "archive", "Type": "FileInto"}, {"Flags": ["\\Seen"], "Type": "AddFlag"}, {"Type": "Keep"}],
+   "Type": "If"}
+]
+```
+
+### E.13 Auto-Responder Times (§17.10)
+
+| `Repeat` | Setting | `StartTime` value |
+|---|---|---|
+| 1 daily | 09:30 | 34200 |
+| 2 weekly | Tuesday (2) 09:30 | 207000 |
+| 3 monthly | day 15, 17:00 | 1357200 |
+| 4 permanent | — | 0 |
+
+### E.14 TOTP Enrolment URI (§17.4.3)
+
+For identifier `alice@example.com` and secret `JBSWY3DPEHPK3PXP`:
+
+```
+otpauth://totp/alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=<TOTP_ISSUER>&algorithm=SHA1&digits=6&period=30
+```
+
+### E.15 Item Content Encoding (§18.5.3)
+
+A note item with name `Shopping`, note `milk, eggs` and item identifier
+`1a2b3c4d`, with no platform data and no custom fields, encodes to these 38
+octets:
+
+```
+0a200a0853686f7070696e67120a6d696c6b2c20656767731a08316132623363346412021200
+```
+
+B64: `CiAKCFNob3BwaW5nEgptaWxrLCBlZ2dzGggxYTJiM2M0ZBICEgA=`. The trailing
+`12 02 12 00` is field 2 (Content) holding the empty note case (field 2). An
+empty one-of case is still serialised, so that the item type is present.
+
+### E.16 Item Encryption (§18.4.1, §18.4.5)
+
+The IVs are fixed here so that the outputs can be reproduced. Real
+implementations MUST draw random IVs.
+
+| Item | Value |
+|---|---|
+| Item key *I* | octets 0x00 … 0x1f |
+| Vault key *K* (rotation 0) | octets 0x20 … 0x3f |
+| IV for the content | octets 0x00 … 0x0b |
+| IV for the key wrap | octets 0x0c … 0x17 |
+| `Content` = AES-GCM(*I*, E.15 plaintext, AAD `itemcontent`) | `AAECAwQFBgcICQoLTSLcE5aNrWv9KPnso+MVBO+9qxSVHDgPIm/U5C8LM9E1dLz+vcEgjGS6p0fFkdD2ckPMEH/g` |
+| `ItemKey` = AES-GCM(*K*, *I*, AAD `itemkey`) | `DA0ODxAREhMUFRYX4jtMNjA4BrjWXO7//tjtyL6HOaTfuY9Tv8GlBzcTllhsGy5LLMl+AqrTkePQP+fS` |
+
+Each value is IV ‖ ciphertext ‖ tag, in B64. Decrypting `Content` with the
+associated data `itemkey` instead of `itemcontent` MUST fail.
+
+### E.17 New-User Invitation Signature Body (§18.9.3)
+
+For invitee `bob@example.org` and a latest share key of octets 0x00 … 0x1f,
+the signed octets are the UTF-8 string:
+
+```
+bob@example.org|AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+```
+
+### E.18 Secure Link and Access-Token Credential (§18.12, §18.15)
+
+* Link key *S* = octets 0x40 … 0x5f, link URL `https://links.example/x/TOKEN`:
+  `https://links.example/x/TOKEN#QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8`.
+  The token used with `/pass/v1/public_link/content/` is `TOKEN`.
+* Token `pat_example`, token key *A* = octets 0x60 … 0x7f:
+  `pat_example::YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8`.
+
+### E.19 Leaked-Password Lookup (§18.14.2)
+
+For the password `password`: SHA-1 = `5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8`;
+request path `/split/sha1/5B/AA/61/5BAA61.gz`; the password is compromised if
+the bucket lists the suffix `E4C9B93F3F0682250B6CF8331B7EE68FD8`.
 
 ---
 

@@ -34,7 +34,7 @@ pub const DEVICE_KEY_ENTRY: &str = "push-device-key";
 
 /// The platform's secure credential store (hardware-backed key store,
 /// keychain, …). Values are secrets: implementations MUST keep them out of
-/// the general application database, logs and backups (§14.2.2, §17 item 11).
+/// the general application database, logs and backups (§14.2.2, §19 item 11).
 pub trait SecureStore: Send + Sync {
     fn get(&self, name: &str) -> Result<Option<Zeroizing<String>>>;
     fn put(&self, name: &str, value: &str) -> Result<()>;

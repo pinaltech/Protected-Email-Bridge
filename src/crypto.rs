@@ -447,21 +447,11 @@ pub fn reprotect_key(armored: &str, old: &[u8], new: &[u8]) -> Result<String> {
     Ok(key.to_armored_string(Default::default())?)
 }
 
-/// Lowercase hex SHA-256 over the public key packet body of the primary key
-/// and of every subkey (`SHA256Fingerprints` of a signed key list,
-/// §16.4.3 step 3).
+/// Lowercase hex SHA-256 fingerprints of the primary key and of every
+/// subkey (`SHA256Fingerprints` of a signed key list): the digest of the
+/// octets hashed for the OpenPGP fingerprint (§17.6.3 step 3).
 pub fn sha256_fingerprints(key: &SignedPublicKey) -> Vec<String> {
-    use sha2::{Digest, Sha256};
-    let mut out = Vec::new();
-    if let Ok(b) = key.primary_key.to_bytes() {
-        out.push(hex::encode(Sha256::digest(&b)));
-    }
-    for sk in &key.public_subkeys {
-        if let Ok(b) = sk.key.to_bytes() {
-            out.push(hex::encode(Sha256::digest(&b)));
-        }
-    }
-    out
+    crate::keyops::sha256_fingerprints(key)
 }
 
 /// Verify a detached signature and return its creation time (Unix seconds),
@@ -562,16 +552,10 @@ impl UnlockedKey {
         Err(Error::Pgp("key has no encryption-capable component".into()))
     }
 
-    /// Binary detached signature (SHA-256) over `data`.
+    /// Binary detached signature (SHA-256) over `data`, created at the
+    /// Service-synchronised time.
     pub fn sign_detached(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let sig = DetachedSignature::sign_binary_data(
-            rng(),
-            &SigningKeyRef(self.signing_key()?),
-            &self.password(),
-            HashAlgorithm::Sha256,
-            data,
-        )?;
-        Ok(sig.to_bytes()?)
+        self.sign_detached_ctx(data, false, None)
     }
 
     /// Try to decrypt a PKESK with this key.
@@ -808,11 +792,8 @@ impl KeyRing {
             key: Zeroizing::new(builder.session_key().as_ref().to_vec()),
         };
         if sign {
-            builder.sign(
-                first.signing_key()?,
-                first.password(),
-                HashAlgorithm::Sha256,
-            );
+            let sk = first.signing_key()?;
+            builder.sign_with_subpackets(sk, first.password(), HashAlgorithm::Sha256, subpacket_config(sk, None)?);
         }
         let out = builder.to_vec(rng())?;
         Ok((out, session))
@@ -868,6 +849,248 @@ impl KeyRing {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Signature contexts (§17.6.3) and signed encryption between key holders
+// ---------------------------------------------------------------------------
+
+/// A signature context: an OpenPGP notation-data subpacket named
+/// `SIG_CONTEXT_NOTATION` whose value is the context string (§17.6.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigContext {
+    /// The notation name (`SIG_CONTEXT_NOTATION`).
+    pub notation: String,
+    /// The context value, e.g. `key-transparency.key-list`.
+    pub value: String,
+    /// Whether the notation subpacket is critical.
+    pub critical: bool,
+}
+
+impl SigContext {
+    pub fn new(notation: &str, value: &str, critical: bool) -> Self {
+        Self {
+            notation: notation.to_string(),
+            value: value.to_string(),
+            critical,
+        }
+    }
+}
+
+/// Offset (seconds) between the Service clock and the local clock, applied
+/// to the creation time of every signature this library makes (§4.3).
+static CLOCK_OFFSET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Record the Service clock offset (the API client does this from the
+/// `Date` header of every response).
+pub fn set_clock_offset(seconds: i64) {
+    CLOCK_OFFSET.store(seconds, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The signature creation time: the local time corrected by the Service
+/// clock offset.
+pub fn signature_time() -> pgp::types::Timestamp {
+    let now = crate::util::now_unix() + CLOCK_OFFSET.load(std::sync::atomic::Ordering::Relaxed);
+    pgp::types::Timestamp::from_secs(now.clamp(0, u32::MAX as i64) as u32)
+}
+
+fn subpacket_config(
+    key: &dyn SigningKey,
+    ctx: Option<&SigContext>,
+) -> Result<pgp::composed::SubpacketConfig> {
+    use pgp::packet::{Notation, Subpacket, SubpacketData};
+    let mut hashed = vec![
+        Subpacket::regular(SubpacketData::IssuerFingerprint(key.fingerprint()))?,
+        Subpacket::regular(SubpacketData::SignatureCreationTime(signature_time()))?,
+    ];
+    if let Some(c) = ctx {
+        let n = SubpacketData::Notation(Notation {
+            readable: true,
+            name: c.notation.clone().into_bytes().into(),
+            value: c.value.clone().into_bytes().into(),
+        });
+        hashed.push(if c.critical {
+            Subpacket::critical(n)?
+        } else {
+            Subpacket::regular(n)?
+        });
+    }
+    let mut unhashed = Vec::new();
+    if key.version() <= pgp::types::KeyVersion::V4 {
+        unhashed.push(Subpacket::regular(SubpacketData::IssuerKeyId(
+            key.legacy_key_id(),
+        ))?);
+    }
+    Ok(pgp::composed::SubpacketConfig::UserDefined { hashed, unhashed })
+}
+
+/// Whether a signature carries the notation `name` = `value`.
+pub fn signature_has_context(sig: &pgp::packet::Signature, name: &str, value: &str) -> bool {
+    sig.notations()
+        .iter()
+        .any(|n| n.name.as_ref() == name.as_bytes() && n.value.as_ref() == value.as_bytes())
+}
+
+impl UnlockedKey {
+    /// Binary detached signature over `data`, text mode if `text`, with an
+    /// optional signature context.
+    pub fn sign_detached_ctx(&self, data: &[u8], text: bool, ctx: Option<&SigContext>) -> Result<Vec<u8>> {
+        let key = self.signing_key()?;
+        let cfg = subpacket_config(key, ctx)?;
+        let sig = if text {
+            DetachedSignature::sign_text_data_with_subpackets(
+                rng(),
+                &SigningKeyRef(key),
+                &self.password(),
+                HashAlgorithm::Sha256,
+                data,
+                cfg,
+            )?
+        } else {
+            DetachedSignature::sign_binary_data_with_subpackets(
+                rng(),
+                &SigningKeyRef(key),
+                &self.password(),
+                HashAlgorithm::Sha256,
+                data,
+                cfg,
+            )?
+        };
+        Ok(sig.to_bytes()?)
+    }
+
+    /// The OpenPGP key version of the primary key (4 or 6).
+    pub fn version(&self) -> u8 {
+        u8::from(self.key.primary_key.version())
+    }
+}
+
+/// Verify a detached signature (binary or armored, possibly holding
+/// several signature packets) against any of `keys`, trying primary keys
+/// and subkeys. With `required` = (notation, value), a signature without a
+/// matching notation is rejected (§17.6.3). Returns the creation time of
+/// the first signature that verifies.
+pub fn verify_detached_ctx(
+    keys: &[SignedPublicKey],
+    data: &[u8],
+    sig: &[u8],
+    required: Option<(&str, &str)>,
+) -> Result<Option<i64>> {
+    let bin = to_binary(sig)?;
+    for parsed in DetachedSignature::from_bytes_many(&bin[..])?.flatten() {
+        if let Some((n, v)) = required
+            && !signature_has_context(&parsed.signature, n, v)
+        {
+            continue;
+        }
+        for key in keys {
+            let ok = parsed.verify(key, data).is_ok()
+                || key
+                    .public_subkeys
+                    .iter()
+                    .any(|sk| parsed.verify(&sk.key, data).is_ok());
+            if ok {
+                return Ok(parsed.signature.created().map(|t| t.as_secs() as i64));
+            }
+        }
+    }
+    Err(Error::Pgp("signature verification failed".into()))
+}
+
+/// Concatenate binary signature packets and armor them as one block
+/// (signed key lists signed by a v4 and a v6 key, §17.6.3).
+pub fn armor_signatures(sigs: &[Vec<u8>]) -> Result<String> {
+    armor_signature(&sigs.concat())
+}
+
+/// Encrypt `data` to the encryption component of `to` (binary, AES-256)
+/// and, if `signer` is given, sign it inline with that key and an optional
+/// signature context.
+pub fn encrypt_sign(
+    data: &[u8],
+    to: &SignedPublicKey,
+    signer: Option<(&UnlockedKey, Option<&SigContext>)>,
+) -> Result<Vec<u8>> {
+    encrypt_sign_many(data, std::slice::from_ref(to), signer)
+}
+
+/// [`encrypt_sign`] to several recipients.
+pub fn encrypt_sign_many(
+    data: &[u8],
+    to: &[SignedPublicKey],
+    signer: Option<(&UnlockedKey, Option<&SigContext>)>,
+) -> Result<Vec<u8>> {
+    if to.is_empty() {
+        return Err(Error::Pgp("no recipient".into()));
+    }
+    let mut builder = MessageBuilder::from_bytes("", data.to_vec())
+        .seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
+    for key in to {
+        match encryption_key(key)? {
+            EncTarget::Subkey(k) => builder.encrypt_to_key(rng(), k)?,
+            EncTarget::Primary(k) => builder.encrypt_to_key(rng(), k)?,
+        };
+    }
+    if let Some((k, ctx)) = signer {
+        let sk = k.signing_key()?;
+        builder.sign_with_subpackets(sk, k.password(), HashAlgorithm::Sha256, subpacket_config(sk, ctx)?);
+    }
+    Ok(builder.to_vec(rng())?)
+}
+
+impl KeyRing {
+    /// Decrypt like [`KeyRing::decrypt`], also accepting messages that were
+    /// transformed by proxy re-encryption for a forwardee key
+    /// (§17.12.4, §18.4.3).
+    pub fn decrypt_forwarded(&self, data: &[u8]) -> Result<Decrypted> {
+        use pgp::composed::{DecryptionOptions, TheRing};
+        let bin = to_binary(data)?;
+        let msg = Message::from_bytes(&bin[..])?;
+        let passwords: Vec<Password> = self.keys.iter().map(|k| k.password()).collect();
+        let ring = TheRing {
+            secret_keys: self.keys.iter().map(|k| &k.key).collect(),
+            key_passwords: passwords.iter().collect(),
+            decrypt_options: DecryptionOptions::new().enable_draft_forwarding(),
+            ..Default::default()
+        };
+        let (msg, _) = msg.decrypt_the_ring(ring, true)?;
+        let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
+        let data = msg.as_data_vec()?;
+        let signature = match &msg {
+            Message::Signed { reader, .. } => reader.signature(0).and_then(|s| {
+                DetachedSignature::new(s.clone())
+                    .to_bytes()
+                    .ok()
+                    .map(|b| (b, s.hash_alg().map(hash_name).unwrap_or_default()))
+            }),
+            _ => None,
+        };
+        Ok(Decrypted { data, signature })
+    }
+
+    /// Decrypt a message and require a valid embedded signature by one of
+    /// `verifiers`, optionally with a required signature context
+    /// (share keys and invitation keys, §18.4.3, §18.9.4).
+    pub fn decrypt_and_verify(
+        &self,
+        data: &[u8],
+        verifiers: &[SignedPublicKey],
+        required: Option<(&str, &str)>,
+    ) -> Result<Vec<u8>> {
+        let d = self.decrypt_forwarded(data)?;
+        let (sig, _) = d
+            .signature
+            .as_ref()
+            .ok_or_else(|| Error::Pgp("message is not signed".into()))?;
+        verify_detached_ctx(verifiers, &d.data, sig, required)?;
+        Ok(d.data)
+    }
+
+    /// The first key of the ring and the ring's public keys, for callers
+    /// that encrypt and sign with the primary key.
+    pub fn primary_public(&self) -> Result<SignedPublicKey> {
+        Ok(self.first()?.public_key())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,6 +1102,17 @@ mod tests {
         let (k, d) = split_message(&data).unwrap();
         assert_eq!(k, vec![0xC1, 3, 1, 2, 3]);
         assert_eq!(d, vec![0xD2, 2, 9, 9]);
+    }
+
+    #[test]
+    fn signatures_use_the_service_clock() {
+        let k = UnlockedKey::unlock(&generate_key("a <a@x>", b"p").unwrap(), b"p").unwrap();
+        set_clock_offset(5);
+        let sig = k.sign_detached(b"x");
+        set_clock_offset(0);
+        let t = verify_detached_created(&k.public_key(), b"x", &sig.unwrap()).unwrap().unwrap();
+        let now = crate::util::now_unix();
+        assert!(t >= now + 3 && t <= now + 6, "{t} vs {now}");
     }
 
     #[test]

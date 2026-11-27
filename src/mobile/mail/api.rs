@@ -489,7 +489,7 @@ pub mod messages {
         .map(|_| ())
     }
 
-    /// `POST /core/v4/reports/phishing` with the decrypted body (§17 item
+    /// `POST /core/v4/reports/phishing` with the decrypted body (§19 item
     /// 24: the user MUST be told before this is sent).
     pub async fn report_phishing(
         api: &ApiClient,
@@ -1171,6 +1171,9 @@ pub struct ApiPublicKey {
     /// 0 = Service, 1 = Web Key Directory.
     #[serde(default, deserialize_with = "flex_i64")]
     pub source: i64,
+    /// Whether the key is primary (a missing value counts as 0, §17.7.7).
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub primary: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

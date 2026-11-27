@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::util::{b64, b64_decode, random_bytes};
 
 /// Unlock the calendar key of a bootstrap with the member's Address key
-/// ring (§15.5.3). The passphrase signature MUST verify (§17 item 14).
+/// ring (§15.5.3). The passphrase signature MUST verify (§19 item 14).
 pub fn unlock_calendar_key(bootstrap: &Bootstrap, member_ring: &KeyRing) -> Result<UnlockedKey> {
     let key = bootstrap
         .keys

@@ -81,7 +81,9 @@ pub fn generate_user_key(password: &[u8], user_id_label: &str) -> Result<UserKey
 }
 
 /// Build the signed key list of one primary address key (§16.4.3 step 3).
-pub fn signed_key_list(address_key: &UnlockedKey) -> Result<SignedKeyListPayload> {
+/// With `sig_context_notation`, the signature is a text-mode signature
+/// carrying the `key-transparency.key-list` context (§17.6.3).
+pub fn signed_key_list(address_key: &UnlockedKey, sig_context_notation: Option<&str>) -> Result<SignedKeyListPayload> {
     let public = address_key.public_key();
     let data = serde_json::to_string(&json!([{
         "Primary": 1,
@@ -89,7 +91,15 @@ pub fn signed_key_list(address_key: &UnlockedKey) -> Result<SignedKeyListPayload
         "Fingerprint": crypto::fingerprint_hex(&public).to_lowercase(),
         "SHA256Fingerprints": crypto::sha256_fingerprints(&public),
     }]))?;
-    let signature = crypto::armor_signature(&address_key.sign_detached(data.as_bytes())?)?;
+    let sig = match sig_context_notation.filter(|n| !n.is_empty()) {
+        Some(n) => address_key.sign_detached_ctx(
+            data.as_bytes(),
+            true,
+            Some(&crypto::SigContext::new(n, crate::manage::keys::CTX_KEY_LIST, false)),
+        )?,
+        None => address_key.sign_detached(data.as_bytes())?,
+    };
+    let signature = crypto::armor_signature(&sig)?;
     Ok(SignedKeyListPayload { data, signature })
 }
 
@@ -99,6 +109,7 @@ pub fn generate_address_key(
     address_id: &str,
     email: &str,
     user_ring: &KeyRing,
+    sig_context_notation: Option<&str>,
 ) -> Result<AddressKeyPayload> {
     let token = Zeroizing::new(random_hex(limits::ADDRESS_KEY_TOKEN_OCTETS));
     let private_key = crypto::generate_key(&format!("{email} <{email}>"), token.as_bytes())?;
@@ -111,7 +122,7 @@ pub fn generate_address_key(
         primary: 1,
         token: enc_token,
         signature,
-        signed_key_list: signed_key_list(&unlocked)?,
+        signed_key_list: signed_key_list(&unlocked, sig_context_notation)?,
     })
 }
 
@@ -137,12 +148,13 @@ pub async fn setup_keys(
     api: &ApiClient,
     password: &[u8],
     addresses: &[(String, String)],
+    sig_context_notation: Option<&str>,
 ) -> Result<KeySetupResult> {
     let user_key = generate_user_key(password, "user <user>")?;
     let ring = user_key.ring()?;
     let mut address_keys = Vec::new();
     for (id, email) in addresses {
-        address_keys.push(generate_address_key(id, email, &ring)?);
+        address_keys.push(generate_address_key(id, email, &ring, sig_context_notation)?);
     }
     let auth = srp_auth_for(api, password).await?;
     let body = json!({
@@ -169,8 +181,9 @@ pub async fn create_address_key(
     address_id: &str,
     email: &str,
     user_ring: &KeyRing,
+    sig_context_notation: Option<&str>,
 ) -> Result<Value> {
-    let k = generate_address_key(address_id, email, user_ring)?;
+    let k = generate_address_key(address_id, email, user_ring, sig_context_notation)?;
     get_json(api, Request::post("/core/v4/keys/address").json(&k)).await
 }
 
@@ -184,7 +197,7 @@ mod tests {
         assert_eq!(uk.key_salt.len(), 16);
         assert_eq!(uk.salted_passphrase.len(), 31);
         let ring = uk.ring().unwrap();
-        let ak = generate_address_key("a1", "me@x.org", &ring).unwrap();
+        let ak = generate_address_key("a1", "me@x.org", &ring, None).unwrap();
         let token = ring.decrypt(ak.token.as_bytes()).unwrap().data;
         assert_eq!(token.len(), 64);
         ring.verify_detached(&token, ak.signature.as_bytes())

@@ -20,6 +20,9 @@ end-to-end encrypted mail Service's HTTPS/JSON API to standard mail clients.
 | `push` | §14 | Mobile push-notification client profile: device key (Ed25519 with a Curve25519 subkey whose ECDH KDF is SHA-512/AES-256, unlocked, B64 in a `SecureStore`), device registration (`POST /core/v4/devices`, background `Registrar` with 9100 deferral and network retry), envelope decryption, `email`/`open_url` payloads handed to a `NotificationHandler`, quick actions with a versioned durable queue (immediate bounded attempt, local apply/revert, deferred send), notification-originated message/conversation resolution from fresh server state, and an Android cloud-messaging transport (`push::fcm`) built on [`fcm_receiver_rs`](https://github.com/agusibrahim/fcm_receiver.rs) |
 | `tls` | §11.1 | Self-signed RSA-2048 listener certificate; shared listener TLS config (TLS 1.2 minimum, no client certificate request) |
 | `mobile` | §15, §16, App. D | Mobile Client profiles, independent of the Gateway: an encrypted-at-rest transactional replica with structurally shared collections (`coll`) and incremental persistence: each commit writes only the changed records, appended as an encrypted frame to a compacting log (`store`, `session`), domain-split change logs with per-domain cursors, topological polling, per-event fetch caches and subscriber retries (`events`), core/contacts/mail subscribers and the unified legacy log, contacts (replica, full sync, Upsert rule, card crypto, vCard parse/merge, pinned keys and preferences, deletion, groups, canonicalisation), calendar (bootstrap cache, calendar-key unlock/creation, event payload encryption, key-packet upgrade, materialisation, an iCalendar reader/writer), invitations and reminders (identification, retrieval pipeline, offline degradation, summary, organizer, attendees, relation, cancellation, recency, answerability, RSVP planning, alarm policy, execution and the iTIP reply via direct send), notes, the mobile transport (client identifier, anonymous sessions, query encoding, inline human verification, cookies and locale headers, alternative routing over DNS-over-HTTPS with a separate pin set, re-racing the servers automatically after a network failure), the account lifecycle (login state machine, anti-abuse payload, first-login key setup, temporary passwords, QR sign-in, forking, password change, sign-up, sign-out, session import, device-bound sessions, SSO, security keys, user keys), the mail domain (data model, every endpoint, initialisation, change-log processing with the dependency phase, refresh, back-fill, paging, search, expiry, the offline action model with rebase, revert and rollback items, decryption with recorded failures, PGP/MIME, signature verification, Service encryption headers, the image proxy, tracker lookup and sender logos, drafts and the public-key attachment, replies and forwards, attachments, send preferences, packages incl. password-protected mail, the outgoing MIME body, scheduled/undoable send), payments and organisation endpoints |
+| `manage` | §17 | Management Client profile: paged collections, missing-scope handling and the re-authentication procedure (SRP, second factor, SSO; `Manager`), explicit elevation and locking, password-hash upgrade, ownership verification without a browser (`OwnershipVerifier` as a `HumanVerifier`), the change-notification channel (SSE parser, WebSocket frame decoding, subscription, Fibonacci reconnection), account security settings, TOTP enrolment, security keys, recovery email/phone, authentication log, password reminder, account deletion, account recovery (methods, ownership-code reset with new keys, BIP-39 recovery phrase, phrase sign-in and re-authentication, recovery secret and file, device-recovery coverage, session-based recovery, username reminder), key management (key and address flags, v4/v6 primary rules, signed key lists signed with the `key-transparency.key-list` context by the primary v4 and v6 keys, address-key creation and import, primary/flag/active/encryption changes, deletion, token re-wrapping after user-key rotation, user- and address-key reactivation, migration, legacy format upgrade; `KeyManager`), Key Transparency (`kt`: epoch certificate chains against `KT_ROOT_CERTIFICATES` with embedded SCTs verified against `KT_CT_LOGS`, chain hash and certificate name, ECVRF-EDWARDS25519-SHA512-TAI, sparse Merkle proofs, encrypted pending commitments, outbound verification and recipient key selection, checks of keys to recover, verified epochs and the self-audit), address, label and mail-setting management with the auto-responder, filters (simple model, tree construction, read-back, Sieve check, apply), forwarding (external, and end-to-end encrypted through proxy re-encryption with forwardee keys and proxy instances; acceptance), message operations, newsletter subscriptions, SMTP tokens, the recipient side of password-protected messages, contact export and optional account services |
+| `pass` | §18 | Vault Client profile (`VaultClient` over a `KeySource`): AES-256-GCM with associated-data tags, a protobuf codec preserving unknown fields with the vault/folder/item/file-metadata/audit formats, access and plan, extra password (SRP), PIN lock, share keys (user and group shares with signature checks, inactive shares), vaults, members, duplicate-access selection, key rotation and pending keys, folders (parents-first opening, moves re-wrapping one key, plan limits), items (key hierarchy, revisions with 300001/300002 retry, moves between folders and vaults, trash, history, pins, flags, import), invitations (existing users with `CTX_INVITE_EXISTING_USER`, new users with signed `<email>\|<key>` bodies, promotion, preview, acceptance, group invitations), initial sync and the user change log (plus the legacy per-share log), file attachments (chunked v2 encryption, linking, download, restore), secure links, aliases (custom/random/with login, contacts, mailboxes, domains, alias sync), breach monitoring and the k-anonymity leaked-password check, personal access tokens with audit records, organisation policies, notifications |
+| `keyops` | §17.6, §17.12.4 | Key versions, `SHA256Fingerprints` over the fingerprint preimage (0x99/0x9B framing), reformatting with new user IDs and self-signatures, v6 key generation (post-quantum or Curve25519 profile), unprotected key export for recovery files, forwardee keys with replaced-fingerprint KDF parameters and proxy parameters |
 
 ## Usage sketch
 
@@ -92,6 +95,39 @@ let body = read::get_body(&session, &message_id, None).await?;
 ops::move_to(&session, Target::Messages, &[message_id], "6", false)?;
 ```
 
+### Management Client (§17)
+
+```rust,ignore
+use protected_email_bridge::manage::{self, Manager, keys::{KeyManager, active_keys}, kt::{KtClient, audit::SelfAudit,
+    pending::{PendingCommitments, MemoryCommitmentStore}}, recovery::RecoveryPhrase};
+
+let m = Manager::new(api.clone(), Arc::new(management_config), "user", Some(prompt)); // prompt: impl ReauthPrompt
+let km = KeyManager::new(m.clone(), None);
+let keys = active_keys(&address, &user_ring, &salted_passphrase);
+km.create_address_key(&address, &keys, &user_ring, 4, None, None).await?;  // signed key list included
+
+let phrase = RecoveryPhrase::generate()?;                                    // show phrase.phrase() once
+manage::recovery::set_recovery_phrase(&m, &phrase, &user_keys, false).await?;
+
+let kt = KtClient::new(api.clone(), Arc::new(management_config.kt.clone()));
+let pending = PendingCommitments::new(Arc::new(MemoryCommitmentStore::default()), &user_id);
+let report = SelfAudit { kt: &kt, pending: &pending, user_ring: &user_ring, notation: &cfg.sig_context_notation }
+    .run(&addresses_with_active_keys).await?;
+```
+
+### Vault Client (§18)
+
+```rust,ignore
+use protected_email_bridge::pass::{VaultClient, content::{Item, ItemContent, Login}};
+
+let vault = VaultClient::new(api.clone(), Arc::new(pass_config), session.clone()); // MobileSession is a KeySource
+vault.initial_sync(&primary_address_id).await?;
+let share_id = vault.with_state(|s| s.shares.keys().next().cloned()).unwrap();
+let item = vault.create_item(&share_id, None, &Item::new("Example", "", ItemContent::Login(Login::default()))).await?;
+let link = vault.create_link(&share_id, &item.revision.item_id, 3600, Some(1)).await?;
+vault.poll(&primary_address_id).await?;                                       // the user change log
+```
+
 ## Not included
 
 * **IMAP wire protocol.** There is no IMAP command parser or response
@@ -110,8 +146,9 @@ ops::move_to(&session, Target::Messages, &[message_id], "6", false)?;
 * **Push local store.** Conversations and the set of drafts with unsaved
   local changes are kept in memory (`AccountContext::push`); messages are stored in the
   IMAP mailbox set without bodies, which are built on demand.
-* OpenPGP signatures use the local clock rather than the Service time (the
-  offset is tracked in `ApiClient::server_now`).
+* Key self-signatures made at key generation use the local clock; every
+  data signature (detached, inline, signed key lists, verified epochs,
+  tokens) uses the Service-synchronised time (`crypto::signature_time`).
 * **Platform steps.** The application completes human verification on the
   Service page (`HumanVerifier`) and performs the WebAuthn authenticator
   call (`Fido2Request`, `account::settings::RegistrationRequest`). The SSO
@@ -120,6 +157,24 @@ ops::move_to(&session, Target::Messages, &[message_id], "6", false)?;
 * **Drafts.** Subject, recipients and body of drafts (including replies and
   forwards) are supplied by the application; the library handles the
   draft's protocol fields, encryption, attachments and sending.
+* **Change notifications** run over Server-Sent Events or a WebSocket
+  (`manage::notifier::Transport`). The WebSocket follows the client's
+  current route (pins, route headers, cookies, DNS overrides).
+* **Group keys** are unlocked through the primary user key (owners, with
+  the `account.key-token.address` context) or the organisation key
+  (administrators); legacy organisation keys protected by the salted
+  passphrase need `manage::groups::unlock_organization_key` with that
+  passphrase. Organisation-administered key migration is out of scope
+  (§17.6.8).
+* **Key Transparency** results reach the §16 send preferences once a
+  `KtContext` is installed on the session
+  (`MobileSession::set_key_transparency`). In enforced mode with `KT` = 1 a
+  failed verification blocks encryption to the key until its fingerprint is
+  trusted, like a pinned-key mismatch; in log-only mode it is only logged.
+  `FileCommitmentStore` keeps pending commitments across restarts.
+* **Vault key rotation** (`VaultClient::rotate_vault_key`) follows the
+  schema; the reference client never initiates rotations, so its exact
+  member-key format is unverified.
 
 ## Testing
 
@@ -129,7 +184,14 @@ cargo test
 
 The unit tests cover the protocol logic, including the Appendix E test
 vectors (SRP proofs and verifier, salted key passphrase, alternative-routing
-name, QR transfer strings, recipient-encryption headers and send packages). `src/mobile/tests.rs` runs
+name, QR transfer strings, recipient-encryption headers, send packages,
+recovery phrases, Key Transparency hashing, pending-commitment pseudonyms,
+filter escaping and trees, auto-responder times, the TOTP URI, item
+encoding and encryption, new-user invitation bodies, secure links and
+access-token credentials, and the leaked-password lookup). Key Transparency
+epoch verification is tested against a generated root, leaf and CT log;
+the VRF against proofs from a test prover; encrypted forwarding by
+transforming a real key packet with the proxy parameter. `src/mobile/tests.rs` runs
 the Mobile Client against a stub Service (change logs, the action queue and
 rollback items, inline human verification, incremental persistence, route
 recovery, decryption-failure recording, and the full invitation pipeline

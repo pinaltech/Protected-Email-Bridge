@@ -86,6 +86,9 @@ pub struct LoginFlow {
     settings: Option<UserSettings>,
     result: Option<LoggedIn>,
     no_hosted_flag: String,
+    sig_context: String,
+    /// The password-hash version of the login's SRP challenge.
+    login_hash_version: i64,
 }
 
 impl LoginFlow {
@@ -100,6 +103,8 @@ impl LoginFlow {
             settings: None,
             result: None,
             no_hosted_flag: cfg.flag_no_hosted_address.clone(),
+            sig_context: cfg.sig_context_notation.clone(),
+            login_hash_version: 4,
         }
     }
 
@@ -177,6 +182,7 @@ impl LoginFlow {
         }
         self.username = username.to_string();
         self.password = Zeroizing::new(password.to_vec());
+        self.login_hash_version = info.version;
         let needs_2fa = auth.two_factor.enabled != 0;
         self.auth = Some(auth);
         if needs_2fa {
@@ -257,10 +263,11 @@ impl LoginFlow {
             .iter()
             .map(|a| (a.id.clone(), a.email.clone()))
             .collect();
-        keysetup::setup_keys(&self.api, new_password, &pairs).await?;
+        keysetup::setup_keys(&self.api, new_password, &pairs, Some(&self.sig_context)).await?;
         let user = core::get_user(&self.api).await?;
         self.user = Some(user);
         self.password = Zeroizing::new(new_password.to_vec());
+        self.login_hash_version = 4;
         self.finalise(new_password).await
     }
 
@@ -283,7 +290,7 @@ impl LoginFlow {
                 .iter()
                 .map(|a| (a.id.clone(), a.email.clone()))
                 .collect();
-            keysetup::setup_keys(&api, key_password, &pairs).await?;
+            keysetup::setup_keys(&api, key_password, &pairs, Some(&self.sig_context)).await?;
             user = core::get_user(&api).await?;
             addresses = core::get_addresses(&api).await?;
         }
@@ -306,7 +313,7 @@ impl LoginFlow {
         };
         if Self::key_setup_wanted(&user) {
             for a in addresses.iter().filter(|a| a.keys.is_empty()) {
-                keysetup::create_address_key(&api, &a.id, &a.email, &ring).await?;
+                keysetup::create_address_key(&api, &a.id, &a.email, &ring, Some(&self.sig_context)).await?;
             }
         }
         let settings = core::get_user_settings(&api).await?;
@@ -333,6 +340,11 @@ impl LoginFlow {
             settings,
             user_ring: ring,
         });
+        // Password-hash upgrade (§17.3.2): best effort, a failure leaves
+        // the old verifier in place.
+        if crate::manage::scopes::needs_hash_upgrade(self.login_hash_version) && !self.password.is_empty() {
+            let _ = crate::manage::scopes::upgrade_password_hash(&self.api, &self.password).await;
+        }
         self.password = Zeroizing::new(Vec::new());
         self.state = LoginState::Complete;
         Ok(self.state)

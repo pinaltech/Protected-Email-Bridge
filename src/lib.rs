@@ -21,6 +21,15 @@
 //! * [`mobile`] — the mobile calendar, contacts and event-synchronisation
 //!   profile (§15), the mobile mail client profile (§16) and the optional
 //!   organisation endpoints (Appendix D).
+//! * [`manage`] — the account, key and mail-management client profile:
+//!   scopes and re-authentication, the change-notification channel,
+//!   account security and recovery, key management with signed key lists,
+//!   Key Transparency, filters, forwarding and more (§17).
+//! * [`pass`] — the password-manager client profile: vaults, folders,
+//!   items, sharing, synchronisation, files, secure links, aliases,
+//!   monitoring and access tokens (§18).
+//! * [`keyops`] — key-level OpenPGP operations shared by both (key
+//!   versions, fingerprints, reformatting, v6 keys, forwardee keys).
 
 pub mod account;
 pub mod api;
@@ -32,10 +41,13 @@ pub mod fingerprint;
 pub mod gateway;
 pub mod imap;
 pub mod import;
+pub mod keyops;
 pub mod keys;
 pub mod literal;
+pub mod manage;
 pub mod mime;
 pub mod mobile;
+pub mod pass;
 pub mod push;
 pub mod smtp;
 pub mod srp;

@@ -1,6 +1,6 @@
 //! Payments and subscriptions (§16.11): availability, plans, the current
 //! subscription and registration of in-app purchases. Store receipts and
-//! purchase tokens are credentials and MUST NOT be logged (§17 item 30).
+//! purchase tokens are credentials and MUST NOT be logged (§19 item 30).
 
 use std::collections::BTreeMap;
 

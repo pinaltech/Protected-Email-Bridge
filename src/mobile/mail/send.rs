@@ -16,6 +16,7 @@ use crate::api::types::{
 use crate::config::limits::mobile as limits;
 use crate::crypto::{self, KeyRing, SessionKey};
 use crate::error::{Error, Result};
+use crate::manage::kt::outbound::{self, KtResult};
 use crate::mobile::actions::{self, Action, Record};
 use crate::mobile::contacts;
 use crate::mobile::session::{MobileSession, MobileState};
@@ -268,6 +269,10 @@ pub struct RecipientPrefs {
     pub internal: bool,
     /// Service-provided routing or phishing warnings (§16.6.12).
     pub warnings: Vec<String>,
+    /// The Key Transparency result of the recipient's keys, when a
+    /// [`KtContext`](crate::manage::kt::KtContext) is installed (§17.7.7).
+    /// In enforced mode a failure MUST NOT be presented as verified.
+    pub kt: Option<KtResult>,
 }
 
 /// Final MIME type for a scheme (§16.10.5).
@@ -306,6 +311,7 @@ pub async fn resolve_prefs(
             encryption_disabled: false,
             internal: true,
             warnings: Vec::new(),
+            kt: None,
         });
     }
     let keys = mapi::all_public_keys(&session.api, email, None)
@@ -317,6 +323,7 @@ pub async fn resolve_prefs(
                 e
             }
         })?;
+    let kt = verify_recipient_kt(session, email, &keys).await;
     let contact = contacts::send_prefs(session, email)
         .await
         .unwrap_or_default();
@@ -344,10 +351,11 @@ pub async fn resolve_prefs(
             encryption_disabled: true,
             internal,
             warnings: keys.warnings.clone(),
+            kt,
         });
     }
     // A pinned-key mismatch stops the send until a served key is
-    // explicitly trusted (§17 item 24).
+    // explicitly trusted (§19 item 24).
     let served_fps: Vec<String> = usable
         .iter()
         .filter_map(|k| crypto::parse_public_key(k.public_key.as_bytes()).ok())
@@ -406,6 +414,7 @@ pub async fn resolve_prefs(
         .pub_key
         .as_ref()
         .is_some_and(|k| pinned_fps.contains(&crypto::fingerprint_hex(k)));
+    check_kt_failure(session, email, kt.as_ref(), p.pub_key.as_ref(), p.encrypt, trusted)?;
     Ok(RecipientPrefs {
         encrypt: p.encrypt,
         sign: p.sign,
@@ -416,7 +425,58 @@ pub async fn resolve_prefs(
         encryption_disabled: false,
         internal,
         warnings: keys.warnings,
+        kt,
     })
+}
+
+/// Verify a recipient's keys with Key Transparency, if a context is
+/// installed and enabled (§17.7.7). Network and server errors make the
+/// result a failure (it is never presented as verified).
+async fn verify_recipient_kt(session: &MobileSession, email: &str, keys: &mapi::AllPublicKeys) -> Option<KtResult> {
+    let ctx = session.key_transparency().filter(|c| c.client.enabled())?;
+    let ring = session.user_ring().ok();
+    let pending = match (&ctx.pending, &ring) {
+        (Some(p), Some(r)) => Some((p, &**r)),
+        _ => None,
+    };
+    let hosted_mx = crate::mobile::wire::extra_flag(&keys.extra, &session.cfg.prop_hosted_mx_flag);
+    Some(
+        match outbound::verify_recipient(&ctx.client, pending, email, keys, hosted_mx).await {
+            Ok(sel) => sel.kt,
+            Err(e) => KtResult::Failure(format!("verification unavailable: {e}")),
+        },
+    )
+}
+
+/// A failed verification in enforced mode with the `KT` setting on stops
+/// encryption to the selected key until its fingerprint is explicitly
+/// trusted, like a pinned-key mismatch (§17.7.7 "SHOULD warn the user
+/// before encrypting"). In log-only mode a failure is only recorded.
+fn check_kt_failure(
+    session: &MobileSession,
+    email: &str,
+    kt: Option<&KtResult>,
+    key: Option<&SignedPublicKey>,
+    encrypt: bool,
+    trusted: &[String],
+) -> Result<()> {
+    let Some(KtResult::Failure(why)) = kt else {
+        return Ok(());
+    };
+    let mode = session
+        .key_transparency()
+        .map(|c| c.client.cfg.mode)
+        .unwrap_or_default();
+    if !outbound::visible(mode, session.mail_settings().kt()) {
+        warn!(recipient = %email, "Key Transparency verification failed: {why}");
+        return Ok(());
+    }
+    match key {
+        Some(k) if encrypt && !trusted.contains(&crypto::fingerprint_hex(k)) => Err(Error::NotAllowed(format!(
+            "Key Transparency could not verify the keys of {email} ({why}); trust the key explicitly to send"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,6 +1273,7 @@ mod tests {
             encryption_disabled: false,
             internal: scheme_v == 1,
             warnings: vec![],
+            kt: None,
         }
     }
 

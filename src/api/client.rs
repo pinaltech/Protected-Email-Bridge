@@ -298,6 +298,19 @@ struct HttpState {
     http: reqwest::Client,
     base_url: String,
     headers: Vec<(String, String)>,
+    pins: Vec<String>,
+    resolve: Vec<(String, Vec<std::net::SocketAddr>)>,
+}
+
+/// What a WebSocket connection to the current route needs (§17.3.4): the
+/// `wss` URL, the request headers (app version, User-Agent, route headers,
+/// cookies) and a TLS configuration enforcing the route's pins, plus the
+/// route's DNS overrides.
+pub(crate) struct WebSocketTarget {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub tls: rustls::ClientConfig,
+    pub resolve: Vec<(String, Vec<std::net::SocketAddr>)>,
 }
 
 /// Authenticated HTTPS/JSON client for the Service.
@@ -368,6 +381,57 @@ impl ApiClient {
     /// The base URL requests currently go to.
     pub fn base_url(&self) -> String {
         self.inner.http.read().expect("route lock").base_url.clone()
+    }
+
+    /// The WebSocket target of `path_and_query` on the current route.
+    pub(crate) async fn websocket_target(&self, path_and_query: &str) -> Result<WebSocketTarget> {
+        let (base, route_headers, pins, resolve) = {
+            let s = self.inner.http.read().expect("route lock");
+            (s.base_url.clone(), s.headers.clone(), s.pins.clone(), s.resolve.clone())
+        };
+        let http_url = format!("{}{}", base.trim_end_matches('/'), path_and_query);
+        let url = if let Some(rest) = http_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = http_url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            return Err(Error::Invalid("the API base URL is not HTTP(S)".into()));
+        };
+        let mut headers = vec![
+            (
+                "x-pm-appversion".to_string(),
+                self.inner
+                    .opts
+                    .app_version
+                    .clone()
+                    .unwrap_or_else(|| self.inner.cfg.app_version_header()),
+            ),
+            ("User-Agent".to_string(), self.user_agent().await),
+        ];
+        headers.extend(route_headers);
+        if let Some(c) = self.cookies_for(&http_url) {
+            headers.push(("Cookie".to_string(), c));
+        }
+        let mut tls = if pins.is_empty() {
+            let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let verifier = rustls_platform_verifier::Verifier::new(provider.clone())
+                .map_err(|e| Error::Tls(e.to_string()))?;
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| Error::Tls(e.to_string()))?
+                .dangerous()
+                .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
+                .with_no_client_auth()
+        } else {
+            super::pinning::pinned_client_config(&pins, self.inner.opts.pin_failure.clone())?
+        };
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(WebSocketTarget {
+            url,
+            headers,
+            tls,
+            resolve,
+        })
     }
 
     /// Cookies the jar would send to `url` (§16.3.9), for diagnostics.
@@ -578,11 +642,36 @@ impl ApiClient {
         }
     }
 
-    async fn execute_once(
+    /// Open a streaming response (Server-Sent Events, §17.3.4). The request
+    /// is sent once, with the session's credentials if it is
+    /// authenticated; an HTTP error status is returned as an API error.
+    pub(crate) async fn open_stream(
+        &self,
+        req: Request,
+    ) -> Result<impl futures::Stream<Item = Result<Vec<u8>>> + Send + use<>> {
+        use futures::StreamExt;
+        let tokens = if req.authenticated {
+            Some(self.inner.tokens.read().await.clone())
+        } else {
+            None
+        };
+        let rb = self.build_request(&req, tokens.as_ref()).await?;
+        let resp = rb.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        let status = resp.status();
+        if status.as_u16() >= 400 {
+            let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+            return Err(Error::Api(decode_api_error(status, &body, None)));
+        }
+        Ok(resp
+            .bytes_stream()
+            .map(|r| r.map(|b| b.to_vec()).map_err(|e| Error::Network(e.to_string()))))
+    }
+
+    async fn build_request(
         &self,
         req: &Request,
         tokens: Option<&SessionTokens>,
-    ) -> Result<RawResponse> {
+    ) -> Result<reqwest::RequestBuilder> {
         let (http, base, route_headers) = {
             let s = self.inner.http.read().expect("route lock");
             (s.http.clone(), s.base_url.clone(), s.headers.clone())
@@ -646,7 +735,15 @@ impl ApiClient {
                 rb.multipart(form)
             }
         };
+        Ok(rb)
+    }
 
+    async fn execute_once(
+        &self,
+        req: &Request,
+        tokens: Option<&SessionTokens>,
+    ) -> Result<RawResponse> {
+        let rb = self.build_request(req, tokens).await?;
         let resp = match rb.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -665,6 +762,7 @@ impl ApiClient {
         {
             let offset = server.as_secs() as i64 - crate::util::now_unix();
             self.inner.clock_offset.store(offset, Ordering::Relaxed);
+            crate::crypto::set_clock_offset(offset);
         }
         let headers: Vec<(String, String)> = resp
             .headers()
@@ -791,6 +889,8 @@ fn build_http(
         http,
         base_url,
         headers: route.headers.clone(),
+        pins: pins.clone(),
+        resolve: route.resolve.clone(),
     })
 }
 

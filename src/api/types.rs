@@ -46,6 +46,30 @@ pub struct Key {
     pub active: bool,
     #[serde(default)]
     pub flags: i64,
+    /// Key-format version; below 3 = legacy key (§17.6.1, §17.6.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    /// Hex fingerprint of the primary key (§17.6.1).
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
+    /// Hex fingerprints of the primary key and its subkeys.
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub fingerprints: Vec<String>,
+    /// Armored activation token of an address key created by an
+    /// administrator and not yet activated (§17.6.1).
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "String::is_empty")]
+    pub activation: String,
+    /// User keys only (§17.5.6).
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "String::is_empty")]
+    pub recovery_secret: String,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "String::is_empty")]
+    pub recovery_secret_signature: String,
+    /// Address keys of forwardings (§17.12).
+    #[serde(rename = "AddressForwardingID", default, deserialize_with = "null_default", skip_serializing_if = "String::is_empty")]
+    pub address_forwarding_id: String,
+    /// Address keys of group memberships.
+    #[serde(rename = "GroupMemberID", default, deserialize_with = "null_default", skip_serializing_if = "String::is_empty")]
+    pub group_member_id: String,
 }
 
 /// Per-product used space.

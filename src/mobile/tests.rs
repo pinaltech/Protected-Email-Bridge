@@ -38,7 +38,7 @@ fn account() -> (User, Address, KeyRing) {
         ..Default::default()
     };
     let ring = crate::keys::unlock_user_keyring(&user.keys, PASS).unwrap();
-    let ak = keysetup::generate_address_key("a1", "me@s.org", &ring).unwrap();
+    let ak = keysetup::generate_address_key("a1", "me@s.org", &ring, None).unwrap();
     let address = Address {
         id: "a1".into(),
         email: "me@s.org".into(),
@@ -54,6 +54,7 @@ fn account() -> (User, Address, KeyRing) {
             primary: true,
             active: true,
             flags: 3,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -627,4 +628,101 @@ async fn decryption_failures_are_recorded_not_dropped() {
         assert!(st.mail.decryption_failures.contains_key("m1"));
         assert!(!st.mail.bodies.contains_key("m1"));
     });
+}
+
+/// Recipient preferences verify the served keys with Key Transparency
+/// (§17.7.7): existence of the current revision and absence of the next
+/// one at the latest epoch. In enforced mode with `KT` = 1, a failure stops
+/// encryption until the key is explicitly trusted.
+#[tokio::test]
+async fn send_preferences_verify_key_transparency() {
+    use crate::manage::keys::{AddressKey, build_skl};
+    use crate::manage::kt::{KtClient, KtContext, epoch, merkle, vrf};
+    use sha2::{Digest, Sha256};
+
+    let email = "bob@s.org";
+    let ident = crate::manage::kt::identifier(email, false);
+    let x = curve25519_dalek::scalar::Scalar::from_bytes_mod_order([3u8; 32]);
+    let (pi, vrf_pk) = vrf::prove(&x, ident.as_bytes());
+    let beta = vrf::verify(&vrf_pk, ident.as_bytes(), &pi).unwrap();
+
+    let bob = crate::crypto::UnlockedKey::unlock(&crate::crypto::generate_key("bob@s.org <bob@s.org>", b"t").unwrap(), b"t").unwrap();
+    let ak = AddressKey {
+        id: "bk".into(),
+        public: bob.public_key(),
+        unlocked: Some(bob.duplicate()),
+        primary: true,
+        flags: 3,
+        version: 4,
+        forwarding: false,
+        raw: Default::default(),
+    };
+    let skl = build_skl(&[ak], "ctx@test").unwrap().unwrap();
+    let min_epoch = 5;
+    let leaf = merkle::leaf_skl(&skl.data, min_epoch);
+    let k1 = merkle::leaf_key(&beta, 1).unwrap();
+    let none: Vec<Option<[u8; 32]>> = vec![None; 256];
+    let root = merkle::root(&k1, &leaf, &none, false).unwrap();
+    let x255: [u8; 32] = Sha256::new().chain_update([0u8; 32]).chain_update(leaf).finalize().into();
+
+    let now = crate::util::now_unix();
+    let (ep, mut ktcfg) = epoch::tests::test_epoch(42, root, [0u8; 32], now - 3600);
+    ktcfg.vrf_public_key = vrf_pk.to_vec();
+    ktcfg.mode = crate::config::KtMode::Enforced;
+    let bad_root = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let pubkey = crate::crypto::armored_public_key(&bob.public_key()).unwrap();
+    let skl_json = json!({"Data": skl.data, "Signature": skl.signature, "Revision": 1, "MinEpochID": min_epoch,
+        "MaxEpochID": 42, "ExpectedMinEpochID": min_epoch});
+    let epoch_json = serde_json::to_value(&ep).unwrap();
+    let pi_hex = hex::encode(&pi);
+    let flag = bad_root.clone();
+    let log: Log = Default::default();
+    let stub = test_support::start(responder(log.clone(), move |s| {
+        let p = s.path.as_str();
+        if p.starts_with("/core/v4/keys/all") {
+            (200, json!({"Code": 1000, "Address": {"Keys": [{"Flags": 3, "PublicKey": pubkey, "Source": 0, "Primary": 1}],
+                "SignedKeyList": skl_json}, "Unverified": null}))
+        } else if p == "/kt/epochs" {
+            (200, json!({"Code": 1000, "Epochs": [epoch_json]}))
+        } else if p.starts_with("/kt/v1/epochs/42/proof") {
+            let mut n: Vec<Option<String>> = vec![None; 256];
+            let kind = if p.contains("Revision=1") {
+                1
+            } else {
+                n[254] = Some(hex::encode(x255));
+                0
+            };
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                n[10] = Some(hex::encode([9u8; 32]));
+            }
+            (200, json!({"Code": 1000, "Proof": {"Neighbors": n, "Verifier": pi_hex, "Type": kind, "ObsolescenceToken": null}}))
+        } else {
+            (200, json!({"Code": 1000}))
+        }
+    }))
+    .await;
+    let s = session(&stub.base).await;
+    s.replica
+        .transaction(|st| {
+            let mut ms = crate::mobile::mail::model::MailSettings::default();
+            ms.extra.insert("KT".into(), json!(1));
+            st.mail.settings = Some(ms);
+            Ok(())
+        })
+        .unwrap();
+    let client = KtClient::new(s.api.clone(), Arc::new(ktcfg));
+    s.set_key_transparency(Some(Arc::new(KtContext { client: client.clone(), pending: None })));
+
+    let p = super::mail::send::resolve_prefs(&s, email, "text/html", false, &[]).await.unwrap();
+    assert_eq!(p.kt, Some(crate::manage::kt::outbound::KtResult::Verified { recently_changed: false }));
+    assert!(p.encrypt && p.internal);
+
+    // A proof that no longer matches the tree: blocked until trusted.
+    bad_root.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = super::mail::send::resolve_prefs(&s, email, "text/html", false, &[]).await.unwrap_err();
+    assert!(matches!(err, crate::Error::NotAllowed(_)), "{err}");
+    let fp = crate::crypto::fingerprint_hex(&bob.public_key());
+    let p = super::mail::send::resolve_prefs(&s, email, "text/html", false, &[fp]).await.unwrap();
+    assert!(p.kt.as_ref().unwrap().is_failure() && p.encrypt);
 }

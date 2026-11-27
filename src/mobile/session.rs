@@ -157,6 +157,7 @@ pub struct MobileSession {
     user_ring: Mutex<Option<Arc<KeyRing>>>,
     address_rings: Mutex<HashMap<String, Arc<KeyRing>>>,
     calendar_bootstraps: Mutex<HashMap<String, Arc<Bootstrap>>>,
+    key_transparency: Mutex<Option<Arc<crate::manage::kt::KtContext>>>,
     pub(crate) queue_lock: tokio::sync::Mutex<()>,
     pub(crate) init_lock: tokio::sync::Mutex<()>,
 }
@@ -197,9 +198,20 @@ impl MobileSession {
             user_ring: Mutex::new(None),
             address_rings: Mutex::new(HashMap::new()),
             calendar_bootstraps: Mutex::new(HashMap::new()),
+            key_transparency: Mutex::new(None),
             queue_lock: tokio::sync::Mutex::new(()),
             init_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Verify recipients with Key Transparency when sending (§17.7.7).
+    pub fn set_key_transparency(&self, kt: Option<Arc<crate::manage::kt::KtContext>>) {
+        *self.key_transparency.lock().expect("kt") = kt;
+    }
+
+    /// The installed Key Transparency context.
+    pub fn key_transparency(&self) -> Option<Arc<crate::manage::kt::KtContext>> {
+        self.key_transparency.lock().expect("kt").clone()
     }
 
     /// Replace the salted key passphrase (password change, §16.4.7).

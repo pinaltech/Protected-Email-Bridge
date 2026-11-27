@@ -1,0 +1,241 @@
+//! Address management (§17.8).
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::keys::{KeyManager, address_user_id, key_passphrase_of};
+use crate::api::ApiClient;
+use crate::api::client::Request;
+use crate::config::limits::manage as limits;
+use crate::crypto::UnlockedKey;
+use crate::error::Result;
+use crate::keyops;
+use crate::mobile::core::Address;
+use crate::mobile::get_json;
+
+/// Address types added by §17.8 (Appendix C.35).
+pub mod address_type {
+    pub const GROUP: i64 = 6;
+    pub const HANDLE: i64 = 7;
+}
+
+/// `Permissions` bits (Appendix C.35).
+pub mod permission {
+    pub const RECEIVE_ALL: i64 = 1;
+    pub const SEND_ALL: i64 = 2;
+    pub const AUTO_RESPONDER: i64 = 4;
+    pub const RECEIVE_ORGANIZATION: i64 = 8;
+    pub const SEND_ORGANIZATION: i64 = 16;
+}
+
+/// Every address, paged (§17.3.1).
+pub async fn list(api: &ApiClient) -> Result<Vec<Address>> {
+    super::fetch_paged(api, Request::get("/core/v4/addresses"), "Addresses").await
+}
+
+/// `GET /core/v4/addresses/{id}`.
+pub async fn get(api: &ApiClient, id: &str) -> Result<Address> {
+    crate::mobile::core::get_address(api, id).await
+}
+
+/// A new address.
+#[derive(Debug, Clone, Default)]
+pub struct NewAddress {
+    pub local: String,
+    pub domain: String,
+    pub display_name: Option<String>,
+    pub signature: Option<String>,
+    pub member_id: Option<String>,
+}
+
+/// `POST /core/v4/addresses`. The caller then creates a key
+/// ([`KeyManager::create_address_key`]).
+pub async fn create(api: &ApiClient, a: &NewAddress) -> Result<Address> {
+    let mut body = Map::new();
+    body.insert("Local".into(), json!(a.local));
+    body.insert("Domain".into(), json!(a.domain));
+    if let Some(d) = &a.display_name {
+        body.insert("DisplayName".into(), json!(d));
+    }
+    if let Some(s) = &a.signature {
+        body.insert("Signature".into(), json!(s));
+    }
+    if let Some(m) = &a.member_id {
+        body.insert("MemberID".into(), json!(m));
+    }
+    let v = get_json(
+        api,
+        Request::post("/core/v4/addresses").json(Value::Object(body)),
+    )
+    .await?;
+    crate::mobile::field(&v, "Address")
+}
+
+/// `PUT /core/v4/addresses/order`: the first address becomes the default
+/// sender.
+pub async fn set_order(api: &ApiClient, ids: &[String]) -> Result<()> {
+    get_json(
+        api,
+        Request::put("/core/v4/addresses/order").json(json!({"AddressIDs": ids})),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// `PUT /core/v4/addresses/{id}/enable|disable`. Disabling makes the
+/// address's list obsolete.
+pub async fn set_enabled(api: &ApiClient, id: &str, enabled: bool) -> Result<()> {
+    let p = if enabled { "enable" } else { "disable" };
+    get_json(api, Request::put(format!("/core/v4/addresses/{id}/{p}")))
+        .await
+        .map(|_| ())
+}
+
+/// `PUT /core/v4/addresses/{id}/delete` (disabled addresses only).
+pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
+    get_json(api, Request::put(format!("/core/v4/addresses/{id}/delete")))
+        .await
+        .map(|_| ())
+}
+
+/// `GET /core/v4/addresses/allowAddressDeletion`.
+pub async fn deletion_allowed(api: &ApiClient) -> Result<bool> {
+    let v = get_json(api, Request::get("/core/v4/addresses/allowAddressDeletion")).await?;
+    Ok(v.get("AllowAddressDeletion")
+        .map(crate::mobile::wire::value_truthy)
+        .unwrap_or(true))
+}
+
+/// Re-issue every address key with the user ID `<new email> <new email>`,
+/// keeping the key material and the protection (§17.8 "Renaming").
+pub fn renamed_keys(keys: &[(String, UnlockedKey)], new_email: &str) -> Result<Vec<Value>> {
+    keys.iter()
+        .map(|(id, k)| {
+            let re =
+                keyops::reformat_key(&k.key, &key_passphrase_of(k), &address_user_id(new_email))?;
+            Ok(json!({"ID": id, "PrivateKey": re.to_armored_string(Default::default())?}))
+        })
+        .collect()
+}
+
+/// `PUT /core/v4/addresses/{id}/rename/internal`.
+pub async fn rename_internal(
+    api: &ApiClient,
+    id: &str,
+    local: &str,
+    domain: &str,
+    keys: &[(String, UnlockedKey)],
+) -> Result<()> {
+    let ak = renamed_keys(keys, &format!("{local}@{domain}"))?;
+    get_json(
+        api,
+        Request::put(format!("/core/v4/addresses/{id}/rename/internal"))
+            .json(json!({"Local": local, "AddressKeys": ak})),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// `PUT /core/v4/addresses/{id}/rename/external`.
+pub async fn rename_external(
+    api: &ApiClient,
+    id: &str,
+    local: &str,
+    domain: &str,
+    keys: &[(String, UnlockedKey)],
+) -> Result<()> {
+    let ak = renamed_keys(keys, &format!("{local}@{domain}"))?;
+    get_json(
+        api,
+        Request::put(format!("/core/v4/addresses/{id}/rename/external"))
+            .json(json!({"Local": local, "Domain": domain, "AddressKeys": ak})),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// `PUT /core/v4/addresses/{id}/type` with the list of the active keys.
+pub async fn set_type(
+    km: &KeyManager,
+    address: &Address,
+    kind: i64,
+    active: &[super::keys::AddressKey],
+) -> Result<()> {
+    let skl = super::keys::build_skl(active, &km.m.cfg.sig_context_notation)?;
+    km.m.send_unit(
+        Request::put(format!("/core/v4/addresses/{}/type", address.id))
+            .json(json!({"Type": kind, "SignedKeyList": skl})),
+    )
+    .await?;
+    if let Some(h) = &km.hook {
+        h.published(&address.id, &address.email, skl.as_ref());
+    }
+    Ok(())
+}
+
+/// One answer of the canonical-address endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Canonical {
+    pub email: String,
+    /// `None` when the Service rejected this email.
+    pub canonical: Option<String>,
+}
+
+/// `GET /core/v4/addresses/canonical?Emails[]=…`, at most 100 emails per
+/// request.
+pub async fn canonical(api: &ApiClient, emails: &[String]) -> Result<Vec<Canonical>> {
+    let mut out = Vec::new();
+    for chunk in emails.chunks(limits::CANONICAL_EMAIL_BATCH) {
+        let mut r = Request::get("/core/v4/addresses/canonical");
+        for e in chunk {
+            r = r.query("Emails[]", e);
+        }
+        let v = get_json(api, r).await?;
+        for item in v
+            .get("Responses")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let email = item
+                .get("Email")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let resp = item.get("Response");
+            let ok = resp.and_then(|r| r.get("Code")).and_then(Value::as_i64) == Some(1000);
+            out.push(Canonical {
+                email,
+                canonical: ok
+                    .then(|| {
+                        resp.and_then(|r| r.get("CanonicalEmail"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .flatten(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renaming_keeps_material_and_protection() {
+        let armored = crate::crypto::generate_key("old@x <old@x>", b"token").unwrap();
+        let k = UnlockedKey::unlock(&armored, b"token").unwrap();
+        let out = renamed_keys(&[("k1".into(), k.duplicate())], "new@x").unwrap();
+        let re = UnlockedKey::unlock(out[0]["PrivateKey"].as_str().unwrap(), b"token").unwrap();
+        assert_eq!(
+            keyops::user_ids(&re.public_key()),
+            vec!["new@x <new@x>".to_string()]
+        );
+        assert_eq!(
+            keyops::fingerprint_lower(&re.public_key()),
+            keyops::fingerprint_lower(&k.public_key())
+        );
+    }
+}

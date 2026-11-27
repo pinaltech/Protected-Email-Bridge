@@ -1,6 +1,6 @@
 //! The local replica of a Mobile Client account: a transactional state
 //! container persisted incrementally and encrypted at rest (§15.3.5,
-//! §16.8.1, §17 item 19).
+//! §16.8.1, §19 item 19).
 //!
 //! The state is split into records ([`Segmented`]): one record per object
 //! of the large collections, plus records for the remaining small state.
@@ -31,7 +31,7 @@ pub type RecordChange = (String, Option<Vec<u8>>);
 
 /// Durable storage of replica records. Implementations MUST encrypt at
 /// rest with a key held in the platform's secure credential store and MUST
-/// exclude the data from backups (§17 item 19). A batch MUST be applied
+/// exclude the data from backups (§19 item 19). A batch MUST be applied
 /// atomically.
 pub trait ReplicaPersistence: Send + Sync {
     /// Every live record of `user_id`.

@@ -597,6 +597,14 @@ impl Default for MailSettings {
 }
 
 impl MailSettings {
+    /// The mail setting `KT` (§17.7.1): Key Transparency results are shown.
+    pub fn kt(&self) -> i64 {
+        self.extra
+            .get("KT")
+            .and_then(crate::mobile::wire::value_i64)
+            .unwrap_or(0)
+    }
+
     /// `ImageProxy` bit value 2: load remote content through the proxy.
     pub fn image_proxy_enabled(&self) -> bool {
         self.image_proxy & 2 != 0

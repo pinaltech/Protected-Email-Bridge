@@ -74,6 +74,17 @@ pub struct Address {
     pub flags: i64,
     #[serde(default, deserialize_with = "null_default")]
     pub signed_key_list: SignedKeyList,
+    /// Address priority (§17.8).
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub priority: i64,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub has_keys: bool,
+    /// 0 not confirmed, 1 confirmed, 2 invalid (Appendix C.35).
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub confirmation_state: i64,
+    /// Bitmask of Appendix C.35.
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub permissions: i64,
     /// Properties with deployment-defined names (`PROP_HOSTED_MX_FLAG`).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -165,6 +176,29 @@ pub struct User {
     /// `Pass`, …).
     #[serde(default, deserialize_with = "space_map")]
     pub product_used_space: BTreeMap<String, i64>,
+    /// Session-based account recovery state (§17.5.7).
+    #[serde(default, deserialize_with = "null_default")]
+    pub account_recovery: Option<AccountRecovery>,
+}
+
+/// `User.AccountRecovery` (§17.5.7, Appendix C.28).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AccountRecovery {
+    /// 0 none, 1 grace period, 2 cancelled, 3 grace period elapsed.
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub state: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub start_time: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub end_time: i64,
+    /// 0 none, 1 cancelled by the user, 2 cancelled by an authentication.
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub reason: i64,
+    #[serde(rename = "UID", default, deserialize_with = "null_string")]
+    pub uid: String,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub is_current_session: bool,
 }
 
 fn space_map<'de, D: serde::Deserializer<'de>>(
@@ -217,6 +251,9 @@ pub struct RecoverySetting {
     pub notify: i64,
     #[serde(default, deserialize_with = "flex_i64")]
     pub reset: i64,
+    /// ISO 8601 time of the last change, if any (§17.4.1).
+    #[serde(default, deserialize_with = "null_default")]
+    pub update_time: Option<String>,
 }
 
 /// `Password` user setting.
@@ -264,6 +301,28 @@ pub struct HighSecurity {
     pub eligible: i64,
     #[serde(default, deserialize_with = "flex_i64")]
     pub value: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub summary_email: i64,
+}
+
+/// `BreachAlerts` user setting (§17.4.1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BreachAlertsSetting {
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub eligible: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub value: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub email_notifications: i64,
+}
+
+/// `Mnemonic` user setting (§17.4.1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MnemonicSetting {
+    #[serde(default, deserialize_with = "null_default")]
+    pub update_time: Option<i64>,
 }
 
 /// User settings (§8.12 with the extensions of §16.5.10).
@@ -298,6 +357,35 @@ pub struct UserSettings {
     pub high_security: HighSecurity,
     #[serde(default)]
     pub referral: Value,
+    /// 0 disabled, 1 basic, 2 advanced (§17.4.1).
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub log_auth: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub breach_alerts: BreachAlertsSetting,
+    #[serde(default, deserialize_with = "null_default")]
+    pub mnemonic: MnemonicSetting,
+    /// Newsletter subscription bitmask.
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub news: i64,
+    #[serde(default, deserialize_with = "null_string")]
+    pub invoice_text: String,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub early_access: i64,
+    /// `{"Welcomed", "SupportPgpV6Keys", ...}` (§17.4.1).
+    #[serde(default, deserialize_with = "null_default")]
+    pub flags: Map<String, Value>,
+    /// 0 unset, 1 off, 2 server-side, 3 on-device.
+    #[serde(rename = "AIAssistantFlags", default, deserialize_with = "flex_i64")]
+    pub ai_assistant_flags: i64,
+}
+
+impl UserSettings {
+    /// `Flags.SupportPgpV6Keys` = 1: the user accepts v6 keys (§17.6.2).
+    pub fn supports_v6_keys(&self) -> bool {
+        self.flags
+            .get("SupportPgpV6Keys")
+            .is_some_and(super::wire::value_truthy)
+    }
 }
 
 /// The core replica.
