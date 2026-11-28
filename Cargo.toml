@@ -3,7 +3,7 @@ name = "protected_email_bridge"
 license = "MIT"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.98"
 description = "Local encrypted-mail gateway library: bridges an end-to-end encrypted mail API to standard mail clients (IMAP backend + SMTP submission), with the mobile push, contacts/calendar and mail client profiles, the account/key/mail-management profile and the password-manager profile."
 publish = false
 

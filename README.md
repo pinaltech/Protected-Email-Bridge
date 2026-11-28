@@ -1,6 +1,6 @@
 # protected_email_bridge
 
-A Rust library (edition 2024, `rust-version = "1.100"`) that implements the
+A Rust library (edition 2024, `rust-version = "1.98"`) that implements the
 *Local Encrypted-Mail Gateway* described in `SPECIFICATION.md`. It connects an
 end-to-end encrypted mail Service's HTTPS/JSON API to standard mail clients.
 
