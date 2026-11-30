@@ -129,7 +129,7 @@ pub async fn delete(api: &ApiClient, id: Option<&str>) -> Result<()> {
     get_json(api, Request::delete(path)).await.map(|_| ())
 }
 
-/// The per-user local device record (kept in the secure store, §19
+/// The per-user local device record (kept in the secure store, §20
 /// item 31).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalDevice {

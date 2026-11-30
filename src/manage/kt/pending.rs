@@ -40,7 +40,7 @@ pub fn pseudonym(user_id: &str, email: &str) -> String {
 }
 
 /// Persistent storage of encrypted record groups. Records MUST survive
-/// restarts until resolved (§19 item 35).
+/// restarts until resolved (§20 item 35).
 pub trait CommitmentStore: Send + Sync {
     /// The group keys stored for a user.
     fn groups(&self, user_id: &str) -> Vec<String>;

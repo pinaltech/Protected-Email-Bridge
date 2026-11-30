@@ -4,7 +4,7 @@ license = "MIT"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
-description = "Local encrypted-mail gateway library: bridges an end-to-end encrypted mail API to standard mail clients (IMAP backend + SMTP submission), with the mobile push, contacts/calendar and mail client profiles, the account/key/mail-management profile and the password-manager profile."
+description = "Local encrypted-mail gateway library: bridges an end-to-end encrypted mail API to standard mail clients (IMAP backend + SMTP submission), with the mobile push, contacts/calendar and mail client profiles, the account/key/mail-management profile, the password-manager profile and the calendar profile."
 publish = false
 
 [dependencies]
@@ -22,6 +22,7 @@ fcm_receiver_rs = { git = "https://github.com/agusibrahim/fcm_receiver.rs", rev 
 flate2 = "1.1"
 futures = "0.3.34"
 hex = "0.4.3"
+hkdf = "0.13"
 httpdate = "1.0.3"
 imbl = { version = "7.0.2", features = ["serde"] }
 mail-parser = "1.0.1"

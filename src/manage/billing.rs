@@ -2,7 +2,7 @@
 //! address, the subscription, price checks, payment tokens, subscribing
 //! and renewal, payment methods, invoices, transactions and credits, and
 //! entitlements. Amounts are integers in the currency's minor unit.
-//! Raw card data never reaches this API client (§19 item 54).
+//! Raw card data never reaches this API client (§20 item 54).
 
 use std::collections::BTreeMap;
 use std::time::Duration;

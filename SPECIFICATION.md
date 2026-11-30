@@ -67,6 +67,17 @@ The document covers:
   groups, change-log synchronisation, file attachments, secure links,
   aliases, breach monitoring and leaked-password checks, personal access
   tokens, PIN lock and extra password, and organisation policies (§18),
+* the calendar client profile: calendar types, members, permissions and
+  settings; calendar-key generation, unlocking, reactivation and reset; the
+  split of events into signed, encrypted and clear parts and their OpenPGP
+  lifecycle; window and UID queries and client-side recurrence expansion;
+  the batched event synchronisation endpoint; sequence, timestamp and
+  recurring-event editing and deletion semantics; alarms; sending,
+  answering and applying iTIP invitations (including invitations between
+  users of the Service and encrypted RSVP comments); calendar sharing,
+  public links, subscribed and holiday calendars, availability lookups,
+  iCalendar import and export, booking pages, video-conference properties
+  and the calendar change logs (§19),
 * optional organisation and business-account endpoints (Appendix D):
   organisation settings, member creation and management, member keys and
   acting as a member, administrator key access, member devices, custom
@@ -77,7 +88,8 @@ The document covers:
 * test vectors for SRP, key passphrases, alternative routing, QR sign-in,
   MIME bodies, encryption headers, send packages, recovery phrases,
   Key Transparency hashing, filter trees, auto-responder times, and
-  password-manager item encoding, encryption and links (Appendix E).
+  password-manager item encoding, encryption and links, attendee tokens,
+  calendar UIDs and public calendar links (Appendix E).
 
 ## Table of Contents
 
@@ -99,12 +111,13 @@ The document covers:
 16. Mobile Mail Client Profile
 17. Account, Key and Mail-Management Client Profile
 18. Password-Manager Client Profile
-19. Security Considerations
-20. Appendix A — Message Fingerprint Algorithm
-21. Appendix B — Default Values and Limits
-22. Appendix C — Status and Error Code Tables
-23. Appendix D — Organisation and Business-Account Endpoints (Optional)
-24. Appendix E — Test Vectors
+19. Calendar Client Profile
+20. Security Considerations
+21. Appendix A — Message Fingerprint Algorithm
+22. Appendix B — Default Values and Limits
+23. Appendix C — Status and Error Code Tables
+24. Appendix D — Organisation and Business-Account Endpoints (Optional)
+25. Appendix E — Test Vectors
 
 ---
 
@@ -163,6 +176,7 @@ described in RFC 2119 and RFC 8174.
 | **Push Provider** | The operating-system vendor's push relay (for example, a mobile cloud-messaging service). It carries notifications from the Service to the device but MUST NOT be able to read them. |
 | **Device token** | The opaque address the Push Provider issues to one application installation. |
 | **Device key** | A device-local OpenPGP key pair. Its public half is registered with the Service and used to encrypt push notifications to the device (§14.2). |
+| **Calendar Client** | An API client that implements the complete calendar profile of §19. Further terms are defined in §19.2. |
 | **Mobile Client** | A mobile mail application that keeps a local replica of contacts and reads calendar data (§15), and keeps a local replica of mail (§16). Further terms specific to these profiles are defined in §15.2 and §16.2. |
 | **LE(x)** | The fixed-length little-endian byte encoding of integer *x*. |
 | **B64** | Standard Base64 (RFC 4648 §4) with padding, unless stated otherwise. |
@@ -193,7 +207,7 @@ not reproduce their values.
 | `PUSH_APP_PRODUCT_TOKEN`, `PUSH_APP_VERSION`, `PUSH_APP_PLATFORM` | OPTIONAL. The product identifier, version and platform of the application-version header sent with device registration (§14.3.2, §14.8). Each one not configured is the one sent with every other request. |
 | `API_TLS_PINS` | OPTIONAL set of SubjectPublicKeyInfo SHA-256 pins for the API endpoints and their proxies (§4.10). |
 | `SERVICE_MAIL_DOMAINS` | The set of mail domains hosted by the Service. Addresses in these domains use the Service canonicalisation scheme (§15.4.10). |
-| `ICAL_PRODID` | The iCalendar `PRODID` value that identifies the implementation in the iCalendar objects it produces (§15.6.15). |
+| `ICAL_PRODID` | The iCalendar `PRODID` value that identifies the implementation in the iCalendar objects it produces (§15.6.15, §19.7.2, §19.13.4). It has the form `-//<vendor>//<client> <version>//EN`. |
 | `PROP_HOSTED_FLAG` | The JSON property name of the IntBool that says an address is hosted by the Service. It appears on ContactEmail (§15.4.1), on message Sender and Recipient objects (§16.5.3) and in public-key responses (§16.6.12). |
 | `PROP_HOSTED_MX_FLAG` | The JSON property name of the boolean that says a domain's MX records point to the Service (§16.5.9, §16.6.12). |
 | `PROP_ALIAS_SERVICE_FLAG` | The JSON property name of the IntBool on a message Sender that says the sender is a forwarding alias of the operator's alias service (§16.5.3). |
@@ -206,7 +220,13 @@ not reproduce their values.
 | `API_TLS_PINS_ALT` | SubjectPublicKeyInfo SHA-256 pins for alternative-routing hosts (§16.3.8). |
 | `INTENT_HOSTED` | The value of `Intent` in the info request that asks for the Service's own password login (§16.4.13). |
 | `MOBILE_FOOTER_SIGNATURE` | The operator footer appended to drafts written on the mobile platform when the branded-footer setting is enabled (§16.10.1). |
-| `PROP_INTERNAL_INVITE_FLAG` | The JSON property name of the IntBool on a calendar event that says the event is an invitation between two Service users (§15.5.1). |
+| `PROP_INTERNAL_INVITE_FLAG` | The JSON property name of the IntBool on a calendar event that says the event is an invitation between two Service users (§15.5.1, §19.3.8). |
+| `PROP_ADDED_INTERNAL_ATTENDEES` | The JSON property name of the list of `{Email, AddressKeyPacket}` objects by which an organizer gives newly invited Service users access to an event (§19.8.5, §19.10). |
+| `ICAL_INTERNAL_REPLY_PROP` | The name of the boolean iCalendar `VEVENT` property (in the `X-PM-` namespace) that marks a REPLY sent between two Service users (§19.13.4, §19.14.1). |
+| `CALENDAR_UID_DOMAIN` | The domain appended after `@` to the `UID` of events created by a Calendar Client (§19.7.6). |
+| `CALENDAR_PUBLIC_LINK_BASE_URL` | Absolute HTTPS base URL under which public calendar feeds are served (§19.16.2). |
+| `BOOKING_PAGE_BASE_URL` | Absolute HTTPS base URL of the public booking pages (§19.22.1). |
+| `BOOKING_CONFERENCE_FLAG_KEY` | The JSON key, in the encrypted booking-page content, of the boolean that asks for a generated conference link (§19.22.2). |
 | `SIG_CONTEXT_NOTATION` | The OpenPGP notation name that carries a signature context (§17.6.3). |
 | `TOTP_ISSUER` | The issuer label placed in TOTP enrolment URIs (§17.4.3). |
 | `SIEVE_SPAM_ENV` | The Sieve `environment` item name through which the Service exposes its spam threshold to filters (§17.11.3). |
@@ -1025,6 +1045,11 @@ ones require the authenticated headers of §4.2.
 | PUT | `/calendar/v1/{calID}/events/{eventID}/attendees/{attID}` | Update attendee status | 15.6.14 |
 | PUT | `/calendar/v1/{calID}/events/{eventID}/personal` | Update colour and alarms | 15.5.2.1 |
 | POST | `/mail/v4/messages/send/direct` | Send a message without a draft (RSVP reply) | 15.6.15 |
+| various | `/calendar/v1…`, `/calendar/v2/{calID}/bootstrap`, `/settings/calendar` | Calendars, members, settings, keys, passphrases | 19.4.1, 19.4.2 |
+| various | `/calendar/v1/{calID}/events…`, `/calendar/v1/events`, `/calendar/v1/{calID}/alarms` | Events, attendees, personal parts, alarms | 19.4.3 |
+| various | `/calendar/v1/{calID}/members`, `/calendar/v1/…/invitations…`, `/calendar/v1/{calID}/urls…`, `/calendar/v1/url/{id}/calendar.ics`, `/calendar/v1/subscription…`, `/calendar/v1/directory`, `/calendar/v1/{email}/busy-schedule`, `/calendar/v1/videoconferences` | Sharing, links, subscriptions, holidays, availability, conferences | 19.4.4 |
+| various | `/calendar/v1/booking…` | Booking pages | 19.4.5 |
+| GET | `/calendar/v1/{calID}/modelevents…`, `/calendar/v6/events…`, `/calendar/v1/timezones`, `/calendar/v1/vtimezones` | Calendar change logs and time zones | 19.4.6 |
 | POST | `/auth/v4/sessions` | Create an anonymous session | 16.3.2 |
 | GET | `/auth/v4/sessions/forks` | Obtain a fork selector and user code (QR sign-in) | 16.4.5 |
 | POST | `/auth/v4/sessions/forks` | Fork the current session to a child or target device | 16.4.5, 16.4.6 |
@@ -3712,6 +3737,10 @@ The domain is always lower-cased.
 
 ### 15.5 Calendar Data Access
 
+This section and §15.6 describe the read and RSVP subset used by the Mobile
+Client. The complete calendar profile, including every write operation, is
+specified in §19.
+
 #### 15.5.1 Data Model
 
 **Calendar bootstrap** (`GET /calendar/v1/{calendarID}/bootstrap`):
@@ -5259,7 +5288,7 @@ Message bulk actions use `"IDs"` with at most **150** IDs per request (§4.9).
 | `PUT /mail/v4/messages/mark/unsubscribed` | `{"IDs"}` | — | Records that the user unsubscribed (sets flag 19). |
 | `POST /mail/v4/messages/{id}/relabel` | `{"LabelIDs": [...]}` | `{"Message": MessageMetadata}` | Replaces the label set. |
 | `DELETE /mail/v4/messages/empty?LabelID=<id>[&AddressID=<id>]` | — | — | Empties a label (Trash, Spam, Drafts or a user folder/label) asynchronously (§16.8.7); optional `AddressID` scopes the operation to one address. |
-| `POST /core/v4/reports/phishing` | `{"MessageID", "MIMEType", "Body"}` | — | Reports phishing. `Body` is the **decrypted** message body (§19, item 23). |
+| `POST /core/v4/reports/phishing` | `{"MessageID", "MIMEType", "Body"}` | — | Reports phishing. `Body` is the **decrypted** message body (§20, item 23). |
 
 `SpamAction` = 1 on a move to Spam asks the Service to also perform a
 one-click unsubscribe when the message supports it.
@@ -5773,7 +5802,7 @@ The deleted items are removed from the replica by the change log.
   (concurrently).
 * **Report phishing:** a move to Spam, followed by an action that sets flag
   31 locally and sends the report of §16.6.5. The report includes the
-  decrypted body (§19, item 23).
+  decrypted body (§20, item 23).
 * **Block sender:** create an incoming default with `Location` = 14 for the
   sender address (`POST`), or update the existing one for that address
   (`PUT`). **Unblock:** `PUT /mail/v4/incomingdefaults/delete` with its ID.
@@ -5790,7 +5819,7 @@ The deleted items are removed from the replica by the change log.
    the Service). A non-success status is an error. Retry at most 3 times.
 5. On success, `PUT /mail/v4/messages/mark/unsubscribed` with the message ID.
 
-Step 4 reveals the device's network address to the list operator (§19,
+Step 4 reveals the device's network address to the list operator (§20,
 item 23).
 
 #### 16.8.10 Category Seen Marker
@@ -6039,7 +6068,7 @@ these differences:
   not 1.
 * **Pinned-key mismatch.** If the contact pins keys but none matches a key
   served by the Service, sending MUST NOT proceed until one of the served keys
-  is explicitly trusted (§19, item 24).
+  is explicitly trusted (§20, item 24).
 * **Password protection (EO).** If the draft has a message password and the
   recipient is external with *e* = false, the scheme is **2**; then *e* =
   true and *s* = true.
@@ -10995,9 +11024,2541 @@ sites.
 | 300007 | 422 | Plan resource limit exceeded (vaults, aliases, TOTP, folders, storage). |
 | 300008 | 422 / 400 | Session locked (§18.3.4); with 400 on unlock, the lock was removed elsewhere. |
 
+## 19. Calendar Client Profile
+
+This section specifies the complete behaviour of a **Calendar Client**. A
+Calendar Client is an API client that owns, shares, reads and writes
+end-to-end encrypted calendars on the Service. It sends and answers
+invitations, schedules reminders, imports and exports iCalendar data,
+publishes calendars through links, subscribes to external feeds, joins
+holiday calendars, and publishes booking pages. The read-only mobile profile
+(§15.5, §15.6) is a strict subset of this section. Where the two differ, this
+section governs a Calendar Client, and §15 remains valid for clients that
+implement only that subset.
+
+The profile reuses the transport (§4), sessions (§5), key unlocking (§6),
+recipient send preferences (§13.12, §16.10.5), package construction (§13.13,
+§16.10.6), the direct-send endpoint (§15.6.15), email canonicalisation
+(§15.4.10) and the canonical-address endpoint (§17.8).
+
+### 19.1 Overview and Scope
+
+| Area | Purpose | § |
+|---|---|---|
+| Data model | Calendars, members, settings, keys, passphrases, events, alarms. | 19.3 |
+| Endpoints | Complete endpoint reference for the calendar domain. | 19.4 |
+| Calendar lifecycle | Creating, configuring, hiding, leaving and deleting calendars. | 19.5 |
+| Calendar keys | Generation, set-up, unlocking, reactivation and reset. | 19.6 |
+| Event parts | Splitting an event into signed, encrypted and clear parts. | 19.7 |
+| Event cryptography | Session keys, part encryption, signature verification, comment encryption. | 19.8 |
+| Reading events | Window queries, UID queries, materialisation, recurrence expansion. | 19.9 |
+| Writing events | The batched synchronisation endpoint. | 19.10 |
+| Editing semantics | Sequence, DTSTAMP, recurring-event scopes, deletion. | 19.11 |
+| Alarms | Notification triggers, defaults and the alarm schedule. | 19.12 |
+| Organizer invitations | Sending, updating and cancelling invitations. | 19.13 |
+| Attendee invitations | Parsing, accepting, updating and replying. | 19.14 |
+| Sharing | Sharing a calendar with other Service users. | 19.15 |
+| Public links | Read-only iCalendar feeds of a calendar. | 19.16 |
+| Subscriptions | Calendars mirrored from an external iCalendar URL. | 19.17 |
+| Holiday calendars | Joining operator-managed calendars from a directory. | 19.18 |
+| Availability | Busy-time lookups for other users. | 19.19 |
+| Import / export | iCalendar file import and export. | 19.20, 19.21 |
+| Booking pages | Publicly bookable time slots. | 19.22 |
+| Video conferencing | Conference links attached to events. | 19.23 |
+| Change logs | Per-calendar and calendar-domain change feeds. | 19.24 |
+| Time zones | Supported zones and VTIMEZONE retrieval. | 19.25 |
+
+**Relationship to SRP.** No operation in this section performs an SRP
+exchange of its own. Every request uses a session that was established by
+the login of §5.1–§5.4, and follows the refresh rules of §4.7. Deleting an
+owned calendar (§19.5.6) and removing a member (§19.15.4) are
+password-confirmed operations: the Service MAY answer them with a scope
+error, in which case the client MUST re-authenticate with SRP to obtain the
+`password` scope (§17.3.2) and retry. Leaving a holiday calendar through its
+dedicated endpoint (§19.18) does not need password confirmation.
+
+**Key material.** Calendar data is protected by **calendar keys** (§19.6).
+Each calendar key is locked with a **calendar passphrase**, and the
+passphrase is encrypted to the Address key of every member. Event content is
+encrypted with per-event session keys that are wrapped to the calendar key or,
+for invitations between Service users that have not yet been answered, to an
+Address key. Invitation mail, replies and comments use the Address key ring
+of the acting address.
+
+### 19.2 Additional Terminology
+
+| Term | Meaning |
+|---|---|
+| **Calendar** | A container of events. Every calendar has a type (§19.3.1). |
+| **Member** | A user's membership of a calendar. A member links a calendar to one Address of that user and carries the user's private view of the calendar (name, colour, visibility). |
+| **Owner** | The user whose address created the calendar. The owner's email is the calendar's `Owner.Email`. |
+| **Owned calendar** | A calendar whose owner email equals the email of the user's own member. |
+| **Shared calendar** | A personal calendar that the user can access as a member but does not own. |
+| **Calendar key** | An OpenPGP key that belongs to a calendar. Exactly one active key is primary. |
+| **Calendar passphrase** | A random secret that locks the calendar keys. Each member holds an encrypted copy. |
+| **Passphrase session key** | The OpenPGP session key of a member's encrypted passphrase. It is re-wrapped to new members when the calendar is shared (§19.15). |
+| **Part** | One iCalendar fragment of an event, stored with a protection type (Appendix C.8). |
+| **Shared session key** | The session key of the parts that every participant can read. |
+| **Calendar session key** | The session key of the encrypted part that is private to one calendar. |
+| **Series** | A recurring event: an event with an `RRULE`. |
+| **Occurrence** | One instance of a series, produced by recurrence expansion (§19.9.6). |
+| **Single edit** | A separate event with the same `UID` as a series and a `RECURRENCE-ID`. It overrides one occurrence. |
+| **Orphan single edit** | A single edit whose series is not in the calendar. It is handled as a non-recurring event. |
+| **Personal single edit** | A single edit that exists only in the organizer's calendar and was not sent to attendees. |
+| **Internal invitation** | An invitation in which organizer and attendee are both Service users. The Service links their events through a shared event ID. |
+| **Shared event ID** | The Service identifier common to all copies (organizer and attendees) of one event. |
+| **Linked event** | An event created in a calendar from an existing shared event ID, without uploading its shared parts again. |
+| **Attendee token** | A 40-hex-digit identifier of an attendee within one event (§19.7.5). |
+| **Placeholder event** | An event without attendees that a client creates first, so that it can learn the shared event ID and shared session key before it sends invitations (§19.13.2). |
+| **Breaking change** | A change of the start, the end or the recurrence rule of an event. |
+| **Public link** | A URL that serves a calendar as an iCalendar feed to anyone who has it (§19.16). |
+| **Booking page** | A public page from which anyone can book one of the owner's time slots (§19.22). |
+
+### 19.3 Data Model
+
+All times are Unix seconds unless stated otherwise. Booleans are IntBool
+(§2) unless stated otherwise.
+
+#### 19.3.1 Calendar Types and Taxonomy
+
+| `Type` | Name | Writable | Notes |
+|---|---|---|---|
+| 0 | Personal | Depends on permissions | Owned or shared. |
+| 1 | Subscribed | Never | Mirrors an external iCalendar URL (§19.17). |
+| 2 | Holidays | Never | Operator-managed calendar from the holiday directory (§19.18). |
+
+A client MUST treat any other type as **unknown**. It MUST NOT write to an
+unknown calendar and SHOULD NOT display its events as editable.
+
+Classification of one calendar:
+
+1. Type 1 → *subscribed*.
+2. Type 0 → *owned personal* if `Owner.Email` equals `Members[0].Email`;
+   otherwise *shared*.
+3. Type 2 → *holidays*.
+4. Otherwise → *unknown*.
+
+When calendars are presented in a list, the RECOMMENDED order is: owned
+personal, subscribed, holidays, shared, unknown. Within each group, order by
+ascending member `Priority`.
+
+#### 19.3.2 Calendar Object
+
+A calendar as returned by the list and get endpoints:
+
+| Field | Type | Notes |
+|---|---|---|
+| `ID` | S | Calendar ID. |
+| `Type` | I | §19.3.1. |
+| `Owner` | Object | `{"Email": S}`: the email of the owner's member. |
+| `Members` | []Member | In list responses, only the **current user's** member(s). The first entry is the member that the client acts through. |
+
+The **visual properties** of a calendar (`Name`, `Description`, `Color`,
+`Display`, `Email`, `Flags`, `Permissions`, `Priority`) are those of
+`Members[0]`. They are per member: two members of one calendar MAY give it
+different names and colours.
+
+**Member**:
+
+| Field | Type | Notes |
+|---|---|---|
+| `ID` | S | Member ID. |
+| `CalendarID` | S | |
+| `AddressID` | S | The member's address. Only meaningful for the current user's own members. |
+| `Email` | S | The member's address email. |
+| `Name` | S | ≤ 100 characters. |
+| `Description` | S | ≤ 255 characters. |
+| `Color` | S | `#RRGGBB`. Compared case-insensitively. |
+| `Display` | I | 0 = hidden, 1 = visible. |
+| `Flags` | I | Member status bits (§19.3.3). |
+| `Permissions` | I | Permission bits (§19.3.4). |
+| `Priority` | I | Ordering hint, ascending. |
+
+A member's address is found by comparing the member `Email` with the emails
+of the user's addresses. Clients MUST NOT assume that `AddressID` alone is
+enough when the member list comes from another user.
+
+#### 19.3.3 Member Status Flags
+
+| Bit | Value | Name | Meaning |
+|---|---|---|---|
+| 0 | 1 | Active | The calendar is usable. |
+| 1 | 2 | Update passphrase | The member has inactive keys that it can reactivate (§19.6.4). |
+| 2 | 4 | Reset needed | The member can no longer decrypt the passphrase and the calendar keys must be reset (§19.6.5). |
+| 3 | 8 | Incomplete set-up | The calendar was created but its keys were never set up (§19.6.2). |
+| 4 | 16 | Lost access | The member lost access to the passphrase. |
+| 5 | 32 | Self-disabled | Disabled because the member's own address was disabled. |
+| 6 | 64 | Super-owner-disabled | Disabled by the owner (for example when the owner's address was disabled). |
+
+Derived states:
+
+* **Disabled**: bit 5 or bit 6 is set. A disabled calendar MUST be treated
+  as read-only. Its events MAY be deleted.
+* **Needs user action**: bit 1 or bit 2 is set.
+* **Probably active**: `Flags` is absent (a calendar just received through
+  a change log), or bit 0 is set and the calendar is not disabled.
+
+When the list endpoint is called with `ReturnFlags=0`, member flags are
+omitted. A client that needs them MUST read the calendar bootstrap
+(§19.3.7), which always carries the member flags.
+
+#### 19.3.4 Permissions
+
+`Permissions` is a bit set:
+
+| Value | Name |
+|---|---|
+| 1 | Super-owner |
+| 2 | Owner |
+| 4 | Admin |
+| 8 | Read member list |
+| 16 | Write |
+| 32 | Read |
+| 64 | Availability (busy time only) |
+
+Presets used when sharing:
+
+| Preset | Value | Bits |
+|---|---|---|
+| Owns | 127 | all |
+| Edit | 112 | Write + Read + Availability |
+| Full view | 96 | Read + Availability |
+| Limited | 64 | Availability |
+
+* A calendar is **writable** if it is personal and has the Write bit.
+* Key reactivation (§19.6.4) uses the member that has the Admin bit.
+* A member with only Availability cannot read event content.
+
+#### 19.3.5 Calendar Settings
+
+One settings object per calendar:
+
+| Field | Type | Notes |
+|---|---|---|
+| `ID` | S | |
+| `CalendarID` | S | |
+| `DefaultEventDuration` | I | Minutes. Default 30. |
+| `DefaultPartDayNotifications` | []Notification | Applied to timed events that use defaults (§19.12). |
+| `DefaultFullDayNotifications` | []Notification | Applied to all-day events that use defaults. |
+| `MakesUserBusy` | I | 1 = events of this calendar count as busy in availability lookups (§19.19); 0 = they do not. |
+
+Each default list holds at most 5 entries. **Notification** is
+`{"Type": I, "Trigger": S}` with types from Appendix C.11 and a trigger as
+in §19.12.1.
+
+#### 19.3.6 Calendar User Settings
+
+Account-wide calendar preferences (`GET /settings/calendar`, `PUT /settings/calendar`; note that this path has no version prefix):
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `DefaultCalendarID` | S or null | null | Must be an owned, active, personal calendar. Subscribed calendars MUST NOT be default. |
+| `WeekLength` | I | 7 | 5 or 7. |
+| `DisplayWeekNumber` | I | 1 | |
+| `AutoDetectPrimaryTimezone` | I | 1 | |
+| `PrimaryTimezone` | S | `UTC` | IANA zone. Used when a time zone must be guessed (§19.20). |
+| `DisplaySecondaryTimezone` | I | 0 | |
+| `SecondaryTimezone` | S or null | null | |
+| `ViewPreference` | I | 1 | Appendix C.48. |
+| `InviteLocale` | S or null | null | Locale for the text of outgoing invitation mail. null = the user's interface locale. |
+| `AutoImportInvite` | I | 0 | 1 = the Service adds received invitations to the default calendar automatically. |
+| `AutoAddConferenceLink` | Object or I | — | `{"Provider": I or null, "DisplayNotification": I}` on read; a provider code (Appendix C.57) on write. |
+
+A `PUT` carries only the fields to change. The response is
+`{"Code":1000,"CalendarUserSettings":{…}}`.
+
+#### 19.3.7 Calendar Bootstrap
+
+`GET /calendar/v2/{calendarID}/bootstrap` returns everything needed to use
+one calendar:
+
+```json
+{
+  "Code": 1000,
+  "Keys": [ CalendarKey, … ],
+  "Passphrase": {
+    "ID": "<passphrase id>",
+    "Flags": 1,
+    "MemberPassphrases": [
+      { "MemberID": "<member id>", "Passphrase": "<armored message>",
+        "Signature": "<armored detached signature>" }
+    ],
+    "Invitations": [ … ]
+  },
+  "Members": [ Member, … ],
+  "CalendarSettings": CalendarSettings
+}
+```
+
+* `Members` holds the members that belong to the current user. It usually
+  has one entry. The mobile v1 bootstrap (§15.5.1) is the same object
+  without `CalendarSettings` and is restricted to exactly one member.
+* `MemberPassphrases` holds one entry per member of the current user.
+* `Passphrase.Invitations` lists pending share invitations for this
+  passphrase (`CalendarID`, `PassphraseID`, `InvitationID`, `Status`,
+  `CreateTime`, `ExpirationTime`, `Permissions`, `Email`).
+
+**CalendarKey**:
+
+| Field | Type | Notes |
+|---|---|---|
+| `ID` | S | |
+| `CalendarID` | S | |
+| `PrivateKey` | S | Armored private key locked with the passphrase identified by `PassphraseID`. |
+| `PassphraseID` | S | |
+| `Flags` | I | Bit 0 = active, bit 1 = primary (Appendix C.10). |
+
+**Passphrase** (also returned by `GET /calendar/v1/{id}/passphrases` as
+`{"Passphrases": [Passphrase]}`): `ID`, `CalendarID`, `Flags` (1 = current
+passphrase), `MemberPassphrases` as above. Older passphrases belong to
+inactive keys (§19.6.4).
+
+#### 19.3.8 Event Object
+
+A **full event** has three groups of fields.
+
+*Shared data:*
+
+| Field | Type | Notes |
+|---|---|---|
+| `ID` | S | Event ID. Unique only **within one calendar**. A client MUST key events by (calendar ID, event ID). |
+| `SharedEventID` | S | Common to all copies of the event (§19.2). |
+| `CalendarID` | S | |
+| `CreateTime`, `ModifyTime` | I | |
+| `Permissions` | I | Event permission bits (Appendix C.50). |
+| `IsOrganizer` | I | 1 if this copy is the organizer's. |
+| *`PROP_INTERNAL_INVITE_FLAG`* | I | 1 for an internal invitation (§3.1). |
+| `IsPersonalSingleEdit` | B (JSON boolean) | §19.2. |
+| `Author` | S | Email of the last writer. |
+| `Color` | S or null | Personal colour override. |
+
+*Metadata (clear text, computed by the Service from the signed parts):*
+
+| Field | Type | Notes |
+|---|---|---|
+| `UID` | S | iCalendar `UID`. |
+| `StartTime`, `EndTime` | I | UTC. For all-day events, midnight UTC of the dates. |
+| `StartTimezone`, `EndTimezone` | S | IANA zone of `DTSTART` / `DTEND`; `UTC` when absent. |
+| `FullDay` | I | 1 for all-day events. |
+| `RRule` | S or null | The `RRULE` value. |
+| `RecurrenceID` | I or null | `RECURRENCE-ID` as Unix seconds. |
+| `Exdates` | []I | `EXDATE` values as Unix seconds. |
+
+*Blob (only in full events):*
+
+| Field | Type | Notes |
+|---|---|---|
+| `SharedKeyPacket` | S or null | Shared session key wrapped to the calendar key (B64). |
+| `AddressKeyPacket` | S or null | Shared session key wrapped to an Address key (B64), for auto-added internal invitations. |
+| `AddressID` | S or null | The address of `AddressKeyPacket`. |
+| `CalendarKeyPacket` | S or null | Calendar session key wrapped to the calendar key (B64). |
+| `SharedEvents` | []Part | Shared signed and shared encrypted parts. |
+| `CalendarEvents` | []Part | Calendar signed and calendar encrypted parts. |
+| `AttendeesEvents` | []Part | Zero or one encrypted attendee part. |
+| `AttendeesInfo` | Object | `{"Attendees": []Attendee, "MoreAttendees": I}`. |
+| `Notifications` | []Notification or null | Personal alarms. null = calendar defaults. |
+
+`Part` is as in §15.5.1. `Author` of a part is the email of the address
+whose key signed it.
+
+**Attendee** (clear, per attendee):
+
+| Field | Type | Notes |
+|---|---|---|
+| `ID` | S | Attendee ID, used in the attendee update endpoint. |
+| `Token` | S | §19.7.5. |
+| `Status` | I | Appendix C.9. |
+| `UpdateTime` | I or null | Time of the attendee's latest answer, as given by the client that wrote it. |
+| `Comment` | Object or null | `{"Message": S, "Type": I}`; `Type` 0 = clear text, 1 = encrypted and signed (§19.8.6). |
+
+**Attendee pagination.** When `AttendeesInfo.MoreAttendees` is 1, the
+remaining attendees MUST be fetched with
+`GET /calendar/v1/{calendarID}/events/{eventID}/attendees?Page=<n>`, starting
+at page 1 (page 0 is the list embedded in the event). Each response is
+`{"Attendees": [...], "MoreAttendees": I}`. Append pages until
+`MoreAttendees` is 0. Every endpoint that returns an `Event` can return a
+truncated attendee list, and a client MUST complete it before it relies on
+attendee data.
+
+A **metadata-only event** (`MetaDataOnly=1`, and in change logs) has the
+shared data and metadata, without the blob.
+
+#### 19.3.9 Alarm Object
+
+An **alarm** is one scheduled notification, computed by the Service from the
+event and its notifications:
+
+| Field | Type | Notes |
+|---|---|---|
+| `ID` | S | Unique within one calendar. |
+| `CalendarID` | S | |
+| `EventID` | S | |
+| `MemberID` | S | |
+| `Occurrence` | I | Time at which the alarm fires (UTC). |
+| `Trigger` | S | The trigger that produced it. |
+| `Action` | I | Notification type (Appendix C.11). |
+
+#### 19.3.10 Limits
+
+| Limit | Value |
+|---|---|
+| Calendars per user (any type), free plan | 3 |
+| Calendars per user, paid mail plan | 25 |
+| Calendars per user, duo / family plan | 50 / 150 |
+| Members and pending invitations per calendar | 49 |
+| Public links per calendar | 5 |
+| Attendees per event | 100 |
+| Notifications per event / default notifications per calendar | 10 / 5 |
+| `UID` length | 191 characters |
+| Calendar name / description | 100 / 255 characters |
+| Event title / location / description | 255 / 255 / 3000 characters |
+| Public link purpose (clear text) | 500 characters |
+| Representable dates | 1970-01-01 to 2037-12-31 |
+| `SEQUENCE` | 0 to 2³¹ − 1 |
+| Recurrence `COUNT` | ≤ 49 for events the user creates; ≤ 499 for received invitations |
+| Recurrence `INTERVAL` | daily ≤ 999, weekly ≤ 4999, monthly ≤ 999, yearly ≤ 99 |
+| Events per import file / file size | 15 000 / 10 MiB |
+
+A user always keeps at least one owned personal calendar. The calendar limit
+is reached when the number of calendars of any type is at or above the plan
+limit **and** the user owns at least one personal calendar. A client SHOULD
+NOT create a calendar when the limit is reached. A client MUST NOT create a
+new calendar while an owned personal calendar has inactive keys that can be
+reactivated (§19.6.4), and SHOULD reactivate them first.
+
+### 19.4 Endpoint Reference
+
+Paths are relative to `API_BASE_URL`. Unless stated otherwise, a successful
+response has `Code` 1000; batch endpoints answer `Code` 1001 with one result
+per item.
+
+#### 19.4.1 Calendars, Members and Settings
+
+| Method | Path | Request | Response |
+|---|---|---|---|
+| GET | `/calendar/v1` | Query `OrderBy=0`, `ReturnFlags=0\|1` | `{"Calendars": [Calendar]}` |
+| POST | `/calendar/v1` | §19.5.3 | `{"Calendar": Calendar}` |
+| GET | `/calendar/v1/{calID}` | — | `{"Calendar": Calendar without Members}` |
+| DELETE | `/calendar/v1/{calID}` | — | Deletes an owned calendar and all its events. |
+| DELETE | `/calendar/v1/{calID}/managed` | — | Leaves a holiday calendar. |
+| GET | `/calendar/v2/{calID}/bootstrap` | — | §19.3.7 |
+| PUT | `/calendar/v1/{calID}/settings` | Subset of §19.3.5 | `{"CalendarSettings": …}` |
+| GET | `/calendar/v1/{calID}/members` | Query `Page`, `PageSize` (optional) | `{"Members": [Member]}` |
+| GET | `/calendar/v1/{calID}/members/all` | — | `{"Members": [Member]}`: every member, any user. |
+| PUT | `/calendar/v1/{calID}/members/{memberID}` | Subset of `Name`, `Description`, `Color`, `Display` | `{"Member": Member}` |
+| PUT | `/calendar/v1/{calID}/members/{memberID}/permission` | `{"Permissions": I}` | — |
+| DELETE | `/calendar/v1/{calID}/members/{memberID}` | — | Removes a member, or leaves a shared calendar when it is the user's own member. |
+| GET, PUT | `/settings/calendar` | §19.3.6 | `{"CalendarUserSettings": …}` |
+
+#### 19.4.2 Keys and Passphrases
+
+| Method | Path | Request | Response |
+|---|---|---|---|
+| POST | `/calendar/v1/{calID}/keys` | §19.6.2 | `{"Key": CalendarKey, "Passphrase": Passphrase}` |
+| GET | `/calendar/v1/{calID}/keys/all` | — | `{"Keys": [CalendarKey]}` including inactive keys |
+| GET | `/calendar/v1/{calID}/passphrases` | — | `{"Passphrases": [Passphrase]}` |
+| PUT | `/calendar/v1/{calID}/keys/{keyID}` | `{"PrivateKey": S}` | `{"Key": CalendarKey}` (reactivation, §19.6.4) |
+| POST | `/calendar/v1/keys/reset` | `{"CalendarKeys": {"<calID>": SetupData, …}}` | §19.6.5 |
+
+#### 19.4.3 Events
+
+| Method | Path | Request | Response |
+|---|---|---|---|
+| GET | `/calendar/v1/{calID}/events` | Window query (§19.9.1), UID query (§19.9.2) or `Page`/`PageSize` | `{"Events": [Event], "More": I}` |
+| GET | `/calendar/v1/events` | `UID`, optional `RecurrenceID`, `CalendarType`, `Page`, `PageSize` | `{"Events": [Event]}` across all the user's calendars |
+| GET | `/calendar/v1/{calID}/events/{eventID}` | — | `{"Event": Event}` |
+| GET | `/calendar/v1/{calID}/events/ids` | `Limit`, `AfterID` | `{"IDs": [S]}` |
+| GET | `/calendar/v1/{calID}/events/count` | — | `{"Total": I}` |
+| GET | `/calendar/v1/{calID}/events/{eventID}/attendees` | `Page` | `{"Attendees": [Attendee], "MoreAttendees": I}` |
+| PUT | `/calendar/v1/{calID}/events/sync` | §19.10 | `{"Code":1001, "Responses": […]}` |
+| PUT | `/calendar/v1/{calID}/events/{eventID}/personal` | `{"Color": S\|null, "Notifications": […]\|null}` | `{"Event": Event}` |
+| PUT | `/calendar/v1/{calID}/events/{eventID}/attendees/{attendeeID}` | `{"Status": I, "UpdateTime": I, "Comment": Comment\|null}` | `{"Event": Event}` |
+| PUT | `/calendar/v1/{calID}/events/{eventID}/upgrade` | `{"SharedKeyPacket": S}` | `{"Event": Event}` |
+| PUT | `/calendar/v1/{calID}/events/{eventID}/attendee_delete_single_edit` | `{"CalendarEventContent": [Part]}` | `{"Event": Event}` (§19.11.9) |
+| GET | `/calendar/v1/{calID}/alarms` | `Start`, `End`, `PageSize` | `{"Alarms": [Alarm]}` (§19.12.2) |
+
+The personal-part endpoint follows the presence rules of §15.5.2.1: in this
+profile, `Notifications` is always sent (array or null) and `Color` is always
+sent.
+
+#### 19.4.4 Sharing, Links, Subscriptions and Directory
+
+| Method | Path | Request | Response |
+|---|---|---|---|
+| POST | `/calendar/v1/{calID}/members` | §19.15.1 | `{"Invitations": [Invitation]}` |
+| GET | `/calendar/v1/{calID}/invitations` | — | `{"Invitations": [Invitation]}` (owner view) |
+| GET | `/calendar/v1/invitations` | — | `{"Invitations": [Invitation]}` (invitee view) |
+| GET | `/calendar/v1/{calID}/invitations/{invID}` | — | `{"Invitation": Invitation}` |
+| PUT | `/calendar/v1/{calID}/invitations/{invID}` | `{"Permissions": I}` | — |
+| DELETE | `/calendar/v1/{calID}/invitations/{invID}` | — | Revokes a pending invitation. |
+| PUT | `/calendar/v1/{calID}/invitations/{addressID}/accept` | `{"Signature": S}` | §19.15.3 |
+| PUT | `/calendar/v1/{calID}/invitations/{addressID}/reject` | — | §19.15.3 |
+| POST | `/calendar/v1/{calID}/invitations/{addressID}/join` | §19.18 | `{"Calendar": …, "CalendarSettings": …}` |
+| POST | `/calendar/v1/{calID}/urls` | §19.16.1 | `{"CalendarUrl": CalendarUrl}` |
+| GET | `/calendar/v1/{calID}/urls` | — | `{"CalendarUrls": [CalendarUrl]}` |
+| PUT | `/calendar/v1/{calID}/urls/{urlID}` | `{"EncryptedPurpose": S\|null}` | — |
+| DELETE | `/calendar/v1/{calID}/urls/{urlID}` | — | — |
+| GET | `/calendar/v1/url/{urlID}/calendar.ics` | Query `CacheKey`, optional `PassphraseKey` | iCalendar feed, unauthenticated (§19.16.3) |
+| POST | `/calendar/v1/subscription/validate` | `{"URL": S, "Mode": I}` | `{"ValidationResult": {"Result": I}}` |
+| GET | `/calendar/v1/{calID}/subscription` | — | `{"CalendarSubscription": …}` |
+| GET | `/calendar/v1/directory?Type=2` | — | `{"Calendars": [DirectoryCalendar]}` |
+| GET | `/calendar/v1/{email}/busy-schedule` | §19.19 | `{"BusySchedule": …}` |
+| POST | `/calendar/v1/videoconferences` | `{"Provider": I}` | `{"VideoConference": {"ID", "URL", "Password"?}}` |
+
+#### 19.4.5 Booking Pages
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET | `/calendar/v1/booking` | Session | The user's booking pages. |
+| POST | `/calendar/v1/booking` | Session | Create a booking page (§19.22.2). |
+| GET | `/calendar/v1/booking/{bookingUID}` | Session | Owner view of one page. |
+| PUT | `/calendar/v1/booking/{bookingUID}` | Session | Update a page. |
+| DELETE | `/calendar/v1/booking/{bookingUID}` | Session | Delete a page. |
+| GET | `/calendar/v1/booking/external/{bookingUID}` | None or session | Public view with slots in `[Start, End)`. |
+| GET | `/calendar/v1/booking/external/{bookingUID}/next-slot` | None or session | First free slot at or after `StartTime`. |
+| POST | `/calendar/v1/booking/external/{bookingUID}/slots/{slotID}/confirm` | None or session | Book a slot (§19.22.4). |
+
+#### 19.4.6 Change Logs and Time Zones
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/calendar/v1/{calID}/modelevents/latest` | `{"CalendarModelEventID": S}` |
+| GET | `/calendar/v1/{calID}/modelevents/{eventID}` | §19.24.1 |
+| GET | `/calendar/v6/events/latest` | `{"EventID": S}` |
+| GET | `/calendar/v6/events/{eventID}` | §19.24.2 |
+| GET | `/calendar/v1/timezones` | `{"Timezones": [S]}` |
+| GET | `/calendar/v1/vtimezones?Timezones[]=…` | `{"Timezones": {"<tzid>": "BEGIN:VTIMEZONE…"}}` |
+
+### 19.5 Calendar Lifecycle
+
+#### 19.5.1 Listing Calendars
+
+`GET /calendar/v1?OrderBy=0&ReturnFlags=1` returns all calendars of the
+user, in ascending order, with member flags. A client that uses
+`ReturnFlags=0` for speed MUST read the bootstrap of each calendar before it
+relies on member flags.
+
+#### 19.5.2 First Calendar
+
+A user that has no calendar gets one as follows:
+
+1. Pick the first **active** address (address status enabled, receiving and
+   sending allowed). If there is none, fail.
+2. Unlock its primary Address key. If it cannot be unlocked, fail.
+3. Create the calendar (§19.5.3) with a default name, a colour, an empty
+   description and `Display` 1.
+4. Set up the keys (§19.6.2).
+5. In parallel with step 4, write the user settings `PrimaryTimezone` (the
+   device time zone) and `AutoDetectPrimaryTimezone` 1.
+
+The member flags returned by step 4 (`Passphrase.Flags`) replace the
+member flags of the created calendar.
+
+#### 19.5.3 Creating a Calendar
+
+`POST /calendar/v1`:
+
+| Field | Presence | Notes |
+|---|---|---|
+| `Name` | REQUIRED | ≤ 100 characters. |
+| `Description` | REQUIRED | May be empty; ≤ 255 characters. |
+| `Color` | REQUIRED | `#RRGGBB`. |
+| `Display` | REQUIRED | 0 or 1. |
+| `AddressID` | REQUIRED | The owner's address. It MUST be active and its primary key MUST be unlocked. |
+| `URL` | OPTIONAL | Present only for a subscribed calendar (§19.17). |
+| `IsImport` | OPTIONAL | 1 when the calendar is created to receive an import. |
+
+The response carries the new calendar with its single member. The calendar
+is unusable until its keys are set up. A Calendar Client MUST then:
+
+1. Set up the keys (§19.6.2). If this fails, the calendar is left with the
+   Incomplete set-up flag. The client MUST report a hard failure and SHOULD
+   retry the key set-up later (for example after a reload).
+2. Write the calendar settings with `PUT /calendar/v1/{calID}/settings`.
+3. If the user has no default calendar and the new calendar is not
+   subscribed: set `DefaultCalendarID` to the first owned, active, personal
+   calendar, or to the new calendar if there is none.
+4. Re-read the bootstrap.
+
+Failures of steps 2–4 are not fatal. The calendar exists and the settings can
+be written again later.
+
+#### 19.5.4 Updating a Calendar
+
+A calendar has two independently writable objects:
+
+* the **member** (`Name`, `Description`, `Color`, `Display`), written with
+  `PUT /calendar/v1/{calID}/members/{memberID}` for the user's own member;
+* the **settings** (§19.3.5), written with
+  `PUT /calendar/v1/{calID}/settings`.
+
+A client SHOULD send each request only if one of its fields changed. Colours
+are compared case-insensitively. Two notification lists are equal if they
+have the same length and every entry of one has an entry with the same
+`Type` and `Trigger` in the other.
+
+The user's own member is chosen as follows: if an event author is known, the
+member whose `Email` equals the author's address; otherwise the first member
+whose email matches one of the user's addresses.
+
+#### 19.5.5 Visibility
+
+Hiding or showing a calendar is a member update with only `Display`.
+
+#### 19.5.6 Deleting and Leaving
+
+| Calendar | Request | Effect |
+|---|---|---|
+| Owned personal or subscribed | `DELETE /calendar/v1/{calID}` | Deletes the calendar, its events, members, invitations and links. Password-confirmed. |
+| Shared (user is a member) | `DELETE /calendar/v1/{calID}/members/{ownMemberID}` | The user leaves. The calendar stays for others. |
+| Holidays | `DELETE /calendar/v1/{calID}/managed` | The user leaves. No password confirmation. |
+
+If the deleted calendar was the default one, the client SHOULD set
+`DefaultCalendarID` to the first remaining owned, active, personal calendar,
+or to null if there is none. That update MUST NOT block the deletion.
+
+### 19.6 Calendar Key Management
+
+#### 19.6.1 Key and Passphrase Generation
+
+1. **Passphrase**: 32 octets from a CSPRNG, B64-encoded (44 ASCII
+   characters). The B64 text, not the raw octets, is the OpenPGP passphrase.
+2. **Key**: an OpenPGP key with user ID `Calendar key` (name only, no
+   email), algorithm Curve25519 (EdDSA primary key with an ECDH subkey).
+   The key carries no personal data so that an exported key cannot be
+   linked to the user.
+3. Export the private key armored and locked with the passphrase.
+
+#### 19.6.2 Key Set-up
+
+The **set-up data** object binds a passphrase to an owner address. With the
+owner's primary Address key (private *a*, public *A*):
+
+1. Generate a session key *k* for *A*.
+2. Encrypt the passphrase text (UTF-8, trailing spaces preserved) with *k*,
+   signing with *a*, producing a **detached** signature. Keep only the
+   symmetrically encrypted data packet → `DataPacket` (B64).
+3. Encrypt *k* to *A* → `KeyPacket` (B64 of the PKESK packet).
+4. The detached signature from step 2, armored → `Signature`.
+
+`POST /calendar/v1/{calID}/keys`:
+
+```json
+{
+  "AddressID": "<owner address id>",
+  "Signature": "<armored detached signature over the passphrase>",
+  "PrivateKey": "<armored locked calendar private key>",
+  "Passphrase": { "DataPacket": "<B64>", "KeyPacket": "<B64>" }
+}
+```
+
+`KeyPacket` MUST be present. The Service joins `KeyPacket ‖ DataPacket`
+into the member's armored `Passphrase` message. The response holds the new
+`Key` (active and primary) and `Passphrase` (whose `Flags` are the new member
+flags).
+
+#### 19.6.3 Unlocking
+
+1. Read the bootstrap (§19.3.7).
+2. Build a map from member ID to the user's address, by matching member
+   `Email` with address `Email`.
+3. For each `MemberPassphrases` entry, in order, whose member maps to an
+   address:
+   1. Unlock that Address key ring (§6.3).
+   2. Decrypt `Passphrase` with it and verify `Signature` as a detached
+      signature over the decrypted text, with the same key ring. The
+      signature MUST be valid.
+   3. Also extract the **passphrase session key** (the session key of the
+      `Passphrase` message). It is needed for sharing (§19.15.1).
+   4. If either step fails, fail. Otherwise stop at the first entry.
+4. If no entry matched, fail ("no passphrase").
+5. Import every key in `Keys` whose `PassphraseID` equals `Passphrase.ID`
+   with the decrypted passphrase. Keys that fail to import are dropped
+   silently.
+6. The **primary calendar key** is the imported key whose `Flags` has
+   bit 1. If there is none, operations that need it fail.
+
+Unlocked keys, the passphrase and the passphrase session key SHOULD be cached
+per calendar for the session and MUST be dropped whenever the bootstrap is
+re-read (§19.6.6).
+
+#### 19.6.4 Reactivating Inactive Keys
+
+After the user regains old Address keys (for example after a password reset
+followed by key recovery), a calendar MAY report the Update passphrase flag.
+Its inactive keys (`Flags` 0) are locked with **older** passphrases that the
+member can still decrypt. To reactivate:
+
+1. In parallel: `GET /calendar/v1/{calID}/keys/all`,
+   `GET /calendar/v1/{calID}/passphrases`, `GET /calendar/v1/{calID}/members`.
+2. Select the member that has the Admin permission bit and an email that
+   matches one of the user's addresses. If there is none, fail.
+3. Unlock that address's key ring.
+4. Decrypt and verify (as in §19.6.3 step 3.2) the member's entry of the
+   passphrase whose `Flags` is 1: this is the **current passphrase**.
+5. For each key with `Flags` 0:
+   1. Find its passphrase by `PassphraseID`, then the member's entry in it.
+   2. Decrypt and verify that passphrase.
+   3. Import the key with it, re-export it locked with the **current**
+      passphrase.
+   4. `PUT /calendar/v1/{calID}/keys/{keyID}` with
+      `{"PrivateKey": "<armored>"}`.
+   Failures of one key MUST NOT stop the others.
+6. Re-read the calendar list and the bootstraps without cache. The member
+   flags are not delivered through the change log for this operation.
+
+#### 19.6.5 Resetting Keys
+
+When a calendar reports Reset needed, its passphrase cannot be decrypted any
+more and its events are lost. Only **owned** calendars can be reset:
+
+1. For each owned calendar to reset, take its member's address and generate
+   new set-up data (§19.6.1, §19.6.2) with that address's primary key.
+2. `POST /calendar/v1/keys/reset` with
+   `{"CalendarKeys": {"<calID>": <set-up data>, …}}`.
+
+The reset endpoint MUST also be called when the user has shared or holiday
+calendars that need cleaning but no owned calendar to reset; the map is then
+empty. A reset ends the sharing of the reset calendars: other members and
+existing public links can no longer decrypt anything with the new keys.
+Before resetting, a client SHOULD determine whether any owned calendar is
+shared: it is shared if it has at least one public link, more than one
+member, or a pending or accepted share invitation. It SHOULD warn the user
+that the sharing will end.
+
+After a reset or reactivation, re-read the calendar list and every bootstrap
+without cache.
+
+#### 19.6.6 Bootstrap Invalidation
+
+A client MUST re-read a calendar bootstrap, and drop its key cache, when:
+
+* the per-calendar change log reports a `CalendarKeys` entry for the
+  calendar (§19.24.1);
+* the calendar-domain change log reports a change of the calendar or of one
+  of its members (§19.24.2);
+* it resets or reactivates keys;
+* the calendar is deleted (then the cache entry is removed).
+
+### 19.7 Event Part Model
+
+#### 19.7.1 Property Placement
+
+A client that writes an event MUST split the `VEVENT` properties into parts
+exactly as follows. `UID` and `DTSTAMP` are copied into every part that is
+written.
+
+| Part | Protection | Properties |
+|---|---|---|
+| Shared signed | Signed (2) | `UID`, `DTSTAMP`, `DTSTART`, `DTEND`, `RECURRENCE-ID`, `RRULE`, `EXDATE`, `ORGANIZER`, `SEQUENCE`, `X-PM-CONFERENCE-ID` |
+| Shared encrypted | Encrypted and signed (3) | `UID`, `DTSTAMP`, `CREATED`, `DESCRIPTION`, `SUMMARY`, `LOCATION`, `X-PM-CONFERENCE-URL`, **and every property not listed elsewhere in this table** |
+| Calendar signed | Signed (2) | `UID`, `DTSTAMP`, `EXDATE`, `STATUS`, `TRANSP` |
+| Calendar encrypted | Encrypted and signed (3) | `UID`, `DTSTAMP`, `COMMENT` |
+| Attendees encrypted | Encrypted and signed (3) | `UID`, `ATTENDEE` (each with `X-PM-TOKEN`, without `PARTSTAT`) |
+| Attendees clear | JSON `Attendees` | One `{Token, Status, Comment}` per attendee |
+| Personal | JSON `Notifications`, `Color` | Alarms (`VALARM` children) and colour |
+
+Rules:
+
+1. The shared signed and shared encrypted parts are **always** written
+   (except in the attendee calendar-switch case of §19.8.4).
+2. A calendar part is written only if it contains a property other than
+   `UID` and `DTSTAMP`. The calendar encrypted part, and therefore the
+   calendar session key, exists only when `COMMENT` is set.
+3. The attendee parts are written only if the event has attendees.
+4. `VALARM` components are never stored in parts. They are converted to
+   `Notifications` (§19.12.1).
+5. The colour (an internal property) is never stored in parts. It is sent as
+   `Color`.
+6. Video-conference data that is not iCalendar (a conference title
+   encrypted for the conference service) is sent as
+   `VideoConferencingData.MeetEncryptedTitle` and never stored in parts.
+7. A receiver MUST tolerate parts written by other clients with different
+   placement, and MUST merge them as in §19.9.4.
+
+#### 19.7.2 Part Serialisation
+
+Each part is a complete iCalendar object:
+
+```
+BEGIN:VCALENDAR<CRLF>
+VERSION:2.0<CRLF>
+PRODID:<ICAL_PRODID><CRLF>
+BEGIN:VEVENT<CRLF>
+…properties…<CRLF>
+END:VEVENT<CRLF>
+END:VCALENDAR
+```
+
+* Lines are separated by CRLF and folded as in RFC 5545. There is **no**
+  CRLF after `END:VCALENDAR`.
+* `PRODID` identifies the writer of the latest modification.
+* Signatures are computed over the exact UTF-8 octets of this text, in
+  binary mode (§19.8.3). A writer MUST NOT normalise line endings or strip
+  trailing spaces before signing.
+* When reading, the content between the first nested `BEGIN:` and the last
+  `END:VCALENDAR` is parsed as the `VEVENT`. Unfolding errors SHOULD be
+  recovered from (for example by re-folding over-long lines) before the
+  part is rejected.
+
+#### 19.7.3 Attendee Parts
+
+For each `ATTENDEE`:
+
+* The **encrypted** copy keeps the value and every parameter except
+  `PARTSTAT`, and always has `X-PM-TOKEN` (§19.7.5).
+* The **clear** entry is `{"Token": <token>, "Status": <PARTSTAT as code>,
+  "Comment": <comment or null>}`. `PARTSTAT` maps to codes as in Appendix
+  C.9; any other value (including `DELEGATED`) maps to 0.
+
+When reading, each encrypted `ATTENDEE` gets the `PARTSTAT` of the clear
+entry with the same token. Attendees without a matching clear entry are kept
+as they are. A decrypted comment is exposed as the attendee parameter
+`X-PM-COMMENT` (internal; never sent in invitations, see §19.13.4).
+
+**Supported attendee parameters.** Before an attendee is written, it is
+reduced to: the `mailto:` value of its email; `CN` (default: the email,
+truncated to the contact-name limit); `ROLE` only if `REQ-PARTICIPANT` or
+`OPT-PARTICIPANT`; `RSVP=TRUE` only if the input says true; `PARTSTAT`;
+`X-PM-TOKEN` only if it is 40 characters. The email of an attendee or
+organizer is the first of these that is a valid address: the `mailto:` value,
+the `EMAIL` parameter, the `CN` parameter; otherwise the `mailto:` value.
+
+#### 19.7.4 Organizer
+
+An event with attendees MUST have an `ORGANIZER`. If a client saves an event
+with attendees and no organizer, it MUST add `ORGANIZER` with the email and
+`CN` of the address of the calendar member that writes the event.
+
+#### 19.7.5 Attendee Token
+
+```
+token = lowercase-hex( SHA-1( UID ‖ canonical-email ) )
+```
+
+* `UID` is the event's `UID` value. `‖` is string concatenation.
+* `canonical-email` is the Service canonical form of the attendee's email,
+  obtained from `GET /core/v4/addresses/canonical` (§17.8) in batches of at
+  most 100 emails. If the Service returns no canonical form and the client
+  is processing a received invitation, the email as given is used.
+* The concatenated string is converted to octets one character per octet
+  (ISO-8859-1). Clients SHOULD reject or escape non-Latin-1 input.
+* An attendee that already has a 40-character token keeps it.
+
+The token identifies an attendee across organizer and attendee copies of an
+event, and is the key of the clear attendee list. Two attendees with the
+same token are **equivalent** (same mailbox). When tokens are not available,
+equivalence is decided by the email canonicalised by guess (§15.4.10).
+
+#### 19.7.6 Event UIDs
+
+* **New events.** `UID` = B64URL-NP of 21 random octets (28 characters),
+  followed by `@` and `CALENDAR_UID_DOMAIN` (§3.1).
+* **Imported or invitation events without a usable UID.** A **hash UID** is
+  derived from the octets of the source component *C*:
+  * without an original UID: `sha1-uid-<hex SHA-1(C)>`;
+  * with an original UID *u*:
+    `original-uid-<u'>-sha1-uid-<hex SHA-1(C)>`, where *u'* is the
+    **last** *n* characters of *u*, with
+    *n* = 191 − 13 − 49 − 1 = 128.
+  * A legacy form `sha1-uid-<hex>-original-uid-<u'>` exists. Readers MUST
+    accept both forms. The **original UID** of a hash UID is *u'*, or empty.
+* **"This and future" split** (§19.11.7). With the original `UID` written
+  as `<pre>@<post>` (or `<pre>` without `@`) and the occurrence's local
+  start date-time *t* (in the event's zone):
+  1. Remove from the end of `<pre>` every suffix of the form
+     `_R<8 digits>` or `_R<8 digits>T<6 digits>`.
+  2. Append `_R<YYYY><MM><DD>` for an all-day event, or
+     `_R<YYYY><MM><DD>T<hh><mm><ss>` for a timed event. `MM` is the month
+     number counted **from 00** (January = `00`); all fields are
+     zero-padded to two digits except the four-digit year.
+  3. Re-append `@<post>`.
+  4. Keep only the last 191 characters.
+* Any UID longer than 191 characters is truncated to its **last** 191
+  characters.
+
+### 19.8 Event Cryptography
+
+#### 19.8.1 Session Keys
+
+| Session key | Encrypts | Wrapped to | Field |
+|---|---|---|---|
+| Shared | Shared encrypted part, attendees encrypted part, RSVP comments | Primary calendar key; or an attendee's Address key | `SharedKeyPacket`; `AddressKeyPacket` |
+| Calendar | Calendar encrypted part | Primary calendar key | `CalendarKeyPacket` |
+
+Both are AES-256 session keys generated for the primary calendar public key.
+The shared session key is preserved for the whole life of an event, including
+moves between calendars, so that attendees can keep decrypting it.
+
+#### 19.8.2 Decryption Keys
+
+* **Auto-added internal invitation** (`AddressKeyPacket` and `AddressID`
+  both present): the decryption keys are the Address key ring of `AddressID`.
+* Otherwise: every unlocked key of the event's calendar.
+
+The shared session key is the decryption of `AddressKeyPacket` if present,
+else of `SharedKeyPacket`. The calendar session key is the decryption of
+`CalendarKeyPacket`, if present, with the same keys.
+
+A client that cannot unlock a calendar (for example an auto-added invitation
+in a calendar that the user does not own) MUST skip the event rather than
+fail the whole read.
+
+#### 19.8.3 Part Decryption and Verification
+
+**Author keys.** For every distinct `Author` of a signed or encrypted-and-signed
+part in `SharedEvents` and `CalendarEvents`, canonicalise the email with the
+Service scheme (§15.4.10) and obtain its **verification keys**: the pinned
+keys of a signed contact card if any, otherwise the keys published by the
+Service (§16.9.4). A failure to obtain keys MUST NOT fail the read; the
+author then has no keys.
+
+**Per part:**
+
+| Type | Processing | Verification status |
+|---|---|---|
+| 0 | `Data` is the text. | not verified |
+| 1 | B64-decode, decrypt with the session key. No verification. | not verified |
+| 2 | `Signature` MUST be present. Verify it over the UTF-8 octets of `Data` (binary mode). | see below |
+| 3 | `Signature` MUST be present; the session key MUST be available. Decrypt in binary mode, then verify the signature over the decrypted octets. | see below |
+
+**Legacy verification.** Some older writers signed in OpenPGP *text* mode,
+which normalises line endings to CRLF and strips trailing spaces. If binary
+verification gives *invalid* and the text either contains a space followed by
+CRLF, or contains a bare LF outside CRLF pairs, the reader MUST retry the
+verification in text mode with trailing-space stripping. The retry result
+replaces the binary result.
+
+**Status of one part:** not verified if the author has no keys or there is no
+signature; successful if the signature is valid; failed otherwise.
+
+**Status of an event:** failed if any part failed; successful if every part
+succeeded; otherwise not verified. A failed status MUST be reported to the
+user and MUST NOT by itself prevent display.
+
+Attendee parts are decrypted with the shared session key in the same way.
+
+#### 19.8.4 Encryption
+
+Inputs: the `VEVENT` to store; the primary calendar public key *C* of the
+**target** calendar; the primary private key *a* of the writer's address;
+optionally the existing shared and calendar session keys.
+
+1. Split the event into parts (§19.7.1).
+2. Session keys:
+   * **Create**: generate a new shared session key, and a new calendar
+     session key if a calendar encrypted part exists. Exception: an attendee
+     who accepts an internal invitation reuses the session key received in
+     the invitation (§19.14.4).
+   * **Update in the same calendar**: reuse both existing session keys. Do
+     **not** send `SharedKeyPacket` or `CalendarKeyPacket` again. If a
+     calendar encrypted part is needed and there is no calendar session key
+     yet, generate one and send its packet.
+   * **Move to another calendar**: decrypt the existing session keys with
+     the **old** calendar's keys (or the old address keys for an auto-added
+     invitation), and wrap them to the **new** calendar key *C*. Send both
+     packets.
+3. For each signed part: compute a binary detached signature over its UTF-8
+   octets with *a*, armored → `Signature`; the text → `Data`; `Type` 2.
+4. For each encrypted part: encrypt its UTF-8 octets with the relevant
+   session key, signing with *a* (detached, binary). `Data` = B64 of the
+   symmetrically encrypted data packet only; `Signature` = armored detached
+   signature; `Type` 3.
+5. Wrap each session key that must be sent to *C* → B64 key packet.
+6. **Attendee moving an invitation to another calendar.** An attendee is not
+   allowed to change shared content. When an attendee moves an event, the
+   shared signed part, the shared encrypted part, the attendees encrypted
+   part and the clear attendee list MUST NOT be sent. Only key packets,
+   calendar parts and the personal part are sent.
+
+The resulting blob fields:
+
+| Field | Content |
+|---|---|
+| `SharedKeyPacket` | Step 5, only on create or move. |
+| `SharedEventContent` | `[shared signed (2), shared encrypted (3)]`. |
+| `CalendarKeyPacket` | Step 5, only when the calendar session key is new or moved. |
+| `CalendarEventContent` | The calendar parts that exist, signed first. |
+| `AttendeesEventContent` | `[attendees encrypted (3)]`, if attendees. |
+| `Attendees` | Clear attendee list, if attendees. |
+| `Notifications` | null if the event uses the calendar defaults; otherwise the list (possibly empty). |
+| `Color` | The colour, or null. |
+| `VideoConferencingData` | `{"MeetEncryptedTitle": S}` or null. |
+| `RemovedAttendeeAddresses` | Emails of attendees removed in this update (§19.13.3). |
+| *`PROP_ADDED_INTERNAL_ATTENDEES`* | §19.8.5. |
+| `CancelledOccurrenceContent` | §19.11.9. |
+
+#### 19.8.5 Key Packets for Added Internal Attendees
+
+When an organizer adds attendees who are Service users, it MUST give each of
+them access to the event:
+
+1. For each newly invited attendee email, obtain the recipient's send
+   preferences (§16.10.5).
+   * If the attendee is a Service user with end-to-end encryption for mail,
+     use the first key of the send preferences.
+   * If the attendee is a Service user whose mail preferences report
+     encryption as disabled (for example because of external forwarding),
+     resolve its keys again **for a non-mail purpose**: internal keys that
+     are flagged as not usable for mail encryption (§16.6.12) are then still
+     accepted. Use the resulting send key if the address is internal.
+   * Genuinely external attendees get no key.
+2. Wrap the **shared session key** to that key.
+3. Send *`PROP_ADDED_INTERNAL_ATTENDEES`* = `[{"Email": S, "AddressKeyPacket": "<B64>"}]` (the JSON property name is a deployment constant, §3.1).
+
+"Newly invited" means: for a new invitation, every attendee; for an update,
+only the added attendees. The Service uses these packets to add the event to
+the attendees' default calendars as an auto-added invitation (§19.14.8).
+
+#### 19.8.6 RSVP Comments
+
+An attendee MAY attach a free-text comment to an answer.
+
+**Encryption** (in the attendee update request and the clear attendee list):
+
+1. Encrypt the comment as text with the event's **shared session key**,
+   signed by the primary key of the attendee's address. The signature MUST
+   carry a **critical** signature context (§17.6.3) with the value
+   `calendar.rsvp.comment.<UID>`, where `<UID>` is the event `UID` (which is
+   the same for the series, single edits and all participants).
+2. `Comment` = `{"Message": "<B64 of the binary OpenPGP message>", "Type": 1}`.
+
+A clear-text comment (`Type` 0) has `Message` as plain text. New clients
+SHOULD NOT write clear-text comments.
+
+**Decryption.** Decrypt `Message` with the shared session key. If
+verification keys of the attendee are known, verification MUST require the
+context `calendar.rsvp.comment.<UID>`. A comment that fails to decrypt is
+dropped; it MUST NOT fail the read.
+
+**Re-encryption by the organizer.** When an organizer saves a recurring event
+in a way that produces new session keys (for example a new single edit) and
+the change is **not** breaking and not made by an attendee, attendee comments
+SHOULD be carried over: decrypt each encrypted comment with the old shared
+session key, keep its **original signature** packets, and re-encrypt the text
+with the new shared session key together with those signature packets. The
+comment stays verifiable as the attendee's. Clear-text comments are copied
+as they are. On a breaking change, comments are reset (not carried over).
+
+#### 19.8.7 Re-wrapping Auto-added Invitations
+
+An event with `AddressKeyPacket` (§19.8.2) MUST be re-wrapped to the calendar
+key before the attendee first changes it (answer, personal part or move):
+decrypt the shared session key with the address keys, wrap it to the primary
+calendar key of the event's calendar, and call
+`PUT /calendar/v1/{calID}/events/{eventID}/upgrade` with
+`{"SharedKeyPacket": "<B64>"}`. The response carries the updated event, which
+replaces the local copy. See also §15.5.5.
+
+### 19.9 Reading Events
+
+#### 19.9.1 Window Queries
+
+`GET /calendar/v1/{calID}/events` with:
+
+| Parameter | Notes |
+|---|---|
+| `Start`, `End` | Window in Unix seconds. Negative values are not accepted; clamp to 0. |
+| `Timezone` | The viewer's zone. The Service uses it to place all-day events. |
+| `Type` | 0 = timed events starting inside the window; 1 = timed events starting before the window; 2 = all-day events starting inside; 3 = all-day events starting before. |
+| `Page`, `PageSize` | `PageSize` = 100. Pages start at 0. |
+| `MetaDataOnly` | 1 = return events without blobs. |
+
+A complete window needs **all four** types. For each type, fetch pages until
+the response has `More` = 0. Types 1 and 3 return long or recurring events
+that started before the window and may still overlap it. The client MUST
+expand recurring events itself (§19.9.6) and MUST NOT trust the recurring
+view of a window until all four types are fully loaded, because single edits
+may arrive in any page.
+
+A client MAY load metadata only, and fetch a full event with
+`GET /calendar/v1/{calID}/events/{eventID}` when it needs the content.
+
+#### 19.9.2 Events by UID
+
+* **In one calendar**: `GET /calendar/v1/{calID}/events?UID=<uid>[&RecurrenceID=<t>]&Page=<n>&PageSize=<m>`.
+  Fetch pages until a short page. For each event, complete the attendee list
+  (§19.3.8).
+* **Across calendars**: `GET /calendar/v1/events?UID=…&CalendarType=0…`
+  (personal calendars only). Filter the result to the calendars the client
+  is interested in.
+
+Without `RecurrenceID`, the result is the series and all its single edits.
+The **series** is the event whose decoded shared signed part has no
+`RECURRENCE-ID`; every other event is a single edit. A single edit without a
+series is an orphan (§19.2).
+
+#### 19.9.3 Enumerating All Events
+
+`GET /calendar/v1/{calID}/events/count` gives the total. Event IDs are
+enumerated with `GET /calendar/v1/{calID}/events/ids?Limit=100[&AfterID=<last>]`,
+passing the last ID of the previous page as `AfterID`. Each ID is then
+fetched individually.
+
+#### 19.9.4 Materialisation
+
+1. Decrypt all parts (§19.8.3).
+2. Parse each shared part, then each calendar part, and merge their
+   properties into one `VEVENT`. Parts carry disjoint properties except
+   `UID` and `DTSTAMP`, so the merge order matters only for malformed data;
+   this profile lets a later part override an earlier one, and the mobile
+   profile (§15.5.6) lets the first one win. Parts that do not decode to a
+   `VEVENT` are ignored.
+3. Alarms: from `Notifications`, or from the calendar defaults for the
+   event's kind (all-day or timed) when `Notifications` is null
+   (§19.12.1). A notification that would fire after the start is dropped,
+   except a "0 minutes after" trigger.
+4. Attendees: from the attendee parts and the clear list (§19.7.3).
+5. Colour: from `Color`.
+6. Self relation (§19.9.5).
+
+#### 19.9.5 Self Relation
+
+Given the materialised `ORGANIZER` and `ATTENDEE` list and the user's
+addresses (excluding external addresses), comparing Service-canonical emails:
+
+1. No `ORGANIZER`: the event is not an invitation. The user is neither
+   organizer nor attendee.
+2. An address matches the organizer: the user is the **organizer** through
+   that address.
+3. Otherwise search the attendees, first among **active** addresses, then
+   among inactive ones. Within a group, prefer an attendee who has already
+   answered (`PARTSTAT` other than `NEEDS-ACTION`); otherwise take the first
+   match. The user is an **attendee** through that address and attendee.
+4. Otherwise the user is neither.
+
+**Edit rights** follow from the relation:
+
+| Calendar | Event | User may change shared content | May reply | May delete | May move to another calendar |
+|---|---|---|---|---|---|
+| Not writable | any | no | no | no | no |
+| Owned, writable | not an invitation | yes | — | yes | yes |
+| Owned, writable | organizer | yes, if the organizer address is active | — | yes | no |
+| Owned, writable | attendee | no (personal part only) | yes, unless cancelled | yes | yes, except single edits |
+| Shared, writable | not an invitation | yes | — | yes | yes |
+| Shared, writable | invitation | no | no | no | no |
+
+A member of a shared calendar MUST NOT create events with attendees in it.
+
+#### 19.9.6 Recurrence Expansion
+
+Recurrence is expanded on the client, per RFC 5545, with these rules:
+
+* Expansion happens in the zone of `DTSTART` (floating for all-day events).
+  `EXDATE` values are compared with occurrence starts in UTC.
+* A single edit replaces the occurrence whose start equals its
+  `RECURRENCE-ID`. A single edit with `STATUS:CANCELLED` hides that
+  occurrence.
+* The **occurrence number** is the 1-based index of an occurrence in the
+  expansion (counting excluded dates as not present).
+* `UNTIL` for timed events is a UTC date-time; for all-day events it is a
+  date.
+* Expansion MUST stop at the representable date limit (§19.3.10).
+
+**Supported rules.** For events the user creates or imports:
+
+| `FREQ` | Allowed parts | Additional rules |
+|---|---|---|
+| `DAILY` | `COUNT`, `INTERVAL`, `UNTIL`, `WKST` | |
+| `WEEKLY` | as daily, plus `BYDAY` | |
+| `MONTHLY` | as daily, plus `BYMONTHDAY`, `BYDAY`, `BYSETPOS` | At most one value each. `BYDAY` and `BYSETPOS` both present or both absent (a `BYDAY` with a numeric prefix such as `2TU` counts as both). The position is one of −1, 1, 2, 3, 4. With them, `BYMONTHDAY` MUST be absent. |
+| `YEARLY` | as daily, plus `BYMONTHDAY`, `BYMONTH`, `BYYEARDAY` | At most one value each. `BYMONTHDAY` requires `BYMONTH`. |
+
+For received invitations every RFC 5545 rule part is accepted, with the same
+frequency limits, `COUNT` ≤ 499, and a yearly rule with `BYMONTHDAY` but no
+`BYMONTH` rejected. A rule MUST also be **consistent**: `BYYEARDAY` only with
+`YEARLY`; not both `COUNT` and `UNTIL`; and `DTSTART` MUST itself be the
+first occurrence of the rule (ignoring `COUNT`, `UNTIL` and `EXDATE`). A rule
+with no occurrence at all is invalid.
+
+**WKST.** When a client creates an event, or explicitly changes its rule, it
+derives `WKST` from the user's week start (Appendix C.14). `WKST` is written
+only when the week start is not Monday **and** it is significant: a `WEEKLY`
+rule with `BYDAY`, or a `YEARLY` rule with `BYWEEKNO`. In every other case
+`WKST` is removed. When the rule is not explicitly changed, the existing
+`WKST` (default `MO`) is kept and the same reduction is applied.
+
+### 19.10 Writing Events
+
+All creations, content updates, moves and deletions go through one batched
+endpoint. Attendee answers, personal parts, key-packet upgrades and attendee
+single-edit deletions have dedicated endpoints (§19.4.3).
+
+#### 19.10.1 Request
+
+`PUT /calendar/v1/{calID}/events/sync`:
+
+```json
+{
+  "MemberID": "<the writer's member of calID>",
+  "IsImport": 0,
+  "Events": [ Operation, … ]
+}
+```
+
+* `calID` is the calendar the operations apply to. For a move, it is the
+  **target** calendar.
+* `IsImport` is 1 only for imports (§19.20).
+* All operations in one request MUST belong to the same calendar and member.
+  A save that touches two calendars (a move) is sent as two requests: first
+  the target calendar, then the source calendar.
+
+There are four operation shapes:
+
+| Shape | Recognised by | Purpose |
+|---|---|---|
+| Create | `Event` without `ID`, without `SharedEventID` | New event. |
+| Linked create | `Event` with `SharedEventID` and `UID` | Create from an existing shared event (move, internal invitation). |
+| Update | `ID` and `Event` | Change an event in this calendar. |
+| Delete | `ID` only (optionally `DeletionReason`) | Delete an event. |
+
+#### 19.10.2 Create
+
+```json
+{
+  "Overwrite": 0,
+  "Event": {
+    "Permissions": 1,
+    "IsPersonalSingleEdit": false,
+    "SharedKeyPacket": "<B64>",
+    "SharedEventContent": [Part, Part],
+    "CalendarKeyPacket": "<B64>",
+    "CalendarEventContent": [Part, …],
+    "AttendeesEventContent": [Part],
+    "Attendees": [{"Token": S, "Status": I, "Comment": Comment|null}],
+    "Notifications": null,
+    "Color": null,
+    "VideoConferencingData": null,
+    "<PROP_ADDED_INTERNAL_ATTENDEES>": [{"Email": S, "AddressKeyPacket": S}]
+  }
+}
+```
+
+* `SharedKeyPacket` and `SharedEventContent` are REQUIRED.
+* `Permissions` MUST be 1.
+* `Overwrite` 1 replaces an existing event with the same `UID` (and
+  `RECURRENCE-ID`) in the calendar instead of failing. Imports use 1;
+  interactive creation uses 0.
+* `Part.Author` is not sent; the Service derives it.
+
+#### 19.10.3 Update
+
+```json
+{
+  "ID": "<event id>",
+  "Event": {
+    "Permissions": 1,
+    "IsOrganizer": 1,
+    "IsBreakingChange": 0,
+    "IsPersonalSingleEdit": false,
+    "SharedEventContent": [Part, Part],
+    "CalendarEventContent": [Part, …],
+    "CalendarKeyPacket": "<B64, only if new>",
+    "AttendeesEventContent": [Part],
+    "Attendees": […],
+    "Notifications": […]|null,
+    "Color": S|null,
+    "VideoConferencingData": {…}|null,
+    "RemovedAttendeeAddresses": ["<email>", …],
+    "<PROP_ADDED_INTERNAL_ATTENDEES>": […],
+    "CancelledOccurrenceContent": [Part]
+  }
+}
+```
+
+* `SharedEventContent` is REQUIRED (except for attendees, §19.8.4 step 6).
+  `SharedKeyPacket` MUST NOT be sent.
+* `IsOrganizer` is 0 when the writer is an attendee of the event, else 1.
+* `IsBreakingChange` is 1 when the start, end or rule changed (§19.11.3).
+* `IsPersonalSingleEdit` is sent when it changes (for example when a
+  personal single edit is now propagated to attendees); otherwise the
+  existing value is echoed.
+
+#### 19.10.4 Linked Create
+
+A linked create adds an event to `calID` from an existing shared event:
+
+```json
+{
+  "Overwrite": 0,
+  "Event": {
+    "SharedEventID": "<shared event id>",
+    "UID": "<UID>",
+    "SourceCalendarID": "<old calendar, for a move>",
+    "SharedKeyPacket": "<B64: the shared session key wrapped to calID's key>",
+    "IsOrganizer": 0,
+    …calendar parts, personal part…
+  }
+}
+```
+
+Uses:
+
+1. **Moving an event to another calendar** (§19.11.4): linked create in the
+   target with `SourceCalendarID`, then a delete in the source with
+   `DeletionReason` 1. The shared parts are sent again by an organizer and
+   omitted by an attendee.
+2. **Accepting an internal invitation** (§19.14.4): linked create with the
+   `SharedEventID` from the invitation, **without** `SharedEventContent` and
+   `AttendeesEventContent`, with `IsOrganizer` 0.
+
+#### 19.10.5 Delete
+
+`{"ID": "<event id>", "DeletionReason": 0}`. `DeletionReason` 0 = normal,
+1 = the event is being moved to another calendar (the Service does not
+notify attendees or cancel linked copies).
+
+#### 19.10.6 Response
+
+```json
+{
+  "Code": 1001,
+  "Responses": [
+    { "Index": 0, "Response": { "Code": 1000, "Event": Event } },
+    { "Index": 1, "Response": { "Code": 2001, "Error": "<message>" } }
+  ]
+}
+```
+
+`Index` is the position in `Events`. An operation succeeded iff its `Code` is
+1000 and, for non-deletes, `Event` is present. The returned event replaces
+the local copy; if its `MoreAttendees` is 1, the attendee list MUST be
+completed.
+
+#### 19.10.7 Rate Limits
+
+The synchronisation endpoint is rate-limited (about 40 requests per 10 s). The
+attendee, personal-part and single-edit-deletion endpoints share a per-session
+budget of about 25 000 requests per 15 minutes. A client that sends many
+requests MUST honour HTTP 429 and `Retry-After` (§4.6).
+
+### 19.11 Editing Semantics
+
+#### 19.11.1 SEQUENCE
+
+* **New event**: `SEQUENCE:0`.
+* **Update**: if the old event has no `SEQUENCE`, write 0. Otherwise let *s*
+  be max(0, old `SEQUENCE`). If the all-day flag is unchanged, the UTC
+  start and end are unchanged, and the new rule is equal to or a **subset** of
+  the old rule, keep the new value if one is set, else *s*. In every other
+  case write *s* + 1.
+* **Cancelling one occurrence** (§19.11.9) or sending CANCEL (§19.13.3):
+  *s* + 1, or 0 if absent.
+* A single edit's `SEQUENCE` MUST NOT be smaller than its series'.
+* Values outside 0 … 2³¹ − 1 are normalised on import: negative → 0, too
+  large → value mod 2³¹.
+
+Rule *B* is a subset of rule *A* if every occurrence of *B* is an occurrence
+of *A* (for example the same rule with an earlier `UNTIL` or a smaller
+`COUNT`). Rule equality ignores `WKST` when the frequency does not make it
+significant, and treats a missing `INTERVAL` as 1.
+
+#### 19.11.2 DTSTAMP
+
+`DTSTAMP` works as the "last invitation-relevant change" time. It is set to
+the current Service time (UTC) on creation, and on update **only** if the
+invitation data changed: the start or end (in UTC), the rule, or the
+trimmed, tag-stripped, unescaped text of `SUMMARY`, `DESCRIPTION`,
+`LOCATION`, `X-PM-CONFERENCE-ID` or `X-PM-CONFERENCE-URL`. Otherwise the old
+`DTSTAMP` is kept.
+
+#### 19.11.3 Breaking Changes
+
+A change is **breaking** if the UTC start or end of the edited occurrence
+changes, or the rule changes (§19.11.1 equality). Consequences:
+
+* `IsBreakingChange` = 1 in the update.
+* When `SEQUENCE` increases and the method is REQUEST, every attendee's
+  `PARTSTAT` is reset to `NEEDS-ACTION` (§19.13.3).
+* RSVP comments are not carried over (§19.8.6).
+
+#### 19.11.4 Non-recurring Events
+
+A non-recurring event, or an orphan single edit, is saved with one update
+(or create). A move to another calendar is:
+
+1. Request to the **target** calendar: linked create (§19.10.4) with the
+   new content, `SourceCalendarID`, the shared session key wrapped to the
+   target key, and (if any) the calendar session key wrapped to the target
+   key.
+2. Request to the **source** calendar: delete with `DeletionReason` 1.
+
+A client MUST NOT add attendees and move the event in the same save; it
+SHOULD ask the user to move first.
+
+#### 19.11.5 Recurring Events: Scope
+
+Editing or deleting an occurrence of a series offers up to three scopes:
+
+| Scope | Effect |
+|---|---|
+| This occurrence | Creates or updates a single edit (edit), or adds an `EXDATE` (delete). |
+| This and future | Ends the series before this occurrence and starts a new series. |
+| All | Changes the whole series. |
+
+Scope restrictions:
+
+* **All only**: the series has a single occurrence; the calendar changes;
+  only the personal part can be changed and the item is not a single edit;
+  attendees are added or removed; for a delete, the calendar is disabled, or
+  an attendee deletes the series itself.
+* **This only**: only the personal part can be changed and the item is a
+  single edit; an attendee deletes a single edit.
+* **This and future** is offered only if the occurrence is not the first one,
+  if truncating the series before it still leaves at least one occurrence,
+  and the event has no attendees (and none are being added or removed). For a
+  delete, it is not offered when the delete cancels an invitation.
+
+A client that does not yet support organizer single edits of events with
+attendees MUST restrict an organizer to *All* for such events.
+
+#### 19.11.6 This Occurrence
+
+1. The new component gets `RECURRENCE-ID` = the occurrence's original start
+   (in the series' `DTSTART` zone, or a date for all-day series), and loses
+   `RRULE` and `EXDATE`.
+2. If a single edit already exists for that occurrence, update it;
+   otherwise create it. `SEQUENCE` follows §19.11.1, compared against the
+   occurrence as derived from the series; it MUST NOT be below the series'
+   value. The series itself is updated with the same `SEQUENCE` if needed.
+3. An attendee who only changes the answer for one occurrence uses the
+   attendee update endpoint on the single edit (§19.14.5); it does not create
+   a single edit itself.
+4. An attendee who only changes alarms uses the personal-part endpoint.
+
+#### 19.11.7 This and Future
+
+1. **Truncate the series**: if its rule has `COUNT`, set `COUNT` to
+   (occurrence number − 1) (drop `RRULE` entirely if this is < 1); otherwise
+   set `UNTIL` to 23:59:59 of the **previous local day** in the series zone
+   (as UTC for timed events, as a date for all-day events). Update `DTSTAMP`.
+2. **Delete** every single edit whose `RECURRENCE-ID` is at or after the
+   occurrence.
+3. **Create the new series** (for an edit only) from the edited component:
+   new `UID` (§19.7.6 "this and future"), no `RECURRENCE-ID`, no `EXDATE`.
+   Rule: if the user kept the original `COUNT`, the new `COUNT` is
+   (original `COUNT` − (occurrence number − 1)), dropping the rule if < 1; if
+   the rule has `UNTIL` earlier than the new start, move `UNTIL` to the end of
+   the new start's local day.
+
+Steps 1–3 go in one request: deletes, then the update, then the create.
+
+#### 19.11.8 All
+
+Let *orig* be the series, *old* the edited occurrence, *new* the edited
+component. The new series component is *new* with *orig*'s `UID` and without
+`RECURRENCE-ID`. Its dates are chosen by one of three modes:
+
+| Mode | When | Result |
+|---|---|---|
+| Keep single modifications | The writer is the organizer **or** an attendee, and the start/end of the occurrence did not change and the rule is equal | `DTSTART` = *orig*'s; `DTEND` = *orig*'s start + (new duration); *orig*'s `EXDATE` kept. |
+| Keep original date, use new time | The local start day is the same as *old*'s, *orig* has a rule, and the rule is equal | Date of *orig*'s start with the new time of day and new zone; end shifted by the new duration; `EXDATE` dropped. |
+| Use new start date | Otherwise | *new* as is; `EXDATE` dropped; if `UNTIL` is before the new start, move it to the end of the new start's local day. |
+
+Then:
+
+* **Single edits.** An organizer deletes every single edit of the series,
+  except in "keep single modifications" mode where non-breaking changes are
+  **propagated** to each single edit instead: each changed property among
+  title, location, description, conference properties, organizer and
+  attendees is copied from *new* into the single edit (and only those that
+  differ between *orig* and *new*); alarms are not propagated. Propagated
+  single edits whose attendees are notified get their own invitation update;
+  single edits that are now without attendees get a CANCEL. An attendee
+  never deletes single edits; it keeps them in sync with the organizer.
+* **Answer reset.** When an attendee changes the answer of the whole series,
+  every non-cancelled single edit whose answer differs from the new one and
+  is not `NEEDS-ACTION` is reset to `NEEDS-ACTION`, and its alarms are
+  removed (personal part `Notifications: []`, colour echoed). See also
+  §15.6.12.
+* A move to another calendar with scope *All* deletes the series from the
+  source with `DeletionReason` 1 after the linked create in the target.
+
+#### 19.11.9 Deleting
+
+| Scope | Organizer or plain event | Attendee |
+|---|---|---|
+| Non-recurring | Delete. If it has attendees, send CANCEL first (§19.13.3). | If the user chose to notify the organizer: send a DECLINE reply, update the answer to `DECLINED` (silently), then delete. |
+| This occurrence, series item | Add `EXDATE` for the occurrence (unless already present; keep `EXDATE` sorted and unique by UTC) and update the series. If cancelling an invitation: send CANCEL for a cancelled occurrence (§19.13.3) and, when the occurrence has Service-user attendees, include `CancelledOccurrenceContent` in the series update. | Not offered (attendees delete only single edits). |
+| This occurrence, single edit | Delete the single edit and add `EXDATE` to the series. For an invitation: CANCEL that single edit. | Reply DECLINE if notifying; then, for an internal invitation, call the attendee single-edit deletion endpoint; otherwise delete the single edit. |
+| This and future | §19.11.7 steps 1–2. | Not offered. |
+| All | Delete the series and all single edits. For an invitation: CANCEL the series and every non-personal single edit. | Reply DECLINE if notifying; delete the series and the **cancelled** single edits only (unless the calendar is disabled, then all); reset the answers of the remaining single edits and drop their alarms. |
+
+**Cancelled occurrence content.** `CancelledOccurrenceContent` is
+`[shared signed part]` of a component built from the occurrence:
+`RECURRENCE-ID` = its start, `STATUS:CANCELLED`, `SEQUENCE` incremented. It
+lets the Service mark the occurrence cancelled in the attendees' copies.
+
+**Attendee single-edit deletion.**
+`PUT /calendar/v1/{calID}/events/{singleEditID}/attendee_delete_single_edit`
+with `{"CalendarEventContent": [<calendar signed part>]}`. The part contains
+`UID`, `DTSTAMP`, `STATUS`, `TRANSP` and the series' `EXDATE` list
+**including** the deleted occurrence, signed by the attendee's primary
+address key. The Service removes the single edit and records the exclusion
+in the attendee's copy of the series.
+
+Operations that update answers or personal parts of events that are about to
+be deleted MUST be sent **before** the synchronisation request that deletes
+them.
+
+#### 19.11.10 Personal-Part-Only Edits
+
+When the user cannot change shared content (§19.9.5) but changes alarms or
+colour, the client uses the personal-part endpoint:
+
+```json
+{ "Notifications": null | [Notification…], "Color": "#RRGGBB" | null }
+```
+
+`Notifications` is null when the event uses calendar defaults. An empty
+array removes all alarms. When the event is an auto-added invitation, the
+client MUST first re-wrap it (§19.8.7).
+
+#### 19.11.11 Defaults for New Events
+
+* Duration: the calendar's `DefaultEventDuration`.
+* Alarms: calendar defaults (`Notifications` null).
+* Calendar: `DefaultCalendarID` if it is writable and active, else the first
+  writable, active calendar.
+* Time zone: `PrimaryTimezone`.
+
+### 19.12 Alarms
+
+#### 19.12.1 Notification Triggers
+
+`Trigger` is an RFC 5545 duration relative to the event start: `-` before,
+no sign after. `Type` 0 is an email notification sent by the Service; `Type`
+1 is a device notification shown by the client.
+
+**Timed events.** A trigger has exactly one non-zero unit: weeks, days, hours
+or minutes (for example `-PT15M`, `-PT2H`, `-P1D`, `-P1W`). On write, a
+trigger with several units MUST be normalised to the largest unit that
+divides it exactly, else minutes.
+
+**All-day events.** The trigger is relative to **00:00 local time** of the
+start day, and combines a day/week offset with a time of day:
+
+* "*n* days before at *hh:mm*": if *hh:mm* is 00:00, `-P<n>D`; otherwise
+  `-P<n−1>DT<24−hh−(mm>0)>H<(60−mm) mod 60>M`, i.e. the duration from
+  *hh:mm* on day *start − n* to midnight of the start day. For example "1 day
+  before at 09:00" is `-PT15H`, and "2 days before at 09:00" is `-P1DT15H`.
+* "*n* weeks before at *hh:mm*": analogous with weeks; a non-midnight time
+  borrows one day, producing `-P<n−1>W6DT…`.
+* "On the day at *hh:mm*": `PT<hh>H<mm>M` (positive).
+* A positive all-day trigger of one day or more is "in the future" and is
+  not supported.
+
+Limits per unit: minutes ≤ 9 999, hours ≤ 999, days ≤ 6 999, weeks ≤ 999.
+Seconds MUST be 0. Duplicate notifications (same type and same total
+minutes) MUST be removed, keeping the most readable form. At most 10 per
+event.
+
+**Defaults** for a new calendar: timed `[{1,-PT15M},{0,-PT15M}]`; all-day
+`[{1,-PT15H},{0,-PT15H}]` (device and email at 15 minutes before, or at 09:00
+the day before).
+
+**Conversion from VALARM** (import, invitations): `ACTION:EMAIL` → type 0;
+every other action (`DISPLAY`, `AUDIO`, unknown) → type 1. An absolute
+trigger (`VALUE=DATE-TIME`) is converted to a duration from `DTSTART`, in
+minutes, split into weeks/days/hours/minutes. Alarms are dropped if: the
+action is not `DISPLAY`, `EMAIL` or `AUDIO`; the trigger is missing or
+malformed; exactly one of `DURATION`/`REPEAT` is present; the trigger is
+relative to the end (`RELATED=END`); the trigger is in the future; or a unit
+is out of range. At most 10 are kept.
+
+**Conversion to VALARM** (export, §19.21): type 0 → `ACTION:EMAIL` with
+`SUMMARY` and `DESCRIPTION` set to the event title and one `ATTENDEE` with
+the calendar's member email; type 1 → `ACTION:DISPLAY` with `DESCRIPTION`
+set to the event title.
+
+#### 19.12.2 Alarm Schedule
+
+The Service computes alarms; device notifications are fired by the client.
+
+1. `GET /calendar/v1/{calID}/alarms?Start=<s>&End=<e>&PageSize=100`.
+2. Results are ordered by `Occurrence`. If a page is full, repeat with
+   `Start` = the last alarm's `Occurrence`, de-duplicating by ID. Stop after
+   a short page or after 100 iterations.
+3. A RECOMMENDED look-ahead is 2 days, refreshed before it runs out.
+4. Change-log entries `CalendarAlarms` (§19.24.1) add, replace or remove
+   alarms. Creates and updates outside the current window, or with
+   `Occurrence` −1, are ignored. Alarm IDs are unique only within a
+   calendar.
+
+To show the notification, the client needs the event start. For an alarm
+with `Occurrence` *o* and trigger *d* in the viewer's zone *z*:
+
+```
+event = o − d
+event = event − (offset_z(o) − offset_z(event))
+```
+
+The correction compensates for a DST change between the alarm and the event.
+
+### 19.13 Invitations: Organizer
+
+#### 19.13.1 Deciding What to Send
+
+On save, compare the new component with the old one (none for a create).
+Attendees are compared by the email canonicalised by guess.
+
+| Condition | Action |
+|---|---|
+| Create without attendees, or neither version has attendees | Send nothing. |
+| Create with attendees | SEND_INVITATION to all. |
+| Invitation data changed (§19.11.2) and the old version had attendees | SEND_UPDATE (REQUEST) to remaining attendees, REQUEST to added attendees, CANCEL to removed attendees. |
+| Invitation data changed and the old version had no attendees | SEND_INVITATION to all. |
+| Only attendees added or removed | REQUEST to added attendees, CANCEL to removed attendees. Remaining attendees get nothing. |
+| A role changed | Counts as a modification for remaining attendees. |
+| Nothing relevant changed | Send nothing. |
+| Delete of an event with attendees | CANCEL to all, if the organizer address is active. |
+
+The organizer address MUST be active to send anything. If the event belongs
+to an address that is no longer active, cancellation is not possible and the
+event is deleted without notice.
+
+Before sending, a client SHOULD warn the user about **equivalent attendees**
+(§19.7.5) among the newly invited attendees (or all attendees for an update).
+
+**Send-preference errors.** Resolve send preferences (§16.10.5) for every
+recipient first. Recipients whose preferences have an error are removed from
+the recipient list and from the event's attendees before the event is saved,
+after the user is informed.
+
+#### 19.13.2 New Invitations
+
+To invite attendees to a new event:
+
+1. Remove attendees with send-preference errors.
+2. **Placeholder event.** Create the event **without** attendees (§19.10.2).
+   From the response, read `SharedEventID` and decrypt the shared session
+   key.
+3. **Send** the REQUEST (§19.13.4, §19.13.5) to all attendees. The invitation
+   component carries `X-PM-SHARED-EVENT-ID` (the shared event ID) and
+   `X-PM-SESSION-KEY` (B64 of the shared session key octets). Service-user
+   attendees use them to link and decrypt the event.
+4. **Update** the placeholder event with the attendees, the clear attendee
+   list and *`PROP_ADDED_INTERNAL_ATTENDEES`* (§19.8.5).
+
+The same placeholder flow is used when an existing event without attendees
+gets its first attendees in a single-edit context.
+
+#### 19.13.3 Updates and Cancellations
+
+* Before an update is sent, read the shared session key of the existing
+  event and its `SharedEventID`; both are put in the invitation components.
+* A REQUEST whose `SEQUENCE` is higher than the previous one resets every
+  attendee's `PARTSTAT` to `NEEDS-ACTION` in the saved event.
+* Removed attendees are listed in `RemovedAttendeeAddresses` of the update;
+  the Service removes their linked copies.
+* A CANCEL to all attendees increments `SEQUENCE` (RFC 5546) and carries
+  `X-PM-SHARED-EVENT-ID`.
+* For a cancelled occurrence of a series, the CANCEL component is the
+  occurrence with `RECURRENCE-ID`, `STATUS:CANCELLED` and an incremented
+  `SEQUENCE`; for a single edit, it is the single edit.
+* Several REQUEST and CANCEL messages produced by one save are sent
+  concurrently. A failure to send MUST be reported but MUST NOT roll back the
+  calendar change that already happened.
+
+#### 19.13.4 Invitation iCalendar Objects
+
+Every outgoing invitation object is:
+
+```
+BEGIN:VCALENDAR
+PRODID:<ICAL_PRODID>
+VERSION:2.0
+METHOD:<REQUEST|CANCEL|REPLY>
+CALSCALE:GREGORIAN
+<VTIMEZONE…>
+BEGIN:VEVENT
+…
+END:VEVENT
+END:VCALENDAR
+```
+
+**VTIMEZONE.** Include one `VTIMEZONE` for each distinct `TZID` used by
+`DTSTART`, `DTEND`, `RECURRENCE-ID` and `EXDATE`, fetched with
+`GET /calendar/v1/vtimezones` (§19.25).
+
+**`DTEND`** is omitted when it is redundant: for a timed event when end =
+start; for an all-day event when it lasts one day.
+
+**REQUEST.** The full component, without `VALARM` children, colour,
+conference title and *`ICAL_INTERNAL_REPLY_PROP`*. `SUMMARY` MUST be present (empty
+if none). `DTSTAMP` is the event's `DTSTAMP`. `X-PM-SHARED-EVENT-ID` and
+`X-PM-SESSION-KEY` are added (§19.13.2).
+
+**CANCEL** and **REPLY** use a reduced component. Kept properties: `UID`,
+`DTSTART`, `DTEND`, `COMMENT`, `SEQUENCE`, `RECURRENCE-ID`, `ORGANIZER`,
+`RRULE`, `LOCATION`, `SUMMARY`, `DTSTAMP`; for CANCEL also
+`X-PM-SHARED-EVENT-ID`; for REPLY also *`ICAL_INTERNAL_REPLY_PROP`* and `EXDATE`.
+`ATTENDEE`:
+
+* CANCEL: every addressee, value only, no parameters.
+* REPLY: exactly the replying attendee, with only `PARTSTAT` (REQUIRED).
+
+A REPLY for a single edit drops `RRULE` when `RECURRENCE-ID` is present. A
+REPLY for an internal invitation adds the property *`ICAL_INTERNAL_REPLY_PROP`* (§3.1) with `VALUE=BOOLEAN` and value `TRUE`.
+
+#### 19.13.5 Invitation Mail
+
+Invitation mail is sent with the direct-send endpoint
+(`POST /mail/v4/messages/send/direct`, §15.6.15) from the organizer's (or
+replying attendee's) address:
+
+| Element | Value |
+|---|---|
+| `Message.Sender` | `{Address, Name}` of the address (`Name` = display name or email). For a reply, `Address` is the plus-alias form of §15.6.15. |
+| `Message.ToList` | Addressees `{Address, Name}` where `Name` = `CN` or email. `CCList` and `BCCList` empty. |
+| `Message.Subject` | §19.13.6. |
+| `Message.Body` | Plain-text body (§19.13.6), `MIMEType` `text/plain`. |
+| `Message.Flags` | The sign flag when the mail setting `Sign` is on. |
+| Attachment | `invite.ics`, MIME type `text/calendar; method=<METHOD>`. |
+| `AttachmentKeys` | B64 of the attachment key packets. |
+| `AutoSaveContacts` | The mail setting, except 0 for REPLY (the organizer may be a group address). |
+| `ParentID`, `Action` | For a reply sent from a received message: its ID and 0 (reply). |
+| `Packages` | Built from per-recipient send preferences (§13.12, §13.13) for the body and the attachment. |
+
+**Attachment encryption.** Encrypt the ICS octets with a fresh session key,
+wrap the session key to the address's primary encryption key, sign with the
+address's signing keys (v4 keys only; v6 signatures are omitted for
+compatibility), detached. `Contents` = B64 of **data packet ‖ key packets ‖
+signature**. This concatenation is not a valid OpenPGP message; the Service
+splits it by packet type.
+
+For a REPLY, if the organizer's send preferences have an error, the send
+MUST fail. For REQUEST and CANCEL, recipients with errors were already
+removed (§19.13.1).
+
+#### 19.13.6 Subject and Body
+
+The text is localised in `InviteLocale` (or the user's locale). Its exact
+wording is not part of the protocol, but the following structure is
+RECOMMENDED so that receivers recognise it:
+
+| Method | Subject |
+|---|---|
+| REQUEST, new | `Invitation for an event on <date>` (all-day) or `… starting on <date>` |
+| REQUEST, update | `Update for an event on <date>` / `… starting on <date>` |
+| CANCEL | `Cancellation of an event on <date>` / `… starting on <date>` |
+| REPLY | `Re: Invitation for an event on <date>` / `… starting on <date>` |
+
+Bodies list `TITLE:`, `TIME:`, `LOCATION:`, `DESCRIPTION:` and `NOTE:` (the
+`COMMENT`) sections. An update lists only the changed fields. A reply states
+`<email> accepted / tentatively accepted / declined your invitation to
+<title>`. A cancellation states that the event (or occurrence) was cancelled.
+
+#### 19.13.7 Processing Replies
+
+When the organizer opens a REPLY (or a COUNTER whose attendee `PARTSTAT` is
+`ACCEPTED`, `TENTATIVE` or `DECLINED`) received by mail:
+
+1. Find the event by `UID` (§19.14.2). Replies to single edits are not
+   applied.
+2. Do nothing if the calendar is disabled, the reply is outdated or from the
+   future (§19.14.3), the event is cancelled, the sender is not an attendee,
+   or the reply is an internal reply (*`ICAL_INTERNAL_REPLY_PROP`* is `TRUE`; the Service
+   applies those itself).
+3. The answer time is the reply's `DTSTAMP`, else the message time. If the
+   attendee's `UpdateTime` is set and not earlier, do nothing.
+4. Otherwise update the attendee with the attendee endpoint
+   (`{"Status": <code>, "UpdateTime": <answer time>}`).
+
+A sender who is not among the attendees is a **party crasher**. When the
+organizer's copy cannot be decrypted, the check uses tokens: compute the
+sender's token (§19.7.5) and look for it in the clear attendee list.
+
+### 19.14 Invitations: Attendee
+
+This section extends §15.6 with the operations that create and change events
+from received invitations.
+
+#### 19.14.1 Parsing a Received Invitation
+
+The `text/calendar` attachment (or inline part) is parsed as a `VCALENDAR`:
+
+1. `METHOD` MUST be one of `PUBLISH`, `REQUEST`, `REPLY`, `CANCEL`,
+   `COUNTER`, `DECLINECOUNTER`, `ADD`, `REFRESH`; otherwise *invalid method*.
+   `CALSCALE`, if present, MUST be `GREGORIAN`.
+2. Take the first `VEVENT`; if there is none, fail. Note whether there are
+   several.
+3. `DTSTART` is REQUIRED.
+4. Fill a missing or non-UTC `DTSTAMP` (§19.20.3), using the message time as
+   fallback. Some providers put `UID` and `SEQUENCE` on the `VCALENDAR`
+   instead of the `VEVENT`; copy them to the `VEVENT` if missing there.
+5. **PUBLISH** is an import, not an invitation: the `UID` is replaced with a
+   hash UID (§19.7.6) of the attachment octets, and the legacy hash form is
+   also computed for lookups.
+6. Any other method MUST have a `UID`. If there is no `ORGANIZER`, use the
+   original recipient (for `REPLY`, `COUNTER`, `REFRESH`) or the sender (for
+   other methods) as organizer.
+7. Apply the normalisation of §19.20.3 in invitation mode. In invitation
+   mode, alarms and colour are dropped, the `X-PM-*` properties listed in
+   §19.13.4 are kept, `ORGANIZER` is reduced as in §19.7.3, attendees with
+   invalid emails are dropped, and **duplicate attendee emails** make the
+   invitation unsupported.
+8. A provider that does not update `DTSTAMP` between versions SHOULD have its
+   `DTSTAMP` replaced by the message time. (The reference profile does this
+   for a known provider whose `UID`s carry a provider-specific property.)
+
+From the component, read: `X-PM-SHARED-EVENT-ID`, `X-PM-SESSION-KEY` and
+*`ICAL_INTERNAL_REPLY_PROP`*. Together they form the **internal invitation data**.
+
+#### 19.14.2 Locating the Event
+
+1. Query by `UID` across personal calendars (§19.9.2), keeping only the
+   user's calendars. When a legacy hash UID was computed (PUBLISH), query it
+   as well and use whichever returns events.
+2. With a `RECURRENCE-ID`, also query with `RecurrenceID` = its Unix time.
+3. If the occurrence is not found but the series is: for a UID not generated
+   by this Service, retry with the `RECURRENCE-ID` re-expressed in the
+   series' zone and all-day form (some providers send a wrong value for
+   all-day single edits). If still not found, use the series.
+4. The calendar is the event's calendar, or, when no event exists, the
+   default calendar. If its keys need reactivation, try to reactivate them
+   (§19.6.4) and continue in any case.
+5. An event that is a single edit when none was sought, or another single
+   edit, is ignored.
+
+#### 19.14.3 Invitation State
+
+With *I* the invitation component and *E* the stored event (if any):
+
+* **Outdated**: *E* exists, and (*I* is a single edit only if *E* is) and
+  either `SEQUENCE(I) < SEQUENCE(E)`, or the time difference is negative:
+  for attendees, `DTSTAMP(I) − DTSTAMP(E)`; for organizers,
+  `DTSTAMP(I) − UpdateTime` of the attendee (falling back to the `DTSTAMP`
+  difference).
+* **From the future** (organizer only): `SEQUENCE(I) > SEQUENCE(E)`.
+* **Internal**: for REQUEST and CANCEL, the invitation's shared event ID
+  equals *E*'s `SharedEventID` (or, without *E*, a shared event ID is
+  present); for REPLY, *`ICAL_INTERNAL_REPLY_PROP`* is true.
+* **Re-invite**: attendee mode, method REQUEST, *E* exists, not outdated, and
+  *E* is cancelled.
+* **Party crasher** (attendee): the receiving address is not among the
+  attendees. The receiving address is the message's original recipient; if
+  none of the user's internal addresses matches it but one is a catch-all
+  address, that address is used. For a bring-your-own-email address, the
+  user's default internal address is used to answer, because such addresses
+  have no calendar.
+
+A party crasher MAY still answer: the client adds itself as an attendee with
+`PARTSTAT:NEEDS-ACTION` at the end of the attendee list and answers as that
+attendee.
+
+#### 19.14.4 Accepting a New Invitation
+
+When the user answers an invitation that is not in any calendar:
+
+1. Add the answer: set the user's attendee `PARTSTAT`.
+2. Alarms: for `ACCEPTED` or `TENTATIVE`, add the calendar's default alarms
+   (and mark the event as using defaults); for `DECLINED`, no alarms.
+3. Attendees: for an internal invitation, keep **only** the user's attendee
+   in the component; otherwise keep all, with the user's answer.
+4. Assign tokens (§19.7.5), ignoring canonicalisation errors.
+5. Encrypt (§19.8.4) for the target calendar. For an internal invitation,
+   use the shared session key from `X-PM-SESSION-KEY` instead of a new one.
+6. Send one operation to the sync endpoint:
+   * internal invitation: linked create with `SharedEventID`, `UID`,
+     `IsOrganizer` 0, and without `SharedEventContent` and
+     `AttendeesEventContent`;
+   * otherwise: create with `IsOrganizer` 0, `Permissions` 1.
+   `Overwrite` is 1 when the user explicitly replaces an existing copy.
+7. Send the REPLY (§19.14.7): for an external invitation **before** step 6
+   (if it fails, the calendar is not changed); for an internal invitation
+   **after** step 6.
+
+#### 19.14.5 Changing an Answer
+
+When the event exists:
+
+1. If it is an auto-added invitation, re-wrap it (§19.8.7).
+2. Update the attendee: `PUT …/attendees/{attendeeID}` with
+   `{"Status": <code>, "UpdateTime": <now>, "Comment": <comment or null>}`.
+3. For a series answer, reset the single edits (§19.11.8 "Answer reset").
+4. Alarms: compute the alarm transition (§15.6.13); when alarms change, call
+   the personal-part endpoint with the event's current colour. Accepted ↔
+   tentative needs no change.
+5. Send the REPLY: for an external invitation before step 2, for an internal
+   invitation after step 2.
+
+Failures of steps 3 and 4 MUST NOT fail the answer.
+
+#### 19.14.6 Applying an Updated Invitation
+
+**REQUEST for an existing event** (attendee mode). Do nothing if the calendar
+is disabled, the invitation is outdated, the event is cancelled, the user is
+not an attendee in either version, or the invitation is internal (the Service
+updates linked copies itself). Otherwise:
+
+1. If *I* is a single edit and *E* is the series: the action is **reset
+   answer**, creating a single edit, provided that the series has exactly one
+   occurrence at `RECURRENCE-ID`; otherwise nothing.
+2. Otherwise compare *I* with *E*. If `DTSTAMP` changed: if `SEQUENCE`
+   increased, **reset answer**; else if the dates, title, description,
+   location, rule or the other attendees changed, **keep answer**; else
+   nothing. If `DTSTAMP` did not change, nothing.
+3. For reset or keep: build the new component from *I*, with *E*'s alarms,
+   the attendee's answer (`NEEDS-ACTION` on reset), alarms adjusted by
+   §15.6.13, a fresh `DTSTAMP`, and tokens. For an internal invitation keep
+   only the user's attendee.
+4. Save: create a single edit (create operation; linked create when the
+   invitation has a shared event ID), or update *E* after deleting its single
+   edits, in one request.
+
+**CANCEL** (attendee mode). If *E* exists and is not already cancelled, or
+*E* is absent but the series exists and the occurrence is not already
+excluded:
+
+* For a single-edit cancel of a series: create a single edit from *I* without
+  `RRULE`, with `STATUS:CANCELLED` (only if the series has that occurrence).
+* Otherwise: update *E* with *I*'s `DTSTAMP` and `SEQUENCE` and
+  `STATUS:CANCELLED`.
+* Remove all alarms (as for a declined answer).
+
+#### 19.14.7 Reply
+
+The REPLY is built per §19.13.4 from the stored (or invitation) component,
+with the user's attendee and the new `PARTSTAT`, and sent per §19.13.5 to the
+organizer's email, with `ParentID` set to the invitation message when
+available. The `COMMENT`, if any, carries the user's note. The mobile reply
+of §15.6.15 is a conforming subset.
+
+#### 19.14.8 Auto-added Invitations
+
+When an organizer includes *`PROP_ADDED_INTERNAL_ATTENDEES`* (§19.8.5), the Service adds
+a copy of the event to each Service-user attendee's default calendar, with
+the shared session key wrapped to the attendee's Address key
+(`AddressKeyPacket`, `AddressID`). Such a copy:
+
+* is decrypted with the Address key ring of `AddressID` (§19.8.2);
+* is invisible (not decryptable) for other members of a shared calendar,
+  who MUST skip it;
+* MUST be re-wrapped to the calendar key before the attendee changes it
+  (§19.8.7);
+* is updated by the Service when the organizer changes the event, without
+  any mail processing by the attendee.
+
+### 19.15 Sharing with Service Users
+
+#### 19.15.1 Inviting Members
+
+Only the owner (Admin bit) shares a calendar. For each invitee email:
+
+1. Canonicalise with the Service scheme and reject: the user's own
+   addresses, existing members and pending invitations, and duplicates in
+   the request.
+2. Resolve the invitee's keys **for a non-mail purpose** (internal keys
+   flagged as not usable for mail encryption are accepted, §16.6.12),
+   without caching. The invitee MUST be a Service user with a send key;
+   otherwise reject ("not a Service account" or "sharing unsupported").
+3. The total of members and pending invitations MUST stay ≤ 49.
+
+Then, with the owner's unlocked passphrase session key *p* (§19.6.3) and the
+primary private key *a* of the owner's member address:
+
+4. **Signature**: a detached signature over the raw octets of *p* (the
+   session key, not the passphrase), by *a*, with a **critical** signature
+   context `calendar.sharing.invite`, armored.
+5. For each invitee: wrap *p* to the invitee's key → B64 key packet.
+6. `POST /calendar/v1/{calID}/members`:
+
+```json
+{
+  "AddressID": "<owner's member address id>",
+  "Signature": "<armored signature from step 4>",
+  "Members": [
+    { "Email": "<invitee>", "PassphraseKeyPacket": "<B64>", "Permissions": 96 }
+  ]
+}
+```
+
+`Permissions` is one of the presets of §19.3.4 (Full view by default, or
+Edit). The response lists the created invitations. The Service combines each
+key packet with the existing passphrase data packet, so the invitee receives
+an ordinary armored passphrase message.
+
+#### 19.15.2 Invitation Object
+
+| Field | Notes |
+|---|---|
+| `CalendarInvitationID` | |
+| `CalendarID` | |
+| `Email` | Invitee address. |
+| `Permissions` | |
+| `Status` | 0 pending, 1 accepted, 2 rejected. |
+| `CreateTime`, `ExpirationTime` | Expired when the current Service time ≥ `ExpirationTime` (0 = never). |
+| `Passphrase` | Armored passphrase message for the invitee. |
+| `PassphraseID` | |
+| `Signature` | Armored signature from §19.15.1 step 4 (older inviters: a signature over the passphrase text). |
+| `Calendar` | `{"Name", "Color", "SenderEmail"}` (invitee view). |
+
+The owner sees the calendar's invitations with
+`GET /calendar/v1/{calID}/invitations`. Accepted invitations correspond to
+members and SHOULD be hidden there; rejected ones MAY be shown and deleted.
+The invitee lists its pending invitations with
+`GET /calendar/v1/invitations`, keeping status 0 and dropping expired ones.
+
+#### 19.15.3 Accepting or Rejecting
+
+**Accept** (invitee, through the address whose email was invited):
+
+1. Decrypt the session key *p* of `Passphrase` with that Address key ring.
+2. Obtain the inviter's **pinned** keys (signed contact card, §15.4.7) for
+   `Calendar.SenderEmail`. If there are any, verify `Signature` over *p*
+   requiring context `calendar.sharing.invite`. If that fails, try verifying
+   `Signature` as a detached signature over the decrypted passphrase text
+   (older inviters). If both fail, the client MUST refuse to accept unless
+   the user explicitly overrides. Without pinned keys, no verification is
+   possible; the client SHOULD tell the user.
+3. Decrypt the passphrase text with *p*.
+4. Sign the passphrase text with the primary key of the address: detached,
+   armored.
+5. `PUT /calendar/v1/{calID}/invitations/{addressID}/accept` with
+   `{"Signature": "<armored>"}`. The member's passphrase entry thereafter
+   carries this signature and verifies as in §19.6.3.
+
+**Reject**: `PUT /calendar/v1/{calID}/invitations/{addressID}/reject`.
+
+#### 19.15.4 Managing Members
+
+* Change a member's permissions:
+  `PUT /calendar/v1/{calID}/members/{memberID}/permission` with
+  `{"Permissions": I}`.
+* Change a pending invitation's permissions:
+  `PUT /calendar/v1/{calID}/invitations/{invID}` with `{"Permissions": I}`.
+* Remove a member: `DELETE /calendar/v1/{calID}/members/{memberID}`.
+* Revoke an invitation: `DELETE /calendar/v1/{calID}/invitations/{invID}`.
+
+Removing a member does not rotate the calendar key or the passphrase. The
+removed user may have retained the passphrase and old event data. A client
+that needs to cut off a removed member cryptographically MUST reset the keys
+(§19.6.5), which also ends all other sharing of the calendar.
+
+### 19.16 Public Links
+
+A public link serves a calendar as an iCalendar feed to anyone who has the
+URL. It has an access level: **limited** (0) exposes only busy time;
+**full** (1) exposes the events.
+
+#### 19.16.1 Creating a Link
+
+With the calendar's unlocked passphrase (B64 text) *P*, its passphrase ID,
+and the member address's public keys:
+
+1. **Passphrase key** *K*: 32 random octets (an AES-256 session key).
+2. **Encrypted passphrase** (full access only):
+   `B64( K ⊕ B64decode(P) )`. *P* decodes to 32 octets; the XOR is octet by
+   octet. For limited access it is null.
+3. **Cache key** *c*: 16 random octets, URL-safe Base64 **with** padding.
+4. **Cache key salt** *s*: 8 random octets, B64.
+5. **Cache key hash**: `B64( SHA-256( s ‖ c ) )`, where `s` and `c` are
+   their ASCII texts.
+6. **Encrypted cache key**: *c* (text) encrypted to the address public keys,
+   armored.
+7. **Encrypted purpose** (optional): a user label (≤ 500 characters),
+   trailing spaces stripped, encrypted to the same keys, armored.
+
+`POST /calendar/v1/{calID}/urls`:
+
+```json
+{
+  "AccessLevel": 1,
+  "CacheKeySalt": "<s>",
+  "CacheKeyHash": "<hash>",
+  "EncryptedPassphrase": "<B64> | null",
+  "EncryptedPurpose": "<armored> | null",
+  "EncryptedCacheKey": "<armored>",
+  "PassphraseID": "<passphrase id> | null"
+}
+```
+
+`PassphraseID` is null for limited access. A calendar has at most 5 links.
+
+#### 19.16.2 CalendarUrl Object and Link Reconstruction
+
+`CalendarUrlID`, `CalendarID`, `PassphraseID` (optional), `AccessLevel`,
+`EncryptedPurpose`, `EncryptedCacheKey`, `EncryptedPassphrase`, `CreateTime`.
+
+The owner rebuilds the URL at any time:
+
+1. Decrypt `EncryptedCacheKey` with the address keys → *c*.
+2. If `EncryptedPassphrase` is set: *K* = `B64decode(EncryptedPassphrase) ⊕
+   B64decode(P)`.
+3. URL = `CALENDAR_PUBLIC_LINK_BASE_URL` + `/calendar/v1/url/<CalendarUrlID>/calendar.ics?CacheKey=<pct(c)>`,
+   plus `&PassphraseKey=<pct(B64URL(K))>` for full access, where
+   `B64URL` is URL-safe Base64 with padding and `pct` is percent-encoding.
+
+The purpose is decrypted with the same keys; if that fails, it is shown as
+the encrypted text. A purpose can be changed with
+`PUT …/urls/{urlID}` and `{"EncryptedPurpose": …}`.
+
+#### 19.16.3 Serving
+
+The feed endpoint is unauthenticated. The Service checks
+`SHA-256(salt ‖ CacheKey)` against the stored hash, and for full access
+recovers the passphrase as `PassphraseKey ⊕ EncryptedPassphrase`, unlocks the
+calendar key and decrypts the events on the fly. A full-access link
+therefore gives the Service transient access to the calendar content when
+the feed is fetched (§20). Deleting a link
+(`DELETE …/urls/{urlID}`) invalidates it. Link changes appear in the
+per-calendar change log as `CalendarURL`.
+
+### 19.17 Subscribed Calendars
+
+A subscribed calendar mirrors an external iCalendar URL. The Service fetches
+and stores it; the client cannot write to it.
+
+1. **Validate**: `POST /calendar/v1/subscription/validate` with
+   `{"URL": "<url>", "Mode": 1}` (0 = download only, 1 = download and
+   parse). `ValidationResult.Result` is a status code (Appendix C.52). HTTP
+   422 means an invalid URL. Other failures of the validation call SHOULD be
+   treated as success.
+2. **Create**: §19.5.3 with `URL` set and `Name` = the URL truncated to 100
+   characters, then key set-up and settings. A subscribed calendar is never
+   the default calendar.
+3. **Status**: `GET /calendar/v1/{calID}/subscription` →
+   `{"CalendarSubscription": {"CalendarID", "CreateTime", "LastUpdateTime",
+   "Status", "URL"}}`. `LastUpdateTime` 0 means the first synchronisation is
+   still running. A calendar not updated for more than 12 hours SHOULD be
+   reported as not synchronised. Status changes arrive as
+   `CalendarSubscriptions` in the per-calendar change log.
+
+### 19.18 Holiday Calendars
+
+Holiday calendars are operator-managed calendars that users join.
+
+**Directory.** `GET /calendar/v1/directory?Type=2` →
+`{"Calendars": [DirectoryCalendar]}`:
+
+| Field | Notes |
+|---|---|
+| `CalendarID` | |
+| `Country`, `CountryCode` | |
+| `Language`, `LanguageCode` | |
+| `Timezones` | Zones in which the calendar is relevant. |
+| `Hidden` | Not offered for selection. |
+| `Passphrase` | The calendar passphrase in clear (B64 text). |
+| `SessionKey` | `{"Key": "<B64>", "Algorithm": "<name>"}`: the passphrase session key. |
+
+**Suggestion (RECOMMENDED).** Filter by the user's time zone; if the
+calendars belong to one country, pick it; otherwise pick the first country
+whose code matches the region of the user's preferred languages. Within the
+country, pick the calendar whose language matches the interface language,
+then the preferred languages, else the first by language name.
+
+**Joining.** With the primary address and its first (primary) key:
+
+1. Wrap `SessionKey` to the address public key, and sign the session key
+   octets with the address private key under the critical context
+   `calendar.sharing.invite` (as in §19.15.1).
+2. Sign the `Passphrase` text with the address private key, detached,
+   armored.
+3. `POST /calendar/v1/{calID}/invitations/{addressID}/join`:
+
+```json
+{
+  "PassphraseKeyPacket": "<B64 from step 1>",
+  "Signature": "<armored from step 2>",
+  "Color": "#RRGGBB",
+  "DefaultFullDayNotifications": [Notification…],
+  "Priority": 3
+}
+```
+
+The response carries `Calendar` (`ID`, `Type` 2) and `CalendarSettings`. If
+the user chose a `MakesUserBusy` value different from the returned one, write
+it with the settings endpoint. Leaving: §19.5.6.
+
+### 19.19 Availability
+
+`GET /calendar/v1/{email}/busy-schedule` with query `Start`, `End` (Unix
+seconds), `Timezone`, `Type` (0–3, as in §19.9.1), `Page` (from 0) and
+`PageSize` (≤ 100, default 100). The email is percent-encoded in the path.
+
+```json
+{
+  "BusySchedule": {
+    "IsDataAccessible": true,
+    "BusyTimeSlots": [ { "Start": 1700000000, "End": 1700003600 } ],
+    "More": false
+  }
+}
+```
+
+* All four types are needed for a complete window; page while `More` is
+  true.
+* `IsDataAccessible` false means that the requester may not see this
+  user's busy time. `BusyTimeSlots` is then null.
+* Only events in calendars whose `MakesUserBusy` is 1 are counted.
+
+### 19.20 Import
+
+#### 19.20.1 File Checks
+
+| Check | Error |
+|---|---|
+| File extension `ics`, `ical`, `ifb` or `icalendar`, or MIME type `text/calendar` | not an iCalendar file |
+| Size ≤ 10 MiB | too big |
+| Not empty | empty |
+| Parses as `VCALENDAR` | corrupted / invalid calendar |
+| `METHOD` absent or one of the methods of §19.14.1 | invalid method |
+| At least one component; at most 15 000 | no events / too many |
+
+#### 19.20.2 Component Handling
+
+Per component: parse errors → skipped with an error; `VTODO`, `VJOURNAL`,
+`VFREEBUSY` → unsupported; `VTIMEZONE` → ignored (unsupported zone noted);
+anything else that is not a `VEVENT` → unsupported; `VEVENT` without
+`DTSTART` → error.
+
+A `UID` is generated as a hash UID (§19.7.6) when the event has no `UID` or
+the file's method is not `PUBLISH`.
+
+#### 19.20.3 Normalisation
+
+Applied to every imported event, and in invitation mode to invitations:
+
+* `UID`: truncated to the last 191 characters.
+* `DTSTAMP`: converted to UTC; if it has an unsupported `TZID` or is
+  missing, the current time.
+* `SUMMARY`, `DESCRIPTION`, `LOCATION`: trimmed, empty values removed,
+  truncated to 255 / 3000 / 255 characters.
+* `SEQUENCE`: §19.11.1.
+* Date-times:
+  * all-day values become dates;
+  * a UTC time of a non-recurring event in a file with a supported
+    `X-WR-TIMEZONE` is converted to that zone;
+  * a floating time takes the `X-WR-TIMEZONE` zone; without it, the zone of
+    the file's `VTIMEZONE` or, for imports, the user's primary zone;
+    otherwise (invitations) the event is unsupported;
+  * an unsupported `TZID` (§19.25) makes the event unsupported.
+* `DTSTART` and `DTEND` MUST be well-formed (date, UTC, or with `TZID`)
+  and within the representable range.
+* `DTEND` is kept only if the duration is positive (an all-day event with
+  `DTSTART` = `DTEND` is accepted as one day). Without `DTEND`, a `DURATION`
+  is converted to `DTEND`. Mixed all-day / timed start and end is an error.
+* `EXDATE` without `RRULE` is an error. `EXDATE` values are converted to
+  the form and zone of `DTSTART`.
+* `RECURRENCE-ID` together with `RRULE` is unsupported, except in a REPLY
+  (where the `RRULE` is ignored). `RECURRENCE-ID` is dropped when a hash UID
+  was generated.
+* `RRULE`: `UNTIL` is adjusted (all-day: a date, guessed in the zone if it
+  was a date-time; timed: 23:59:59 of that day in the start zone, as UTC;
+  an `UNTIL` before the start becomes the start), then the rule MUST be
+  supported, consistent and have occurrences (§19.9.6).
+* Imports only: alarms converted per §19.12.1 and de-duplicated; colour
+  mapped to the nearest supported colour if the client supports event
+  colours.
+
+#### 19.20.4 Submission
+
+1. Events with `RECURRENCE-ID` are processed **after** all other events.
+   Each needs its series, either from this import or from the calendar
+   (`GET /calendar/v1/events?UID=…`, filtered to the target calendar). No
+   series → error; a series without `RRULE` → unsupported. The
+   `RECURRENCE-ID` is converted to the series' form and zone.
+2. Alarms: an event with alarms uses them; an event without alarms gets the
+   calendar defaults (marked as using defaults).
+3. Encrypt each event as a create (§19.8.4) with the importing member's
+   address key and the calendar key.
+4. Submit batches of 10 creates with `IsImport` 1 and `Overwrite` 1, waiting
+   at least 300 ms between requests. On HTTP 429, pause all submissions for
+   the largest `Retry-After` received, re-queue the batch, and continue with
+   1.5× the previous delay.
+5. Per-operation errors are reported per event; a failed request reports
+   every event of its batch as failed.
+
+### 19.21 Export
+
+1. `GET /calendar/v1/{calID}/events/count` → total.
+2. Enumerate IDs in pages of 100 (§19.9.3) and fetch each event.
+3. Decrypt and materialise each event (§19.9.4). Auto-added invitations in
+   calendars the user does not own are skipped.
+4. Make each event publishable: add `SUMMARY` (empty if none); add the
+   VALARM fields of §19.12.1; normalise `SEQUENCE`.
+5. A failure to decrypt is reported per event. It is classified as "lost
+   after password reset" when any event signature was made by one of the
+   calendar's **inactive** keys, else as a decryption error.
+6. Output:
+
+```
+BEGIN:VCALENDAR
+PRODID:<ICAL_PRODID>
+VERSION:2.0
+METHOD:PUBLISH
+CALSCALE:GREGORIAN
+X-WR-TIMEZONE:<user's primary zone>
+X-WR-CALNAME:<calendar name>
+X-WR-CALDESC:<description, if any>
+<VTIMEZONE for every zone used>
+<VEVENT…>
+END:VCALENDAR
+```
+
+### 19.22 Booking Pages
+
+A booking page lets anyone book one of the owner's time slots. Its content
+is end-to-end encrypted with a key derived from a secret that only appears
+in the booking link.
+
+#### 19.22.1 Key Derivation
+
+* **Secret** *S*: 32 random octets.
+* **Booking UID**: HKDF-SHA-256(IKM = *S*, salt = empty, info =
+  `bookings.booking_id`), 32 octets. It is sent B64-encoded in owner
+  requests and as URL-safe Base64 in the paths of the public endpoints.
+* **Booking key salt**: 32 random octets, B64.
+* **Booking key password**: B64 of HKDF-SHA-256(IKM = *S*, salt = booking key
+  salt, info = `bookings.booking_key.<calendarID>`), 32 octets.
+* **Link**: `BOOKING_PAGE_BASE_URL` + `/bookings#` + B64URL-NP(*S*). The
+  secret is in the fragment and MUST NOT be sent to the Service.
+
+#### 19.22.2 Creating and Editing
+
+`POST /calendar/v1/booking`:
+
+| Field | Content |
+|---|---|
+| `CalendarID` | Target calendar (writable, active). |
+| `BookingUID` | §19.22.1. |
+| `BookingKeySalt` | §19.22.1. |
+| `EncryptedSecret` | *S* encrypted to the owner's primary address key, signed by it with critical context `bookings.secret.<calendarID>`; binary message, B64. |
+| `EncryptedContent` | The content JSON (below), encrypted with the booking key password (symmetric, password-based), signed by the address key with critical context `bookings.content.<BookingUID>`; binary, B64. |
+| `CalendarKeySignature` | Detached signature by the address key, critical context `bookings.calendarKey.<BookingUID>`, over the text of the calendar's primary public key SHA-256 fingerprints joined by `;`; binary, B64. |
+| `Slots` | `[{"StartTime", "EndTime", "Timezone", "RRule", "DetachedSignature"}]`. |
+| `MinimumNoticeMode` | Appendix C.55. |
+| `ConflictCalendarIDs` | Calendars whose events block slots. |
+
+**Content JSON** (keys in this exact order, no whitespace):
+`{"description":"…","location":"…","summary":"…","<BOOKING_CONFERENCE_FLAG_KEY>":<bool>}`.
+The last key is the "generate a conference link" flag; its name is a
+deployment constant (§3.1) that sorts after `summary`. Missing strings are
+empty.
+
+**Slot signature**: detached binary signature, critical context
+`bookings.slot.<BookingUID>`, over the text
+`{"EndTime":<n>,"RRule":<"FREQ=WEEKLY" or null>,"StartTime":<n>,"Timezone":"<tz>"}`
+(keys in this order). `RRule` is `FREQ=WEEKLY` for a recurring page, else
+null. `DetachedSignature` is its B64.
+
+**Edit**: `PUT /calendar/v1/booking/{bookingUID}` with `EncryptedContent`,
+`EncryptedSecret`, `CalendarKeySignature`, `Slots`, `MinimumNoticeMode`,
+`ConflictCalendarIDs`, computed from the decrypted secret and the stored
+salt.
+
+**Owner view**: `GET /calendar/v1/booking` and `GET …/{bookingUID}` return
+`ID`, `CalendarID`, `BookingUID`, `BookingKeySalt`, `EncryptedSecret`,
+`EncryptedContent`, `CreateTime`, `ModifyTime`, `MinimumNoticeMode`,
+`ConflictCalendarIDs` (and slots). The owner decrypts `EncryptedSecret` with
+its address keys, verifying the context `bookings.secret.<calendarID>`.
+
+#### 19.22.3 Public View
+
+`GET /calendar/v1/booking/external/{bookingUID}?Start=<s>&End=<e>` returns:
+
+| Field | Notes |
+|---|---|
+| `CalendarID`, `BookingUID`, `BookingKeySalt` | |
+| `CalendarPublicKey` | Armored primary calendar public key. |
+| `CalendarKeySignature` | §19.22.2. |
+| `EncryptedContent` | §19.22.2. |
+| `Duration` | Slot length in seconds, or null. |
+| `Timezone` | Or null. |
+| `DisplayName`, `Email` | Owner. |
+| `AvailableSlots` | `[{"ID", "StartTime", "EndTime", "Timezone", "RRule", "DetachedSignature", "BookingKeyPacket"}]`, already excluding conflicts and minimum notice. |
+| `Version` | 2. |
+
+The visitor derives the password from the link secret and decrypts the
+content. If verification keys for `Email` are available, the content, the
+slot signatures and the calendar-key signature MUST be verified with the
+required contexts, and a failure MUST be shown. The next free slot after a
+time is `GET …/next-slot?StartTime=<t>` → `{"NextSlot": Slot}`.
+
+#### 19.22.4 Booking a Slot
+
+1. **Session key**: generate a shared session key for the calendar public
+   key (and, if the visitor is a logged-in Service user with a default
+   calendar, also for that calendar's primary key).
+   * `SharedKeyPacket`: the session key wrapped to the calendar public key.
+   * `AttendeeSharedKeyPacket` (optional): the session key wrapped to the
+     visitor's default calendar key, only if the visitor is logged in, has a
+     default calendar, and the entered email is one of the visitor's own
+     internal, active addresses. With a disabled address, booking MUST be
+     refused.
+2. **Event**: new `UID` (§19.7.6); `DTSTART`/`DTEND` in the slot zone;
+   `SUMMARY` = `<page summary> (<visitor name>)`; `LOCATION` = the page
+   location or a generated conference link; `DESCRIPTION` = the page
+   description; `ORGANIZER` = the owner; one `ATTENDEE` = the visitor with
+   `ROLE=REQ-PARTICIPANT`, `RSVP=TRUE`, `PARTSTAT=NEEDS-ACTION` and its
+   token; `SEQUENCE:0`; `DTSTAMP`; `X-PM-BOOKINGUID` = the booking UID.
+3. **Parts** (each a `VCALENDAR` with `VERSION` and `PRODID` and one
+   `VEVENT`):
+   * time part (clear): `UID`, `X-PM-BOOKINGUID`, `DTSTART`, `DTEND`,
+     `SEQUENCE`, `ORGANIZER`, `DTSTAMP`, `RRULE` if any;
+   * content part (encrypted with the session key, unsigned): `UID`,
+     `X-PM-BOOKINGUID`, `SUMMARY`, `LOCATION`, `DTSTAMP`, `DESCRIPTION`;
+   * attendee part (encrypted, unsigned): `UID`, `X-PM-BOOKINGUID`,
+     `ATTENDEE`, `ORGANIZER`, `DTSTAMP`.
+4. `POST /calendar/v1/booking/external/{bookingUID}/slots/{slotID}/confirm`:
+
+```json
+{
+  "TimePart": "<clear ics>",
+  "ContentPart": "<B64 binary message>",
+  "AttendeeData": "<B64 binary message>",
+  "AttendeeToken": "<token>",
+  "SharedKeyPacket": "<B64>",
+  "AttendeeSharedKeyPacket": "<B64>",
+  "EmailData": {
+    "Name": "<visitor>", "Email": "<visitor>",
+    "Subject": "<REQUEST subject>", "Body": "<REQUEST body>",
+    "Title": "<title>", "Location": "…", "Description": "…",
+    "Ics": "<METHOD:REQUEST ics with VTIMEZONEs>",
+    "Type": "external"
+  },
+  "MeetingLinkName": "<conference link name> | null"
+}
+```
+
+The Service creates the event in the owner's calendar and mails the
+invitation to the visitor. Because the visitor may be anonymous, this
+confirmation mail is not end-to-end encrypted.
+
+### 19.23 Video Conferencing
+
+An event may carry a conference:
+
+| Property | Part | Content |
+|---|---|---|
+| `X-PM-CONFERENCE-ID` | Shared signed | Meeting ID; parameter `X-PM-PROVIDER` = provider code (Appendix C.57). |
+| `X-PM-CONFERENCE-URL` | Shared encrypted | Join URL; optional parameters `X-PM-PASSWORD` and `X-PM-HOST` (host email). |
+
+When a conference is present, the client also appends a human-readable block
+with the URL, meeting ID, password and host to `DESCRIPTION`, after removing
+any previous such block, and truncates the description so that the result
+fits the limit. Readers that find no conference properties MAY recognise a
+conference link in `DESCRIPTION` or `LOCATION`.
+
+* **Third-party provider** (code 1): `POST /calendar/v1/videoconferences` with
+  `{"Provider": 1}` → `{"VideoConference": {"ID", "URL", "Password"?}}`. The
+  user must have connected the provider account through external OAuth
+  (§17.18.5).
+* **Operator conference service** (code 2): meetings are created with that
+  service's API. The meeting title, encrypted with the meeting's own key, is
+  sent as `VideoConferencingData.MeetEncryptedTitle` in the event write.
+* `AutoAddConferenceLink` (§19.3.6) asks clients to add a link
+  automatically when the first attendee is added to an event that has none.
+* Removing the conference removes both properties and the description block.
+
+### 19.24 Change Logs
+
+#### 19.24.1 Per-Calendar Change Log
+
+Each calendar has its own change log. A client keeps one cursor per
+calendar.
+
+1. `GET /calendar/v1/{calID}/modelevents/latest` →
+   `{"CalendarModelEventID": S}`.
+2. Poll `GET /calendar/v1/{calID}/modelevents/{cursor}`:
+
+```json
+{
+  "CalendarModelEventID": "<next cursor>",
+  "More": 0,
+  "Refresh": 0,
+  "CalendarEvents": [ {"ID": S, "Action": I, "Event": Event-without-blob} ],
+  "CalendarAlarms": [ {"ID": S, "Action": I, "Alarm": Alarm} ],
+  "CalendarURL": [ {"ID": S, "Action": I, "CalendarUrl": CalendarUrl} ],
+  "CalendarSubscriptions": [ {"ID": S, "Action": I, "CalendarSubscription": …} ],
+  "CalendarKeys": [ {"ID": S, "Key": CalendarKey} ],
+  "CalendarSettings": [ {"CalendarSettings": CalendarSettings} ]
+}
+```
+
+`Action` is 0 delete (only `ID`), 1 create, 2 update. Rules:
+
+* Event and alarm IDs are scoped to the calendar of the log.
+* Event entries carry metadata only; a client fetches full events as needed.
+* A `CalendarKeys` entry invalidates the bootstrap (§19.6.6).
+* A `CalendarSettings` entry replaces the settings in the cached bootstrap.
+* `More` = 1: poll again immediately. `Refresh` non-zero: discard cached
+  events and alarms of the calendar and reload them.
+* When a calendar is deleted, its log is abandoned.
+
+#### 19.24.2 Calendar-Domain Change Log
+
+The calendar domain joins the split change logs of §15.3:
+
+| Domain | Latest | Fetch | Depends on |
+|---|---|---|---|
+| calendar | `GET /calendar/v6/events/latest` | `GET /calendar/v6/events/{id}` | core |
+
+The envelope is that of §15.3.2 with the collections `Calendars`,
+`CalendarMembers` and `CalendarUserSettings`, whose entries are `{ID,
+Action}` markers. Processing:
+
+* `Calendars`: delete → drop the calendar, its bootstrap, its key cache and
+  its per-calendar log; create/update → fetch `GET /calendar/v1/{calID}` and
+  `GET /calendar/v1/{calID}/members` and rebuild the calendar.
+* `CalendarMembers`: find the calendar that holds the member and refetch it
+  as above (unless the same response already lists it).
+* `CalendarUserSettings`: refetch `GET /settings/calendar`.
+* A failure to fetch an entry falls back to re-reading the full calendar
+  list.
+
+#### 19.24.3 Legacy Unified Change Log
+
+In the unified change log (§12.2), the same information arrives with full
+objects: `Calendars` entries with `Calendar` (with `Members` on create),
+`CalendarMembers` entries with `Member`, and `CalendarUserSettings` as an
+object to merge. The client applies them directly, with the same cache
+invalidation.
+
+### 19.25 Time Zones
+
+* `GET /calendar/v1/timezones` returns the IANA zone names the Service
+  accepts. A client MUST NOT write a `TZID` outside this list. Zones that the
+  client cannot interpret SHOULD be dropped from the list.
+* Common aliases and Windows zone names in received data SHOULD be mapped to
+  supported IANA names; unmappable zones make the event unsupported
+  (§19.20.3).
+* `GET /calendar/v1/vtimezones?Timezones[]=<tz1>&Timezones[]=<tz2>…` returns
+  `VTIMEZONE` definitions. Each name is percent-encoded. A request MUST name
+  between 1 and 10 zones; larger sets are split into batches. Zones that do
+  not parse are skipped.
+
+### 19.26 Error Summary
+
+| Area | Condition | Behaviour |
+|---|---|---|
+| Keys | No member passphrase matches an address | Calendar unusable; report. |
+| Keys | Passphrase signature invalid | Fail; MUST NOT import the key. |
+| Keys | Key set-up fails after create | Hard failure; calendar has Incomplete set-up; retry later. |
+| Keys | Reset needed | Offer reset (owned) or leave (shared). |
+| Events | Session key cannot be decrypted | Event shown as undecryptable; export classifies it (§19.21). |
+| Events | Part signature invalid | Verification failed; event still shown. |
+| Events | Sync operation `Code` ≠ 1000 | That operation failed; the others may have succeeded. |
+| Events | HTTP 429 | Back off per `Retry-After`. |
+| Events | Truncated attendee list | Fetch remaining pages before use. |
+| Invitations | Organizer address inactive | Do not send; cancellation disabled. |
+| Invitations | Recipient send-preference error | Remove recipient (REQUEST/CANCEL); fail (REPLY). |
+| Invitations | Duplicate attendee emails in received invitation | Unsupported. |
+| Invitations | Mail send fails after calendar change (internal) | Report; calendar keeps the change. |
+| Invitations | Mail send fails before calendar change (external) | Abort; calendar unchanged. |
+| Sharing | Invitee not a Service user / no key | Reject that invitee. |
+| Sharing | Invitation signature fails with pinned keys | Refuse unless the user overrides. |
+| Sharing | Member limit | Reject excess invitees. |
+| Import | File-level checks (§19.20.1) | Reject the file. |
+| Import | Event-level normalisation fails | Skip the event with a typed error. |
+| Subscriptions | Validation result ≠ OK | Do not create; show the status. |
+| Bookings | Signature verification fails | Show a warning; booking still possible. |
+| Bookings | Visitor email is a disabled own address | Refuse. |
+
 ---
 
-## 19. Security Considerations
+## 20. Security Considerations
 
 1. **Loopback only.** Both listeners MUST bind to 127.0.0.1. They speak
    plaintext by default. Exposing them on other interfaces would leak
@@ -11216,10 +13777,57 @@ sites.
 54. **Payment data.** Card data is tokenised by the payment processor; the
     API client handles only payment tokens (§17.24.5). A client MUST NOT
     send raw card numbers to the Service API.
+55. **Calendar metadata in clear.** Event times, time zones, recurrence
+    rules, exclusion dates, `UID`s, attendee tokens and answers, the
+    signed parts (§19.7.1) and alarm schedules are visible to the Service
+    (§19.3.8). Only the encrypted parts (title, description, location,
+    attendee identities, comments) are confidential. Clients MUST NOT place
+    confidential data in signed parts.
+56. **Attendee tokens.** A token (§19.7.5) is an unsalted SHA-1 of the `UID`
+    and an email. Anyone who knows the `UID` can test whether a given email
+    is an attendee. Tokens MUST NOT be treated as secret.
+57. **Shared session keys in invitations.** REQUEST objects carry the
+    event's shared session key (`X-PM-SESSION-KEY`, §19.13.2). The key is
+    protected only by the transport protection of the invitation mail: it is
+    end-to-end encrypted for Service users and for recipients with
+    encryption keys, but readable by the mail providers of other recipients.
+    Those recipients can then decrypt the shared parts of the organizer's
+    event. This is inherent to sending the event to them.
+58. **Calendar sharing.** The passphrase session key is signed with a
+    critical context (`calendar.sharing.invite`) so that a signature made for
+    sharing cannot be reused elsewhere (§19.15.1). Invitees MUST verify it
+    against **pinned** keys when available; without pinned keys the inviter
+    is not authenticated. Removing a member does not rotate keys; a key
+    reset is needed to cut access (§19.15.4).
+59. **Public links.** A link URL is a bearer credential. A full-access link
+    contains the passphrase key; with the stored encrypted passphrase it
+    yields the calendar passphrase, and the Service uses it to decrypt the
+    calendar when the feed is fetched (§19.16.3). Users SHOULD be told that
+    full-access links disclose event content to whoever holds the URL and,
+    while the feed is served, to the Service. Link URLs MUST NOT be logged.
+60. **Booking secrets.** The booking-link secret (§19.22.1) is in the URL
+    fragment. It MUST NOT be sent to the Service or logged. Booking
+    confirmations from anonymous visitors are not end-to-end encrypted.
+61. **Signature contexts.** RSVP comments, share invitations and booking
+    data use critical signature contexts (Appendix C.56). Verifiers MUST
+    require the expected context when they have verification keys, so that
+    signatures cannot be transplanted between features or events.
+62. **Legacy text-mode signatures.** The text-mode retry of §19.8.3 is
+    performed only after a binary failure on inputs that a text-mode signer
+    could have altered, to limit the attack surface of signature
+    malleability.
+63. **Invitation processing.** Received iCalendar data is untrusted
+    (§20, item 18). A client MUST NOT apply a received REPLY to an event when
+    the sender is not an attendee (party crasher) without the organizer's
+    explicit action, and MUST ignore internal replies, which the Service
+    applies itself (§19.13.7).
+64. **Key reset.** Resetting calendar keys (§19.6.5) makes all existing
+    events of the calendar permanently unreadable. Clients MUST obtain
+    explicit user confirmation.
 
 ---
 
-## 20. Appendix A — Message Fingerprint Algorithm
+## 21. Appendix A — Message Fingerprint Algorithm
 
 This fingerprint identifies "the same message" across SMTP submission and a
 subsequent IMAP APPEND, even though header ordering, boundaries and
@@ -11252,7 +13860,7 @@ fingerprint = B64( h.digest() )
 
 ---
 
-## 21. Appendix B — Default Values and Limits
+## 22. Appendix B — Default Values and Limits
 
 | Parameter | Value |
 |---|---|
@@ -11380,10 +13988,25 @@ fingerprint = B64( h.digest() )
 | Access-token audit page | 100 |
 | Leaked-password prefix | 6 hex characters of SHA-1 |
 | Default vault | name `Personal`, description `Personal vault` |
+| Calendar key algorithm | Curve25519 (EdDSA + ECDH), user ID name `Calendar key` (§19.6.1) |
+| Calendar UID | B64URL-NP(21 random octets) `@CALENDAR_UID_DOMAIN` (28 + 1 + domain characters) |
+| Default event duration | 30 min |
+| Default notifications | Timed: device and email `-PT15M`; all-day: device and email `-PT15H` |
+| Calendar list query | `OrderBy=0`, `ReturnFlags=1` |
+| Event window query | `PageSize=100`, four types, until `More=0` |
+| Event ID enumeration | `Limit=100`, `AfterID` cursor |
+| Alarm query | `PageSize=100`; cursor = last `Occurrence`; ≤ 100 iterations; look-ahead 2 days |
+| Import batch | 10 events per request; ≥ 300 ms between requests; ×1.5 after HTTP 429 |
+| Synchronisation endpoint rate | ≈ 40 requests / 10 s |
+| Attendee / personal-part endpoint budget | ≈ 25 000 requests / 900 s per session |
+| Public link cache key / salt / passphrase key | 16 / 8 / 32 random octets |
+| Booking secret / key salt | 32 / 32 random octets |
+| Subscribed calendar staleness | 12 h |
+| Share invitation default permissions | 96 (full view) |
 
 ---
 
-## 22. Appendix C — Status and Error Code Tables
+## 23. Appendix C — Status and Error Code Tables
 
 ### C.1 SMTP Replies Used
 
@@ -11715,9 +14338,117 @@ Codes that may appear when records are read:
 Low: 0.00 ≤ severity < 0.33; medium: 0.33 ≤ severity < 0.67; high:
 0.67 ≤ severity ≤ 1.00.
 
+### C.45 Calendar Types (§19.3.1)
+
+0 = personal, 1 = subscribed, 2 = holidays. Others are unknown.
+
+### C.46 Calendar Member Status Flags (§19.3.3)
+
+| Value | Meaning |
+|---|---|
+| 1 | Active |
+| 2 | Update passphrase (reactivable inactive keys) |
+| 4 | Reset needed |
+| 8 | Incomplete set-up |
+| 16 | Lost access |
+| 32 | Self-disabled |
+| 64 | Super-owner-disabled |
+
+### C.47 Calendar Permission Bits (§19.3.4)
+
+1 super-owner, 2 owner, 4 admin, 8 read member list, 16 write, 32 read,
+64 availability. Presets: 127 owns, 112 edit, 96 full view, 64 limited.
+
+### C.48 View Preference (§19.3.6)
+
+0 = day, 1 = week, 2 = month, 3 = year, 4 = planning.
+
+### C.49 Window Query Types (§19.9.1, §19.19)
+
+| Code | Selects |
+|---|---|
+| 0 | Timed events whose start is inside the window |
+| 1 | Timed events whose start is before the window |
+| 2 | All-day events whose start date is inside the window |
+| 3 | All-day events whose start date is before the window |
+
+### C.50 Event Permission Bits (§19.3.8)
+
+1 = see, 2 = invite, 4 = edit, 8 = delete. Clients MUST write 1.
+
+### C.51 Event Deletion Reasons (§19.10.5)
+
+0 = normal, 1 = moved to another calendar.
+
+### C.52 Subscription Status Codes (§19.17)
+
+| Code | Meaning |
+|---|---|
+| 0 | OK |
+| 1 | Generic error |
+| 2 | Invalid iCalendar |
+| 3 | Calendar soft-deleted |
+| 4 | Calendar not found |
+| 5 | User does not exist |
+| 6 | iCalendar size exceeds the limit |
+| 7 | Synchronising |
+| 8 | Calendar has no primary key |
+| 20 | HTTP request failed (generic) |
+| 21 | HTTP 400 |
+| 22 | HTTP 401 |
+| 23 | HTTP 403 |
+| 24 | HTTP 404 |
+| 25 | HTTP 500 |
+| 26 | HTTP timeout |
+| 27 | Internal calendar URL not found |
+| 28 | Internal calendar undecryptable |
+| 30 | Invalid URL |
+
+Codes 21–24 and 27 mean the URL is not reachable from outside its provider;
+20, 25 and 26 are temporary. Validation modes: 0 = download only,
+1 = download and parse.
+
+### C.53 Share Invitation Status (§19.15.2)
+
+0 = pending, 1 = accepted, 2 = rejected.
+
+### C.54 Public Link Access Levels (§19.16)
+
+0 = limited (busy time only), 1 = full.
+
+### C.55 Booking Minimum Notice Modes (§19.22.2)
+
+0 = off, 1 = two hours, 2 = 48 hours, 3 = not on the same day.
+
+### C.56 Calendar Signature Contexts
+
+All are critical when signing and required when verifying with known keys.
+
+| Context value | Signed data | § |
+|---|---|---|
+| `calendar.sharing.invite` | Passphrase session key octets | 19.15.1, 19.18 |
+| `calendar.rsvp.comment.<UID>` | RSVP comment text | 19.8.6 |
+| `bookings.secret.<calendarID>` | Booking secret | 19.22.2 |
+| `bookings.content.<BookingUID>` | Booking content JSON | 19.22.2 |
+| `bookings.slot.<BookingUID>` | Slot JSON | 19.22.2 |
+| `bookings.calendarKey.<BookingUID>` | Calendar key fingerprints | 19.22.2 |
+
+### C.57 Video Conference Providers (§19.23)
+
+0 = none (auto-add setting only), 1 = third-party provider, 2 = operator
+conference service.
+
+### C.58 Calendar Change-Log Actions (§19.24)
+
+0 = delete, 1 = create, 2 = update.
+
+### C.59 Attendee Comment Types (§19.8.6)
+
+0 = clear text, 1 = encrypted and signed.
+
 ---
 
-## 23. Appendix D — Organisation and Business-Account Endpoints (Optional)
+## 24. Appendix D — Organisation and Business-Account Endpoints (Optional)
 
 These endpoints serve accounts that belong to an organisation, and the
 administrators of such organisations. A mail client needs them only for
@@ -12579,7 +15310,7 @@ See §17.18.2 (retention rules), §17.18.3 (organisation sender rules) and
 
 ---
 
-## 24. Appendix E — Test Vectors
+## 25. Appendix E — Test Vectors
 
 All values in this appendix were computed independently from the algorithms
 in this document. Unless marked *illustrative*, they are exact. B64 values
@@ -12949,6 +15680,60 @@ bob@example.org|AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
 For the password `password`: SHA-1 = `5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8`;
 request path `/split/sha1/5B/AA/61/5BAA61.gz`; the password is compromised if
 the bucket lists the suffix `E4C9B93F3F0682250B6CF8331B7EE68FD8`.
+
+### E.20 Attendee Token (§19.7.5)
+
+`UID` = `event-1@example.org`, canonical email = `alice@example.org`:
+
+```
+SHA-1("event-1@example.orgalice@example.org")
+  = 249a1b2ab6c06597959181c81388edd2b4cb053a
+```
+
+### E.21 Hash UIDs (§19.7.6)
+
+For the component octets `BEGIN:VEVENT<CRLF>END:VEVENT` (24 octets),
+SHA-1 = `57f6adcb20dd536d2ac332a2950cae28ece0765f`:
+
+* without an original UID: `sha1-uid-57f6adcb20dd536d2ac332a2950cae28ece0765f`;
+* with original UID `orig@example.org`:
+  `original-uid-orig@example.org-sha1-uid-57f6adcb20dd536d2ac332a2950cae28ece0765f`;
+* legacy form of the latter:
+  `sha1-uid-57f6adcb20dd536d2ac332a2950cae28ece0765f-original-uid-orig@example.org`.
+
+### E.22 "This and Future" UID (§19.7.6)
+
+| Original `UID` | Occurrence local start | New `UID` |
+|---|---|---|
+| `abc@example.org` | 2024-03-05 09:30:00 (timed) | `abc_R20240205T093000@example.org` |
+| `abc_R20240205T093000@example.org` | 2024-06-10 (all-day) | `abc_R20240510@example.org` |
+| `no-at-sign` | 2024-01-31 08:00:00 (timed) | `no-at-sign_R20240031T080000` |
+
+The month field is zero-based (§19.7.6).
+
+### E.23 Public Link (§19.16.1, §19.16.2)
+
+| Item | Value |
+|---|---|
+| Cache key salt *s* (octets 0x00 … 0x07) | `AAECAwQFBgc=` |
+| Cache key *c* (octets 0x00 … 0x0f, URL-safe, padded) | `AAECAwQFBgcICQoLDA0ODw==` |
+| `CacheKeyHash` = B64(SHA-256(*s* ‖ *c*)) | `EafhfKyZFXrezOoQFcg9ZW3Arlew7WxPn26GVEwdENA=` |
+| Passphrase *P* (B64 of octets 0x00 … 0x1f) | `AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=` |
+| Passphrase key *K* (octets 0x80 … 0x9f) | URL-safe: `gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8=` |
+| `EncryptedPassphrase` = B64(*K* ⊕ B64decode(*P*)) | `gICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIA=` |
+
+With `CalendarUrlID` `ID1`, the full-access URL is
+`<CALENDAR_PUBLIC_LINK_BASE_URL>/calendar/v1/url/ID1/calendar.ics?CacheKey=AAECAwQFBgcICQoLDA0ODw%3D%3D&PassphraseKey=gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8%3D`.
+
+### E.24 All-Day Notification Triggers (§19.12.1)
+
+| Intent | Trigger |
+|---|---|
+| On the day at 09:00 | `PT9H` |
+| 1 day before at 09:00 | `-PT15H` |
+| 1 day before at 00:00 | `-P1D` |
+| 2 days before at 17:30 | `-P1DT6H30M` |
+| 1 week before at 09:00 | `-P6DT15H` |
 
 ---
 

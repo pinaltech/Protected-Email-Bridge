@@ -354,6 +354,61 @@ impl SessionKey {
         Ok(msg.as_data_vec()?)
     }
 
+    /// Encrypt `data` with this session key and sign it inline with
+    /// `signer` (optional signature context). Returns only the
+    /// symmetrically encrypted data packet (RSVP comments, §19.8.6).
+    pub fn encrypt_data_signed(
+        &self,
+        data: &[u8],
+        signer: &UnlockedKey,
+        ctx: Option<&SigContext>,
+    ) -> Result<Vec<u8>> {
+        let mut builder = MessageBuilder::from_bytes("", data.to_vec()).seipd_v1(rng(), self.algorithm);
+        builder.set_session_key(RawSessionKey::from(self.key.to_vec()))?;
+        let sk = signer.signing_key()?;
+        builder.sign_with_subpackets(sk, signer.password(), HashAlgorithm::Sha256, subpacket_config(sk, ctx)?);
+        Ok(builder.to_vec(rng())?)
+    }
+
+    /// Encrypt `data` with this session key as a signed message whose
+    /// signature packets are `signature_packets` (copied unchanged), in the
+    /// "Signature Packet, OpenPGP Message" form. Returns only the data
+    /// packet (re-encrypting RSVP comments, §19.8.6).
+    pub fn encrypt_data_with_signatures(&self, data: &[u8], signature_packets: &[u8]) -> Result<Vec<u8>> {
+        use pgp::packet::{LiteralData, PacketTrait, SymEncryptedProtectedData};
+        let literal = LiteralData::from_bytes("", data.to_vec().into())?;
+        let mut inner = to_binary(signature_packets)?;
+        literal.to_writer_with_header(&mut inner)?;
+        let edata = SymEncryptedProtectedData::encrypt_seipdv1(rng(), self.algorithm, &self.key, &inner)?;
+        let mut out = Vec::new();
+        edata.to_writer_with_header(&mut out)?;
+        Ok(out)
+    }
+
+    /// Decrypt a data packet with this session key and extract the first
+    /// embedded signature, if any (not verified).
+    pub fn decrypt_data_signed(&self, data: &[u8]) -> Result<Decrypted> {
+        let bin = to_binary(data)?;
+        let msg = Message::from_bytes(&bin[..])?;
+        let plain = PlainSessionKey::V3_4 {
+            sym_alg: self.algorithm,
+            key: RawSessionKey::from(self.key.to_vec()),
+        };
+        let msg = msg.decrypt_with_session_key(plain)?;
+        let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
+        let data = msg.as_data_vec()?;
+        let signature = match &msg {
+            Message::Signed { reader, .. } => reader.signature(0).and_then(|s| {
+                DetachedSignature::new(s.clone())
+                    .to_bytes()
+                    .ok()
+                    .map(|b| (b, s.hash_alg().map(hash_name).unwrap_or_default()))
+            }),
+            _ => None,
+        };
+        Ok(Decrypted { data, signature })
+    }
+
     /// Encrypt this session key with a password, returning a binary v4 SKESK
     /// packet (password-protected mail, §16.10.6 scheme 2).
     pub fn encrypt_with_password(&self, password: &[u8]) -> Result<Vec<u8>> {
@@ -389,6 +444,42 @@ pub fn encrypt_with_password_armored(data: &[u8], password: &[u8]) -> Result<Str
     builder.encrypt_with_password(pgp::types::StringToKey::new_default(rng()), &pw(password))?;
     let bin = builder.to_vec(rng())?;
     armor_message(&bin, None)
+}
+
+/// Encrypt `data` with a password (binary message), signed inline by
+/// `signer` with an optional signature context (booking content, §19.22.2).
+pub fn encrypt_with_password_signed(
+    data: &[u8],
+    password: &[u8],
+    signer: &UnlockedKey,
+    ctx: Option<&SigContext>,
+) -> Result<Vec<u8>> {
+    let mut builder = MessageBuilder::from_bytes("", data.to_vec())
+        .seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
+    builder.encrypt_with_password(pgp::types::StringToKey::new_default(rng()), &pw(password))?;
+    let sk = signer.signing_key()?;
+    builder.sign_with_subpackets(sk, signer.password(), HashAlgorithm::Sha256, subpacket_config(sk, ctx)?);
+    Ok(builder.to_vec(rng())?)
+}
+
+/// Decrypt a password-encrypted message and extract its first embedded
+/// signature (not verified).
+pub fn decrypt_with_password_signed(data: &[u8], password: &[u8]) -> Result<Decrypted> {
+    let bin = to_binary(data)?;
+    let msg = Message::from_bytes(&bin[..])?;
+    let msg = msg.decrypt_with_password(&pw(password))?;
+    let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
+    let data = msg.as_data_vec()?;
+    let signature = match &msg {
+        Message::Signed { reader, .. } => reader.signature(0).and_then(|s| {
+            DetachedSignature::new(s.clone())
+                .to_bytes()
+                .ok()
+                .map(|b| (b, s.hash_alg().map(hash_name).unwrap_or_default()))
+        }),
+        _ => None,
+    };
+    Ok(Decrypted { data, signature })
 }
 
 /// Decrypt a message encrypted with a password (§16.9.2 step 1).

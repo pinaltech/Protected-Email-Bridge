@@ -1,5 +1,5 @@
 //! Secure links (§18.12). The link key travels only in the URL fragment;
-//! link URLs MUST NOT be logged (§19 item 44).
+//! link URLs MUST NOT be logged (§20 item 44).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

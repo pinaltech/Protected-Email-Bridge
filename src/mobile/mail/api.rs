@@ -530,8 +530,8 @@ pub mod messages {
         get_json(api, r).await.map(|_| ())
     }
 
-    /// `POST /core/v4/reports/phishing` with the decrypted body (§19 item
-    /// 24: the user MUST be told before this is sent).
+    /// `POST /core/v4/reports/phishing` with the decrypted body (§20 item
+    /// 23: the user MUST be told before this is sent).
     pub async fn report_phishing(
         api: &ApiClient,
         message_id: &str,

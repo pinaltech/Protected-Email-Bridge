@@ -355,7 +355,7 @@ pub async fn resolve_prefs(
         });
     }
     // A pinned-key mismatch stops the send until a served key is
-    // explicitly trusted (§19 item 24).
+    // explicitly trusted (§20 item 24).
     let served_fps: Vec<String> = usable
         .iter()
         .filter_map(|k| crypto::parse_public_key(k.public_key.as_bytes()).ok())

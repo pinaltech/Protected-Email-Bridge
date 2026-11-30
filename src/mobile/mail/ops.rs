@@ -139,7 +139,7 @@ pub fn not_spam(session: &MobileSession, message_ids: &[String]) -> Result<Vec<u
 
 /// Report phishing: a move to Spam, then flag 31 and the report with the
 /// decrypted body, which removes end-to-end protection for that message
-/// (§19 item 23).
+/// (§20 item 23).
 pub fn report_phishing(
     session: &MobileSession,
     message_id: &str,
@@ -186,7 +186,7 @@ pub fn list_unsubscribe(header: &str) -> (Option<String>, Option<String>) {
 
 /// Queue a newsletter unsubscribe. Only non-`mailto` targets are
 /// supported. The direct request reveals the device's network address to
-/// the list operator (§19 item 22).
+/// the list operator (§20 item 22).
 pub fn unsubscribe(session: &MobileSession, message: &Message) -> Result<u64> {
     let header = message
         .header_value("List-Unsubscribe")

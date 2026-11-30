@@ -703,7 +703,7 @@ pub fn derive_offline_key(key_password: &[u8], salt: &[u8]) -> Result<Zeroizing<
 }
 
 /// The local record of a persisted session. It holds no secret by itself:
-/// the blob is useless without the Service-held client key (§19 item 52).
+/// the blob is useless without the Service-held client key (§20 item 52).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedSession {
     pub uid: String,

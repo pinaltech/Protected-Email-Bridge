@@ -147,7 +147,7 @@ pub async fn reset_context(api: &ApiClient, username: &str, code: &str) -> Resul
 /// key with a token and signed key list for every address, and an SRP
 /// verifier for the new password; `POST /core/v4/keys/reset` consumes the
 /// code. Returns the new salted key passphrase. Data encrypted to the old
-/// keys stays unreadable until they are reactivated (§19 item 33).
+/// keys stays unreadable until they are reactivated (§20 item 33).
 pub async fn reset_password(
     api: &ApiClient,
     username: &str,

@@ -49,7 +49,7 @@ fn parse_bool(v: &str) -> Option<bool> {
 
 /// Read the preferences for `email` from the contact's cards. Only the
 /// signed card (type 2) is consulted, and only if its signature verifies
-/// with the User key ring (§19 item 17). Exactly the first vCard in it is
+/// with the User key ring (§20 item 17). Exactly the first vCard in it is
 /// parsed. The matching `EMAIL` (case-insensitive) MUST have a group.
 pub fn from_cards(cards: &[Card], user_ring: &KeyRing, email: &str) -> ContactPrefs {
     let Some(card) = cards.iter().find(|c| c.kind == card_type::SIGNED) else {

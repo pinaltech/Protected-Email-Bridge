@@ -1,6 +1,7 @@
 //! Calendar data access (§15.5): the data model, the endpoints, bootstrap
 //! caching and event materialisation. Key handling and payload encryption
-//! are in [`keys`].
+//! are in [`keys`]. This is the read and RSVP subset of the Mobile Client;
+//! the complete calendar profile (§19) is [`crate::calendar`].
 
 pub mod ical;
 pub mod keys;

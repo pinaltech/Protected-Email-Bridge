@@ -2,7 +2,7 @@
 //!
 //! Notification content is unauthenticated and advisory
 //! (§14.4.3 step 3). It contains personal data, so `Debug` output redacts
-//! every text field (§14.5.4, §19 item 13).
+//! every text field (§14.5.4, §20 item 13).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -143,7 +143,7 @@ impl std::fmt::Debug for OpenUrlNotification {
     }
 }
 
-/// True if `url` is an absolute `https` URL with a host (§14.5.3, §19 item 12).
+/// True if `url` is an absolute `https` URL with a host (§14.5.3, §20 item 12).
 pub fn is_safe_url(url: &str) -> bool {
     reqwest::Url::parse(url)
         .map(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| !h.is_empty()))
@@ -167,7 +167,7 @@ impl Notification {
 }
 
 impl OpenUrlNotification {
-    /// The referenced URL if it is an absolute `https` URL (§19 item 12).
+    /// The referenced URL if it is an absolute `https` URL (§20 item 12).
     pub fn safe_url(&self) -> Option<&str> {
         is_safe_url(&self.url).then_some(self.url.as_str())
     }

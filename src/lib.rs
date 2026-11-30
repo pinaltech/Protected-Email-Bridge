@@ -31,12 +31,19 @@
 //! * [`pass`] — the password-manager client profile: vaults, folders,
 //!   items, sharing, synchronisation, files, secure links, aliases,
 //!   monitoring and access tokens (§18).
+//! * [`calendar`] — the calendar client profile: calendars, members,
+//!   settings and keys, the event part model and its cryptography,
+//!   recurrence, the batched synchronisation endpoint, editing semantics,
+//!   alarms, iTIP invitations, sharing, public links, subscribed and holiday
+//!   calendars, availability, import and export, booking pages, video
+//!   conferencing and the calendar change logs (§19).
 //! * [`keyops`] — key-level OpenPGP operations shared by both (key
 //!   versions, fingerprints, reformatting, v6 keys, forwardee keys).
 
 pub mod account;
 pub mod api;
 pub mod auth;
+pub mod calendar;
 pub mod config;
 pub mod crypto;
 pub mod error;

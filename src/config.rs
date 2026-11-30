@@ -89,7 +89,8 @@ pub struct MobileConfig {
     /// `SERVICE_MAIL_DOMAINS` — mail domains hosted by the Service
     /// (§15.4.10). Compared case-insensitively.
     pub service_mail_domains: Vec<String>,
-    /// `ICAL_PRODID` — the iCalendar `PRODID` of produced objects (§15.6.15).
+    /// `ICAL_PRODID` — the iCalendar `PRODID` of produced objects (§15.6.15,
+    /// §19.7.2, §19.13.4), of the form `-//<vendor>//<client> <version>//EN`.
     pub ical_prodid: String,
     /// `PROP_HOSTED_FLAG` — JSON property name of the hosted-address IntBool.
     pub prop_hosted_flag: String,
@@ -110,7 +111,8 @@ pub struct MobileConfig {
     /// `FLAG_NO_HOSTED_ADDRESS` — user flag name: no Service-hosted address.
     pub flag_no_hosted_address: String,
     /// `PROP_INTERNAL_INVITE_FLAG` — JSON property name of the IntBool on a
-    /// calendar event marking an invitation between Service users.
+    /// calendar event marking an invitation between Service users (§15.5.1,
+    /// §19.3.8).
     pub prop_internal_invite_flag: String,
     /// `QUOTE_CLASS` — HTML class of quoted previous messages. Listed in
     /// §3.1; no procedure of the current specification uses it.
@@ -297,6 +299,34 @@ pub struct PassConfig {
     /// `PASS_STATIC_BASE_URL` — optional base URL of static assets, desktop
     /// update manifests and agent instructions (§18.17).
     pub pass_static_base_url: Option<String>,
+}
+
+/// Deployment constants of the Calendar Client (§3.1, §19). `ICAL_PRODID`,
+/// `PROP_INTERNAL_INVITE_FLAG` and `SERVICE_MAIL_DOMAINS` are shared with
+/// the Mobile Client and are read from its [`MobileConfig`].
+#[derive(Debug, Clone, Default)]
+pub struct CalendarConfig {
+    /// `SIG_CONTEXT_NOTATION` (§17.6.3): the notation that carries the
+    /// calendar signature contexts (Appendix C.56).
+    pub sig_context_notation: String,
+    /// `PROP_ADDED_INTERNAL_ATTENDEES` — JSON property name of the list of
+    /// `{Email, AddressKeyPacket}` for newly invited Service users (§19.8.5).
+    pub prop_added_internal_attendees: String,
+    /// `ICAL_INTERNAL_REPLY_PROP` — the boolean `X-PM-` VEVENT property that
+    /// marks a REPLY between two Service users (§19.13.4).
+    pub ical_internal_reply_prop: String,
+    /// `CALENDAR_UID_DOMAIN` — the domain after `@` in new event UIDs
+    /// (§19.7.6).
+    pub calendar_uid_domain: String,
+    /// `CALENDAR_PUBLIC_LINK_BASE_URL` — HTTPS base URL of public calendar
+    /// feeds (§19.16.2).
+    pub calendar_public_link_base_url: String,
+    /// `BOOKING_PAGE_BASE_URL` — HTTPS base URL of public booking pages
+    /// (§19.22.1).
+    pub booking_page_base_url: String,
+    /// `BOOKING_CONFERENCE_FLAG_KEY` — JSON key of the "generate a
+    /// conference link" flag in booking-page content (§19.22.2).
+    pub booking_conference_flag_key: String,
 }
 
 /// Identifiers visible only between the Gateway and its Clients (§3.2).
@@ -554,6 +584,71 @@ pub mod limits {
         pub const LEAK_PREFIX_LEN: usize = 6;
         pub const DEFAULT_VAULT_NAME: &str = "Personal";
         pub const DEFAULT_VAULT_DESCRIPTION: &str = "Personal vault";
+    }
+
+    /// Calendar Client profile values (§19, Appendix B).
+    pub mod calendar {
+        use std::time::Duration;
+
+        /// User ID of calendar keys: a name only, no email (§19.6.1).
+        pub const KEY_USER_ID: &str = "Calendar key";
+        pub const PASSPHRASE_OCTETS: usize = 32;
+        pub const UID_RANDOM_OCTETS: usize = 21;
+        pub const UID_MAX: usize = 191;
+        /// *n* = 191 − 13 − 49 − 1 for the original part of a hash UID.
+        pub const HASH_UID_ORIGINAL_MAX: usize = 128;
+        pub const DEFAULT_EVENT_DURATION_MIN: i64 = 30;
+        pub const NAME_MAX: usize = 100;
+        pub const DESCRIPTION_MAX: usize = 255;
+        pub const EVENT_TITLE_MAX: usize = 255;
+        pub const EVENT_LOCATION_MAX: usize = 255;
+        pub const EVENT_DESCRIPTION_MAX: usize = 3000;
+        pub const LINK_PURPOSE_MAX: usize = 500;
+        pub const MEMBERS_MAX: usize = 49;
+        pub const LINKS_MAX: usize = 5;
+        pub const ATTENDEES_MAX: usize = 100;
+        pub const NOTIFICATIONS_MAX: usize = 10;
+        pub const DEFAULT_NOTIFICATIONS_MAX: usize = 5;
+        pub const SEQUENCE_MODULUS: i64 = 1 << 31;
+        pub const COUNT_MAX_OWN: i64 = 49;
+        pub const COUNT_MAX_INVITATION: i64 = 499;
+        pub const INTERVAL_MAX_DAILY: i64 = 999;
+        pub const INTERVAL_MAX_WEEKLY: i64 = 4999;
+        pub const INTERVAL_MAX_MONTHLY: i64 = 999;
+        pub const INTERVAL_MAX_YEARLY: i64 = 99;
+        /// Representable dates: 1970-01-01 to 2037-12-31 (§19.3.10).
+        pub const MIN_YEAR: i32 = 1970;
+        pub const MAX_YEAR: i32 = 2037;
+        pub const IMPORT_MAX_EVENTS: usize = 15_000;
+        pub const IMPORT_MAX_BYTES: usize = 10 * 1024 * 1024;
+        pub const IMPORT_BATCH: usize = 10;
+        pub const IMPORT_MIN_DELAY: Duration = Duration::from_millis(300);
+        pub const IMPORT_BACKOFF_FACTOR: f64 = 1.5;
+        pub const PAGE_SIZE: usize = 100;
+        pub const ID_PAGE: usize = 100;
+        pub const ALARM_PAGE: usize = 100;
+        pub const ALARM_MAX_ITERATIONS: usize = 100;
+        pub const ALARM_LOOKAHEAD: Duration = Duration::from_secs(2 * 24 * 3600);
+        pub const VTIMEZONE_BATCH: usize = 10;
+        pub const CANONICAL_BATCH: usize = 100;
+        pub const TOKEN_HEX: usize = 40;
+        pub const PUBLIC_LINK_CACHE_KEY_OCTETS: usize = 16;
+        pub const PUBLIC_LINK_SALT_OCTETS: usize = 8;
+        pub const PUBLIC_LINK_PASSPHRASE_KEY_OCTETS: usize = 32;
+        pub const BOOKING_SECRET_OCTETS: usize = 32;
+        pub const BOOKING_SALT_OCTETS: usize = 32;
+        pub const BOOKING_VERSION: i64 = 2;
+        pub const SUBSCRIPTION_STALE: Duration = Duration::from_secs(12 * 3600);
+        pub const SHARE_DEFAULT_PERMISSIONS: i64 = 96;
+        pub const TRIGGER_MAX_MINUTES: i64 = 9_999;
+        pub const TRIGGER_MAX_HOURS: i64 = 999;
+        pub const TRIGGER_MAX_DAYS: i64 = 6_999;
+        pub const TRIGGER_MAX_WEEKS: i64 = 999;
+        pub const INVITE_ATTACHMENT_NAME: &str = "invite.ics";
+        pub const IMPORT_EXTENSIONS: &[&str] = &["ics", "ical", "ifb", "icalendar"];
+        pub const DEFAULT_COLOR: &str = "#8080FF";
+        pub const DEFAULT_NAME: &str = "My calendar";
+        pub const HOLIDAYS_PRIORITY: i64 = 3;
     }
 
     /// Mobile Client profile values (§15, §16, Appendix B).

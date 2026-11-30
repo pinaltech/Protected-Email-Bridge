@@ -1,5 +1,5 @@
 //! SMTP submission tokens (§17.15). Mail submitted with a token is
-//! encrypted by the Service, not end to end (§19 item 39).
+//! encrypted by the Service, not end to end (§20 item 39).
 
 use serde::Deserialize;
 use serde_json::json;

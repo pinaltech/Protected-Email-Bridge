@@ -212,7 +212,7 @@ pub struct NewForwarding<'a> {
 
 /// Set up an external forwarding (`Type` 2): end-to-end encryption of the
 /// forwarder address is disabled first, because the Service has to read
-/// the mail (the user MUST be told, §19 item 37).
+/// the mail (the user MUST be told, §20 item 37).
 pub async fn create_external(
     km: &KeyManager,
     f: &NewForwarding<'_>,

@@ -1,6 +1,6 @@
 //! Password-protected messages, recipient side (§17.16). Every request is
 //! anonymous. The EO token is a bearer credential: it MUST NOT be logged or
-//! persisted beyond the reading session (§19 item 38).
+//! persisted beyond the reading session (§20 item 38).
 
 use pgp::composed::SignedPublicKey;
 use serde::Deserialize;
