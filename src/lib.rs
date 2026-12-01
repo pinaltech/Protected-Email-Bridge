@@ -37,6 +37,13 @@
 //!   alarms, iTIP invitations, sharing, public links, subscribed and holiday
 //!   calendars, availability, import and export, booking pages, video
 //!   conferencing and the calendar change logs (§19).
+//! * [`drive`] — the file-storage client profile: volumes, shares and the
+//!   node key tree, encrypted names, hash keys and lookup hashes, folders,
+//!   rename, move, copy and trash, draft-based block upload with verifier
+//!   tokens and signed manifests, verified download, revisions, sharing
+//!   with users and external invitations, password-protected public links
+//!   with SRP, bookmarks, devices, photos and albums, document nodes, the
+//!   per-volume change feed, settings and maintenance (§20).
 //! * [`keyops`] — key-level OpenPGP operations shared by both (key
 //!   versions, fingerprints, reformatting, v6 keys, forwardee keys).
 
@@ -46,6 +53,7 @@ pub mod auth;
 pub mod calendar;
 pub mod config;
 pub mod crypto;
+pub mod drive;
 pub mod error;
 pub mod fingerprint;
 pub mod gateway;

@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::util::b64;
 
-fn rng() -> rand08::rngs::ThreadRng {
+pub(crate) fn rng() -> rand08::rngs::ThreadRng {
     rand08::thread_rng()
 }
 
@@ -247,6 +247,18 @@ impl EncTarget<'_> {
     }
 }
 
+impl EncTarget<'_> {
+    /// Encrypt a session key to this component as a v6 PKESK (no
+    /// symmetric algorithm, for SEIPD v2 session keys, §20.6.2 item 4).
+    pub fn pkesk_v6(&self, sk: &SessionKey) -> Result<PublicKeyEncryptedSessionKey> {
+        let raw = RawSessionKey::from(sk.key.to_vec());
+        Ok(match self {
+            EncTarget::Subkey(k) => PublicKeyEncryptedSessionKey::from_session_key_v6(rng(), &raw, *k)?,
+            EncTarget::Primary(k) => PublicKeyEncryptedSessionKey::from_session_key_v6(rng(), &raw, *k)?,
+        })
+    }
+}
+
 /// Pick a key suitable for encryption from a public certificate.
 pub fn encryption_key(key: &SignedPublicKey) -> Result<EncTarget<'_>> {
     for sk in &key.public_subkeys {
@@ -265,12 +277,17 @@ pub fn encryption_key(key: &SignedPublicKey) -> Result<EncTarget<'_>> {
 pub struct SessionKey {
     pub algorithm: SymmetricKeyAlgorithm,
     pub key: Zeroizing<Vec<u8>>,
+    /// The key is used with AEAD (SEIPD v2, AES-256 with GCM): data packets
+    /// are SEIPD v2 and key packets are version-6 PKESKs (§20.6.2 items 3
+    /// and 4).
+    pub aead: bool,
 }
 
 impl std::fmt::Debug for SessionKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionKey")
             .field("algorithm", &self.algorithm)
+            .field("aead", &self.aead)
             .finish_non_exhaustive()
     }
 }
@@ -297,7 +314,7 @@ impl SessionKey {
     /// binary PKESK packet.
     pub fn encrypt_to(&self, key: &SignedPublicKey) -> Result<Vec<u8>> {
         let enc = encryption_key(key)?;
-        let pkesk = enc.pkesk(self)?;
+        let pkesk = if self.aead { enc.pkesk_v6(self)? } else { enc.pkesk(self)? };
         let mut out = Vec::new();
         pgp::packet::PacketTrait::to_writer_with_header(&pkesk, &mut out)?;
         Ok(out)
@@ -308,6 +325,16 @@ impl SessionKey {
         Self {
             algorithm: SymmetricKeyAlgorithm::AES256,
             key: Zeroizing::new(crate::util::random_bytes(32)),
+            aead: false,
+        }
+    }
+
+    /// A fresh random AES-256 session key for AEAD (GCM, SEIPD v2) use
+    /// (§20.6.2 item 3).
+    pub fn generate_aead() -> Self {
+        Self {
+            aead: true,
+            ..Self::generate()
         }
     }
 
@@ -328,15 +355,55 @@ impl SessionKey {
         Ok(Self {
             algorithm,
             key: Zeroizing::new(key.to_vec()),
+            aead: false,
         })
+    }
+
+    fn plain(&self) -> PlainSessionKey {
+        if self.aead {
+            PlainSessionKey::V6 {
+                key: RawSessionKey::from(self.key.to_vec()),
+            }
+        } else {
+            PlainSessionKey::V3_4 {
+                sym_alg: self.algorithm,
+                key: RawSessionKey::from(self.key.to_vec()),
+            }
+        }
     }
 
     /// Encrypt `data` with this session key, returning **only** the
     /// symmetrically encrypted data packet (no key packets, §15.5.4 step
     /// 3.2, §16.10.4).
     pub fn encrypt_data(&self, data: &[u8]) -> Result<Vec<u8>> {
+        self.encrypt_data_with(data, None)
+    }
+
+    /// Encrypt `data` with this session key (SEIPD v2 with GCM for an AEAD
+    /// key, SEIPD v1 otherwise), optionally signed inline by `signer`.
+    /// Returns only the encrypted data packet (file blocks and thumbnails,
+    /// §20.6.10).
+    pub fn encrypt_data_with(&self, data: &[u8], signer: Option<(&UnlockedKey, Option<&SigContext>)>) -> Result<Vec<u8>> {
+        if self.aead {
+            let mut builder = MessageBuilder::from_bytes("", data.to_vec()).seipd_v2(
+                rng(),
+                SymmetricKeyAlgorithm::AES256,
+                pgp::crypto::aead::AeadAlgorithm::Gcm,
+                pgp::crypto::aead::ChunkSize::default(),
+            );
+            builder.set_session_key(RawSessionKey::from(self.key.to_vec()))?;
+            if let Some((k, ctx)) = signer {
+                let sk = k.signing_key()?;
+                builder.sign_with_subpackets(sk, k.password(), HashAlgorithm::Sha256, subpacket_config(sk, ctx)?);
+            }
+            return Ok(builder.to_vec(rng())?);
+        }
         let mut builder = MessageBuilder::from_bytes("", data.to_vec()).seipd_v1(rng(), self.algorithm);
         builder.set_session_key(RawSessionKey::from(self.key.to_vec()))?;
+        if let Some((k, ctx)) = signer {
+            let sk = k.signing_key()?;
+            builder.sign_with_subpackets(sk, k.password(), HashAlgorithm::Sha256, subpacket_config(sk, ctx)?);
+        }
         Ok(builder.to_vec(rng())?)
     }
 
@@ -345,11 +412,7 @@ impl SessionKey {
     pub fn decrypt_data(&self, data: &[u8]) -> Result<Vec<u8>> {
         let bin = to_binary(data)?;
         let msg = Message::from_bytes(&bin[..])?;
-        let plain = PlainSessionKey::V3_4 {
-            sym_alg: self.algorithm,
-            key: RawSessionKey::from(self.key.to_vec()),
-        };
-        let msg = msg.decrypt_with_session_key(plain)?;
+        let msg = msg.decrypt_with_session_key(self.plain())?;
         let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
         Ok(msg.as_data_vec()?)
     }
@@ -390,11 +453,7 @@ impl SessionKey {
     pub fn decrypt_data_signed(&self, data: &[u8]) -> Result<Decrypted> {
         let bin = to_binary(data)?;
         let msg = Message::from_bytes(&bin[..])?;
-        let plain = PlainSessionKey::V3_4 {
-            sym_alg: self.algorithm,
-            key: RawSessionKey::from(self.key.to_vec()),
-        };
-        let msg = msg.decrypt_with_session_key(plain)?;
+        let msg = msg.decrypt_with_session_key(self.plain())?;
         let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
         let data = msg.as_data_vec()?;
         let signature = match &msg {
@@ -495,6 +554,12 @@ pub fn decrypt_with_password(data: &[u8], password: &[u8]) -> Result<Vec<u8>> {
 /// encryption subkey, §16.4.3 step 1) protected with `passphrase`, and
 /// return it armored and locked.
 pub fn generate_key(user_id: &str, passphrase: &[u8]) -> Result<String> {
+    generate_key_with(user_id, passphrase, false)
+}
+
+/// Like [`generate_key`]; with `aead` the key's preferences advertise
+/// SEIPD v2 with AES-256/GCM (file node keys, §20.6.2 item 1).
+pub fn generate_key_with(user_id: &str, passphrase: &[u8], aead: bool) -> Result<String> {
     use pgp::composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder};
     use pgp::crypto::ecc_curve::ECCCurve;
     let pass = String::from_utf8_lossy(passphrase).to_string();
@@ -516,11 +581,39 @@ pub fn generate_key(user_id: &str, passphrase: &[u8]) -> Result<String> {
             enc.build()
                 .map_err(|e| Error::Pgp(format!("key parameters: {e}")))?,
         ]);
+    if aead {
+        params
+            .feature_seipd_v2(true)
+            .preferred_symmetric_algorithms(smallvec::smallvec![SymmetricKeyAlgorithm::AES256])
+            .preferred_aead_algorithms(smallvec::smallvec![(
+                SymmetricKeyAlgorithm::AES256,
+                pgp::crypto::aead::AeadAlgorithm::Gcm
+            )]);
+    }
     let key = params
         .build()
         .map_err(|e| Error::Pgp(format!("key parameters: {e}")))?
         .generate(rng())?;
     Ok(key.to_armored_string(Default::default())?)
+}
+
+/// Whether a certificate's preferences advertise SEIPD v2 (AEAD) in the
+/// features of its user self-signatures (or a direct-key signature).
+pub fn prefers_aead(key: &SignedPublicKey) -> bool {
+    let from_users = key
+        .details
+        .users
+        .iter()
+        .flat_map(|u| u.signatures.iter())
+        .find_map(|s| s.features().map(|f| f.seipd_v2()));
+    from_users
+        .or_else(|| {
+            key.details
+                .direct_signatures
+                .iter()
+                .find_map(|s| s.features().map(|f| f.seipd_v2()))
+        })
+        .unwrap_or(false)
 }
 
 /// Re-protect an armored secret key: unlock it with `old` and lock it with
@@ -619,7 +712,7 @@ impl UnlockedKey {
         pw(&self.passphrase)
     }
 
-    fn signing_key(&self) -> Result<&dyn SigningKey> {
+    pub(crate) fn signing_key(&self) -> Result<&dyn SigningKey> {
         if self.key.primary_key.algorithm().can_sign() {
             return Ok(&self.key.primary_key);
         }
@@ -631,7 +724,7 @@ impl UnlockedKey {
         Err(Error::Pgp("key has no signing-capable component".into()))
     }
 
-    fn encryption_key(&self) -> Result<EncTarget<'_>> {
+    pub(crate) fn encryption_key(&self) -> Result<EncTarget<'_>> {
         for sk in &self.key.secret_subkeys {
             if sk.key.algorithm().can_encrypt() {
                 return Ok(EncTarget::Subkey(sk.key.public_key()));
@@ -653,11 +746,16 @@ impl UnlockedKey {
     fn decrypt_pkesk(&self, pkesk: &PublicKeyEncryptedSessionKey) -> Option<PlainSessionKey> {
         let values = pkesk.values().ok()?;
         let password = self.password();
+        let typ = if pkesk.version() == pgp::types::PkeskVersion::V6 {
+            EskType::V6
+        } else {
+            EskType::V3_4
+        };
         let try_key = |k: &dyn DecryptionKey, matches: bool| -> Option<PlainSessionKey> {
             if !matches {
                 return None;
             }
-            match k.decrypt(&password, values, EskType::V3_4) {
+            match k.decrypt(&password, values, typ) {
                 Ok(Ok(sk)) => Some(sk),
                 _ => None,
             }
@@ -846,13 +944,24 @@ impl KeyRing {
                 let parsed = pgp::packet::PacketParser::new(BufReader::new(pkt)).next();
                 if let Some(Ok(pgp::packet::Packet::PublicKeyEncryptedSessionKey(pkesk))) = parsed {
                     for k in &self.keys {
-                        if let Some(PlainSessionKey::V3_4 { sym_alg, ref key }) =
-                            k.decrypt_pkesk(&pkesk)
-                        {
-                            return Ok(SessionKey {
-                                algorithm: sym_alg,
-                                key: Zeroizing::new(key.as_ref().to_vec()),
-                            });
+                        match k.decrypt_pkesk(&pkesk) {
+                            Some(PlainSessionKey::V3_4 { sym_alg, ref key }) => {
+                                return Ok(SessionKey {
+                                    algorithm: sym_alg,
+                                    key: Zeroizing::new(key.as_ref().to_vec()),
+                                    aead: false,
+                                });
+                            }
+                            // A v6 PKESK does not carry the algorithm: the
+                            // session key is AES-256 with GCM (§20.6.2 item 4).
+                            Some(PlainSessionKey::V6 { ref key }) => {
+                                return Ok(SessionKey {
+                                    algorithm: SymmetricKeyAlgorithm::AES256,
+                                    key: Zeroizing::new(key.as_ref().to_vec()),
+                                    aead: true,
+                                });
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -881,6 +990,7 @@ impl KeyRing {
         let session = SessionKey {
             algorithm: SymmetricKeyAlgorithm::AES256,
             key: Zeroizing::new(builder.session_key().as_ref().to_vec()),
+            aead: false,
         };
         if sign {
             let sk = first.signing_key()?;
@@ -983,7 +1093,7 @@ pub fn signature_time() -> pgp::types::Timestamp {
     pgp::types::Timestamp::from_secs(now.clamp(0, u32::MAX as i64) as u32)
 }
 
-fn subpacket_config(
+pub(crate) fn subpacket_config(
     key: &dyn SigningKey,
     ctx: Option<&SigContext>,
 ) -> Result<pgp::composed::SubpacketConfig> {

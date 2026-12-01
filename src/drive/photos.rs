@@ -1,0 +1,431 @@
+//! Photos and albums (§20.18): the photo volume, photo uploads with
+//! capture time and content hash, de-duplication, tags and favourites,
+//! albums (create, rename, cover, delete, add, remove, transfer).
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use tokio::io::AsyncRead;
+
+use super::api::{
+    AlbumChildrenQuery, AlbumListing, AlbumPhoto, MoveEntry, MoveMultiple, PhotoQuery,
+    TimelinePhoto,
+};
+use super::crypt;
+use super::model::*;
+use super::tree::{Node, Root};
+use super::upload::{UploadParams, Uploaded};
+use super::{DriveClient, Signer, code, codes};
+use crate::config::limits::drive as limits;
+use crate::error::{Error, Result};
+
+/// The result of deleting an album (§20.18.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlbumDeletion {
+    Deleted,
+    /// 200302: the album holds photos outside the owner's timeline; save
+    /// them first, then delete with `delete_album_photos`.
+    HasForeignPhotos(Vec<String>),
+}
+
+fn album_entry(e: MoveEntry, signer: &Signer, adopt: bool) -> Value {
+    let mut v = json!({
+        "LinkID": e.link_id,
+        "Hash": e.hash,
+        "Name": e.name,
+        "NameSignatureEmail": signer.email(),
+        "NodePassphrase": e.node_passphrase,
+        "ContentHash": e.content_hash,
+    });
+    if adopt {
+        v["NodePassphraseSignature"] = json!(e.node_passphrase_signature);
+        v["SignatureEmail"] = json!(signer.email());
+    }
+    v
+}
+
+impl DriveClient {
+    /// The photo volume root, created when missing (§20.18.1).
+    pub async fn photo_root(&self) -> Result<Arc<Root>> {
+        if let Some(r) = self.photo_root_opt().await? {
+            return Ok(r);
+        }
+        let main = self.main_root().await?;
+        let Signer::Address {
+            address_id,
+            address_key_id,
+            key,
+            ..
+        } = self.address_signer(main.share.address_id.as_deref().unwrap_or_default())?
+        else {
+            unreachable!()
+        };
+        let (share, root, name, hash_key) = Self::root_payload(&key, limits::ROOT_FOLDER_NAME)?;
+        self.api
+            .create_photo_volume(
+                &json!({
+                    "AddressID": address_id,
+                    "AddressKeyID": address_key_id,
+                    "Key": share.armored_key,
+                    "Passphrase": share.passphrase_message,
+                    "PassphraseSignature": share.passphrase_signature,
+                }),
+                &json!({
+                    "Name": name,
+                    "NodeKey": root.armored_key,
+                    "NodePassphrase": root.passphrase_message,
+                    "NodePassphraseSignature": root.passphrase_signature,
+                    "NodeHashKey": hash_key,
+                }),
+            )
+            .await?;
+        self.photo_root_opt()
+            .await?
+            .ok_or_else(|| Error::NotFound("photo volume".into()))
+    }
+
+    /// Whether a photo named `name` with plaintext SHA-1 `sha1_hex` is
+    /// already in the timeline (§20.18.4). The content hash is computed
+    /// only when a name match remains.
+    pub async fn photo_is_duplicate(&self, name: &str, sha1_hex: &str) -> Result<bool> {
+        let root = self.photo_root().await?;
+        let h = root.node.hash_key()?.to_vec();
+        let name_hash = crypt::lookup_hash(&h, name);
+        let candidates: Vec<_> = self
+            .api
+            .photo_duplicates(&root.volume_id, std::slice::from_ref(&name_hash))
+            .await?
+            .into_iter()
+            .filter(|d| {
+                d.link_state == Some(link_state::ACTIVE)
+                    && d.link_id.is_some()
+                    && d.content_hash.is_some()
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let ch = crypt::content_hash_from_sha1(&h, sha1_hex);
+        Ok(candidates
+            .iter()
+            .any(|d| d.hash == name_hash && d.content_hash.as_deref() == Some(ch.as_str())))
+    }
+
+    /// Upload a photo into the timeline (§20.18.3). `params.photo` carries
+    /// the capture time, main photo and tags; XAttr media, location and
+    /// camera members go in `params.extra`.
+    pub async fn upload_photo<R: AsyncRead + Unpin>(
+        &self,
+        params: &UploadParams,
+        content: R,
+    ) -> Result<Uploaded> {
+        if params.photo.is_none() {
+            return Err(Error::Invalid("photo uploads need photo metadata".into()));
+        }
+        let root = self.photo_root().await?;
+        self.upload_file(&root.volume_id, root.node.link_id(), params, content)
+            .await
+    }
+
+    /// The timeline, one page.
+    pub async fn timeline(&self, q: &PhotoQuery) -> Result<Vec<TimelinePhoto>> {
+        let root = self.photo_root().await?;
+        self.api.photos(&root.volume_id, q).await
+    }
+
+    /// Update only the clear-text capture time.
+    pub async fn set_capture_time(&self, link: &str, capture_time: i64) -> Result<()> {
+        let root = self.photo_root().await?;
+        self.api
+            .set_capture_time(&root.volume_id, link, capture_time)
+            .await
+    }
+
+    /// Add (`add`) or remove tags.
+    pub async fn tag_photo(&self, link: &str, tags: &[i64], add: bool) -> Result<()> {
+        let root = self.photo_root().await?;
+        self.api.photo_tags(&root.volume_id, link, tags, add).await
+    }
+
+    /// The node plus its related photos.
+    async fn with_related(&self, vol: &str, link: &str) -> Result<Vec<Arc<Node>>> {
+        let n = self.node(vol, link).await?;
+        let mut out = vec![n.clone()];
+        if let Some(p) = &n.details.photo {
+            for r in &p.related_photos_link_ids {
+                out.push(self.node(vol, r).await?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Favourite a photo (§20.18.5). A photo of the user's own timeline is
+    /// favourited in place; one reached only through a shared album
+    /// (`vol` ≠ the user's photo volume) is copied into the timeline.
+    pub async fn favorite_photo(&self, vol: &str, link: &str) -> Result<Value> {
+        let root = self.photo_root().await?;
+        if vol == root.volume_id {
+            return self.api.favorite(vol, link, None).await;
+        }
+        let signer = self
+            .signer_for(&root.volume_id, root.node.link_id())
+            .await?;
+        let mut items = self.with_related(vol, link).await?.into_iter();
+        let main = items
+            .next()
+            .ok_or_else(|| Error::NotFound(link.to_string()))?;
+        let e = self.prepare_move(&main, &root.node, &signer)?;
+        let adopt = e.node_passphrase_signature.is_some();
+        let mut data = album_entry(e, &signer, adopt);
+        data.as_object_mut().map(|o| o.remove("LinkID"));
+        let mut related = Vec::new();
+        for r in items {
+            let e = self.prepare_move(&r, &root.node, &signer)?;
+            let adopt = e.node_passphrase_signature.is_some();
+            related.push(album_entry(e, &signer, adopt));
+        }
+        data["RelatedPhotos"] = json!(related);
+        self.api.favorite(vol, link, Some(&data)).await
+    }
+
+    // -- Albums (§20.18.6) ----------------------------------------------------
+
+    /// Create an album named `name` in the photo volume.
+    pub async fn create_album(&self, name: &str) -> Result<String> {
+        crypt::validate_name(name)?;
+        let root = self.photo_root().await?;
+        let rk = root.node.keys()?.key.clone();
+        let h = root.node.hash_key()?.to_vec();
+        let signer = self
+            .signer_for(&root.volume_id, root.node.link_id())
+            .await?;
+        if signer.is_anonymous() {
+            return Err(Error::NotAllowed("albums need an address".into()));
+        }
+        let new = crypt::generate_node_key(&[rk.public_key()], signer.name_key(&rk), false)?;
+        let (name_msg, _) = crypt::encrypt_new_name(name, &rk.public_key(), signer.name_key(&rk))?;
+        let (_, hash_key) = crypt::generate_hash_key(&new.key)?;
+        self.api
+            .create_album(
+                &root.volume_id,
+                false,
+                &json!({
+                    "Name": name_msg,
+                    "Hash": crypt::lookup_hash(&h, name),
+                    "NodeKey": new.armored_key,
+                    "NodePassphrase": new.passphrase_message,
+                    "NodePassphraseSignature": new.passphrase_signature,
+                    "SignatureEmail": signer.email(),
+                    "NodeHashKey": hash_key,
+                    "XAttr": null,
+                }),
+            )
+            .await
+    }
+
+    /// Rename an album and/or set its cover.
+    pub async fn update_album(
+        &self,
+        album: &str,
+        new_name: Option<&str>,
+        cover_link_id: Option<&str>,
+    ) -> Result<()> {
+        let root = self.photo_root().await?;
+        let vol = root.volume_id.clone();
+        let rename = match new_name {
+            Some(nn) => {
+                crypt::validate_name(nn)?;
+                let n = self.node(&vol, album).await?;
+                let sk = n
+                    .name_session_key
+                    .as_ref()
+                    .ok_or_else(|| Error::Crypto("the name session key is unavailable".into()))?;
+                let signer = self.signer_for(&vol, album).await?;
+                Some(json!({
+                    "Name": crypt::reencrypt_name(nn, sk, &n.parent_key.public_key(), signer.name_key(&n.parent_key))?,
+                    "Hash": crypt::lookup_hash(root.node.hash_key()?, nn),
+                    "OriginalHash": n.details.link.name_hash,
+                    "NameSignatureEmail": signer.email(),
+                }))
+            }
+            None => None,
+        };
+        let r = self
+            .api
+            .update_album(&vol, album, cover_link_id, rename.as_ref())
+            .await;
+        self.invalidate_node(&vol, album);
+        r
+    }
+
+    /// Delete an album. Without `delete_album_photos`, 200302 is reported
+    /// as [`AlbumDeletion::HasForeignPhotos`].
+    pub async fn delete_album(
+        &self,
+        album: &str,
+        delete_album_photos: bool,
+    ) -> Result<AlbumDeletion> {
+        let root = self.photo_root().await?;
+        match self
+            .api
+            .delete_album(&root.volume_id, album, delete_album_photos)
+            .await
+        {
+            Ok(()) => {
+                self.invalidate_node(&root.volume_id, album);
+                Ok(AlbumDeletion::Deleted)
+            }
+            Err(e) if code(&e) == Some(codes::ALBUM_FOREIGN_PHOTOS) => {
+                let ids = e
+                    .api()
+                    .and_then(|a| a.details.as_ref())
+                    .and_then(|d| d.get("ChildLinkIDs"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                Ok(AlbumDeletion::HasForeignPhotos(ids))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Every album of the photo volume.
+    pub async fn albums(&self) -> Result<Vec<AlbumListing>> {
+        let root = self.photo_root().await?;
+        let mut out = Vec::new();
+        let mut anchor: Option<String> = None;
+        loop {
+            let p = self.api.albums(&root.volume_id, anchor.as_deref()).await?;
+            out.extend(p.items);
+            match p.anchor_id {
+                Some(a) if p.more => anchor = Some(a),
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    /// Every child of an album, by capture time descending.
+    pub async fn album_photos(&self, vol: &str, album: &str) -> Result<Vec<AlbumPhoto>> {
+        let mut q = AlbumChildrenQuery::default();
+        let mut out = Vec::new();
+        loop {
+            let p = self.api.album_children(vol, album, &q).await?;
+            out.extend(p.items);
+            match p.anchor_id {
+                Some(a) if p.more => q.anchor_id = Some(a),
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    /// Add same-volume photos (with all their related photos) to an album,
+    /// in batches of 10 main photos (§20.18.6).
+    pub async fn add_to_album(
+        &self,
+        vol: &str,
+        album: &str,
+        photos: &[String],
+    ) -> Result<MultiStatus> {
+        let a = self.node(vol, album).await?;
+        let signer = self.signer_for(vol, album).await?;
+        let mut all = MultiStatus::default();
+        for batch in photos.chunks(limits::ALBUM_BATCH) {
+            let mut data = Vec::new();
+            for p in batch {
+                for n in self.with_related(vol, p).await? {
+                    let e = self.prepare_move(&n, &a, &signer)?;
+                    let adopt = e.node_passphrase_signature.is_some();
+                    data.push(album_entry(e, &signer, adopt));
+                }
+            }
+            let r = self.api.album_add(vol, album, &data).await?;
+            all.responses.extend(r.responses);
+        }
+        self.invalidate_node(vol, album);
+        Ok(all)
+    }
+
+    /// Remove photos from an album, in batches of 10.
+    pub async fn remove_from_album(
+        &self,
+        vol: &str,
+        album: &str,
+        photos: &[String],
+    ) -> Result<MultiStatus> {
+        let mut all = MultiStatus::default();
+        for batch in photos.chunks(limits::ALBUM_BATCH) {
+            let r = self.api.album_remove(vol, album, batch).await?;
+            all.responses.extend(r.responses);
+        }
+        self.invalidate_node(vol, album);
+        Ok(all)
+    }
+
+    /// Transfer photos (with their related photos) between the timeline
+    /// root and an album, or out of a deleted album.
+    pub async fn transfer_photos(
+        &self,
+        vol: &str,
+        photos: &[String],
+        target: &str,
+    ) -> Result<MultiStatus> {
+        let t = self.node(vol, target).await?;
+        let signer = self.signer_for(vol, target).await?;
+        let mut links = Vec::new();
+        let mut adopt = false;
+        for p in photos {
+            for n in self.with_related(vol, p).await? {
+                let e = self.prepare_move(&n, &t, &signer)?;
+                adopt |= e.node_passphrase_signature.is_some();
+                links.push(e);
+            }
+        }
+        let r = self
+            .api
+            .transfer_photos(
+                vol,
+                &MoveMultiple {
+                    parent_link_id: target.to_string(),
+                    name_signature_email: signer.email(),
+                    signature_email: if adopt { signer.email() } else { None },
+                    links,
+                },
+            )
+            .await;
+        for p in photos {
+            self.invalidate_node(vol, p);
+        }
+        r
+    }
+
+    /// Copy a photo from another volume (e.g. a shared album) into an album
+    /// or the timeline of the user (§20.18.6), with its related photos.
+    pub async fn copy_photo(
+        &self,
+        vol: &str,
+        link: &str,
+        target_vol: &str,
+        target: &str,
+    ) -> Result<String> {
+        let t = self.node(target_vol, target).await?;
+        let signer = self.signer_for(target_vol, target).await?;
+        let mut items = self.with_related(vol, link).await?.into_iter();
+        let main = items
+            .next()
+            .ok_or_else(|| Error::NotFound(link.to_string()))?;
+        let me = self.prepare_move(&main, &t, &signer)?;
+        let mut related = Vec::new();
+        for r in items {
+            let e = self.prepare_move(&r, &t, &signer)?;
+            related.push(json!({
+                "LinkID": e.link_id,
+                "Name": e.name,
+                "NodePassphrase": e.node_passphrase,
+                "Hash": e.hash,
+                "ContentHash": e.content_hash,
+            }));
+        }
+        let photos = json!({ "ContentHash": me.content_hash, "RelatedPhotos": related });
+        self.copy_node(vol, link, target_vol, target, None, Some(photos))
+            .await
+    }
+}

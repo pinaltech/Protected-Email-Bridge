@@ -329,6 +329,61 @@ pub struct CalendarConfig {
     pub booking_conference_flag_key: String,
 }
 
+/// Deployment constants of the File-Storage Client (§3.1, §20).
+#[derive(Debug, Clone, Default)]
+pub struct DriveConfig {
+    /// `FILE_API_BASE_URL` — base URL of the file-storage API (§20.3.1);
+    /// `None` (or blank) uses `API_BASE_URL`.
+    pub file_api_base_url: Option<String>,
+    /// `FILE_PRODUCT_TOKEN` — product token in the application-version
+    /// header of third-party clients (§20.3.2).
+    pub file_product_token: String,
+    /// `FILE_PUBLIC_LINK_BASE_URL` — base URL of public links: a link is
+    /// `<base>/urls/<token>#<password>` (§20.16.1).
+    pub file_public_link_base_url: String,
+    /// `API_ACCEPT_MEDIA_TYPE` — optional `Accept` media type (§20.3.1).
+    pub api_accept_media_type: Option<String>,
+    /// `DOC_MEDIA_TYPE` (§20.19).
+    pub doc_media_type: String,
+    /// `SHEET_MEDIA_TYPE` (§20.19).
+    pub sheet_media_type: String,
+    /// `EMPTY_FOLDER_PLACEHOLDER_NAME` (§20.12.12).
+    pub empty_folder_placeholder_name: String,
+    /// `SIG_CONTEXT_NOTATION` (§17.6.3): carries the file-storage signature
+    /// contexts (Appendix C.67).
+    pub sig_context_notation: String,
+    /// The identity of a client that is not a first-party build (§20.3.2).
+    /// `None` keeps the configured `x-pm-appversion`.
+    pub external_client: Option<ExternalClient>,
+    /// The `Language` header (§20.3.1); `None` sends `en`.
+    pub language: Option<String>,
+}
+
+/// The honest identification of a third-party file-storage client
+/// (§20.3.2): `external-<FILE_PRODUCT_TOKEN>-<name>@<version>[-<channel>][+<suffix>]`.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalClient {
+    /// Project identifier: lower-case letters and underscores.
+    pub name: String,
+    /// `<major>.<minor>.<patch>`.
+    pub version: String,
+    /// `stable`, `beta` or `alpha`.
+    pub channel: Option<String>,
+    /// Build metadata such as a short commit hash.
+    pub suffix: Option<String>,
+}
+
+impl DriveConfig {
+    /// The file-storage base URL: `FILE_API_BASE_URL`, else `api_base_url`.
+    pub fn base_url<'a>(&'a self, api_base_url: &'a str) -> &'a str {
+        self.file_api_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(api_base_url)
+    }
+}
+
 /// Identifiers visible only between the Gateway and its Clients (§3.2).
 #[derive(Debug, Clone)]
 pub struct LocalArtifacts {
@@ -649,6 +704,73 @@ pub mod limits {
         pub const DEFAULT_COLOR: &str = "#8080FF";
         pub const DEFAULT_NAME: &str = "My calendar";
         pub const HOLIDAYS_PRIORITY: i64 = 3;
+    }
+
+    /// File-Storage Client profile values (§20, Appendix B).
+    pub mod drive {
+        use std::time::Duration;
+
+        /// User ID of node and share keys (§20.6.2).
+        pub const KEY_USER_ID: &str = "Drive key";
+        /// Node and share passphrases and hash keys: B64 of 32 octets.
+        pub const SECRET_OCTETS: usize = 32;
+        pub const BLOCK_SIZE: usize = 4 * 1024 * 1024;
+        pub const BLOCK_MAX_ENCRYPTED: usize = 5_300_000;
+        pub const THUMBNAIL_MAX_ENCRYPTED: usize = 69_632;
+        pub const HD_THUMBNAIL_MAX_ENCRYPTED: usize = 1_052_672;
+        pub const XATTR_MAX: usize = 65_535;
+        pub const DRAFT_REVISION_LIFETIME: Duration = Duration::from_secs(14_400);
+        pub const UPLOAD_TOKEN_LIFETIME: Duration = Duration::from_secs(10_800);
+        pub const DOWNLOAD_TOKEN_LIFETIME: Duration = Duration::from_secs(1_800);
+        /// Small uploads: expected size below 128 KiB.
+        pub const SMALL_UPLOAD_MAX: usize = 128 * 1024;
+        /// `IntendedUploadSize` precision (§20.12.2).
+        pub const UPLOAD_SIZE_PRECISION: u64 = 100_000;
+        pub const NAME_MAX: usize = 255;
+        pub const ROOT_FOLDER_NAME: &str = "root";
+        pub const LINK_PASSWORD_LEN: usize = 12;
+        pub const SHARE_PASSWORD_SALT_OCTETS: usize = 16;
+        pub const LINK_MAX_EXPIRATION: Duration = Duration::from_secs(90 * 24 * 3600);
+        pub const INVITATION_MESSAGE_MAX: usize = 500;
+        pub const REVISION_PAGE: usize = 20;
+        pub const DETAILS_BATCH: usize = 100;
+        pub const THUMBNAIL_BATCH: usize = 30;
+        pub const UPLOAD_FILES: usize = 5;
+        pub const DOWNLOAD_FILES: usize = 5;
+        pub const UPLOAD_BLOCKS_PER_FILE: usize = 5;
+        pub const DOWNLOAD_BLOCKS_PER_FILE: usize = 10;
+        pub const BUFFERED_BLOCKS: usize = 15;
+        pub const THUMBNAIL_DOWNLOADS: usize = 10;
+        pub const METADATA_REQUESTS: usize = 15;
+        pub const CIRCUIT_429: usize = 50;
+        pub const CIRCUIT_5XX: usize = 10;
+        pub const CIRCUIT_PAUSE: Duration = Duration::from_secs(60);
+        pub const OFFLINE_PAUSE_AFTER: usize = 10;
+        pub const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
+        pub const STORAGE_TIMEOUT: Duration = Duration::from_secs(600);
+        pub const RETRY_AFTER_DEFAULT: Duration = Duration::from_secs(10);
+        pub const POLL_OWN_VOLUME: Duration = Duration::from_secs(30);
+        pub const POLL_OTHER_VOLUME: Duration = Duration::from_secs(60);
+        pub const POLL_CORE: Duration = Duration::from_secs(30);
+        pub const POLL_BACKGROUND: Duration = Duration::from_secs(600);
+        pub const POLL_BACKOFF: &[u32] = &[1, 1, 2, 3, 5, 8, 13];
+        pub const ACTIVITY_PING: Duration = Duration::from_secs(6 * 3600);
+        pub const AVAILABLE_NAME_BATCH: usize = 10;
+        pub const AVAILABLE_NAME_MAX: usize = 1000;
+        pub const RECENT_ITEMS_BATCH: usize = 50;
+        pub const ALBUM_BATCH: usize = 10;
+        pub const MIGRATION_BATCH: usize = 50;
+        pub const SHARE_INVITATIONS_PAGE: usize = 150;
+        pub const PHOTOS_PAGE: usize = 500;
+        pub const DOWNLOAD_RAPID_FAILURES: usize = 3;
+        pub const UPLOAD_BLOCK_RETRIES: usize = 3;
+        pub const EMPTY_FOLDER_MEDIA_TYPE: &str = "application/x-empty-directory";
+        pub const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
+        /// Content-key and name-tolerance cut-offs (§20.6.8, §20.6.13).
+        pub const UNSIGNED_NAME_BEFORE: i64 = 1_609_459_200; // 2021-01-01
+        pub const UNSIGNED_HASH_KEY_BEFORE: i64 = 1_627_776_000; // 2021-08-01
+        pub const CONTENT_KEY_ADDRESS_RETRY_BEFORE: i64 = 1_672_531_200; // 2023-01-01
+        pub const UNORDERED_BLOCK_SIZES_BEFORE: i64 = 1_735_689_600; // 2025-01-01
     }
 
     /// Mobile Client profile values (§15, §16, Appendix B).

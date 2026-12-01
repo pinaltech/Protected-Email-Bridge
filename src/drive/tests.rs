@@ -1,0 +1,865 @@
+//! Appendix E vectors (E.25–E.30) and end-to-end checks of the
+//! File-Storage Client against a stub of the Service and its storage.
+
+use super::crypt;
+use super::sharing::external_invitation_payload;
+use super::xattr::{block_sizes, intended_upload_size};
+use crate::util::{b64, b64_decode};
+
+const HASH_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+/// E.25: the HMAC key is the octets of the B64 string.
+#[test]
+fn e25_lookup_hash() {
+    let h = HASH_KEY.as_bytes();
+    let cases = [
+        ("Documents", "067558cbecb0fb7a275321185dc0deef7cb0e7fb835d43977ccb8c43b57b43b0"),
+        ("photo.jpg", "ec136a3a2cad8ce690bedc335cebf16756ea6910fd3f7d34a778cc79681728bd"),
+        ("photo (1).jpg", "cdf563fa753ae04a865603c5e5baf558ee54a249b1ad9bd45f876c99a3d4a6b3"),
+        ("R\u{e9}sum\u{e9}.pdf", "e539c67377c819b25c71b2c33c975b5e962614a0b67e34e8e20ee9ad470c2023"),
+    ];
+    for (name, want) in cases {
+        assert_eq!(crypt::lookup_hash(h, name), want, "{name}");
+    }
+}
+
+/// E.26.
+#[test]
+fn e26_content_hash() {
+    let plain = b"hello world\n";
+    assert_eq!(crypt::sha1_hex(plain), "22596363b3de40b06f981fb85d82312e8c0ed511");
+    assert_eq!(
+        crypt::content_hash(HASH_KEY.as_bytes(), plain),
+        "38d9eb38e7d756866c7d2857b196a3b798ad7f83eb1b7d081549b80dc6e88868"
+    );
+}
+
+/// E.27.
+#[test]
+fn e27_verifier_token() {
+    let code = b64_decode("gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8=").unwrap();
+    assert_eq!(code, (0x80u8..=0x9f).collect::<Vec<_>>());
+    let block = hex::decode("c15e0609101112131415161718191a1b1c1d1e1f").unwrap();
+    assert_eq!(
+        crypt::verifier_token(&code, &block),
+        "Qd+EipSUlJScnJyclJSUlIyMjIyUlZaXmJmam5ydnp8="
+    );
+}
+
+/// E.28.
+#[test]
+fn e28_manifest() {
+    let t1 = crypt::sha256(b"thumb-1");
+    let b1 = crypt::sha256(b"block-1");
+    let b2 = crypt::sha256(b"block-2");
+    assert_eq!(b64(t1), "vph0eIcUQuVMHMhf2jqxX1npn3weuM9XyTFivksZ/78=");
+    assert_eq!(b64(b1), "iaGpjnCfpnI3S0Y7vY1ZRv9PUwxeZb4HvxfvhHPsluk=");
+    assert_eq!(b64(b2), "JFNpVRSsK6TwbkCiDiDLx2t6bG2aQ4xKMOKs6jvjn1c=");
+    // Order of the inputs does not matter: thumbnails by type, blocks by index.
+    let m = crypt::manifest(&[(1, t1)], &[(2, b2), (1, b1)]);
+    assert_eq!(m.len(), 96);
+    assert_eq!(
+        hex::encode(m),
+        concat!(
+            "be987478871442e54c1cc85fda3ab15f59e99f7c1eb8cf57c93162be4b19ffbf",
+            "89a1a98e709fa672374b463bbd8d5946ff4f530c5e65be07bf17ef8473ec96e9",
+            "2453695514ac2ba4f06e40a20e20cbc76b7a6c6d9a438c4a30e2acea3be39f57"
+        )
+    );
+    assert!(crypt::manifest(&[], &[]).is_empty());
+}
+
+/// E.29.
+#[test]
+fn e29_external_invitation_payload() {
+    let sk: Vec<u8> = (0u8..32).collect();
+    assert_eq!(
+        String::from_utf8(external_invitation_payload("invitee@example.org", &sk)).unwrap(),
+        "invitee@example.org|AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    );
+}
+
+/// E.30.
+#[test]
+fn e30_block_sizes_and_intended_size() {
+    let cases: [(u64, &[u64], Option<u64>); 6] = [
+        (10_485_765, &[4_194_304, 4_194_304, 2_097_157], Some(10_400_000)),
+        (0, &[], None),
+        (99_999, &[99_999], None),
+        (100_000, &[100_000], None),
+        (100_001, &[100_001], Some(100_000)),
+        (1_234_567, &[1_234_567], Some(1_200_000)),
+    ];
+    for (size, sizes, intended) in cases {
+        assert_eq!(block_sizes(size), sizes, "{size}");
+        assert_eq!(intended_upload_size(Some(size)), intended, "{size}");
+    }
+    assert_eq!(intended_upload_size(None), None);
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end: a stateful fake Service with binary storage
+// ---------------------------------------------------------------------------
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use super::upload::UploadParams;
+use super::{DriveClient, Verification};
+use crate::api::types::Key;
+use crate::config::DriveConfig;
+use crate::crypto;
+use crate::mobile::account::keysetup;
+use crate::mobile::core::{Address, User};
+use crate::mobile::session::MobileSession;
+use crate::push::test_support;
+
+const PASS: &[u8] = b"salted-key-passphrase-31-octets";
+
+struct Req {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Req {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+    fn header(&self, k: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
+    }
+}
+
+type Handler = Arc<dyn Fn(&Req) -> (u16, Vec<u8>) + Send + Sync>;
+
+fn decode_chunked(mut b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(i) = b.windows(2).position(|w| w == b"\r\n") {
+        let n = usize::from_str_radix(std::str::from_utf8(&b[..i]).unwrap_or("0").trim(), 16).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&b[i + 2..i + 2 + n]);
+        b = &b[i + 2 + n + 2..];
+    }
+    out
+}
+
+async fn serve(handler: Handler) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = vec![0u8; 65536];
+                loop {
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let headers: Vec<(String, String)> = head
+                            .lines()
+                            .skip(1)
+                            .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())))
+                            .collect();
+                        let chunked = headers.iter().any(|(k, v)| k == "transfer-encoding" && v.contains("chunked"));
+                        let len: usize = headers
+                            .iter()
+                            .find(|(k, _)| k == "content-length")
+                            .and_then(|(_, v)| v.parse().ok())
+                            .unwrap_or(0);
+                        let rest = &buf[end + 4..];
+                        let complete = if chunked { rest.ends_with(b"0\r\n\r\n") } else { rest.len() >= len };
+                        if complete {
+                            let body = if chunked { decode_chunked(rest) } else { rest[..len].to_vec() };
+                            let mut first = head.lines().next().unwrap_or("").split(' ');
+                            let method = first.next().unwrap_or("").to_string();
+                            let target = first.next().unwrap_or("").to_string();
+                            let (path, q) = target.split_once('?').unwrap_or((&target, ""));
+                            let query = q
+                                .split('&')
+                                .filter_map(|kv| kv.split_once('='))
+                                .map(|(k, v)| {
+                                    (
+                                        percent_encoding::percent_decode_str(k).decode_utf8_lossy().to_string(),
+                                        percent_encoding::percent_decode_str(v).decode_utf8_lossy().to_string(),
+                                    )
+                                })
+                                .collect();
+                            let req = Req { method, path: path.to_string(), query, headers, body };
+                            let (status, resp) = handler(&req);
+                            let head = format!(
+                                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes()).await;
+                            let _ = sock.write_all(&resp).await;
+                            return;
+                        }
+                    }
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            });
+        }
+    });
+    base
+}
+
+#[derive(Default)]
+struct Rev {
+    link: String,
+    code: Vec<u8>,
+    tokens: HashMap<i64, String>,
+    blocks: BTreeMap<i64, String>,
+    thumbs: BTreeMap<i64, String>,
+}
+
+#[derive(Default)]
+struct Fake {
+    base: String,
+    n: usize,
+    volume_created: bool,
+    share: Value,
+    root: String,
+    links: BTreeMap<String, Value>,
+    revs: HashMap<String, Rev>,
+    storage: HashMap<String, Vec<u8>>,
+    pending_uploads: HashMap<String, (String, Option<i64>, Option<i64>)>,
+    shares: HashMap<String, Value>,
+    invitations: Vec<Value>,
+    events: Vec<Value>,
+    friend_key: String,
+    log: Vec<String>,
+    /// Signed SRP modulus (E.1) and the link state.
+    signed_modulus: String,
+    urls: HashMap<String, Value>,
+    srp_b: Option<num_bigint::BigUint>,
+    link_uid: String,
+}
+
+fn ok(v: Value) -> (u16, Vec<u8>) {
+    let mut v = v;
+    if v.get("Code").is_none() {
+        v["Code"] = json!(1000);
+    }
+    (200, serde_json::to_vec(&v).unwrap())
+}
+
+fn err(status: u16, code: i64, details: Value) -> (u16, Vec<u8>) {
+    (status, serde_json::to_vec(&json!({"Code": code, "Error": "x", "Details": details})).unwrap())
+}
+
+/// The part named `name` of a multipart body.
+fn multipart_part(body: &[u8], name: &str) -> Option<Vec<u8>> {
+    let marker = format!("name=\"{name}\"");
+    let i = body.windows(marker.len()).position(|w| w == marker.as_bytes())?;
+    let start = i + body[i..].windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let end = start + body[start..].windows(4).position(|w| w == b"\r\n--")?;
+    Some(body[start..end].to_vec())
+}
+
+impl Fake {
+    fn id(&mut self, p: &str) -> String {
+        self.n += 1;
+        format!("{p}{}", self.n)
+    }
+
+    fn event(&mut self, kind: i64, link: &str) {
+        let parent = self.links.get(link).and_then(|l| l["Link"]["ParentLinkID"].as_str().map(str::to_string));
+        self.events.push(json!({"EventID": format!("E{}", self.events.len() + 1), "EventType": kind,
+            "Link": {"LinkID": link, "ParentLinkID": parent, "IsShared": false, "IsTrashed": false}}));
+    }
+
+    fn name_taken(&self, parent: &str, hash: &str) -> Option<String> {
+        self.links.iter().find_map(|(id, l)| {
+            (l["Link"]["ParentLinkID"] == parent && l["Link"]["NameHash"] == hash && l["Link"]["State"] != 2).then(|| id.clone())
+        })
+    }
+
+    fn storage_links(&mut self, rev: &str, blocks: &[Value], thumbs: &[Value]) -> Value {
+        let mut ul = Vec::new();
+        for b in blocks {
+            let idx = b["Index"].as_i64().unwrap();
+            let token = b["Verifier"]["Token"].as_str().unwrap().to_string();
+            self.revs.get_mut(rev).unwrap().tokens.insert(idx, token);
+            let t = self.id("T");
+            self.pending_uploads.insert(t.clone(), (rev.to_string(), Some(idx), None));
+            ul.push(json!({"Index": idx, "BareURL": format!("{}/storage/up", self.base), "Token": t}));
+        }
+        let mut tl = Vec::new();
+        for th in thumbs {
+            let ty = th["Type"].as_i64().unwrap();
+            let t = self.id("T");
+            self.pending_uploads.insert(t.clone(), (rev.to_string(), None, Some(ty)));
+            tl.push(json!({"ThumbnailType": ty, "BareURL": format!("{}/storage/up", self.base), "Token": t}));
+        }
+        json!({"UploadLinks": ul, "ThumbnailLinks": tl})
+    }
+
+    fn handle(&mut self, r: &Req) -> (u16, Vec<u8>) {
+        self.log.push(format!("{} {}", r.method, r.path));
+        let mut path = r.path.clone();
+        let unauth = path.starts_with("/drive/unauth/");
+        if unauth {
+            // Link sessions carry the link credentials (§20.16.4).
+            assert_eq!(r.header("x-pm-uid"), Some(self.link_uid.as_str()));
+            assert_eq!(r.header("authorization"), Some("Bearer link-token"));
+            path = path.replacen("/drive/unauth/", "/drive/", 1);
+        }
+        let p: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let body = r.json();
+        if unauth && r.method == "POST" && p.len() == 5 && p[4] == "links" {
+            return self.unauth_details(&body);
+        }
+        match (r.method.as_str(), p.as_slice()) {
+            ("GET", ["drive", "v2", "shares", "my-files"]) => {
+                if !self.volume_created {
+                    return err(422, 2501, Value::Null);
+                }
+                let root = self.links[&self.root].clone();
+                ok(json!({"Volume": {"VolumeID": "V1"}, "Share": self.share, "Link": root}))
+            }
+            ("POST", ["drive", "volumes"]) => {
+                self.volume_created = true;
+                self.root = "R0".into();
+                self.share = json!({"ShareID": "S0", "CreatorEmail": "me@s.org", "Key": body["ShareKey"],
+                    "Passphrase": body["SharePassphrase"], "PassphraseSignature": body["SharePassphraseSignature"],
+                    "AddressID": body["AddressID"]});
+                self.links.insert("R0".into(), json!({
+                    "Link": {"LinkID": "R0", "Type": 1, "ParentLinkID": null, "State": 1, "CreateTime": 1_800_000_000,
+                        "Name": body["FolderName"], "NameHash": null, "NodeKey": body["FolderKey"],
+                        "NodePassphrase": body["FolderPassphrase"], "NodePassphraseSignature": body["FolderPassphraseSignature"],
+                        "SignatureEmail": "me@s.org", "NameSignatureEmail": "me@s.org"},
+                    "Folder": {"NodeHashKey": body["FolderHashKey"], "XAttr": null},
+                    "Sharing": {"ShareID": "S0", "ShareURLID": null}}));
+                ok(json!({"Volume": {"VolumeID": "V1", "Share": {"ShareID": "S0", "LinkID": "R0"}}}))
+            }
+            ("POST", ["drive", "v2", "volumes", _, "links"]) => {
+                let ids: Vec<String> = serde_json::from_value(body["LinkIDs"].clone()).unwrap_or_default();
+                let links: Vec<Value> = ids.iter().filter_map(|i| self.links.get(i).cloned()).collect();
+                ok(json!({"Links": links}))
+            }
+            ("GET", ["drive", "v2", "volumes", _, "folders", f, "children"]) => {
+                let ids: Vec<String> = self
+                    .links
+                    .iter()
+                    .filter(|(_, l)| l["Link"]["ParentLinkID"] == *f)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                ok(json!({"LinkIDs": ids, "AnchorID": null, "More": false}))
+            }
+            ("POST", ["drive", "v2", "volumes", _, "folders"]) => {
+                let parent = body["ParentLinkID"].as_str().unwrap().to_string();
+                if let Some(c) = self.name_taken(&parent, body["Hash"].as_str().unwrap()) {
+                    return err(422, 2500, json!({"ConflictLinkID": c}));
+                }
+                let id = self.id("F");
+                self.links.insert(id.clone(), json!({
+                    "Link": {"LinkID": id, "Type": 1, "ParentLinkID": parent, "State": 1, "CreateTime": 1_800_000_000,
+                        "Name": body["Name"], "NameHash": body["Hash"], "NodeKey": body["NodeKey"],
+                        "NodePassphrase": body["NodePassphrase"], "NodePassphraseSignature": body["NodePassphraseSignature"],
+                        "SignatureEmail": body["SignatureAddress"], "NameSignatureEmail": body["SignatureAddress"]},
+                    "Folder": {"NodeHashKey": body["NodeHashKey"], "XAttr": body["XAttr"]}}));
+                self.event(1, &id);
+                ok(json!({"Folder": {"ID": id}}))
+            }
+            ("POST", ["drive", "v2", "volumes", _, "files"]) => {
+                let parent = body["ParentLinkID"].as_str().unwrap().to_string();
+                if let Some(c) = self.name_taken(&parent, body["Hash"].as_str().unwrap()) {
+                    return err(422, 2500, json!({"ConflictLinkID": c}));
+                }
+                let id = self.id("L");
+                let rev = self.id("RV");
+                self.links.insert(id.clone(), json!({
+                    "Link": {"LinkID": id, "Type": 2, "ParentLinkID": parent, "State": 0, "CreateTime": 1_800_000_000,
+                        "Name": body["Name"], "NameHash": body["Hash"], "NodeKey": body["NodeKey"],
+                        "NodePassphrase": body["NodePassphrase"], "NodePassphraseSignature": body["NodePassphraseSignature"],
+                        "SignatureEmail": body["SignatureAddress"], "NameSignatureEmail": body["SignatureAddress"]},
+                    "File": {"ActiveRevision": null, "ContentKeyPacket": body["ContentKeyPacket"],
+                        "ContentKeyPacketSignature": body["ContentKeyPacketSignature"], "MediaType": body["MIMEType"]}}));
+                self.revs.insert(rev.clone(), Rev { link: id.clone(), code: crate::util::random_bytes(32), ..Default::default() });
+                ok(json!({"File": {"ID": id, "RevisionID": rev, "ClientUID": body["ClientUID"]}}))
+            }
+            ("GET", ["drive", "v2", "volumes", _, "links", l, "revisions", rev, "verification"]) => {
+                let code = b64(&self.revs[*rev].code);
+                let ckp = self.links[*l]["File"]["ContentKeyPacket"].clone();
+                ok(json!({"VerificationCode": code, "ContentKeyPacket": ckp}))
+            }
+            ("POST", ["drive", "blocks"]) => {
+                let rev = body["RevisionID"].as_str().unwrap().to_string();
+                let bl = body["BlockList"].as_array().cloned().unwrap_or_default();
+                let tl = body["ThumbnailList"].as_array().cloned().unwrap_or_default();
+                assert!(bl.iter().all(|b| b["EncSignature"].is_string()), "authenticated uploads carry EncSignature");
+                let v = self.storage_links(&rev, &bl, &tl);
+                ok(v)
+            }
+            ("POST", ["storage", "up"]) => {
+                let token = r.header("pm-storage-token").unwrap_or_default().to_string();
+                let Some((rev, idx, ty)) = self.pending_uploads.remove(&token) else {
+                    return err(404, 2501, Value::Null);
+                };
+                let data = multipart_part(&r.body, "Block").expect("Block part");
+                let sid = self.id("B");
+                self.storage.insert(sid.clone(), data.clone());
+                let rv = self.revs.get_mut(&rev).unwrap();
+                if let Some(i) = idx {
+                    // The Service checks the verifier token (§20.12.4).
+                    assert_eq!(crypt::verifier_token(&rv.code, &data), rv.tokens[&i], "verifier token");
+                    rv.blocks.insert(i, sid);
+                } else {
+                    rv.thumbs.insert(ty.unwrap(), sid);
+                }
+                ok(json!({}))
+            }
+            ("PUT", ["drive", "v2", "volumes", _, "files", l, "revisions", rev]) => {
+                let rv = &self.revs[*rev];
+                assert_eq!(rv.link, *l);
+                let thumbs: Vec<Value> = rv
+                    .thumbs
+                    .iter()
+                    .map(|(t, s)| json!({"ThumbnailID": s, "Type": t, "Hash": b64(crypt::sha256(&self.storage[s])), "EncryptedSize": self.storage[s].len()}))
+                    .collect();
+                let link = self.links.get_mut(*l).unwrap();
+                link["Link"]["State"] = json!(1);
+                link["File"]["ActiveRevision"] = json!({"RevisionID": rev, "CreateTime": 1, "ManifestSignature": body["ManifestSignature"],
+                    "XAttr": body["XAttr"], "SignatureEmail": body["SignatureAddress"], "Thumbnails": thumbs});
+                self.event(2, l);
+                ok(json!({}))
+            }
+            ("GET", ["drive", "v2", "volumes", _, "files", l, "revisions", rev]) => {
+                let rv = &self.revs[*rev];
+                let from: i64 = r.query.get("FromBlockIndex").and_then(|v| v.parse().ok()).unwrap_or(1);
+                let size: usize = r.query.get("PageSize").and_then(|v| v.parse().ok()).unwrap_or(20);
+                let mut blocks = Vec::new();
+                let entries: Vec<(i64, String)> = rv.blocks.range(from..).take(size).map(|(i, s)| (*i, s.clone())).collect();
+                let ar = self.links[*l]["File"]["ActiveRevision"].clone();
+                for (i, s) in entries {
+                    let t = self.id("D");
+                    self.pending_uploads.insert(t.clone(), (s.clone(), None, None));
+                    blocks.push(json!({"Index": i, "Hash": b64(crypt::sha256(&self.storage[&s])),
+                        "BareURL": format!("{}/storage/down", self.base), "Token": t}));
+                }
+                ok(json!({"Revision": {"ID": rev, "State": 1, "ManifestSignature": ar["ManifestSignature"],
+                    "SignatureEmail": ar["SignatureEmail"], "XAttr": ar["XAttr"],
+                    "Thumbnails": ar["Thumbnails"], "Blocks": blocks}}))
+            }
+            ("POST", ["drive", "volumes", _, "thumbnails"]) => {
+                let ids: Vec<String> = serde_json::from_value(body["ThumbnailIDs"].clone()).unwrap();
+                let mut out = Vec::new();
+                for id in ids {
+                    let t = self.id("D");
+                    self.pending_uploads.insert(t.clone(), (id.clone(), None, None));
+                    out.push(json!({"ThumbnailID": id, "BareURL": format!("{}/storage/down", self.base), "Token": t}));
+                }
+                ok(json!({"Thumbnails": out, "Errors": []}))
+            }
+            ("GET", ["storage", "down"]) => {
+                let token = r.header("pm-storage-token").unwrap_or_default().to_string();
+                assert!(r.header("authorization").is_none() && r.header("x-pm-uid").is_none(), "no session headers on storage");
+                match self.pending_uploads.remove(&token) {
+                    Some((sid, _, _)) => (200, self.storage[&sid].clone()),
+                    None => err(404, 2501, Value::Null),
+                }
+            }
+            ("PUT", ["drive", "v2", "volumes", _, "links", l, "rename"]) => {
+                let link = self.links.get_mut(*l).unwrap();
+                if body["OriginalHash"] != link["Link"]["NameHash"] {
+                    return err(422, 2000, Value::Null);
+                }
+                link["Link"]["Name"] = body["Name"].clone();
+                link["Link"]["NameHash"] = body["Hash"].clone();
+                self.event(3, l);
+                ok(json!({}))
+            }
+            ("PUT", ["drive", "v2", "volumes", _, "links", l, "move"]) => {
+                assert!(body.get("NodePassphraseSignature").is_none(), "non-anonymous nodes keep their signature");
+                let link = self.links.get_mut(*l).unwrap();
+                link["Link"]["ParentLinkID"] = body["ParentLinkID"].clone();
+                link["Link"]["Name"] = body["Name"].clone();
+                link["Link"]["NameHash"] = body["Hash"].clone();
+                link["Link"]["NodePassphrase"] = body["NodePassphrase"].clone();
+                self.event(3, l);
+                ok(json!({}))
+            }
+            ("POST", ["drive", "v2", "volumes", _, "trash_multiple"]) => {
+                let ids: Vec<String> = serde_json::from_value(body["LinkIDs"].clone()).unwrap();
+                let mut resp = Vec::new();
+                for id in ids {
+                    if let Some(l) = self.links.get_mut(&id) {
+                        l["Link"]["State"] = json!(2);
+                        l["Link"]["TrashTime"] = json!(5);
+                        resp.push(json!({"LinkID": id, "Response": {"Code": 1000}}));
+                        self.event(3, &id);
+                    } else {
+                        resp.push(json!({"LinkID": id, "Response": {"Code": 2501}}));
+                    }
+                }
+                ok(json!({"Code": 1001, "Responses": resp}))
+            }
+            ("POST", ["drive", "volumes", _, "shares"]) => {
+                let id = self.id("SH");
+                let root = body["RootLinkID"].as_str().unwrap().to_string();
+                self.shares.insert(id.clone(), json!({"ShareID": id, "VolumeID": "V1", "LinkID": root, "Type": 2, "State": 1,
+                    "Creator": "me@s.org", "Key": body["ShareKey"], "Passphrase": body["SharePassphrase"],
+                    "PassphraseSignature": body["SharePassphraseSignature"], "AddressID": body["AddressID"],
+                    "PassphraseKeyPacket": body["PassphraseKeyPacket"], "NameKeyPacket": body["NameKeyPacket"]}));
+                self.links.get_mut(&root).unwrap()["Sharing"] = json!({"ShareID": id, "ShareURLID": null});
+                ok(json!({"Share": {"ID": id, "EditorsCanShare": false}}))
+            }
+            ("GET", ["drive", "shares", s]) => match self.shares.get(*s) {
+                Some(v) => ok(v.clone()),
+                None => err(422, 2501, Value::Null),
+            },
+            ("GET", ["drive", "v2", "shares", _, "members"]) => ok(json!({"Members": []})),
+            ("GET", ["drive", "v2", "shares", _, "invitations"]) => ok(json!({"Invitations": self.invitations})),
+            ("GET", ["drive", "v2", "shares", _, "external-invitations"]) => ok(json!({"ExternalInvitations": []})),
+            ("POST", ["drive", "v2", "shares", _, "invitations"]) => {
+                let mut inv = body["Invitation"].clone();
+                inv["InvitationID"] = json!(self.id("I"));
+                inv["State"] = json!(1);
+                self.invitations.push(inv.clone());
+                ok(json!({"Invitation": inv}))
+            }
+            ("GET", ["core", "v4", "keys", "all"]) => {
+                if r.query.get("Email").map(String::as_str) == Some("friend@s.org") {
+                    ok(json!({"Address": {"Keys": [{"Flags": 3, "PublicKey": self.friend_key, "Primary": 1}]}}))
+                } else {
+                    err(422, 33102, Value::Null)
+                }
+            }
+            ("GET", ["auth", "v4", "modulus"]) => ok(json!({"Modulus": self.signed_modulus, "ModulusID": "M1"})),
+            ("POST", ["drive", "shares", sh, "urls"]) => {
+                let mut u = body.clone();
+                u["ShareURLID"] = json!(self.id("U"));
+                u["ShareID"] = json!(sh);
+                u["Token"] = json!("TOKEN1");
+                u["PublicUrl"] = json!("https://drive.test/urls/TOKEN1");
+                self.urls.insert("TOKEN1".into(), u.clone());
+                ok(json!({"ShareURL": u}))
+            }
+            ("GET", ["drive", "shares", _, "urls"]) => ok(json!({"ShareURLs": self.urls.values().cloned().collect::<Vec<_>>()})),
+            ("GET", ["drive", "urls", t, "info"]) => {
+                let u = self.urls[*t].clone();
+                let (n, k, v) = srp_group(&u);
+                let b = num_bigint::BigUint::from_bytes_le(&crate::util::random_bytes(255));
+                let big_b = (&k * &v + num_bigint::BigUint::from(2u32).modpow(&b, &n)) % &n;
+                self.srp_b = Some(b);
+                ok(json!({"Modulus": self.signed_modulus, "ServerEphemeral": b64(le256(&big_b)),
+                    "UrlPasswordSalt": u["UrlPasswordSalt"], "SRPSession": "sess", "Version": 4,
+                    "Flags": u["Flags"], "VendorType": 0}))
+            }
+            ("POST", ["drive", "urls", t, "auth"]) => {
+                let u = self.urls[*t].clone();
+                let (n, k, v) = srp_group(&u);
+                let b = self.srp_b.take().unwrap();
+                let a_hat = b64_decode(body["ClientEphemeral"].as_str().unwrap()).unwrap();
+                let a = num_bigint::BigUint::from_bytes_le(&a_hat);
+                let big_b = (&k * &v + num_bigint::BigUint::from(2u32).modpow(&b, &n)) % &n;
+                let b_hat = le256(&big_b);
+                let uu = num_bigint::BigUint::from_bytes_le(&crate::srp::expand_hash(&[a_hat.clone(), b_hat.clone()].concat()));
+                let s_hat = le256(&(a * v.modpow(&uu, &n)).modpow(&b, &n));
+                let m1 = crate::srp::expand_hash(&[a_hat.clone(), b_hat, s_hat.clone()].concat());
+                if b64(&m1) != body["ClientProof"].as_str().unwrap() {
+                    return err(422, 2026, Value::Null);
+                }
+                let m2 = crate::srp::expand_hash(&[a_hat, m1, s_hat].concat());
+                // The visitor's passphrase: the SKESK with the data packet.
+                let share = self.shares[u["ShareID"].as_str().unwrap()].clone();
+                let bin = crypto::to_binary(share["Passphrase"].as_str().unwrap().as_bytes()).unwrap();
+                let (_, data) = crypto::split_message(&bin).unwrap();
+                let msg = [b64_decode(u["SharePassphraseKeyPacket"].as_str().unwrap()).unwrap(), data].concat();
+                self.link_uid = "link-uid".into();
+                ok(json!({"UID": "link-uid", "ServerProof": b64(m2), "AccessToken": "link-token", "TokenType": "Bearer",
+                    "ExpiresIn": 3600, "Share": {"VolumeID": "V1", "LinkID": share["LinkID"],
+                    "SharePasswordSalt": u["SharePasswordSalt"], "SharePassphrase": crypto::armor_message(&msg, None).unwrap(),
+                    "ShareKey": share["Key"], "PublicPermissions": u["Permissions"]}}))
+            }
+            ("GET", ["drive", "volumes", _, "events", "latest"]) => ok(json!({"EventID": format!("E{}", self.events.len())})),
+            ("GET", ["drive", "v2", "volumes", _, "events", e]) => {
+                let from: usize = e.trim_start_matches('E').parse().unwrap_or(0);
+                let evs: Vec<Value> = self.events.iter().skip(from).cloned().collect();
+                ok(json!({"Events": evs, "EventID": format!("E{}", self.events.len()), "More": false, "Refresh": false,
+                    "ConvertibleExternalInvitations": []}))
+            }
+            _ => err(404, 0, json!({"path": r.path})),
+        }
+    }
+}
+
+impl Fake {
+    /// Details in a link session: the shared root's name and passphrase are
+    /// served with the share's key packets (§20.6.1).
+    fn unauth_details(&self, body: &Value) -> (u16, Vec<u8>) {
+        let ids: Vec<String> = serde_json::from_value(body["LinkIDs"].clone()).unwrap_or_default();
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(mut l) = self.links.get(&id).cloned() else { continue };
+            if let Some(sh) = self.shares.values().find(|s| s["LinkID"] == id.as_str()) {
+                for (field, packet) in [("Name", "NameKeyPacket"), ("NodePassphrase", "PassphraseKeyPacket")] {
+                    let bin = crypto::to_binary(l["Link"][field].as_str().unwrap().as_bytes()).unwrap();
+                    let (_, data) = crypto::split_message(&bin).unwrap();
+                    let msg = [b64_decode(sh[packet].as_str().unwrap()).unwrap(), data].concat();
+                    l["Link"][field] = json!(crypto::armor_message(&msg, None).unwrap());
+                }
+            }
+            out.push(l);
+        }
+        ok(json!({"Links": out}))
+    }
+}
+
+/// 256-octet little-endian.
+fn le256(n: &num_bigint::BigUint) -> Vec<u8> {
+    let mut v = n.to_bytes_le();
+    v.resize(256, 0);
+    v
+}
+
+const E1_MODULUS: &str = concat!(
+    "W2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7Pk",
+    "Nvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJ",
+    "Z/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA",
+    "2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2",
+    "+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ=="
+);
+
+/// (N, k, v) of the link verifier.
+fn srp_group(u: &Value) -> (num_bigint::BigUint, num_bigint::BigUint, num_bigint::BigUint) {
+    let n_le = b64_decode(E1_MODULUS).unwrap();
+    let n = num_bigint::BigUint::from_bytes_le(&n_le);
+    let k = num_bigint::BigUint::from_bytes_le(&crate::srp::expand_hash(&[le256(&2u32.into()), n_le].concat())) % &n;
+    let v = num_bigint::BigUint::from_bytes_le(&b64_decode(u["SRPVerifier"].as_str().unwrap()).unwrap());
+    (n, k, v)
+}
+
+fn account() -> (User, Address) {
+    let uk = crypto::generate_key("u <u@s.org>", PASS).unwrap();
+    let user = User {
+        id: "u1".into(),
+        keys: vec![Key { id: "uk".into(), private_key: uk, primary: true, active: true, flags: 3, ..Default::default() }],
+        ..Default::default()
+    };
+    let ring = crate::keys::unlock_user_keyring(&user.keys, PASS).unwrap();
+    let ak = keysetup::generate_address_key("a1", "me@s.org", &ring, None).unwrap();
+    let address = Address {
+        id: "a1".into(),
+        email: "me@s.org".into(),
+        send: 1,
+        receive: 1,
+        status: 1,
+        keys: vec![Key {
+            id: "ak".into(),
+            private_key: ak.private_key,
+            token: ak.token,
+            signature: ak.signature,
+            primary: true,
+            active: true,
+            flags: 3,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    (user, address)
+}
+
+async fn setup() -> (DriveClient, Arc<Mutex<Fake>>, Arc<crate::config::DeploymentConfig>) {
+    let fake = Arc::new(Mutex::new(Fake::default()));
+    let friend = crypto::generate_key("friend <friend@s.org>", b"x").unwrap();
+    fake.lock().unwrap().friend_key = crypto::armored_public_key(&crypto::parse_secret_key(friend.as_bytes()).unwrap().to_public_key()).unwrap();
+    let f2 = fake.clone();
+    let base = serve(Arc::new(move |r: &Req| f2.lock().unwrap().handle(r))).await;
+    fake.lock().unwrap().base = base.clone();
+    // A clear-signed E.1 modulus (§5.1.2).
+    let mk = crypto::generate_key("modulus", b"m").unwrap();
+    let msk = crypto::parse_secret_key(mk.as_bytes()).unwrap();
+    let signed = pgp::composed::CleartextSignedMessage::sign(
+        rand08::thread_rng(),
+        E1_MODULUS,
+        &msk.primary_key,
+        &pgp::types::Password::from(&b"m"[..]),
+    )
+    .unwrap()
+    .to_armored_string(Default::default())
+    .unwrap();
+    fake.lock().unwrap().signed_modulus = signed;
+    let mut dc = (*test_support::config(&base)).clone();
+    dc.modulus_signing_key = crypto::armored_public_key(&msk.to_public_key()).unwrap();
+    let dc = Arc::new(dc);
+    let (user, address) = account();
+    let api = crate::api::ApiClient::new(dc.clone()).unwrap();
+    api.set_tokens(crate::api::SessionTokens { uid: "uid-1".into(), access_token: "at".into(), refresh_token: "rt".into() })
+        .await;
+    let s = MobileSession::open(api, Arc::new(Default::default()), "u1", PASS, None).unwrap();
+    s.replica
+        .transaction(|st| {
+            st.core.user = Some(user.clone());
+            st.core.addresses.insert(address.id.clone(), address.clone());
+            Ok(())
+        })
+        .unwrap();
+    let cfg = Arc::new(DriveConfig {
+        file_product_token: "drive".into(),
+        file_public_link_base_url: "https://drive.test".into(),
+        sig_context_notation: "context@test".into(),
+        ..Default::default()
+    });
+    let c = DriveClient::new(s, cfg).unwrap().with_client_uid("client-1");
+    (c, fake, dc)
+}
+
+#[tokio::test]
+async fn end_to_end_tree_upload_download_share() {
+    let (c, fake, _) = setup().await;
+
+    // Bootstrap: 2501 → the main volume is created (§20.7).
+    let root = c.main_root().await.unwrap();
+    assert_eq!(root.volume_id, "V1");
+    assert_eq!(root.share.verification, Verification::Valid);
+    assert_eq!(root.node.name.as_deref().ok(), Some("root"));
+    assert!(root.node.verification.key.is_valid() && root.node.verification.name.is_valid());
+    assert_eq!(root.node.verification.hash_key, Some(Verification::Valid));
+    let r = root.node.link_id().to_string();
+
+    // Folder creation and a name conflict (§20.9).
+    let docs = c.create_folder("V1", &r, "Documents", Some(1_740_824_430)).await.unwrap();
+    let e = c.create_folder("V1", &r, "Documents", None).await.unwrap_err();
+    assert_eq!(super::model::ConflictDetails::of(&e).unwrap().conflict_link_id.as_deref(), Some(docs.as_str()));
+    assert_eq!(c.find_available_name_local(&r, "Documents").await, "Documents (1)");
+
+    // Upload a multi-block file with a thumbnail (§20.12).
+    let content: Vec<u8> = (0..(4 * 1024 * 1024 + 1000)).map(|i| (i % 251) as u8).collect();
+    let params = UploadParams {
+        name: "data.bin".into(),
+        size: Some(content.len() as u64),
+        modification_time: Some(1_740_824_430),
+        expected_sha1: Some(crypt::sha1_hex(&content)),
+        thumbnails: vec![(1, b"tiny jpeg".to_vec())],
+        ..Default::default()
+    };
+    let up = c.upload_file("V1", &docs, &params, &content[..]).await.unwrap();
+    assert!(up.checksum_verified);
+    assert_eq!(up.size, content.len() as u64);
+
+    // Listing and decrypting (§20.8).
+    let kids = c.list_children("V1", &docs, false).await.unwrap();
+    assert_eq!(kids.len(), 1);
+    let f = &kids[0];
+    assert_eq!(f.name.as_deref().ok(), Some("data.bin"));
+    assert_eq!(f.verification.content_key, Some(Verification::Valid));
+    assert_eq!(f.verification.xattr, Some(Verification::Valid));
+    let x = f.xattr.clone().unwrap();
+    assert_eq!(x.size, Some(content.len() as u64));
+    assert_eq!(x.block_sizes, Some(vec![4 * 1024 * 1024, 1000]));
+    assert!(f.keys.as_ref().unwrap().content_key.as_ref().unwrap().aead, "file content keys are AEAD");
+
+    // Download with integrity and manifest verification (§20.13).
+    let (data, rep) = c.download("V1", &up.link_id, None).await.unwrap();
+    assert_eq!(data, content);
+    assert_eq!(rep.manifest, Verification::Valid);
+    assert_eq!(rep.sha1_matches, Some(true));
+    assert_eq!(c.thumbnail("V1", &up.link_id, 1).await.unwrap(), b"tiny jpeg".to_vec());
+
+    // Rename and move re-use the session keys (§20.10).
+    c.rename("V1", &up.link_id, "renamed.bin", None, false).await.unwrap();
+    assert_eq!(c.node("V1", &up.link_id).await.unwrap().name.as_deref().ok(), Some("renamed.bin"));
+    c.move_node("V1", &up.link_id, &r).await.unwrap();
+    let moved = c.node("V1", &up.link_id).await.unwrap();
+    assert_eq!(moved.details.link.parent_link_id.as_deref(), Some(r.as_str()));
+    assert_eq!(moved.name.as_deref().ok(), Some("renamed.bin"));
+    assert!(moved.verification.key.is_valid());
+    let (data, _) = c.download("V1", &up.link_id, None).await.unwrap();
+    assert_eq!(data.len(), content.len());
+
+    // Sharing: a standard share and an invitation (§20.15).
+    let out = c.invite("V1", &docs, "friend@s.org", 6, None).await.unwrap();
+    let super::sharing::InviteOutcome::Invited(inv) = out else { panic!("expected an invitation") };
+    assert_eq!(inv.inviter_email, "me@s.org");
+    let share = c.share_of("V1", &docs).await.unwrap();
+    let packet = b64_decode(&inv.key_packet).unwrap();
+    let sig = b64_decode(&inv.key_packet_signature).unwrap();
+    crypto::verify_detached_ctx(
+        &c.verification_keys("me@s.org").await.unwrap(),
+        &packet,
+        &sig,
+        Some(("context@test", super::context::SHARE_MEMBER_INVITER)),
+    )
+    .unwrap();
+    // The share key packets re-wrap the node's passphrase session key.
+    let docs_node = c.refresh_node("V1", &docs).await.unwrap();
+    assert_eq!(docs_node.details.share_id(), Some(share.share_id.as_str()));
+
+    // Trash and the event feed (§20.11, §20.20).
+    let mut sub = c.subscribe("V1", true).await.unwrap().unwrap();
+    let ms = c.trash("V1", std::slice::from_ref(&up.link_id)).await.unwrap();
+    assert!(ms.all_ok());
+    let polled = c.poll(&mut sub).await.unwrap();
+    assert_eq!(polled.events.len(), 1);
+    assert!(c.cached_node("V1", &up.link_id).is_none());
+    assert!(c.node("V1", &up.link_id).await.unwrap().details.is_trashed());
+
+    let log = fake.lock().unwrap().log.clone();
+    assert!(log.iter().any(|l| l == "POST /drive/volumes"));
+}
+
+#[tokio::test]
+async fn public_link_create_open_and_read() {
+    let (c, _fake, dc) = setup().await;
+    let root = c.main_root().await.unwrap();
+    let r = root.node.link_id().to_string();
+    let docs = c.create_folder("V1", &r, "Shared", None).await.unwrap();
+    let content = b"hello through a public link".to_vec();
+    let params = UploadParams { name: "note.txt".into(), size: Some(content.len() as u64), ..Default::default() };
+    let up = c.upload_file("V1", &docs, &params, &content[..]).await.unwrap();
+
+    // Owner side (§20.16.2, §20.16.3).
+    let past = c.create_public_link("V1", &docs, 4, None, Some(1)).await.unwrap_err();
+    assert!(matches!(past, crate::Error::Invalid(_)));
+    let link = c.create_public_link("V1", &docs, 4, Some("extra"), None).await.unwrap();
+    assert_eq!(link.generated.len(), 12);
+    assert!(link.link.starts_with("https://drive.test/urls/TOKEN1#"));
+    assert_eq!(link.url.flags, 3);
+    let share = c.share_of("V1", &docs).await.unwrap();
+    let read = c.public_link(&share.share_id).await.unwrap().unwrap();
+    assert_eq!(*read.generated, *link.generated);
+    assert_eq!(&*read.custom, "extra");
+
+    // Visitor side: SRP, the link session and the shared tree (§20.16.4,
+    // §20.16.5), as an anonymous visitor.
+    let anon = DriveClient::anonymous(crate::api::ApiClient::new(dc).unwrap(), c.cfg.clone()).unwrap();
+    assert!(anon.open_public_link(&link.link, None).await.is_err(), "the custom password is required");
+    let v = anon.open_public_link(&link.link, Some("extra")).await.unwrap();
+    assert!(!v.link_can_write());
+    let shared_root = v.link_root().await.unwrap();
+    assert_eq!(shared_root.name.as_deref().ok(), Some("Shared"));
+    let kids = v.list_children("V1", &docs, false).await.unwrap();
+    assert_eq!(kids.len(), 1);
+    assert_eq!(kids[0].name.as_deref().ok(), Some("note.txt"));
+    let (data, rep) = v.download("V1", &up.link_id, None).await.unwrap();
+    assert_eq!(data, content);
+    // Visitors verify with public-key lookup only; none is served here.
+    assert_eq!(rep.manifest, Verification::KeysUnavailable);
+}
+
+impl DriveClient {
+    async fn find_available_name_local(&self, parent: &str, name: &str) -> String {
+        // The fake has no checkAvailableHashes: emulate it with the cache.
+        let kids = self.list_children("V1", parent, false).await.unwrap();
+        let taken: Vec<String> = kids.iter().filter_map(|k| k.name.clone().ok()).collect();
+        (0..)
+            .map(|i| super::upload::candidate_name(name, i, true))
+            .find(|c| !taken.contains(c))
+            .unwrap()
+    }
+
+}

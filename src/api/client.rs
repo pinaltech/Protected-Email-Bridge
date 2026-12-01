@@ -93,6 +93,12 @@ pub(crate) struct Request {
     pub app_version: Option<String>,
     /// Total time budget of this request (§16.3.5).
     pub timeout: Option<Duration>,
+    /// Base URL of this request in place of the route's (e.g.
+    /// `FILE_API_BASE_URL`, §20.3.1).
+    pub base_url: Option<String>,
+    /// Skip the transport-level retries of §4.5: the caller applies its own
+    /// retry profile (§20.3.4). A 401 still refreshes the session.
+    pub no_retry: bool,
 }
 
 impl Request {
@@ -106,6 +112,8 @@ impl Request {
             authenticated: true,
             app_version: None,
             timeout: None,
+            base_url: None,
+            no_retry: false,
         }
     }
     pub fn get(path: impl Into<String>) -> Self {
@@ -153,6 +161,16 @@ impl Request {
     /// Give this request a total time budget (§16.3.5).
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = Some(d);
+        self
+    }
+    /// Send this request to `base` instead of the route's base URL.
+    pub fn base_url(mut self, base: impl Into<String>) -> Self {
+        self.base_url = Some(base.into());
+        self
+    }
+    /// Disable the transport-level retries of §4.5 for this request.
+    pub fn no_retry(mut self) -> Self {
+        self.no_retry = true;
         self
     }
     /// Append query parameters.
@@ -690,7 +708,7 @@ impl ApiClient {
                 None
             };
             let result = self.execute_once(req, tokens.as_ref()).await;
-            if self.inner.opts.no_transport_retries {
+            if self.inner.opts.no_transport_retries || req.no_retry {
                 return result;
             }
             let interactive = self.inner.opts.interactive;
@@ -766,6 +784,7 @@ impl ApiClient {
             let s = self.inner.http.read().expect("route lock");
             (s.http.clone(), s.base_url.clone(), s.headers.clone())
         };
+        let base = req.base_url.clone().unwrap_or(base);
         let url = format!("{}{}", base.trim_end_matches('/'), req.path);
         let mut rb = http
             .request(req.method.clone(), &url)
@@ -1009,7 +1028,7 @@ fn is_authentication_path(path: &str) -> bool {
     )
 }
 
-fn decode_api_error(status: StatusCode, body: &[u8], retry_after: Option<u64>) -> ApiError {
+pub(crate) fn decode_api_error(status: StatusCode, body: &[u8], retry_after: Option<u64>) -> ApiError {
     #[derive(serde::Deserialize)]
     struct Raw {
         #[serde(rename = "Code")]

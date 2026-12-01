@@ -78,6 +78,18 @@ The document covers:
   public links, subscribed and holiday calendars, availability lookups,
   iCalendar import and export, booking pages, video-conference properties
   and the calendar change logs (§19),
+* the file-storage client profile: volumes, root and standard shares, the
+  node key tree with per-node passphrases, encrypted names, folder hash keys
+  and lookup hashes; the complete endpoint reference with payloads; folder
+  creation, rename, move, copy, trash and deletion; draft-based block upload
+  with verification tokens, single-request small uploads, signed manifests
+  and encrypted extended attributes; block download with integrity and
+  manifest verification; revisions and thumbnails; sharing with users
+  (invitations, external invitations and their conversion, members);
+  password-protected public links with SRP access, anonymous editing and
+  bookmarks; devices; the photo volume, de-duplication, tags, favourites and
+  albums; document nodes; the per-volume change feed; settings, abuse
+  reporting and maintenance migrations (§20),
 * optional organisation and business-account endpoints (Appendix D):
   organisation settings, member creation and management, member keys and
   acting as a member, administrator key access, member devices, custom
@@ -89,7 +101,9 @@ The document covers:
   MIME bodies, encryption headers, send packages, recovery phrases,
   Key Transparency hashing, filter trees, auto-responder times, and
   password-manager item encoding, encryption and links, attendee tokens,
-  calendar UIDs and public calendar links (Appendix E).
+  calendar UIDs and public calendar links, and file-storage lookup hashes,
+  content hashes, verification tokens, manifests, external-invitation
+  payloads and size rounding (Appendix E).
 
 ## Table of Contents
 
@@ -112,12 +126,13 @@ The document covers:
 17. Account, Key and Mail-Management Client Profile
 18. Password-Manager Client Profile
 19. Calendar Client Profile
-20. Security Considerations
-21. Appendix A — Message Fingerprint Algorithm
-22. Appendix B — Default Values and Limits
-23. Appendix C — Status and Error Code Tables
-24. Appendix D — Organisation and Business-Account Endpoints (Optional)
-25. Appendix E — Test Vectors
+20. File-Storage Client Profile
+21. Security Considerations
+22. Appendix A — Message Fingerprint Algorithm
+23. Appendix B — Default Values and Limits
+24. Appendix C — Status and Error Code Tables
+25. Appendix D — Organisation and Business-Account Endpoints (Optional)
+26. Appendix E — Test Vectors
 
 ---
 
@@ -177,6 +192,7 @@ described in RFC 2119 and RFC 8174.
 | **Device token** | The opaque address the Push Provider issues to one application installation. |
 | **Device key** | A device-local OpenPGP key pair. Its public half is registered with the Service and used to encrypt push notifications to the device (§14.2). |
 | **Calendar Client** | An API client that implements the complete calendar profile of §19. Further terms are defined in §19.2. |
+| **File-Storage Client** | An API client that implements the file-storage profile of §20: encrypted files, folders, sharing, public links, devices and photos. Further terms are defined in §20.2. |
 | **Mobile Client** | A mobile mail application that keeps a local replica of contacts and reads calendar data (§15), and keeps a local replica of mail (§16). Further terms specific to these profiles are defined in §15.2 and §16.2. |
 | **LE(x)** | The fixed-length little-endian byte encoding of integer *x*. |
 | **B64** | Standard Base64 (RFC 4648 §4) with padding, unless stated otherwise. |
@@ -247,6 +263,12 @@ not reproduce their values.
 | `CREDENTIAL_CHECK_BASE_URL` | HTTPS base URL of the k-anonymity leaked-password corpus (§18.14.2). |
 | `TLS_REPORT_URL` | OPTIONAL HTTPS URL to which TLS certificate-pinning violation reports are submitted (§4.10). |
 | `PASS_STATIC_BASE_URL` | OPTIONAL HTTPS base URL hosting static password-manager assets, desktop update manifests, and agent instructions (§18.17). |
+| `FILE_API_BASE_URL` | OPTIONAL absolute HTTPS base URL of the file-storage API (§20.3.1). Defaults to `API_BASE_URL`. |
+| `FILE_PRODUCT_TOKEN` | Product token of the file-storage product, used in the application-version header of third-party file-storage clients (§20.3.2). |
+| `FILE_PUBLIC_LINK_BASE_URL` | Absolute HTTPS base URL of file-storage public links; a link is `<base>/urls/<token>#<password>` (§20.16.1). |
+| `API_ACCEPT_MEDIA_TYPE` | OPTIONAL vendor media type sent in the `Accept` header of file-storage requests (§20.3.1). |
+| `DOC_MEDIA_TYPE`, `SHEET_MEDIA_TYPE` | Media types of collaborative document and spreadsheet nodes (§20.19). |
+| `EMPTY_FOLDER_PLACEHOLDER_NAME` | File name of the zero-length placeholder some clients create to preserve empty folders (§20.12.12). |
 
 ### 3.2 Local Artifacts
 
@@ -1152,6 +1174,9 @@ ones require the authenticated headers of §4.2.
 | various | `/pass/v1/file…`, `/pass/v1/public_link…` | Files and secure links | 18.11, 18.12 |
 | various | `/pass/v1/share/{id}/alias…`, `/pass/v1/user/alias…`, `/pass/v1/alias_sync…` | Aliases | 18.13 |
 | various | `/pass/v1/breach…`, `/pass/v1/personal-access-token…`, `/pass/v1/pat/monitor…`, `/pass/v1/organization…`, `/pass/v1/notification…` | Monitor, access tokens, organisation, notifications | 18.14–18.17 |
+| various | `/drive/volumes…`, `/drive/v2/volumes…`, `/drive/shares…`, `/drive/v2/shares…`, `/drive/blocks`, `/drive/devices…`, `/drive/photos…`, `/drive/me/…`, `/drive/entitlements`, `/drive/report/…`, `/drive/migrations/…`, `/drive/health/…` | File storage: volumes, shares, nodes, revisions, blocks, sharing, devices, photos, events, settings | 20.5 |
+| various | `/drive/urls/{token}…`, `/drive/v2/urls/{token}/bookmark`, `/drive/v2/shared-bookmarks`, `/drive/unauth/…` | File-storage public links, bookmarks and link sessions | 20.5.8, 20.5.9, 20.5.13 |
+| various | `/docs/volumes/{vol}/documents/{link}/…`, `/docs/urls/{token}/documents/{link}/…`, `/docs/recent` | Document-collaboration content (informative) | 20.19 |
 
 ### 8.2 Users and Addresses
 
@@ -5288,7 +5313,7 @@ Message bulk actions use `"IDs"` with at most **150** IDs per request (§4.9).
 | `PUT /mail/v4/messages/mark/unsubscribed` | `{"IDs"}` | — | Records that the user unsubscribed (sets flag 19). |
 | `POST /mail/v4/messages/{id}/relabel` | `{"LabelIDs": [...]}` | `{"Message": MessageMetadata}` | Replaces the label set. |
 | `DELETE /mail/v4/messages/empty?LabelID=<id>[&AddressID=<id>]` | — | — | Empties a label (Trash, Spam, Drafts or a user folder/label) asynchronously (§16.8.7); optional `AddressID` scopes the operation to one address. |
-| `POST /core/v4/reports/phishing` | `{"MessageID", "MIMEType", "Body"}` | — | Reports phishing. `Body` is the **decrypted** message body (§20, item 23). |
+| `POST /core/v4/reports/phishing` | `{"MessageID", "MIMEType", "Body"}` | — | Reports phishing. `Body` is the **decrypted** message body (§21, item 23). |
 
 `SpamAction` = 1 on a move to Spam asks the Service to also perform a
 one-click unsubscribe when the message supports it.
@@ -5802,7 +5827,7 @@ The deleted items are removed from the replica by the change log.
   (concurrently).
 * **Report phishing:** a move to Spam, followed by an action that sets flag
   31 locally and sends the report of §16.6.5. The report includes the
-  decrypted body (§20, item 23).
+  decrypted body (§21, item 23).
 * **Block sender:** create an incoming default with `Location` = 14 for the
   sender address (`POST`), or update the existing one for that address
   (`PUT`). **Unblock:** `PUT /mail/v4/incomingdefaults/delete` with its ID.
@@ -5819,7 +5844,7 @@ The deleted items are removed from the replica by the change log.
    the Service). A non-success status is an error. Retry at most 3 times.
 5. On success, `PUT /mail/v4/messages/mark/unsubscribed` with the message ID.
 
-Step 4 reveals the device's network address to the list operator (§20,
+Step 4 reveals the device's network address to the list operator (§21,
 item 23).
 
 #### 16.8.10 Category Seen Marker
@@ -6068,7 +6093,7 @@ these differences:
   not 1.
 * **Pinned-key mismatch.** If the contact pins keys but none matches a key
   served by the Service, sending MUST NOT proceed until one of the served keys
-  is explicitly trusted (§20, item 24).
+  is explicitly trusted (§21, item 24).
 * **Password protection (EO).** If the draft has a message password and the
   recipient is external with *e* = false, the scheme is **2**; then *e* =
   true and *s* = true.
@@ -13101,7 +13126,7 @@ The feed endpoint is unauthenticated. The Service checks
 recovers the passphrase as `PassphraseKey ⊕ EncryptedPassphrase`, unlocks the
 calendar key and decrypts the events on the fly. A full-access link
 therefore gives the Service transient access to the calendar content when
-the feed is fetched (§20). Deleting a link
+the feed is fetched (§21). Deleting a link
 (`DELETE …/urls/{urlID}`) invalidates it. Link changes appear in the
 per-calendar change log as `CalendarURL`.
 
@@ -13558,7 +13583,2504 @@ invalidation.
 
 ---
 
-## 20. Security Considerations
+## 20. File-Storage Client Profile
+
+This section specifies the complete behaviour of a **File-Storage Client**.
+A File-Storage Client is an API client that stores, lists, reads and writes
+end-to-end encrypted files and folders on the Service. It also manages file
+revisions, the trash, sharing with other users, public links, synchronised
+devices, the photo library and albums, and the change feed of each storage
+volume. The Service never sees file content, file names, folder names or
+extended metadata in clear: every one of them is encrypted and signed on the
+client with OpenPGP keys arranged in a tree that mirrors the folder tree.
+
+The profile reuses the transport (§4), sessions and SRP (§5), key salts,
+passphrases and key unlocking (§6), public-key lookup (§6.4), SRP verifier
+generation (§16.4.3 step 4), signature contexts (§17.6.3) and the core change
+log (§17.27).
+
+### 20.1 Overview and Scope
+
+| Area | Purpose | § |
+|---|---|---|
+| Transport | Base URL, identification, rate limits, storage requests, unauthenticated variants. | 20.3 |
+| Data model | Volumes, shares, nodes, revisions, blocks, thumbnails, extended attributes, roles. | 20.4 |
+| Endpoints | Complete endpoint reference for the file-storage domain. | 20.5 |
+| Cryptographic model | Key tree, OpenPGP profile, every encryption and signature, verification rules. | 20.6 |
+| Bootstrap | Main volume, root share, root folder, locked-volume recovery. | 20.7 |
+| Reading the tree | Children listing, batch loading, unlocking, trash listing, folder size. | 20.8 |
+| Folder creation | Creating folders. | 20.9 |
+| Rename, move, copy | Re-encrypting names and passphrases for a new parent. | 20.10 |
+| Trash and deletion | Trashing, restoring, permanent deletion, draft deletion. | 20.11 |
+| Upload | Draft creation, block encryption, verification tokens, storage upload, commit. | 20.12 |
+| Download | Block retrieval, integrity checks, manifest verification, thumbnails. | 20.13 |
+| Revisions | Listing, restoring and deleting revisions. | 20.14 |
+| Sharing with users | Shares, invitations, external invitations, members. | 20.15 |
+| Public links | Password-protected links, SRP access, anonymous sessions, bookmarks. | 20.16 |
+| Devices | Synchronised-computer roots. | 20.17 |
+| Photos and albums | Photo volume, timeline, duplicates, tags, favourites, albums. | 20.18 |
+| Document nodes | Collaborative documents and spreadsheets stored as nodes. | 20.19 |
+| Change events | Per-volume event feed and the core-feed trigger. | 20.20 |
+| Settings and ancillary | User settings, entitlements, onboarding, recently-accessed reporting. | 20.21 |
+| Abuse reporting | Reporting shares and public links. | 20.22 |
+| Maintenance | Share-key migration, missing hash keys, health checks. | 20.23 |
+| Organisation volumes | Volumes owned by an organisation (OPTIONAL). | 20.24 |
+| Errors | Error-code summary. | 20.25 |
+
+**Relationship to SRP.** An authenticated File-Storage Client uses the
+session established by §5.1–§5.4 and refreshed by §4.7. File-storage
+operations do not perform a user-password SRP exchange of their own. Two
+operations use SRP with a *different* secret, the public-link password:
+
+1. **Creating or updating a public link** (§20.16.2). The client generates an
+   SRP verifier for the link password exactly as for an account password
+   (§16.4.3 step 4) and sends it to the Service. The Service never learns
+   the password.
+2. **Opening a public link** (§20.16.4). The client runs the SRP exchange of
+   §5.1.3–§5.1.5 against the link (password-hash version taken from the
+   handshake, salt `UrlPasswordSalt`, password = link password). Link
+   verifiers are created with version 4, which does not involve a username.
+   A successful exchange yields a link-scoped session.
+
+**Key material.** Every node (file, folder, album) owns an OpenPGP **node
+key**. A node key is locked with a random **node passphrase**, and the node
+passphrase is encrypted to the parent's node key. At the top of each tree,
+the root folder's passphrase is encrypted to a **share key**, and the share
+passphrase is encrypted to an Address key of the user (§6.3). File content is
+encrypted with one per-file **content session key** that is wrapped to the
+file's node key. Names are encrypted to the parent's node key, so moving a
+node re-wraps the name and passphrase to the new parent without touching the
+content.
+
+**Out of scope.** The real-time collaboration protocol of document nodes, the
+local search index, local caches and their encryption, thumbnail image
+synthesis, and any presentation behaviour. Where a local choice affects the
+wire, this section says so.
+
+### 20.2 Additional Terminology
+
+| Term | Meaning |
+|---|---|
+| **Volume** | A storage container owned by one user (or organisation). A user has at most one active regular volume and at most one active photo volume (§20.4.2). |
+| **Share** | An entry point into a volume's node tree with its own share key. Every root folder hangs below a root share. A standard share grants other users access to a subtree (§20.4.3). |
+| **Root share** | A share of type Main, Device or Photo. It sits at a volume root and is encrypted to the owner's Address key. |
+| **Standard share** | A share of type 2 created on a non-root node to share it with users or through a public link. It is encrypted to both the node key of its root node and an Address key. |
+| **Context share** | For a given node and user: the share closest to the volume root through which the user reaches the node. Its membership address is the **context address**, used for every signature the user makes on nodes below it. |
+| **Node** (link) | A file, folder or album in a volume. The wire calls it a **link**; this document uses both terms. |
+| **Node key** | The OpenPGP private key of one node. |
+| **Node passphrase** | The random secret that locks a node key. |
+| **Hash key** | A random secret of a folder or album. HMAC key for the lookup hashes of its children's names (§20.6.7). |
+| **Lookup hash** | Hex HMAC-SHA-256 of a child name under the parent's hash key. The Service uses it to detect name collisions without seeing names. |
+| **Content session key** | The OpenPGP session key that encrypts all blocks and thumbnails of a file. Its encrypted form is the **content key packet**. |
+| **Revision** | One version of a file's content: an ordered list of blocks plus thumbnails and extended attributes. States: draft, active, obsolete. |
+| **Block** | One encrypted chunk of file content, at most 4 MiB of plaintext (§20.4.5). |
+| **Manifest** | The concatenation of the SHA-256 digests of a revision's encrypted thumbnails and blocks. The uploader signs it (§20.6.11). |
+| **Extended attributes** (XAttr) | An encrypted, signed JSON object carrying the claimed modification time, size, block sizes, digest and media metadata of a file or folder (§20.4.7). |
+| **Draft** | A node or revision in the Draft state, created by an upload and not yet committed. |
+| **Storage URL** | A short-lived bare URL plus token at which one block or thumbnail is uploaded or downloaded. Storage URLs are not under `API_BASE_URL`. |
+| **Verification code** | A Service-issued secret per draft revision. XORed with the head of each encrypted block, it proves the block was encrypted with the right content session key (§20.12.4). |
+| **Public link** (share URL) | A password-protected URL that gives access to the subtree of a standard share (§20.16). |
+| **Generated password** | The 12-character random part of a public-link password that travels in the URL fragment. |
+| **Custom password** | An optional extra password chosen by the link creator and appended to the generated password. |
+| **Anonymous node** | A node created through a public link by a visitor without an account. Its signatures are made with node keys instead of Address keys, and its signature e-mail is null. |
+| **Device** | A synchronised computer. Each device has its own root share and root folder on the main volume (§20.17). |
+| **Photo** | A file node in the photo volume with capture-time metadata (§20.18). **Related photos** are secondary files (for example the video part of a live photo) attached to a **main photo**. |
+| **Album** | A node of type 3 in the photo volume that references photos without owning them (§20.18.6). |
+| **Content hash** | Hex HMAC-SHA-256 of the lower-case hex SHA-1 of a photo's plaintext under a folder or album hash key. Used for photo de-duplication. |
+| **Bookmark** | A saved public link, stored on the Service with its password encrypted to the user (§20.16.8). |
+| **Client UID** | An opaque identifier a client attaches to drafts so that it can recognise its own drafts after a failure. It MAY be persistent per installation or per revision. |
+
+### 20.3 Transport Profile
+
+#### 20.3.1 Base URL and Requests
+
+1. File-storage endpoints are served under `FILE_API_BASE_URL` (§3.1). If the
+   deployment does not configure it, `API_BASE_URL` is used. Paths in this
+   section are relative to that base.
+2. Requests follow §4.1. JSON bodies use `Content-Type: application/json`.
+   Multipart bodies (§20.12.7) MUST NOT set `Content-Type` manually other than
+   with the generated boundary.
+3. The authenticated headers of §4.2 (`x-pm-uid`, `Authorization`) apply. A
+   client MAY send `Accept: <API_ACCEPT_MEDIA_TYPE>` and SHOULD send a
+   `Language` header with the user's language tag (default `en`); the Service
+   localises the `Error` string with it.
+4. **Timeouts.** Metadata requests SHOULD time out after 30 s. Storage
+   requests (§20.3.5) SHOULD time out after 600 s.
+
+#### 20.3.2 Client Identification
+
+Every request MUST carry `x-pm-appversion` (§4.2). A first-party build uses
+its assigned product token. A client that is not a first-party build MUST
+identify itself honestly with:
+
+```
+external-<FILE_PRODUCT_TOKEN>-<name>@<major>.<minor>.<patch>[-<channel>][+<suffix>]
+```
+
+* `<name>`: the project identifier, lower-case letters and underscores.
+* `<channel>`: `stable`, `beta` or `alpha`.
+* `<suffix>`: optional build metadata such as a short commit hash.
+
+A client MUST NOT present the identifier of another application. The
+Service MAY block specific versions that are known to corrupt data, and MAY
+rate-limit or block clients that do not follow §20.3.3.
+
+#### 20.3.3 Operational Requirements
+
+The following rules protect the Service. They apply to every
+File-Storage Client:
+
+1. **Use the change feed.** Keep local state current with the event feed of
+   §20.20. A client MUST NOT poll listing endpoints or re-traverse the tree
+   recursively to detect changes.
+2. **Cache.** Decrypted node metadata and unlocked keys SHOULD be cached and
+   invalidated by events, so that the same node is not fetched or decrypted
+   repeatedly.
+3. **Bound parallelism.** Respect the limits of §20.3.6.
+4. **Back off.** Respect §20.3.4.
+
+#### 20.3.4 Retries and Rate Limits
+
+The general rules of §4.5–§4.7 apply, with the following file-storage
+profile, which the reference client implements:
+
+| Condition | Behaviour |
+|---|---|
+| Caller cancellation | Fail immediately, no retry. |
+| Client reports offline | Wait 5 s and retry indefinitely. After 10 consecutive offline failures, pause transfers until a request succeeds. |
+| Request timeout | Wait 1 s and retry; at most 3 attempts in total. |
+| Transient network error | Wait 5 s and retry; at most 3 attempts in total. |
+| Any other transport exception | Retry once after 1 s. |
+| HTTP 429 | Wait `retry-after` seconds (default 10 s) and retry. After **50** consecutive 429 responses, refuse to send further requests for **60 s** and surface a throttled condition. |
+| HTTP ≥ 500 | Retry once after 1 s. After **10** consecutive 5xx responses, refuse further requests for **60 s**. |
+| HTTP 401 | Refresh the session (§4.7). For a public-link session, redo the link handshake (§20.16.4) and retry once. |
+
+A JSON response is successful only if the HTTP status is 2xx **and** `Code`
+is 1000, 1001 or 1002. `1002` means the Service accepted the request for
+asynchronous processing (revision restore, emptying a large trash).
+
+Because a retried mutation may already have been applied, clients MUST make
+retried mutations safe: a commit retried after an ambiguous failure is
+checked with §20.12.9, and a create retried after an ambiguous failure is
+reconciled through the conflict details of §20.4.12.
+
+#### 20.3.5 Storage Requests
+
+Block and thumbnail content moves directly between the client and storage
+URLs returned by the API.
+
+* **Download:** `GET <BareURL>` with header `pm-storage-token: <Token>`. The
+  response body is the raw encrypted block. No session headers are sent and
+  no cookies or credentials are attached.
+* **Upload:** `POST <BareURL>` with header `pm-storage-token: <Token>` and a
+  `multipart/form-data` body with exactly one part named `Block` (file name
+  `blob`) holding the encrypted block octets.
+* HTTP 404 from a storage URL means the token has expired or was consumed.
+  The client MUST obtain a fresh URL (§20.12.6, §20.13.3) and retry. Other
+  statuses ≥ 400 carry an API Error object (§4.4).
+* Download tokens are valid for `DownloadTokenExpirationTimeInSec` (1800 s);
+  upload tokens for `UploadTokenExpirationTimeInSec` (10 800 s).
+* Storage requests are subject to the 429 and 5xx rules of §20.3.4.
+
+#### 20.3.6 Concurrency Limits
+
+| Resource | Limit (reference client) |
+|---|---|
+| Metadata requests in flight per client | 15 |
+| Node IDs per details request | 100 |
+| Thumbnail IDs per thumbnail request | 30 (Service maximum) |
+| Concurrent file uploads | 5 |
+| Blocks uploading per file | 5 (reduced to 1 after an upload timeout) |
+| Encrypted blocks buffered per file | 15 |
+| Concurrent file downloads | 5 |
+| Blocks downloading per file | 10 |
+| Thumbnail downloads in flight | 10 |
+| Blocks per revision page when downloading | 20 |
+| Recently-accessed items per report | 50 |
+
+#### 20.3.7 Unauthenticated (Public-Link) Variants
+
+A public-link session (§20.16.4) uses the same endpoints as an authenticated
+client, with one rewrite: every path that starts with `/drive/` is sent as
+`/drive/unauth/…` instead, except paths that start with `/drive/urls/` or
+`/drive/v2/urls/`, which are sent unchanged. For example,
+`/drive/v2/volumes/{volumeID}/links` becomes
+`/drive/unauth/v2/volumes/{volumeID}/links`. The available unauthenticated
+endpoints are listed in §20.5.13.
+
+### 20.4 Data Model
+
+#### 20.4.1 Identifiers and Encodings
+
+* Volume, share, link, revision, thumbnail, device and share-URL IDs are
+  opaque strings (encrypted IDs, typically URL-safe Base64). Member,
+  invitation and external-invitation IDs are shorter opaque strings. Clients
+  MUST treat all IDs as opaque and case-sensitive.
+* A node is identified globally by the pair (VolumeID, LinkID). LinkIDs are
+  unique only within a volume. A revision is identified by (VolumeID, LinkID,
+  RevisionID); a thumbnail by (VolumeID, LinkID, ThumbnailID). A client MAY
+  compose these pairs into local identifiers of its own choosing.
+* Field encodings used below:
+
+| Notation | Encoding |
+|---|---|
+| **PGPMessage** | Armored OpenPGP message. |
+| **PGPSignature** | Armored OpenPGP detached signature. |
+| **PGPPrivateKey** | Armored, passphrase-locked OpenPGP private key. |
+| **BinaryString** | B64 of raw octets. |
+| **HexBinaryString** | Lower-case hexadecimal of raw octets. |
+| **Email** | An e-mail address of one of the user's addresses (or of another user). |
+
+* Times are Unix seconds. File-storage endpoints use JSON booleans
+  (`true`/`false`) unless a field is documented as an integer flag.
+
+#### 20.4.2 Volume
+
+| Field | Type | Meaning |
+|---|---|---|
+| `VolumeID` | ID | Volume identifier. `ID` is a deprecated alias. |
+| `CreateTime`, `ModifyTime` | int | Times. `CreationTime` is a deprecated alias of `CreateTime`. |
+| `UsedSpace` | int | Bytes counted against the quota. |
+| `DownloadedBytes`, `UploadedBytes` | int | Traffic counters. |
+| `State` | int | 1 Active, 3 Locked. |
+| `Type` | int | 1 Regular, 2 Photo, 3 Organisation. |
+| `Share` | object | The volume's main root share: `{ "ShareID", "ID" (deprecated alias), "LinkID" }`. `LinkID` is the root folder. |
+| `RestoreStatus` | int or null | Locked-volume restore progress: 0 done, 1 in progress, −1 failed. |
+| `MaxSpace` | int or null | Deprecated. |
+
+A **locked** volume belonged to keys the user can no longer unlock (address
+deleted or keys reset by a password reset). Its root shares are locked until
+restored with recovered keys (§20.7.4) or deleted.
+
+#### 20.4.3 Share
+
+**Share types:** 1 Main (root of the regular volume), 2 Standard
+(collaborative share on a non-root node), 3 Device (root of a device), 4
+Photo (root of the photo volume), 5 Organisation (root of an organisation
+volume).
+
+**Share states:** 1 Active, 2 Deleted, 3 Restored, 6 Locked.
+
+**Share listing entry** (`GET /drive/shares`):
+
+| Field | Meaning |
+|---|---|
+| `ShareID`, `VolumeID`, `LinkID` | Identity and root node. |
+| `Type`, `State`, `VolumeType` | As above. |
+| `Creator` | E-mail of the share creator. |
+| `Locked` | true if the user's membership is locked. |
+| `CreateTime`, `ModifyTime` | Times. |
+| `LinkType` | Deprecated. Node type of the root (1 folder, 2 file, 3 album). |
+| `PermissionsMask`, `Flags`, `BlockSize`, `VolumeSoftDeleted`, `CreationTime` | Deprecated. |
+
+**Share bootstrap** (`GET /drive/shares/{shareID}`) adds:
+
+| Field | Meaning |
+|---|---|
+| `Key` | PGPPrivateKey: the share key. |
+| `Passphrase` | PGPMessage: the share passphrase. The Service returns it with the key packet(s) that the requesting user can decrypt (see below). |
+| `PassphraseSignature` | PGPSignature over the passphrase, by the creator's Address key. |
+| `AddressID` | The requesting user's address of the membership. Null when the user reaches the share only through an ancestor. |
+| `AddressKeyID` | Deprecated. |
+| `Memberships` | The user's own memberships of this share (MemberResponse objects, §20.4.11). |
+| `PossibleKeyPackets` | Deprecated. `[{AddressID, AddressKeyID, KeyPacket, State}]`. |
+| `RootLinkRecoveryPassphrase` | PGPMessage or null: the root folder passphrase encrypted to the share key, kept for recovering locked volumes (§20.7.4). |
+| `EditorsCanShare` | true if editors may re-share this standard share. |
+
+The Service stores each share passphrase as one data packet and several key
+packets: one per member Address key, plus (for standard shares) one to the
+node key of the shared node. When a member fetches the share, `Passphrase`
+contains the key packet(s) relevant to that member followed by the data
+packet, so that it decrypts with the member's Address keys.
+
+**Primary root bootstrap** (`GET /drive/v2/shares/my-files`,
+`GET /drive/v2/shares/photos`):
+
+```json
+{
+  "Code": 1000,
+  "Volume": { "VolumeID": "…", "UsedSpace": 0 },
+  "Share": {
+    "ShareID": "…", "CreatorEmail": "…", "Key": "<PGPPrivateKey>",
+    "Passphrase": "<PGPMessage>", "PassphraseSignature": "<PGPSignature>",
+    "AddressID": "…",
+    "InviterSharePassphraseKeyPacketSignature": null,
+    "InviteeSharePassphraseSessionKeySignature": null
+  },
+  "Link": { "Link": {…LinkDto…}, "Folder": {…}, "Sharing": null, "Membership": null, "File": null, "Album": null }
+}
+```
+
+HTTP 422 with code 2501 means the volume does not exist yet (§20.7.1).
+
+#### 20.4.4 Node
+
+The current node representation is returned by
+`POST /drive/v2/volumes/{volumeID}/links` (and its photo-volume twin) as a
+list of **details objects**, one per node, each with these members:
+
+| Member | Present for | Content |
+|---|---|---|
+| `Link` | all | LinkDto (below). |
+| `Folder` | folders | `{ "NodeHashKey": PGPMessage, "XAttr": PGPMessage or null, "IsImported": bool }` |
+| `File` | files | FileDto (below). |
+| `Album` | albums | AlbumDto (§20.18.6). |
+| `Photo` | photos (photo volume) | PhotoFileDto (§20.18.2). |
+| `Sharing` | shared nodes | `{ "ShareID", "ShareURLID": ID or null }`; null if the node is not a share root. |
+| `Membership` | share roots the user is a member of | MembershipDto (§20.4.11); null for the owner and for non-members. |
+
+**LinkDto:**
+
+| Field | Type | Meaning |
+|---|---|---|
+| `LinkID` | ID | Node identifier. |
+| `Type` | int | 1 Folder, 2 File, 3 Album. |
+| `ParentLinkID` | ID or null | Parent. Null for volume roots, and for share roots reached only through that share (the user has no access to the parent). |
+| `State` | int | 0 Draft, 1 Active, 2 Trashed. |
+| `CreateTime` | int | Creation time. |
+| `ModifyTime` | int | Last Service-side modification (for files: last revision commit). The real modification time is in the extended attributes. |
+| `TrashTime` | int or null | When the node was trashed. |
+| `Name` | PGPMessage | Encrypted name (§20.6.6). |
+| `NameHash` | Hex or null | Lookup hash of the name under the parent's hash key. Null for roots. |
+| `NodeKey` | PGPPrivateKey | Node key. |
+| `NodePassphrase` | PGPMessage | Node passphrase, encrypted to the parent key. |
+| `NodePassphraseSignature` | PGPSignature | Signature over the passphrase plaintext. |
+| `SignatureEmail` | Email or null | Address that signed the passphrase (and, for folders, the hash key and XAttr). Null for anonymous nodes. |
+| `NameSignatureEmail` | Email or null | Address that signed the name. Null when signed anonymously. |
+| `OwnedBy` | object | `{ "Email": owner e-mail for personal volumes, "Organization": name for organisation volumes }`. Both null in public-link contexts. |
+| `DirectPermissions` | int or null | The user's direct permission bits on this node (§20.4.8), null if none. |
+| `ThirdParty` | bool | Best-effort flag: created by a third-party client. |
+| `Sdk` | bool | Created through the reference client library. |
+
+**FileDto:**
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ActiveRevision` | object or null | ActiveRevisionDto (below). Null for drafts. |
+| `TotalEncryptedSize` | int | Sum of all revision sizes counted against the quota (blocks and thumbnails, excluding zero-rated revisions). |
+| `ContentKeyPacket` | BinaryString | The content session key encrypted to the node key (§20.6.8). |
+| `ContentKeyPacketSignature` | PGPSignature or null | Signature over the session key (§20.6.8). |
+| `MediaType` | string or null | MIME type of the file. |
+
+**ActiveRevisionDto:**
+
+| Field | Type | Meaning |
+|---|---|---|
+| `RevisionID` | ID | Revision identifier. |
+| `CreateTime` | int | Commit time. |
+| `EncryptedSize` | int | Encrypted size of all blocks and thumbnails. |
+| `ManifestSignature` | PGPSignature or null | §20.6.11. |
+| `XAttr` | PGPMessage or null | Extended attributes (§20.4.7). |
+| `SignatureEmail` | Email or null | Address that signed the manifest, blocks and XAttr. Null for anonymous uploads. |
+| `Thumbnails` | array | `[{ "ThumbnailID", "Type", "Hash": BinaryString (SHA-256 of the encrypted thumbnail), "EncryptedSize" }]` |
+| `ChecksumVerified` | bool | The uploader verified the content SHA-1 against an expected value. |
+| `IsImported` | bool | Created by the import service on the user's behalf. |
+| `ThirdParty`, `Sdk` | bool | As for LinkDto. |
+| `Photo` | object or null | Deprecated; use the photo-volume representation. |
+
+**Legacy representation.** The deprecated endpoints that address nodes
+through a share (§20.5.14) return an **ExtendedLink** object instead. It
+carries the same cryptographic fields under different names: `Hash`
+(= `NameHash`), `MIMEType`, `Size` (encrypted size of the active revision),
+`TotalSize`, `Trashed` (= `TrashTime`), `Attributes` (always 1),
+`Permissions` (always 7), `SignatureAddress` (deprecated alias of
+`SignatureEmail`), `XAttr`, and the sub-objects `FileProperties`
+(`ContentKeyPacket`, `ContentKeyPacketSignature`, `ActiveRevision` with `ID`,
+`CreateTime`, `Size`, `ManifestSignature`, `SignatureEmail`, `State`,
+`Thumbnails`, `Photo`, `ChecksumVerified`), `FolderProperties`
+(`NodeHashKey`), `AlbumProperties`, `PhotoProperties`, `DocumentProperties`
+(`Size`), `SharingDetails` (`ShareID`, `ShareUrl`), and the deprecated
+`Shared`, `ShareIDs`, `ShareUrls`, `NbUrls`, `ActiveUrls`, `UrlsExpired`. A
+new client SHOULD use the details representation and MUST be able to read
+both if it uses any legacy endpoint.
+
+#### 20.4.5 Revision and Blocks
+
+**Revision states:** 0 Draft, 1 Active, 2 Obsolete. A file has exactly one
+active revision once committed. Committing a new revision makes the previous
+active revision obsolete. Obsolete revisions are retained according to the
+user's retention setting (§20.21.1) and entitlements.
+
+**Revision** (`GET …/revisions/{revisionID}`):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ID` | ID | Revision identifier. |
+| `State` | int | As above. |
+| `Size` | int | Encrypted size in octets. |
+| `CreateTime` | int or null | Creation time. |
+| `ManifestSignature` | PGPSignature or null | §20.6.11. |
+| `XAttr` | PGPMessage or null | §20.4.7. |
+| `SignatureEmail` | Email or null | Signer of manifest, blocks and XAttr. `SignatureAddress` is a deprecated alias. |
+| `Thumbnails` | array | `[{ "ThumbnailID", "Type", "Hash", "Size" }]`. |
+| `Blocks` | array | Block descriptors of the requested page (detailed revision only). |
+| `Photo` | object or null | Photo metadata (photo volume). |
+| `ClientUID` | string or null | Client UID of the creator. |
+| `ChecksumVerified`, `IsImported`, `ThirdParty`, `Sdk` | bool | As for ActiveRevisionDto. |
+| `Thumbnail`, `ThumbnailHash`, `ThumbnailSize` | — | Deprecated. |
+
+**Block descriptor:**
+
+| Field | Meaning |
+|---|---|
+| `Index` | 1-based position. Indices are consecutive starting at 1. |
+| `Hash` | BinaryString: SHA-256 of the **encrypted** block. |
+| `BareURL`, `Token` | Storage URL for download (null when `NoBlockUrls` was requested). `URL` is deprecated. |
+| `EncSignature` | Deprecated. PGPMessage: encrypted detached signature of the plaintext block (§20.6.9). |
+| `SignatureEmail` | Deprecated. |
+
+**Constants (Service):**
+
+| Constant | Value |
+|---|---|
+| Plaintext block size used by clients | 4 MiB (4 194 304 octets); every block except the last MUST be exactly this size. |
+| `BlockMaxSizeInBytes` (encrypted) | 5 300 000 |
+| `ThumbnailMaxSizeInBytes` (encrypted, types 1 and 3) | 69 632 |
+| HD thumbnail maximum (encrypted, type 2) | 1 052 672 |
+| `DraftRevisionLifetimeInSec` | 14 400 (an uncommitted draft revision expires after 4 h) |
+| `ExtendedAttributesMaxSizeInBytes` | 65 535 |
+| `UploadTokenExpirationTimeInSec` | 10 800 |
+| `DownloadTokenExpirationTimeInSec` | 1 800 |
+| Small-upload maximum | 128 KiB of encrypted content plus thumbnails (§20.12.7) |
+
+#### 20.4.6 Thumbnails
+
+| Type | Name | Content |
+|---|---|---|
+| 1 | Preview | Image whose longest edge is at most 512 px. Encrypted size ≤ 69 632 octets. |
+| 2 | HD preview | Image whose longest edge is at most 1920 px. Encrypted size ≤ 1 052 672 octets. Generated for images whose longest edge exceeds 1920 px, or whose format is not JPEG or WebP. Not generated for videos. |
+| 3 | Machine-learning | Reserved for on-device analysis. Encrypted size ≤ 69 632 octets. |
+
+Thumbnails are JPEG or WebP. The reference client encodes at decreasing
+qualities (0.7, 0.5, 0.3, 0.1, 0) until the output is below 90 % of the
+limit. A revision has at most one thumbnail per type. Thumbnail content is
+encrypted with the file's content session key (§20.6.10) and is part of the
+manifest (§20.6.11).
+
+#### 20.4.7 Extended Attributes
+
+Extended attributes are a UTF-8 JSON object, encrypted and signed as in
+§20.6.9 and limited to 65 535 octets. All members are claims by the
+uploader; a reader MUST treat them as untrusted metadata.
+
+**Folder:**
+
+```json
+{ "Common": { "ModificationTime": "2025-03-01T10:20:30.000Z" } }
+```
+
+**File:**
+
+```json
+{
+  "Common": {
+    "ModificationTime": "2025-03-01T10:20:30.000Z",
+    "Size": 10485765,
+    "BlockSizes": [4194304, 4194304, 2097157],
+    "Digests": { "SHA1": "<40 lower-case hex digits>" }
+  },
+  "Media":    { "Width": 4032, "Height": 3024, "Duration": 12.5 },
+  "Location": { "Latitude": 46.2, "Longitude": 6.15 },
+  "Camera":   {
+    "CaptureTime": "2025-03-01T10:20:30+02:00",
+    "Device": "<camera model>",
+    "Orientation": 1,
+    "SubjectCoordinates": { "Top": 10, "Left": 20, "Bottom": 30, "Right": 40 }
+  },
+  "iOS.photos": { "ICloudID": "<string>", "ModificationTime": "<ISO 8601>" }
+}
+```
+
+| Member | Rules |
+|---|---|
+| `Common.ModificationTime` | ISO 8601 UTC timestamp of the source file's last modification. Omitted if unknown or invalid. |
+| `Common.Size` | Plaintext size in octets. |
+| `Common.BlockSizes` | Plaintext size of each block, in index order. Every entry MUST be > 0; an empty file has no entries. |
+| `Common.Digests.SHA1` | Lower-case hex SHA-1 of the whole plaintext. |
+| `Media` | Width and height in pixels; duration in seconds (audio and video). |
+| `Location` | Decimal degrees. |
+| `Camera.CaptureTime` | ISO 8601. If the source metadata carries a UTC offset, the wall-clock time with that offset; otherwise the UTC instant. |
+| `Camera.Orientation` | EXIF orientation (1–8). |
+| `Camera.SubjectCoordinates` | Subject area in pixels: a point (x, y) gives Top = Bottom = y, Left = Right = x; a circle (x, y, d) gives a square of half-side ⌊d/2⌋; a rectangle (x, y, w, h) gives half-sides ⌊w/2⌋ and ⌊h/2⌋ around (x, y). |
+| other members | Platform-specific; preserved but not interpreted. A writer MUST NOT put platform-specific data inside `Common`. |
+
+**Parsing rules.** A reader MUST ignore a member that has the wrong JSON
+type, and MUST ignore the whole object if it is not valid JSON (the file
+remains usable). `BlockSizes` containing a non-positive entry MUST be
+ignored. For files created before 2025-01-01, `BlockSizes` MUST be sorted in
+descending order before use, because one historical writer did not keep the
+last (smaller) block at the end. Some historical writers emitted a trailing
+`0` entry for files that are an exact multiple of the block size; such a list
+fails the positivity rule and is ignored.
+
+#### 20.4.8 Permissions and Roles
+
+Permissions are bit sets: 4 read, 2 write, 16 administer.
+
+| Value | Role | Grants |
+|---|---|---|
+| 4 | Viewer | Read the subtree. |
+| 6 | Editor | Viewer plus create, rename, move, upload, trash. |
+| 22 | Admin | Editor plus manage the share: invitations, members, public link. |
+
+Public links accept only 4 and 6. A role on a share applies to the whole
+subtree. A node's **direct role** is: Admin if the node is in a volume the
+user owns; otherwise the role of the user's membership on the node's share
+root (`Membership.Permissions`); nodes below a share root **inherit** the
+role of the nearest ancestor share root. A client MUST NOT offer operations
+the role does not allow; the Service enforces them (code 2011).
+
+`EditorsCanShare` on a standard share lets members with role Editor invite
+others and manage the public link. Only the volume owner and Admin members
+may change it.
+
+#### 20.4.9 Device
+
+| Field | Meaning |
+|---|---|
+| `Device.DeviceID` | Device identifier. |
+| `Device.VolumeID` | The main volume holding the device root. |
+| `Device.Type` | 1 Windows, 2 macOS, 3 Linux. |
+| `Device.SyncState` | 0 Disabled, 1 Enabled. |
+| `Device.LastSyncTime` | Last synchronisation time, or null. |
+| `Device.CreateTime`, `Device.ModifyTime` | Times. `CreationTime` is deprecated. |
+| `Share.ShareID`, `Share.LinkID` | The device root share and root folder. |
+| `Share.Name` | Deprecated clear-text name. Current devices carry their name as the encrypted name of the root folder (§20.17). |
+
+#### 20.4.10 Public Link (Share URL)
+
+| Field | Meaning |
+|---|---|
+| `ShareURLID`, `ShareID`, `Token` | Identity. `Token` is the path component of the public URL. |
+| `PublicUrl` | Absolute URL of the link, without fragment. |
+| `CreateTime`, `ExpirationTime`, `LastAccessTime` | Times. `ExpirationTime` is null for links that never expire. |
+| `MaxAccesses`, `NumAccesses` | Access limit (0 = unlimited) and counter of started downloads. |
+| `CreatorEmail` | Address that created the link. |
+| `Permissions` | 4 or 6. |
+| `Flags` | Bit 0 (1): custom password set. Bit 1 (2): generated password included. Values: 0 legacy random password, 1 legacy custom password, 2 generated password, 3 generated plus custom password. |
+| `Password` | PGPMessage: the full link password encrypted to the creator's Address key (§20.16.2). |
+| `UrlPasswordSalt`, `SRPVerifier`, `SRPModulusID` | SRP verifier data for the link password. |
+| `SharePasswordSalt` | BinaryString: salt for deriving the share-passphrase key from the password. |
+| `SharePassphraseKeyPacket` | BinaryString: share passphrase session key encrypted with the password-derived key. |
+| `Name` | Deprecated. |
+
+#### 20.4.11 Members and Invitations
+
+**Member** (share administration view, `GET /drive/v2/shares/{shareID}/members`):
+`{ "MemberID", "InviterEmail", "Email", "Permissions", "KeyPacket",
+"KeyPacketSignature", "SessionKeySignature", "CreateTime" }`.
+
+**Membership** (own view, inside a share bootstrap):
+`{ "MemberID", "ShareID", "AddressID", "AddressKeyID", "Inviter",
+"Permissions", "KeyPacket", "KeyPacketSignature", "SessionKeySignature",
+"State" (1 active, 2 deleted, 3 locked), "CreateTime", "ModifyTime" }`. A
+locked membership belongs to a disabled address or to keys made inactive by a
+password reset; it cannot decrypt until the keys are recovered.
+
+**MembershipDto** (inside node details): `{ "ShareID", "MembershipID",
+"AddressID", "Permissions", "InviteTime", "InviterEmail",
+"MemberSharePassphraseKeyPacket", "InviterSharePassphraseKeyPacketSignature",
+"InviteeSharePassphraseSessionKeySignature", "SharePassphrase",
+"SharePassphraseSignature", "ShareCreatorEmail", "ShareKey" }`.
+
+| Field | Meaning |
+|---|---|
+| `KeyPacket` / `MemberSharePassphraseKeyPacket` | BinaryString: the share passphrase session key encrypted to the member's Address key. |
+| `KeyPacketSignature` / `InviterSharePassphraseKeyPacketSignature` | Signature by the inviter over the key packet octets, context `drive.share-member.inviter`. |
+| `SessionKeySignature` / `InviteeSharePassphraseSessionKeySignature` | Signature by the member over the raw session key, context `drive.share-member.member`. |
+
+**Invitation** (to a user who has an account): `{ "InvitationID",
+"InviterEmail", "InviteeEmail", "Permissions", "KeyPacket",
+"KeyPacketSignature", "CreateTime", "State" }`. State: 1 pending, 2 rejected,
+3 deleted. The inviter never learns that an invitation was rejected; it
+remains listed.
+
+**External invitation** (to an e-mail address without an account):
+`{ "ExternalInvitationID", "InviterEmail", "InviteeEmail", "Permissions",
+"ExternalInvitationSignature", "State", "CreateTime" }`. State: 1 pending, 2
+user registered (the invitee created an account and the invitation can be
+converted, §20.15.7), 4 deleted.
+
+**Share target types** (used in listings): 0 root (main, device or photo), 1
+folder, 2 file, 3 album, 4 photo, 5 document or spreadsheet. A client MUST
+NOT derive the node type or media type from the target type.
+
+#### 20.4.12 Multi-Status and Conflict Responses
+
+**Multi-status.** Batch endpoints answer `{"Code": 1001, "Responses":
+[{ "LinkID", "Response": {"Code", "Error"?, "Details"?} }]}`. Each item
+succeeds or fails independently; an item succeeded if its `Code` is 1000.
+`delete_multiple` on share URLs uses `ShareURLID` instead of `LinkID`.
+
+**Name conflict.** Creating, moving, copying or renaming into a name already
+used under the same parent fails with code **2500** and:
+
+```json
+{
+  "Code": 2500,
+  "Error": "…",
+  "Details": {
+    "ConflictLinkID": "…",
+    "ConflictRevisionID": "… or null",
+    "ConflictDraftRevisionID": "… or null",
+    "ConflictDraftClientUID": "… or null"
+  }
+}
+```
+
+`ConflictDraftRevisionID` is set when the conflicting node is a draft;
+`ConflictDraftClientUID` is that draft's client UID. `RevisionID` is a
+deprecated alias of `ConflictDraftRevisionID`.
+
+**Share conflict.** Creating a second share on the same node fails with code
+2500 and `Details: { "ConflictLinkID", "ConflictShareID" }`.
+
+### 20.5 Endpoint Reference
+
+Paths are relative to `FILE_API_BASE_URL`. `{vol}`, `{share}`, `{link}`,
+`{rev}` stand for VolumeID, ShareID, LinkID and RevisionID. Responses always
+include `"Code"`; it is omitted below. "MS" denotes a multi-status response
+(§20.4.12). "LinkIDs" denotes the body `{"LinkIDs": [ID, …]}`.
+
+#### 20.5.1 Volumes
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| GET | `/drive/volumes` | — | `{"Volumes": [Volume]}` | The user's own volumes (zero to two), including locked ones. `Page`/`PageSize` are deprecated. |
+| POST | `/drive/volumes` | `{"AddressID", "AddressKeyID", "ShareKey", "SharePassphrase", "SharePassphraseSignature", "FolderName", "FolderKey", "FolderPassphrase", "FolderPassphraseSignature", "FolderHashKey"}` | `{"Volume": Volume}` | Creates the regular volume, its main share and root folder (§20.7.2). If a locked regular volume exists, it is re-activated with the new root instead. `VolumeName`, `ShareName` are deprecated. |
+| GET | `/drive/volumes/{vol}` | — | `{"Volume": Volume}` | |
+| PUT | `/drive/volumes/{vol}/restore` | `{"SignatureAddress", "AddressKeyID", "MainShares": [...], "Devices": [...], "PhotoShares": [...]}` | — | Restores locked root shares (§20.7.4). |
+| PUT | `/drive/volumes/{vol}/delete_locked` | — | — | Deletes the locked root shares of the volume. |
+
+#### 20.5.2 Shares
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| GET | `/drive/v2/shares/my-files` | — | Primary root bootstrap (§20.4.3) | 422/2501 if no active regular volume. |
+| GET | `/drive/v2/shares/photos` | — | Primary root bootstrap | 422/2501 if no photo volume. |
+| GET | `/drive/shares` | query `AddressID?`, `ShowAll=0\|1`, `ShareType?` | `{"Shares": [ShareListEntry]}` | By default only shares with an active membership; `ShowAll=1` adds locked and disabled ones. |
+| GET | `/drive/shares/{share}` | — | Share bootstrap (§20.4.3) | |
+| POST | `/drive/volumes/{vol}/shares` | `{"AddressID", "RootLinkID", "ShareKey", "SharePassphrase", "SharePassphraseSignature", "PassphraseKeyPacket", "NameKeyPacket"}` | `{"Share": {"ID", "EditorsCanShare"}}` | Creates a standard share (§20.15.1). 2500 with share-conflict details if one exists. `Name` is deprecated. |
+| DELETE | `/drive/shares/{share}` | query `Force=0\|1` | — | Standard shares only. Without `Force`, fails with 2005 while members, invitations or URLs remain. |
+| PUT | `/drive/shares/{share}/editors-can-share` | `{"Value": bool}` | — | Volume owner or Admin only. |
+| GET | `/drive/volumes/{vol}/links/{link}/context` | — | `{"ContextShareID"}` | The highest share the user can access above the node. 2501 if none. |
+| GET | `/drive/v2/volumes/{vol}/shares` | query `AnchorID?` | `{"Links": [{"ShareID", "LinkID", "ContextShareID"}], "AnchorID", "More"}` | Shared by me: standard shares that still have members, invitations or URLs. |
+| GET | `/drive/v2/sharedwithme` | query `AnchorID?` | `{"Links": [{"VolumeID", "ShareID", "LinkID", "ShareTargetType"}], "AnchorID", "More"}` | Shares the user can access as a non-owner. |
+| GET | `/drive/v2/user-link-access` | query `LinkID`, `VolumeID?`, `ShareID?` | `{"ContextShare": {"VolumeID", "ShareID", "LinkID"} or null, "Invitations": [PendingInvitationItem] or null}` | Resolves how the user can reach a node referenced by a copied URL: an existing context share, or pending invitations. |
+
+#### 20.5.3 Nodes: Reading
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| POST | `/drive/v2/volumes/{vol}/links` | LinkIDs (≤ 100) | `{"Links": [Details]}` | Node details (§20.4.4). Order is not guaranteed. MUST NOT be used for photo volumes; use §20.5.10. |
+| GET | `/drive/v2/volumes/{vol}/folders/{link}/children` | query `AnchorID?`, `FoldersOnly=0\|1` | `{"LinkIDs": [ID], "AnchorID", "More"}` | Child IDs page by page. Continue with the returned `AnchorID` while `More` is true. 2032: sharing temporarily disabled and the user is not the owner. |
+| POST | `/drive/v2/volumes/{vol}/links/{link}/checkAvailableHashes` | `{"Hashes": [Hex], "ClientUID": [string] or null}` | `{"AvailableHashes": [Hex], "PendingHashes": [{"Hash", "RevisionID", "LinkID", "ClientUID"}]}` | Filters the given lookup hashes to those free under parent `{link}`. Drafts that hold a hash are listed in `PendingHashes`, except drafts whose client UID is in the request. |
+| GET | `/drive/volumes/{vol}/folders/{link}/calculate-descendents-size` | — | `{"VolumeID", "LinkID", "DescendentsSize", "DescendentsCount"}` | Includes active and trashed descendants. Heavily rate-limited. 200301: folder too deep. 2001: not a folder. |
+| POST | `/drive/volumes/{vol}/links/fetch_metadata` | `{"LinkIDs", "Thumbnails": 0}` | `{"Links": [ExtendedLink]}` | Legacy representation. |
+
+#### 20.5.4 Nodes: Writing
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| POST | `/drive/v2/volumes/{vol}/folders` | `{"ParentLinkID", "Name", "Hash", "NodeKey", "NodePassphrase", "NodePassphraseSignature", "NodeHashKey", "SignatureAddress", "XAttr"}` | `{"Folder": {"ID"}}` | §20.9. The reference client sends the signer as `SignatureEmail`; the Service accepts either name. Errors: 2500 (conflict), 2501 (parent not active), 2011, 2511 (parent is a photo), 200300, 200301. |
+| PUT | `/drive/v2/volumes/{vol}/links/{link}/rename` | `{"Name", "Hash", "NameSignatureEmail", "OriginalHash", "MIMEType"?}` | — | §20.10.1. `Hash` is ignored for roots. 2000: the node changed since it was read (`OriginalHash` mismatch). |
+| PUT | `/drive/v2/volumes/{vol}/links/{link}/move` | `{"ParentLinkID", "Name", "Hash", "OriginalHash", "NameSignatureEmail", "NodePassphrase", "NodePassphraseSignature"?, "SignatureEmail"?, "ContentHash"?}` | — | §20.10.2. |
+| PUT | `/drive/volumes/{vol}/links/move-multiple` | `{"ParentLinkID", "NameSignatureEmail", "SignatureEmail"?, "Links": [{"LinkID", "Name", "NodePassphrase", "Hash", "OriginalHash", "ContentHash"?, "NodePassphraseSignature"?, "MIMEType"?}]}` | MS | Batch move into one parent. |
+| POST | `/drive/volumes/{vol}/links/{link}/copy` | `{"TargetVolumeID", "TargetParentLinkID", "Name", "Hash", "NodePassphrase", "NameSignatureEmail", "NodePassphraseSignature"?, "SignatureEmail"?, "Photos"?, "ContentKeyPacketSignature"?, "NodeHashKey"?}` | `{"LinkID"}` | §20.10.3. Errors: 200002 quota, 200300, 200301, 2011, 2000 (root), 2501. |
+| POST | `/drive/v2/volumes/{vol}/trash_multiple` | LinkIDs | MS | §20.11. |
+| PUT | `/drive/v2/volumes/{vol}/trash/restore_multiple` | LinkIDs | MS | |
+| POST | `/drive/v2/volumes/{vol}/trash/delete_multiple` | LinkIDs | MS | Permanent deletion of trashed nodes. Owner (or organisation admin) only. |
+| GET | `/drive/v2/volumes/{vol}/trash` | query `Page`, `PageSize` | `{"TrashedLinkIDs": [ID]}` | Personal volumes: owner only. Organisation volumes: nodes the user can write. |
+| GET | `/drive/volumes/{vol}/trash` | query `Page`, `PageSize` | `{"Trash": [{"ShareID", "LinkIDs", "ParentIDs"}]}` | Deprecated owner-only form; still used by the reference client. |
+| DELETE | `/drive/volumes/{vol}/trash` | — | — | Empties the trash. 1000 when done synchronously; HTTP 202 with code 1002 when queued. |
+| POST | `/drive/v2/volumes/{vol}/delete_multiple` | LinkIDs | MS | Permanently deletes **draft** nodes. |
+| POST | `/drive/v2/volumes/{vol}/remove-mine` | LinkIDs | MS | Public-link contexts: permanently removes the caller's own recent nodes (§20.11.4). |
+
+#### 20.5.5 Files, Revisions and Blocks
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| POST | `/drive/v2/volumes/{vol}/files` | `{"ParentLinkID", "Name", "Hash", "MIMEType", "NodeKey", "NodePassphrase", "NodePassphraseSignature", "ContentKeyPacket", "ContentKeyPacketSignature", "SignatureAddress", "ClientUID", "IntendedUploadSize"}` | `{"File": {"ID", "RevisionID", "ClientUID"}}` | Creates a draft file with a draft revision (§20.12.2). Errors: 2500 with conflict details, 2501, 2011, 200300, 200301, 200701. |
+| POST | `/drive/v2/volumes/{vol}/files/{link}/revisions` | `{"CurrentRevisionID", "ClientUID", "IntendedUploadSize"}` | `{"Revision": {"ID"}}` | Creates a draft revision on an existing file (§20.12.3). Only one draft at a time; 2500 with conflict details otherwise. 200700: document nodes have no revisions. |
+| GET | `/drive/v2/volumes/{vol}/links/{link}/revisions/{rev}/verification` | — | `{"VerificationCode": BinaryString, "ContentKeyPacket": BinaryString}` | §20.12.4. |
+| POST | `/drive/blocks` | `{"AddressID", "VolumeID", "LinkID", "RevisionID", "BlockList": [{"Index", "EncSignature", "Verifier": {"Token"}}], "ThumbnailList": [{"Type"}]}` | `{"UploadLinks": [{"Index", "BareURL", "Token"}], "ThumbnailLinks": [{"ThumbnailType", "BareURL", "Token"}]}` | Requests storage URLs (§20.12.6). `AddressID` is null for anonymous uploads. Deprecated: `ShareID`, `Thumbnail`, `ThumbnailHash`, `ThumbnailSize`, per-block `Hash` and `Size`, response `ThumbnailLink`, `URL`. |
+| PUT | `/drive/v2/volumes/{vol}/files/{link}/revisions/{rev}` | `{"ManifestSignature", "SignatureAddress", "XAttr", "ChecksumVerified", "Photo"}` | — | Commits the draft revision (§20.12.8). Deprecated and ignored: `BlockList`, `BlockNumber`, `ThumbnailToken`, `State`. 200303: related photo whose main photo is already in an album. |
+| DELETE | `/drive/v2/volumes/{vol}/files/{link}/revisions/{rev}` | — | — | Deletes a draft or obsolete revision. 2511 if active; 200700 for documents. Members with write permission may delete drafts only. |
+| GET | `/drive/v2/volumes/{vol}/files/{link}/revisions` | — | `{"Revisions": [Revision]}` | Without blocks. |
+| GET | `/drive/v2/volumes/{vol}/files/{link}/revisions/{rev}` | query `FromBlockIndex?`, `PageSize?`, `NoBlockUrls=true\|false` | `{"Revision": Revision with Blocks}` | §20.13.2. |
+| POST | `/drive/v2/volumes/{vol}/files/{link}/revisions/{rev}/restore` | — | 1000 or 1002 | Makes an obsolete revision active again; 1002 when queued. |
+| POST | `/drive/v2/volumes/{vol}/files/small` | multipart: `Metadata` (JSON), `ContentBlock`?, `ThumbnailBlockType_1`?, `_2`?, `_3`? | `{"LinkID", "RevisionID"}` | Single-request upload of a new small file (§20.12.7). 200003: over 128 KiB. |
+| POST | `/drive/v2/volumes/{vol}/files/{link}/revisions/small` | multipart as above | `{"LinkID", "RevisionID"}` | Single-request new revision. |
+| POST | `/drive/volumes/{vol}/thumbnails` | `{"ThumbnailIDs": [ID] (≤ 30)}` | `{"Thumbnails": [{"ThumbnailID", "BareURL", "Token"}], "Errors": [{"ThumbnailID", "Error", "Code"}]}` | Storage URLs for thumbnails (§20.13.6). |
+
+#### 20.5.6 Sharing with Users
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| POST | `/drive/v2/shares/{share}/invitations` | `{"Invitation": {"InviterEmail", "InviteeEmail", "Permissions", "KeyPacket", "KeyPacketSignature", "ExternalInvitationID"?}, "EmailDetails": {"Message"?, "ItemName"?} or null}` | `{"Invitation": Invitation}` | Admin (or Editor with `EditorsCanShare`). |
+| GET | `/drive/v2/shares/{share}/invitations` | — | `{"Invitations": [Invitation]}` | |
+| PUT | `/drive/v2/shares/{share}/invitations/{inv}` | `{"Permissions"}` | — | Pending or rejected invitations. |
+| DELETE | `/drive/v2/shares/{share}/invitations/{inv}` | — | — | |
+| POST | `/drive/v2/shares/{share}/invitations/{inv}/sendemail` | — | — | Re-sends the notification e-mail. |
+| GET | `/drive/v2/shares/invitations` | query `AnchorID?`, `PageSize` (default 150), `ShareTargetTypes[]?` | `{"Invitations": [{"VolumeID", "ShareID", "InvitationID", "ShareTargetType"}], "AnchorID", "More"}` | Pending invitations addressed to the user. |
+| GET | `/drive/v2/shares/invitations/{inv}` | — | `{"Invitation", "Share": {"ShareID", "VolumeID", "Passphrase", "ShareKey", "CreatorEmail", "ShareTargetType"}, "Link": {"Type", "LinkID", "Name", "MIMEType"}}` | Details of an invitation addressed to the user. |
+| POST | `/drive/v2/shares/invitations/{inv}/accept` | `{"SessionKeySignature"}` | — | §20.15.4. 200201: already a member through another address. |
+| POST | `/drive/v2/shares/invitations/{inv}/reject` | — | — | |
+| POST | `/drive/v2/shares/{share}/external-invitations` | `{"ExternalInvitation": {"InviterAddressID", "InviteeEmail", "Permissions", "ExternalInvitationSignature"}, "EmailDetails"}` | `{"ExternalInvitation": ExternalInvitation}` | §20.15.6. |
+| GET | `/drive/v2/shares/{share}/external-invitations` | — | `{"ExternalInvitations": [ExternalInvitation]}` | |
+| PUT | `/drive/v2/shares/{share}/external-invitations/{inv}` | `{"Permissions"}` | — | |
+| DELETE | `/drive/v2/shares/{share}/external-invitations/{inv}` | — | — | |
+| POST | `/drive/v2/shares/{share}/external-invitations/{inv}/sendemail` | — | — | |
+| GET | `/drive/v2/shares/external-invitations` | query `AnchorID?`, `PageSize?` | `{"ExternalInvitations": [{"VolumeID", "ShareID", "ExternalInvitationID"}], "AnchorID", "More"}` | Registered-user external invitations addressed to the user. |
+| GET | `/drive/v2/shares/{share}/members` | — | `{"Members": [Member]}` | Admin only. |
+| PUT | `/drive/v2/shares/{share}/members/{member}` | `{"Permissions"}` | — | Cannot exceed the caller's permissions. |
+| DELETE | `/drive/v2/shares/{share}/members/{member}` | — | — | Admins remove anyone; others only themselves (leaving a share). |
+| POST | `/drive/v2/shares/{share}/security` | `{"Hashes": [string]}` | `{"Results": [{"Hash", "Safe"}], "Errors": [{"Hash", "Error"}]}` | Malware check of file digests (§20.13.7). |
+
+#### 20.5.7 Public Links (Owner Side)
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| POST | `/drive/shares/{share}/urls` | `{"CreatorEmail", "Permissions", "Flags", "UrlPasswordSalt", "SharePasswordSalt", "SRPVerifier", "SRPModulusID", "SharePassphraseKeyPacket", "Password", "MaxAccesses", "ExpirationTime"?, "ExpirationDuration"?}` | `{"ShareURL": ShareURL}` | §20.16.2. At most one URL per share. Expiration at most 90 days ahead. |
+| GET | `/drive/shares/{share}/urls` | — | `{"ShareURLs": [ShareURL]}` | Zero or one entry. `Links` is deprecated and empty. |
+| PUT | `/drive/shares/{share}/urls/{url}` | any subset of `{"Permissions", "Flags", "ExpirationTime", "ExpirationDuration", "UrlPasswordSalt", "SharePasswordSalt", "SRPVerifier", "SRPModulusID", "SharePassphraseKeyPacket", "Password", "MaxAccesses"}` | `{"ShareURL": ShareURL}` | Only sent fields change. Password, `SharePassphraseKeyPacket` and the SRP fields MUST change together. `ExpirationTime: null` removes the expiration. |
+| DELETE | `/drive/shares/{share}/urls/{url}` | — | — | |
+| POST | `/drive/shares/{share}/urls/delete_multiple` | `{"ShareURLIDs": [ID]}` | MS keyed by `ShareURLID` | |
+| GET | `/drive/volumes/{vol}/urls` | query `Page`, `PageSize` | `{"ShareURLContexts": [{"ContextShareID", "ShareURLs", "LinkIDs"}], "More"}` | All URLs in a volume; `LinkIDs` holds the related nodes and their ancestors up to the context share. |
+
+#### 20.5.8 Public Links (Visitor Side)
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| GET | `/drive/urls/{token}/info` | — | `{"Modulus", "ServerEphemeral", "UrlPasswordSalt", "SRPSession", "Version", "Flags", "VendorType", "DirectAccess", "IsDoc" (deprecated)}` | Starts the SRP handshake (§20.16.4). `DirectAccess` = `{"VolumeID", "LinkID", "DirectPermissions", "PublicPermissions"}` when the caller is signed in and already has direct access. |
+| POST | `/drive/urls/{token}/auth` | `{"ClientEphemeral", "ClientProof", "SRPSession"}` | `{"UID", "ServerProof", "AccessToken"?, "ExpiresIn"?, "TokenType"?, "Share": {"VolumeID", "LinkID", "SharePasswordSalt", "SharePassphrase", "ShareKey", "PublicPermissions"}}` | Completes the handshake. Access token only for a new session. 2026: wrong password. |
+| GET | `/drive/urls/{token}/links/{link}/path` | — | `{"ParentLinkIDs": [ID]}` | Ancestors of a node within the link. |
+| POST | `/drive/urls/{token}/security` | `{"Hashes"}` | as §20.5.6 | 2028: feature disabled, rate-limited or blocked; 9001: human verification. |
+| GET | `/drive/urls/{token}` | — | `{"Token": TokenInfo}` | Deprecated bootstrap (§20.16.9). |
+| POST | `/drive/urls/{token}/links/fetch_metadata` | LinkIDs | `{"Links": [ExtendedLink]}` | Deprecated. |
+| PUT | `/drive/urls/{token}/links/{link}/rename` | `{"Name", "Hash", "OriginalHash", "NameSignatureEmail"?, "MIMEType"?, "AuthorizationToken"?}` | — | Deprecated. |
+| POST | `/drive/urls/{token}/documents` | as §20.19 | `{"Document", "AuthorizationToken"}` | Deprecated anonymous document creation. |
+
+#### 20.5.9 Bookmarks
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| POST | `/drive/v2/urls/{token}/bookmark` | `{"BookmarkShareURL": {"EncryptedUrlPassword", "AddressID", "AddressKeyID"}}` | `{"BookmarkShareURL": {"UserID", "Token", "ShareURLID", "EncryptedUrlPassword", "State", "CreateTime", "ModifyTime"}}` | §20.16.8. 200001/200800: bookmark limit; 2500: already saved. |
+| DELETE | `/drive/v2/urls/{token}/bookmark` | — | — | |
+| GET | `/drive/v2/shared-bookmarks` | — | `{"Bookmarks": [{"EncryptedUrlPassword", "CreateTime", "Token": TokenInfo}]}` | Active bookmarks of the caller. |
+
+#### 20.5.10 Photos and Albums
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| POST | `/drive/photos/volumes` | `{"Share": {"AddressID", "AddressKeyID", "Key", "Passphrase", "PassphraseSignature"}, "Link": {"Name", "NodeKey", "NodePassphrase", "NodePassphraseSignature", "NodeHashKey"}}` | `{"Volume": PhotoVolume}` | Creates the photo volume, its photo share and root (§20.18.1). 2500: one exists. |
+| POST | `/drive/photos/volumes/{vol}/links` | LinkIDs | `{"Links": [PhotoDetails]}` | Details for photo-volume nodes. |
+| GET | `/drive/volumes/{vol}/photos` | query `Desc` (default true), `PageSize` (default 500), `PreviousPageLastLinkID?`, `MinimumCaptureTime?`, `Tag?` | `{"Photos": [{"LinkID", "CaptureTime", "Hash", "ContentHash", "Tags", "RelatedPhotos": [{"LinkID", "CaptureTime", "Hash", "ContentHash"}]}]}` | Timeline by capture time. |
+| POST | `/drive/volumes/{vol}/photos/duplicates` | `{"NameHashes": [Hex]}` | `{"DuplicateHashes": [{"Hash", "ContentHash", "LinkState", "ClientUID", "LinkID", "RevisionID"}]}` | §20.18.4. |
+| PUT | `/drive/photos/volumes/{vol}/links/{link}/capture-time` | `{"CaptureTime"}` | — | Updates only the clear-text capture time. |
+| POST / DELETE | `/drive/photos/volumes/{vol}/links/{link}/tags` | `{"Tags": [int]}` | — | Adds / removes tags (§20.18.5). |
+| POST | `/drive/photos/volumes/{vol}/links/{link}/favorite` | `{"PhotoData": {…} or null}` | `{"LinkID", "VolumeID", "RelatedPhotos": [{"LinkID"}]}` | §20.18.5. |
+| PUT | `/drive/photos/volumes/{vol}/links/transfer-multiple` | `{"ParentLinkID", "NameSignatureEmail", "SignatureEmail"?, "Links": [{"LinkID", "Name", "NodePassphrase", "Hash", "OriginalHash", "ContentHash", "NodePassphraseSignature"?}]}` | MS | Moves photos between the timeline root and albums. Main photos MUST be sent with all related photos (2000). |
+| PUT | `/drive/photos/volumes/{vol}/recover-multiple` | as transfer-multiple | MS | Recovers photos from a legacy photo share. |
+| GET | `/drive/photos/volumes/{vol}/albums` | query `AnchorID?` | `{"Albums": [{"LinkID", "VolumeID", "ShareID", "Locked", "LastActivityTime", "PhotoCount", "CoverLinkID"}], "AnchorID", "More"}` | |
+| POST | `/drive/photos/volumes/{vol}/albums` | `{"Locked", "Link": {"Name", "Hash", "NodePassphrase", "NodePassphraseSignature", "SignatureEmail", "NodeKey", "NodeHashKey", "XAttr"}}` | `{"Album": {"Link": {"LinkID"}}}` | 200300: album limit. |
+| PUT | `/drive/photos/volumes/{vol}/albums/{link}` | `{"CoverLinkID"?, "Link"?: {"Name", "Hash", "OriginalHash", "NameSignatureEmail", "XAttr"?}}` | — | Rename and/or set the cover. |
+| DELETE | `/drive/photos/volumes/{vol}/albums/{link}` | query `DeleteAlbumPhotos=0\|1` | — | 200302: the album holds photos that are not in the owner's timeline (`Details.ChildLinkIDs`); repeat with `DeleteAlbumPhotos=1` to delete them too. |
+| GET | `/drive/photos/volumes/{vol}/albums/{link}/children` | query `AnchorID?`, `Sort=Captured\|Added`, `Desc`, `Tag?`, `OnlyChildren`, `IncludeTrashed` | `{"Photos": [{"LinkID", "CaptureTime", "Hash", "ContentHash", "RelatedPhotos", "AddedTime", "IsChildOfAlbum", "Tags"}], "AnchorID", "More"}` | |
+| POST | `/drive/photos/volumes/{vol}/albums/{link}/add-multiple` | `{"AlbumData": [{"LinkID", "Hash", "Name", "NameSignatureEmail", "NodePassphrase", "ContentHash", "NodePassphraseSignature"?, "SignatureEmail"?}]}` | MS | Same-volume photos only. 200300: album full. `Details.Missing` lists related photos not sent. |
+| POST | `/drive/photos/volumes/{vol}/albums/{link}/remove-multiple` | LinkIDs | MS | |
+| POST | `/drive/photos/volumes/{vol}/albums/{link}/duplicates` | `{"NameHashes"}` | as photo duplicates | |
+| GET | `/drive/photos/albums/shared-with-me` | query `AnchorID?` | `{"Albums": [...], "AnchorID", "More"}` | |
+| GET / POST | `/drive/photos/volumes/{vol}/tags-migration` | POST: `{"Finished", "Anchor": {"LastProcessedLinkID", "LastProcessedCaptureTime", "CurrentTimestamp", "ClientUID"}}` | GET: `{"Finished", "Anchor": {"LastProcessedLinkID", "LastProcessedCaptureTime", "LastMigrationTimestamp", "LastClientUID"} or null}` | §20.18.5. |
+| PUT | `/drive/photos/volumes/{vol}/links/{link}/revisions/{rev}/xattr` | `{"SignatureEmail", "XAttr"}` | — | Repairs missing XAttr written by one historical client; the signer MUST equal the revision's. |
+| DELETE | `/drive/volumes/{vol}/photos/share/{share}` | — | — | Deletes an empty legacy photo share. |
+
+#### 20.5.11 Devices
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| GET | `/drive/devices` | — | `{"Devices": [{"Device": {…}, "Share": {"ShareID", "LinkID", "Name"}}]}` | Newest first. |
+| GET | `/drive/v2/devices` | — | `{"Devices": [{"Device": {"DeviceID", "CreateTime", "ModifyTime", "Type"}, "ShareID", "LinkID"}]}` | |
+| POST | `/drive/devices` | `{"Device": {"Type", "SyncState"}, "Share": {"AddressID", "AddressKeyID", "Key", "Passphrase", "PassphraseSignature"}, "Link": {"Name", "NodeKey", "NodePassphrase", "NodePassphraseSignature", "NodeHashKey"}}` | `{"Device": {"DeviceID", "ShareID", "LinkID"}}` | §20.17. `Device.VolumeID` and `Share.Name` are deprecated. |
+| PUT | `/drive/devices/{device}` | `{"Device": {"SyncState"?, "LastSyncTime"?} or null, "Share": {"Name"} or null}` | — | `Share.Name` (deprecated) is only ever set to `""`. |
+| DELETE | `/drive/devices/{device}` | — | — | Deletes the device and its tree. |
+
+#### 20.5.12 Events, Settings and Ancillary
+
+| Method | Path | Request | Response | Notes |
+|---|---|---|---|---|
+| GET | `/drive/volumes/{vol}/events/latest` | — | `{"EventID"}` | |
+| GET | `/drive/v2/volumes/{vol}/events/{event}` | — | `{"Events": [{"EventID", "EventType", "Link": {"LinkID", "ParentLinkID", "IsShared", "IsTrashed"}}], "ConvertibleExternalInvitations": [{"LinkID"}], "EventID", "More", "Refresh", "DisableSdkQuotaChecks"}` | §20.20. |
+| GET | `/drive/volumes/{vol}/events/{event}` | — | `{"Events": [{"EventID", "EventType", "CreateTime", "Link": ExtendedLink or {"LinkID"}, "ContextShareID", "FromContextShareID", "Data"}], "EventID", "More": 0\|1, "Refresh": 0\|1}` | Previous event format. |
+| GET | `/drive/me/settings` | — | `{"UserSettings": {...}, "Defaults": {...}}` | §20.21.1. |
+| PUT | `/drive/me/settings` | at least one of `{"Layout", "Sort", "RevisionRetentionDays", "PhotoTags", "DocsCommentsNotificationsEnabled", "DocsCommentsNotificationsIncludeDocumentName", "DocsFontPreference"}` | as GET | |
+| GET | `/drive/entitlements` | — | `{"Entitlements": {"MaxRevisionCount", "MaxRevisionDays", "PublicCollaboration"}}` | |
+| GET | `/drive/me/active` | — | `{"Active": true}` | Activity ping (§20.21.3). |
+| POST | `/drive/recently-accessed-items` | `{"RecentlyAccessedItems": [{"VolumeID", "LinkID", "AccessTime"}]}` | — | ≤ 50 per request. `/drive/photos/recently-accessed-items` for photos. |
+| GET | `/drive/v2/onboarding` | — | `{"HasPendingInvitations", "IsFreshAccount"}` | |
+| GET / POST | `/drive/v2/onboarding/fresh-account` | — | `{"EndTime", "Quota"}` | GET reads, POST starts the free-upload window (§20.21.4). |
+| GET | `/drive/v2/checklist/get-started` | — | `{"Items", "CreatedAt", "ExpiresAt", "UserWasRewarded", "Seen", "Completed", "RewardInGB", "Visible"}` | |
+| POST | `/drive/v2/checklist/get-started/seen-completed-list` | — | — | |
+| GET / POST | `/drive/health/hash-check` | GET query `ClientUID`; POST `{"ClientUID", "RefreshedItemCount", "InspectedItemCount", "FailedItemCount", "State"}` | GET `{"Check": bool}` | §20.23.3. |
+| POST | `/drive/report/share` | ShareAbuseReport (§20.22) | — | |
+| GET | `/drive/sanitization/mhk` | — | `{"NodesWithMissingNodeHashKey": [{"LinkID", "VolumeID", "ShareID"}]}` | Deprecated (§20.23.2). |
+| POST | `/drive/sanitization/mhk` | `{"NodesWithMissingNodeHashKey": [{"LinkID", "VolumeID", "PGPArmoredEncryptedNodeHashKey"}]}` | — | Deprecated. |
+| GET | `/drive/migrations/shareaccesswithnode/unmigrated` | — | `{"ShareIDs"}` | §20.23.1. 422/2000 if no active volume. |
+| POST | `/drive/migrations/shareaccesswithnode` | `{"PassphraseNodeKeyPackets": [{"ShareID", "PassphraseNodeKeyPacket"}], "UnreadableShareIDs": [ID]}` | `{"ShareIDs", "Errors": [{"ShareID", "Error", "Code"}]}` | ≤ 50 entries in total. |
+
+#### 20.5.13 Unauthenticated Variants
+
+Under a public-link session (§20.3.7) the following are available with the
+`/drive/unauth/` prefix, with the same bodies as their authenticated
+counterparts: `v2/volumes/{vol}/links`, `v2/volumes/{vol}/folders/{link}/children`,
+`v2/volumes/{vol}/folders`, `v2/volumes/{vol}/files`,
+`v2/volumes/{vol}/files/{link}/revisions`,
+`v2/volumes/{vol}/files/{link}/revisions/{rev}` (GET, PUT, DELETE),
+`v2/volumes/{vol}/links/{link}/revisions/{rev}/verification`,
+`v2/volumes/{vol}/links/{link}/rename`,
+`v2/volumes/{vol}/links/{link}/checkAvailableHashes`,
+`v2/volumes/{vol}/delete_multiple`, `v2/volumes/{vol}/remove-mine`,
+`v2/volumes/{vol}/documents`, `v2/volumes/{vol}/files/small`,
+`v2/volumes/{vol}/files/{link}/revisions/small`, `blocks`,
+`volumes/{vol}/thumbnails`, `report/share`.
+
+#### 20.5.14 Deprecated Share-Addressed Forms
+
+Older clients address nodes through a share instead of a volume. These
+forms remain served but MUST NOT be used by new implementations except
+where noted:
+
+| Deprecated form | Replacement |
+|---|---|
+| `GET /drive/shares/{share}/links/{link}` | `POST /drive/v2/volumes/{vol}/links` |
+| `POST /drive/shares/{share}/links/fetch_metadata` (response also has `Parents`) | same |
+| `GET /drive/shares/{share}/folders/{link}/children` (query `Page`, `PageSize` ≤ 150, `Sort` = `MIMEType`\|`Size`\|`ModifyTime`\|`CreateTime`\|`Type`, `Desc`, `ShowAll`, `FoldersOnly`, `Thumbnails`; response `{"Links": [ExtendedLink], "AllowSorting"}`) | `GET /drive/v2/volumes/{vol}/folders/{link}/children` |
+| `POST /drive/shares/{share}/folders` | `POST /drive/v2/volumes/{vol}/folders` |
+| `POST /drive/shares/{share}/files` | `POST /drive/v2/volumes/{vol}/files` |
+| `POST /drive/shares/{share}/documents` | `POST /drive/v2/volumes/{vol}/documents` |
+| `PUT /drive/shares/{share}/links/{link}/rename` | v2 rename |
+| `PUT /drive/shares/{share}/links/{link}/move` (body also accepts `SignatureAddress`, `NewShareID`) | v2 move |
+| `POST /drive/shares/{share}/links/{link}/checkAvailableHashes` | v2 form |
+| `…/shares/{share}/files/{link}/revisions[/{rev}[/restore]]`, `…/shares/{share}/links/{link}/revisions/{rev}/verification` | v2 forms |
+| `GET /drive/shares/{share}/files/{link}/revisions/{rev}/thumbnail?Type=` → `{"ThumbnailLink", "ThumbnailBareURL", "ThumbnailToken"}` | `POST /drive/volumes/{vol}/thumbnails` |
+| `POST /drive/shares/{share}/folders/{link}/trash_multiple`, `…/delete_multiple` | v2 volume forms |
+| `GET`/`DELETE /drive/shares/{share}/trash`, `PUT …/trash/restore_multiple`, `POST …/trash/delete_multiple` | v2 volume forms |
+| `GET /drive/shares/{share}/events/latest`, `GET /drive/shares/{share}/events/{event}` | volume events |
+| `PUT /drive/volumes/{vol}/links/transfer-multiple` | photo-volume form |
+| `POST /drive/volumes/{vol}/photos/share` (answers "update app") | `POST /drive/photos/volumes` |
+| `GET`/`POST /drive/photos/migrate-legacy` | none (migration finished) |
+| `POST /drive/report/url` | `POST /drive/report/share` |
+| `GET /drive/shares/{share}/map` (query `SessionName`, `LastIndex`, `PageSize` ≤ 500; response `{"SessionName", "More", "Total", "Links": [{"Index", "LinkID", "ParentLinkID", "Type", "Name", "Hash", "State", "Size", "MIMEType", "CreateTime", "ModifyTime", "NodeKey", "NodePassphrase", "NodePassphraseSignature", "NodeSignatureEmail"}]}`) | none; full-tree map for local search, does not scale |
+
+**Next-generation forms.** Paths under `/drive/v3/…` (folders, files, small
+uploads, documents, albums, revision commit) carry a different cryptographic
+model (binary key material, `NameHash` plus a salted manifest hash). They are
+not specified here. A client implementing this section MUST use the v2 forms
+and MUST expect that the Service may announce a migration to the new model;
+clients that implement only this model will then stop interoperating.
+
+### 20.6 Cryptographic Model
+
+#### 20.6.1 Key Tree
+
+```
+Address key (user, §6.3)
+ └─ share key ............ passphrase encrypted to the Address key(s) of the members
+     └─ root node key ..... passphrase encrypted to the share key
+         ├─ folder node key ... passphrase encrypted to the parent node key
+         │   ├─ hash key ...... encrypted to and signed by the folder node key
+         │   └─ child node keys …
+         └─ file node key ..... passphrase encrypted to the parent node key
+             └─ content session key ... key packet encrypted to the file node key
+                 ├─ blocks
+                 └─ thumbnails
+```
+
+* Every name is encrypted to the **parent** node key (the share key for a
+  root node). Every passphrase is encrypted to the **parent** node key.
+* A standard share placed on node *N* has its passphrase encrypted to both
+  *N*'s node key and the creator's Address key, and carries key packets that
+  re-wrap *N*'s passphrase session key and name session key to the share key
+  (§20.15.1). A member who can unlock the share can therefore unlock *N* and
+  everything below it without access to *N*'s parent.
+* An album is a node like a folder. A photo inside an album additionally
+  carries a copy of its name and passphrase encrypted to the album key
+  (§20.18.6), so album members can unlock photos they cannot reach through
+  the timeline.
+
+#### 20.6.2 OpenPGP Profile
+
+1. **Node and share keys** are generated as ECC keys: an Ed25519 (legacy
+   EdDSA) primary key with a Curve25519 encryption subkey, user ID
+   `Drive key` (literal, no e-mail), exported armored and locked with the
+   node passphrase.
+   * **File node keys** are generated with AEAD protection enabled, so that
+     their preferences advertise SEIPD v2 (AEAD). Folder, album, root and
+     share keys are generated without it.
+2. **Passphrases and hash keys** are 32 random octets encoded as B64 (44
+   characters). The B64 *string* is the passphrase. For a hash key, the HMAC
+   key is the octets of the B64 string, **not** the decoded 32 octets
+   (§20.6.7).
+3. **Encryption mode.** Only content (blocks and thumbnails) may use AEAD:
+   the content session key is generated following the file node key's
+   preferences, which yields an AES-256 session key with AEAD (GCM, SEIPD v2)
+   for keys generated per item 1, and a classic SEIPD v1 key otherwise. Every
+   other message in this section (passphrases, names, hash keys, XAttr,
+   share-URL passwords, bookmarks, encrypted block signatures) MUST be
+   encrypted with SEIPD v1 regardless of key preferences.
+4. **AEAD session keys.** A version-6 PKESK that wraps an AEAD session key
+   does not carry the symmetric algorithm. A reader that decrypts such a key
+   packet MUST treat the session key as AES-256 with GCM.
+5. **Compression.** XAttr messages are compressed. No other message is
+   compressed.
+6. **Literal data.** Names, passphrases and XAttr are UTF-8 text. Writers
+   SHOULD encode them as binary literal data. Some writers use text mode and
+   strip trailing whitespace before signing; readers MUST accept both, and
+   writers MUST NOT rely on trailing whitespace in names surviving.
+7. **Signature verification never blocks access.** Unless a step says
+   otherwise, a failed or missing signature does not prevent decryption; the
+   client records the result and MAY warn the user (§20.6.13). Decryption
+   failures do block access to the affected field.
+
+#### 20.6.3 Signing Identity
+
+Every signature a user makes on a node is made with the **primary key of the
+context address**: the address of the user's membership on the root share
+that contains the node (the main share for the user's own files, the
+standard share for nodes shared with the user, the photo share for photos).
+The e-mail of that address is sent as `SignatureEmail`, `SignatureAddress`
+or `NameSignatureEmail`.
+
+In an **anonymous** context (a public-link visitor without an account,
+§20.16.6) there is no address. Then:
+
+| Signature | Signing key |
+|---|---|
+| Node passphrase, node name | The **parent** node key. |
+| Content (manifest, blocks, XAttr), hash key | The node's **own** node key. |
+
+and every signature-e-mail field is sent as `null`.
+
+Volume roots (main, device, photo) are bootstrapped with the user's chosen
+address (normally the primary address) and its primary key.
+
+#### 20.6.4 Generating a Node Key
+
+Input: parent key *K*ₚ (a node key, or a share key for a root), signing key
+*S*.
+
+1. Draw the passphrase *P* (§20.6.2 item 2).
+2. Generate the node key per §20.6.2 item 1 and lock it with *P* → `NodeKey`.
+3. Generate a session key *k*ₚ for encryption to *K*ₚ (SEIPD v1).
+4. Encrypt *P* with *k*ₚ, wrapped to *K*ₚ, and sign the plaintext *P* with
+   *S* as a **detached** signature → `NodePassphrase` (armored message
+   without embedded signature) and `NodePassphraseSignature`.
+
+*k*ₚ is the **passphrase session key**. It MUST be preserved: moving or
+sharing the node re-uses it (§20.10.2, §20.15.1).
+
+#### 20.6.5 Unlocking a Node Key
+
+1. Determine the parent key (§20.8.3).
+2. Decrypt the session key of `NodePassphrase` with the parent key, then
+   decrypt the passphrase and verify `NodePassphraseSignature` with the
+   verification keys of `SignatureEmail` (§20.6.12), or with the parent key
+   if `SignatureEmail` is null and the parent key is available.
+3. Unlock `NodeKey` with the passphrase.
+
+#### 20.6.6 Names
+
+* **New node:** encrypt the UTF-8 name to the parent key with a fresh session
+  key, with an **embedded** signature by the name signer (§20.6.3) →
+  armored `Name`. `NameSignatureEmail` names the signer (null when
+  anonymous).
+* **Existing node (rename, move, copy, share):** first decrypt the session
+  key of the current `Name` with the current parent key. Encrypt the new
+  (or same) name with **that same session key**, wrapped to the target parent
+  key, signed by the current signer. Shares and album references hold copies
+  of the name session key, so a writer MUST NOT change it.
+* **Decryption:** decrypt with the parent key and verify the embedded
+  signature with the keys of `NameSignatureEmail` (or, if null, the parent
+  key). If `NameSignatureEmail` is absent on an old node, readers fall back to
+  `SignatureEmail`.
+* **Validation:** a decrypted name MUST be non-empty and at most 255
+  characters; otherwise the node is presented with an "invalid name" error
+  but remains accessible. Writers MUST enforce the same rule, and SHOULD
+  also reject `/`, `\` and C0 control characters, which other clients
+  replace when writing to a local file system.
+
+#### 20.6.7 Hash Keys and Lookup Hashes
+
+* **Generate:** draw a B64 secret *H* (§20.6.2 item 2). Encrypt the octets
+  of *H* to the folder's own node key with an embedded signature by the same
+  node key → `NodeHashKey`. Albums and root folders get one too.
+* **Decrypt:** decrypt with the node key; verify with the node key, and
+  also accept a signature by the keys of `SignatureEmail` (historical writers
+  signed with the Address key).
+* **Lookup hash** of a child name *n* under parent hash key *H*:
+
+```
+Hash(n) = lower_hex( HMAC-SHA-256( key = octets(H), message = UTF-8(n) ) )
+```
+
+The Service rejects a second child with the same hash under one parent
+(2500). Names are compared exactly; clients MUST NOT normalise case or
+Unicode form before hashing.
+
+* **Content hash** of a photo (§20.18.3):
+  `lower_hex(HMAC-SHA-256(octets(H), lower_hex(SHA-1(plaintext))))`, where *H*
+  is the hash key of the folder or album that holds the photo.
+
+#### 20.6.8 Content Key
+
+1. Generate the content session key *c* for the file node key, following
+   the key's AEAD preference (§20.6.2 item 3).
+2. `ContentKeyPacket` = B64 of a PKESK wrapping *c* to the file node key
+   (binary key packet only, no data packet).
+3. `ContentKeyPacketSignature` = armored detached signature by the **file
+   node key** over the raw session-key octets of *c*.
+
+**Verification on read.** Decrypt *c* from `ContentKeyPacket` with the node
+key. Verify the signature with the node key **or** the keys of the node's
+`SignatureEmail`. If that fails, also try verifying it over the
+`ContentKeyPacket` octets (one historical writer signed the packet instead
+of the key). For nodes created before 2023-01-01 in the user's own volume,
+if verification still reports an invalid signature, retry with the keys of
+all the user's addresses (historical nodes were signed with an Address key
+that later changed by rename or move) before reporting a failure.
+
+#### 20.6.9 Extended Attributes
+
+Encrypt the XAttr JSON (§20.4.7) to the node's **own** node key (fresh
+session key, SEIPD v1, compressed), with an embedded signature by the
+**content signer**: the context Address key for files and folders, or the
+own node key when anonymous.
+
+Verify file XAttr with the keys of the revision's `SignatureEmail` (node key
+if null); verify folder XAttr with the keys of the node's `SignatureEmail`
+(node key if null). Because XAttr and the manifest are signed together, a
+reader MAY use the XAttr verification result as an early indication of the
+manifest result.
+
+#### 20.6.10 Blocks and Thumbnails
+
+**Block *i*** (plaintext *b*ᵢ, at most 4 MiB):
+
+1. Encrypt *b*ᵢ with the content session key *c* (no PKESK in the output,
+   AEAD per *c*). This is the encrypted block *e*ᵢ (binary OpenPGP message
+   consisting only of the encrypted data packet).
+2. Make a detached signature *s*ᵢ over *b*ᵢ with the content signer.
+3. **Deprecated but still required by the Service for authenticated
+   uploads:** `EncSignature` = armored message that encrypts the octets of
+   *s*ᵢ with session key *c* (SEIPD v1) and includes a PKESK of *c* to the
+   file node key. Anonymous uploads MAY omit it.
+4. Readers MUST NOT require block signatures; integrity is established by
+   the block hash and the manifest (§20.13.4).
+
+**Thumbnail** (plaintext *t*): encrypt *t* with *c* (no PKESK, AEAD per *c*)
+with an **embedded** signature by the content signer. Readers MAY skip
+verification of thumbnail signatures.
+
+#### 20.6.11 Manifest
+
+```
+Manifest = SHA-256(e_thumb[type 1]) ‖ SHA-256(e_thumb[type 2]) ‖ … ‖ SHA-256(e_1) ‖ SHA-256(e_2) ‖ … ‖ SHA-256(e_n)
+```
+
+* Thumbnail digests come first, ordered by ascending thumbnail type; block
+  digests follow in ascending index order. Each digest is the raw 32 octets
+  of SHA-256 over the **encrypted** data as uploaded.
+* `ManifestSignature` = armored detached signature over the manifest octets
+  by the content signer.
+* A file with no blocks and no thumbnails (an empty file, or a document node)
+  has an empty manifest; its signature is a signature over zero octets.
+
+#### 20.6.12 Verification Keys for an E-mail
+
+To verify a signature attributed to e-mail *m*, a client tries these sources
+in order and uses the first that yields at least one key:
+
+1. Public keys of the user's own **enabled** addresses whose canonical form
+   (§15.4.10) equals that of *m*.
+2. Public keys of *m* from public-key lookup (§6.4).
+3. Public keys of the user's own **disabled** addresses matching *m*.
+
+If none yields a key, the signature is reported as "verification keys not
+available", which is distinct from an invalid signature. A share passphrase
+is verified against the keys of the share `Creator`/`CreatorEmail`.
+
+#### 20.6.13 Verification Results and Historical Tolerances
+
+Each verified field yields one of: valid, invalid, unsigned, keys not
+available. A client SHOULD expose, per node, the claimed author of the key,
+the name and the content, together with whether that authorship was
+verified. The following historical gaps MUST be tolerated (treated as valid):
+
+| Field | Tolerated case |
+|---|---|
+| Name | Unsigned, node created before 2021-01-01. |
+| Hash key | Unsigned, node created before 2021-08-01. |
+| Hash key | Signed with an Address key instead of the node key. |
+| Content key packet | Signed over the key packet instead of the session key; signed with an Address key; see §20.6.8 fallback for nodes before 2023-01-01. |
+| XAttr block sizes | Unordered, file created before 2025-01-01 (§20.4.7). |
+
+When a field fails to **decrypt**, the client MUST still present the node
+with the fields it could decrypt (for example, an unreadable name is shown
+as a placeholder) and MUST NOT write back metadata derived from the failed
+field.
+
+### 20.7 Bootstrap
+
+#### 20.7.1 Locating the Main Volume
+
+1. `GET /drive/v2/shares/my-files`. On success, decrypt the share key:
+   decrypt `Share.Passphrase` with the keys of address `Share.AddressID`,
+   verify `Share.PassphraseSignature` with the keys of `Share.CreatorEmail`,
+   and unlock `Share.Key`. The root folder is `Link`.
+2. On 422 with code 2501, the user has no active regular volume: create one
+   (§20.7.2). A user may own a **locked** volume at the same time; creating a
+   volume re-activates it with the new root (§20.4.2).
+3. The context address for the user's own files is `Share.AddressID`.
+
+The photo volume is located the same way with `GET /drive/v2/shares/photos`
+and created with §20.18.1.
+
+#### 20.7.2 Creating the Main Volume
+
+With the chosen address *A* (primary address by default) and its primary
+key *K*ₐ:
+
+1. Generate the share key (§20.6.4) with parent key *K*ₐ and signer *K*ₐ:
+   `ShareKey`, `SharePassphrase`, `SharePassphraseSignature`.
+2. Generate the root node key with parent key = share key and signer *K*ₐ:
+   `FolderKey`, `FolderPassphrase`, `FolderPassphraseSignature`.
+3. `FolderName` = the literal name `root` encrypted to the share key and
+   signed by *K*ₐ (§20.6.6).
+4. `FolderHashKey` = a new hash key for the root node key (§20.6.7).
+5. `POST /drive/volumes` with `AddressID` = *A*, `AddressKeyID` = ID of
+   *K*ₐ and the values above.
+
+The response's `Volume.Share.ShareID` and `Volume.Share.LinkID` are the main
+share and root folder. The root folder's display name is not its decrypted
+name; clients name it locally.
+
+#### 20.7.3 Root Share Decryption Rules
+
+* A **root share** (types 1, 3, 4) has its passphrase encrypted to the
+  owner's Address key. It is decrypted with the keys of the share's
+  `AddressID`.
+* A **standard share** (type 2) has its passphrase encrypted to the root
+  node key and to the creator's Address key, plus one key packet per member.
+  An owner or admin decrypts it with the node key (first) or the address
+  keys; a member decrypts it with the keys of its membership address.
+* A share bootstrap without `AddressID` cannot be decrypted through
+  membership; the client MUST reach it through an ancestor node instead.
+
+#### 20.7.4 Locked Volumes (OPTIONAL)
+
+When a password reset or address deletion makes the keys of a volume
+unreachable, its root shares become locked (`Locked` = true,
+`GET /drive/shares?ShowAll=1`). If the user later recovers an old key
+(§17.5), the client MAY restore the data:
+
+1. For each locked root share, load the bootstrap. Find the recovered
+   address key that made `PassphraseSignature`.
+2. Decrypt the share passphrase session key from the concatenation of the
+   `PossibleKeyPackets[].KeyPacket` octets with that key, then decrypt
+   `Passphrase` with the session key and verify the signature with the same
+   key. Unlock `Key`.
+3. Decrypt `RootLinkRecoveryPassphrase` with the share key to obtain the old
+   root folder's passphrase.
+4. Build the restore request against the user's **current** main (or photo)
+   volume root *R* (node key *K*ᵣ, hash key *H*ᵣ) and current address key
+   *K*ₐ:
+   * `MainShares[]` (locked main shares): the old root becomes a normal
+     folder under *R*: `{"LockedShareID", "Name", "Hash", "NodePassphrase",
+     "NodePassphraseSignature", "NodeHashKey"?}` where `Name` is a fresh
+     folder name (for example "Restored files" plus a date, with a counter
+     suffix for the second and later ones) encrypted to *K*ᵣ and signed by
+     *K*ₐ; `Hash` its lookup hash under *H*ᵣ; and the passphrase is the old
+     root passphrase re-encrypted to *K*ᵣ and signed by *K*ₐ. `NodeHashKey`
+     is sent only to re-sign a hash key that was unsigned or Address-signed.
+   * `Devices[]` and `PhotoShares[]`: `{"LockedShareID", "ShareKeyPacket",
+     "PassphraseSignature"}` where `ShareKeyPacket` = B64 of the share
+     passphrase session key wrapped to *K*ₐ, and `PassphraseSignature` = a
+     new detached signature by *K*ₐ over the share passphrase.
+5. `PUT /drive/volumes/{lockedVolumeID}/restore` with `SignatureAddress`
+   (e-mail of *K*ₐ's address), `AddressKeyID` and the lists above.
+
+Alternatively `PUT /drive/volumes/{vol}/delete_locked` discards the locked
+data. Volume events carry `Data.FLAG_RESTORE_COMPLETE` or
+`FLAG_RESTORE_FAILED` (previous event format) when an asynchronous restore
+finishes.
+
+### 20.8 Reading the Tree
+
+#### 20.8.1 Listing a Folder
+
+1. `GET /drive/v2/volumes/{vol}/folders/{link}/children[?AnchorID=…]`
+   repeatedly until `More` is false or `AnchorID` is null. Add
+   `FoldersOnly=1` to list subfolders only.
+2. Load details for the returned IDs in batches of at most 100 with
+   `POST /drive/v2/volumes/{vol}/links` (photo volumes:
+   `POST /drive/photos/volumes/{vol}/links`). Results are unordered; match
+   them by `LinkID`. IDs missing from the response no longer exist.
+3. Listings MAY contain nodes that are not active. A client SHOULD hide
+   drafts (State 0) from normal listings and show trashed nodes (State 2)
+   only in a trash view.
+
+#### 20.8.2 Decrypting a Node
+
+Given details *D* and the parent key (§20.8.3):
+
+1. Unlock the node key (§20.6.5). If this fails, present the node as
+   undecryptable with its name if the name decrypts.
+2. Decrypt the name (§20.6.6) in parallel.
+3. Folders and albums: decrypt the hash key (§20.6.7) and, if present, the
+   folder XAttr (§20.6.9).
+4. Files: decrypt the content key (§20.6.8) and, if the active revision has
+   `XAttr`, decrypt it with the revision's `SignatureEmail` keys.
+5. Share roots with `Membership`: verify the inviter's signature on
+   `MemberSharePassphraseKeyPacket` (context `drive.share-member.inviter`,
+   keys of `InviterEmail`) and the member's own signature on the session key
+   (context `drive.share-member.member`, keys of the address
+   `Membership.AddressID`).
+
+Decrypted nodes and their unlocked keys (node key, passphrase, passphrase
+session key, name session key, hash key, content session key) SHOULD be
+cached and invalidated by events (§20.20).
+
+#### 20.8.3 Parent Key Resolution
+
+* If the node has `ParentLinkID`, the parent key is the parent's node key,
+  obtained recursively (load and unlock the parent first).
+* Otherwise the node is a share root reached through `Sharing.ShareID` (or a
+  volume root): the parent key is that share's key (§20.7.3).
+* A node without parent and without share is an error.
+* **Photos in albums.** A photo whose `ParentLinkID` is null but that lists
+  albums is unlocked with the node key of one of its albums (the passphrase
+  copy encrypted to the album key, §20.18.6). Try each album until one
+  works.
+
+#### 20.8.4 Context Share and Hierarchy
+
+The context share of a node is found by walking up the parent chain to the
+first node that has `Sharing.ShareID` and to which the user has membership
+(or the volume root share). `GET /drive/volumes/{vol}/links/{link}/context`
+returns the same information from the Service. The context address
+(§20.6.3) is the `AddressID` of the user's membership on that share; for the
+user's own volume it is the root share's `AddressID`.
+
+#### 20.8.5 Trash Listing
+
+`GET /drive/volumes/{vol}/trash?Page=N&PageSize=M` returns trashed node IDs
+grouped by share, with their parent IDs; the client loads and decrypts them
+as in §20.8.1. Increase `Page` until a page is empty. The newer
+`GET /drive/v2/volumes/{vol}/trash` returns a flat `TrashedLinkIDs` list and
+also works for organisation volumes.
+
+#### 20.8.6 Folder Size
+
+`GET /drive/volumes/{vol}/folders/{link}/calculate-descendents-size` counts
+active and trashed descendants visible to the user. It is expensive and
+rate-limited; a client MUST NOT call it routinely and MUST handle 429.
+
+### 20.9 Creating a Folder
+
+Input: parent folder *F* (node key *K*_F, hash key *H*_F), name *n*,
+optional modification time *t*.
+
+1. Validate *n* (§20.6.6). Refuse if *F* has no hash key (not a folder).
+2. Generate the node key (§20.6.4) with parent key *K*_F and the name and
+   passphrase signer of §20.6.3.
+3. `Name` = *n* encrypted to *K*_F (§20.6.6); `Hash` = Hash(*n*) under
+   *H*_F.
+4. `NodeHashKey` = a new hash key for the new node key (§20.6.7).
+5. If *t* is known, `XAttr` = `{"Common":{"ModificationTime": t}}`
+   encrypted per §20.6.9 (signer: Address key, or the new node key when
+   anonymous).
+6. `POST /drive/v2/volumes/{vol}/folders` with `ParentLinkID`, `Name`,
+   `Hash`, `NodeKey`, `NodePassphrase`, `NodePassphraseSignature`,
+   `NodeHashKey`, the signer e-mail (null when anonymous) and `XAttr`.
+
+On 2500 the name is taken; `Details.ConflictLinkID` identifies the existing
+node. A client MAY pick an alternative name with §20.12.11.
+
+### 20.10 Rename, Move and Copy
+
+#### 20.10.1 Rename
+
+1. Validate the new name *n*′. Volume roots MUST NOT be renamed, except
+   device roots (§20.17.3).
+2. Decrypt the name session key of the node with the parent key. Encrypt
+   *n*′ with that session key to the parent key, signed by the name signer
+   (§20.6.6). `Hash` = Hash(*n*′) under the parent hash key.
+3. `PUT /drive/v2/volumes/{vol}/links/{link}/rename` with `Name`, `Hash`,
+   `NameSignatureEmail` (null when anonymous) and `OriginalHash` = the
+   node's current `NameHash`. For files, `MIMEType` MAY be sent to update the
+   media type.
+4. Code **2000** means `OriginalHash` no longer matches: the node changed
+   since it was read. The client MUST refresh the node and MUST NOT retry
+   blindly. Code 2500 means the new name is taken.
+
+#### 20.10.2 Move
+
+Input: node *N* with parent *P*, target folder *T* (node key *K*_T, hash key
+*H*_T) in the same volume.
+
+1. Refuse volume roots and targets without a hash key. Refuse nodes whose
+   name could not be decrypted.
+2. Decrypt the name session key with *P*'s key and re-encrypt the same name
+   with it to *K*_T, signed by the name signer (§20.6.6).
+3. `Hash` = Hash(name) under *H*_T. `OriginalHash` = current `NameHash`.
+4. Re-encrypt the **same passphrase** with the **same passphrase session
+   key** to *K*_T and sign it (detached) with the signer → `NodePassphrase`,
+   and a fresh `NodePassphraseSignature`. Reusing the session key is
+   REQUIRED: shares on the node hold a copy of it.
+5. `PUT /drive/v2/volumes/{vol}/links/{link}/move` with `ParentLinkID`,
+   `Name`, `Hash`, `OriginalHash`, `NameSignatureEmail`, `NodePassphrase`.
+   **Only** if the node's key is currently anonymous (its `SignatureEmail`
+   is null), also send `NodePassphraseSignature` and `SignatureEmail`, which
+   adopts the node under the mover's identity. Otherwise these two fields
+   MUST be omitted and the original passphrase signature is kept.
+6. For photos moved within the photo volume, `ContentHash` (§20.6.7) under
+   *H*_T MUST be sent.
+
+Moving into a different share's subtree is allowed within one volume; the
+Service updates context shares. Batch moves into one parent MAY use
+`PUT /drive/volumes/{vol}/links/move-multiple`.
+
+#### 20.10.3 Copy
+
+Copy duplicates a node (including all revisions' content for files, or the
+whole subtree for folders) on the Service, possibly into another volume the
+user can write.
+
+1. Validate the optional new name.
+2. Prepare `Name`, `Hash`, `NodePassphrase` and the optional anonymous
+   signature fields exactly as for a move to target *T* (§20.10.2 steps 2–5).
+3. `POST /drive/volumes/{sourceVol}/links/{link}/copy` with
+   `TargetVolumeID`, `TargetParentLinkID` and those fields.
+4. For historical nodes signed by the user's Address key instead of the
+   node key, the request MAY also carry a re-made
+   `ContentKeyPacketSignature` (files) or a re-signed `NodeHashKey`
+   (folders), both signed with the node key.
+5. When copying a photo, `Photos` = `{"ContentHash", "RelatedPhotos":
+   [{"LinkID", "Name", "NodePassphrase", "Hash", "ContentHash"}]}` with every
+   related photo prepared the same way (§20.18.6).
+
+The response `LinkID` is the copy in the target volume. Document nodes
+cannot be copied to another user's volume (2011).
+
+### 20.11 Trash and Deletion
+
+#### 20.11.1 Trash and Restore
+
+* `POST /drive/v2/volumes/{vol}/trash_multiple` with LinkIDs moves nodes to
+  the trash. Children follow their trashed ancestor.
+* `PUT /drive/v2/volumes/{vol}/trash/restore_multiple` restores nodes to
+  their original parent. A child cannot be restored while its parent stays
+  trashed. A client restoring several nodes SHOULD restore the most recently
+  trashed first and SHOULD do so sequentially, so that parents are restored
+  before children.
+* Requests MUST be grouped per volume. Results are multi-status.
+
+#### 20.11.2 Permanent Deletion
+
+* `POST /drive/v2/volumes/{vol}/trash/delete_multiple` deletes trashed
+  nodes permanently (volume owner or organisation admin).
+* `DELETE /drive/volumes/{vol}/trash` empties the trash of a volume. The
+  user's photo volume has its own trash and MUST be emptied separately.
+
+#### 20.11.3 Draft Deletion
+
+`POST /drive/v2/volumes/{vol}/delete_multiple` permanently deletes draft
+nodes (created by uploads that never committed). It refuses active nodes.
+
+#### 20.11.4 Removing Own Nodes from a Public Link
+
+A public-link session cannot trash. `POST /drive/v2/volumes/{vol}/remove-mine`
+(unauthenticated form in anonymous sessions) permanently deletes nodes the
+caller created by mistake, subject to: anonymous callers created the node in
+the same link session; signed-in callers match the node's signature e-mail;
+the node was created less than one hour ago; folders are empty; every
+revision of a file was created by the caller.
+
+### 20.12 Upload
+
+#### 20.12.1 Overview
+
+An upload creates a draft (a new draft file, or a new draft revision of an
+existing file), uploads encrypted blocks and thumbnails to storage URLs, and
+commits the draft with a signed manifest and encrypted extended attributes.
+Until the commit, the content is invisible to other clients, and the draft
+expires after `DraftRevisionLifetimeInSec`.
+
+Files whose expected size is known and below 128 KiB MAY use the
+single-request path of §20.12.7 instead.
+
+#### 20.12.2 Creating a Draft File
+
+Input: parent folder *F* (node key *K*_F, hash key *H*_F), name *n*, media
+type, expected size *s* (if known).
+
+1. Validate *n*. Refuse if *F* has no hash key.
+2. Generate the file node key with AEAD protection (§20.6.2 item 1,
+   §20.6.4) with parent key *K*_F and the name/passphrase signer.
+3. `Name` = *n* encrypted to *K*_F; `Hash` = Hash(*n*) under *H*_F.
+4. Generate the content key (§20.6.8): `ContentKeyPacket`,
+   `ContentKeyPacketSignature`.
+5. `IntendedUploadSize`: if *s* is known and greater than 100 000, *s*
+   rounded **down** to a multiple of 100 000; otherwise null. (The value
+   lets the Service pre-check quota without learning the exact size.)
+6. `POST /drive/v2/volumes/{vol}/files` with `ParentLinkID`, `Name`,
+   `Hash`, `MIMEType`, `NodeKey`, `NodePassphrase`,
+   `NodePassphraseSignature`, `ContentKeyPacket`,
+   `ContentKeyPacketSignature`, `SignatureAddress` (signer e-mail, null when
+   anonymous), `ClientUID` (or null) and `IntendedUploadSize`.
+7. The response gives `File.ID` (LinkID) and `File.RevisionID` (the draft
+   revision).
+
+**Conflicts.** On code 2500 inspect `Details` (§20.4.12):
+
+* If `ConflictDraftRevisionID` is set and `ConflictDraftClientUID` equals
+  this client's client UID, the conflict is this client's own abandoned
+  draft: delete it (`POST /drive/v2/volumes/{vol}/delete_multiple` with
+  `ConflictLinkID`) and retry once. A client MAY also do this for a draft of
+  another client when the user explicitly chooses to override it.
+* Otherwise a node with that name exists. The caller decides: pick another
+  name (§20.12.11), upload a new revision of `ConflictLinkID` (§20.12.3), or
+  abort.
+
+A client that does not send a client UID MUST NOT treat any conflicting
+draft as its own.
+
+#### 20.12.3 Creating a Draft Revision
+
+For a new version of an existing file *N*:
+
+1. Load and unlock *N*: node key, content session key and content key
+   packet are reused; no new keys are generated.
+2. `POST /drive/v2/volumes/{vol}/files/{link}/revisions` with
+   `CurrentRevisionID` = the active revision, `ClientUID` and
+   `IntendedUploadSize` (as above).
+3. Only one draft revision may exist per file. On 2500 with
+   `ConflictDraftRevisionID`, a client MAY delete that draft
+   (`DELETE …/revisions/{draft}`) if it is its own, then retry.
+4. The signer is the context address of *N* (§20.6.3).
+
+#### 20.12.4 Block Verification Data
+
+Before uploading blocks, fetch
+`GET /drive/v2/volumes/{vol}/links/{link}/revisions/{rev}/verification`:
+
+* `VerificationCode`: B64 of a 32-octet secret *v* bound to the draft.
+* `ContentKeyPacket`: the file's content key packet as stored.
+
+Decrypt the content session key *c*′ from that `ContentKeyPacket` with the
+file node key. For every encrypted block *e*:
+
+1. **Self-check.** Decrypt *e* with *c*′ (signature not checked). If this
+   fails, the block is corrupt (for example, a memory bit-flip) and MUST be
+   re-encrypted; a second failure aborts the upload with an integrity error.
+   Using *c*′ rather than the locally held key also proves that the block
+   was encrypted with the key the Service holds for the file.
+2. **Verifier token.** `Verifier.Token` = B64(*v* ⊕ *e*[0 .. 31]), where
+   *e* is zero-padded to 32 octets if shorter. The Service checks the token
+   against the uploaded data and rejects mismatches.
+
+#### 20.12.5 Encrypting Content
+
+1. Read the plaintext in chunks of exactly 4 MiB (the last chunk may be
+   shorter; an empty file has no chunks). Index chunks from 1.
+2. While reading, compute SHA-1 over the whole plaintext.
+3. Encrypt each chunk (§20.6.10) to obtain *e*ᵢ and `EncSignature`ᵢ, and
+   compute SHA-256(*e*ᵢ) for the manifest.
+4. Encrypt each thumbnail (at most one per type, non-empty, §20.4.6) and
+   compute SHA-256 of each encrypted thumbnail.
+5. A client SHOULD bound memory by keeping at most 15 encrypted blocks
+   buffered per file and SHOULD retry a failed block encryption once.
+
+#### 20.12.6 Requesting Storage URLs and Uploading
+
+1. `POST /drive/blocks` with `AddressID` (the signer's address ID, null when
+   anonymous), `VolumeID`, `LinkID`, `RevisionID`, a `BlockList` of the
+   blocks ready to upload (`Index`, `EncSignature`, `Verifier.Token`) and a
+   `ThumbnailList` (`Type`) of thumbnails not yet requested. Blocks MAY be
+   requested in several calls as they become ready; indices MUST be
+   consecutive from 1 over the whole revision.
+2. Upload each block to its `UploadLinks[]` entry and each thumbnail to its
+   `ThumbnailLinks[]` entry (§20.3.5).
+3. **Retries.** On a storage timeout, reduce the parallel block uploads to 1
+   and retry. On 404 (expired token), request a new URL for that block
+   alone and retry. Other failures are retried up to 3 times; blocks MAY be
+   re-encrypted for the retry.
+
+#### 20.12.7 Small-File Upload (OPTIONAL)
+
+When the expected size is known and below 128 KiB, a client MAY create and
+commit the file in one request. The Service rejects requests whose
+encrypted content plus thumbnails exceed 128 KiB (code 200003).
+
+1. Generate node keys, name, hash and content key exactly as in §20.12.2.
+2. **Verification code:** the **last 32 octets** of the binary
+   `ContentKeyPacket` (no verification request is made). For a new revision
+   of an existing file, it is the last 32 octets of the file's stored
+   content key packet, read from the node details.
+3. Encrypt the content as a single block (none for an empty file), compute
+   its verifier token (§20.12.4), encrypt thumbnails, compute the manifest,
+   and encrypt the XAttr (§20.12.8 step 2).
+4. **New file:** `POST /drive/v2/volumes/{vol}/files/small` with a
+   `multipart/form-data` body:
+   * part `Metadata` (`application/json`): `{"ParentLinkID", "Name",
+     "NameHash", "NodePassphrase", "NodePassphraseSignature",
+     "SignatureEmail", "NodeKey", "MIMEType", "ContentKeyPacket",
+     "ContentKeyPacketSignature", "ManifestSignature",
+     "ContentBlockEncSignature", "ContentBlockVerificationToken", "XAttr",
+     "ChecksumVerified", "Photo"}` (`ContentBlock…` fields null for empty
+     files; `Photo` per §20.18.3 or null);
+   * part `ContentBlock` (`application/octet-stream`): the encrypted block,
+     omitted for empty files;
+   * parts `ThumbnailBlockType_1`, `ThumbnailBlockType_2`,
+     `ThumbnailBlockType_3`: encrypted thumbnails, each optional, at most one
+     per type.
+5. **New revision:** `POST /drive/v2/volumes/{vol}/files/{link}/revisions/small`
+   with `Metadata` = `{"CurrentRevisionID", "SignatureEmail",
+   "ManifestSignature", "ContentBlockEncSignature",
+   "ContentBlockVerificationToken", "XAttr", "ChecksumVerified"}` and the
+   same binary parts.
+6. The response gives `LinkID` and `RevisionID`. Conflicts are handled as in
+   §20.12.2.
+
+#### 20.12.8 Committing
+
+When every block and thumbnail is uploaded:
+
+1. **Integrity checks.** If the size was declared, the number of uploaded
+   blocks plus thumbnails MUST equal ⌈size / 4 MiB⌉ + number of thumbnails,
+   and the sum of plaintext block sizes MUST equal the size. If the size was
+   not declared, at least one block or thumbnail MUST have been uploaded,
+   unless the file is empty. If the caller supplied an expected SHA-1, it
+   MUST match the computed one; `ChecksumVerified` is true only then.
+   Failing checks abort the upload; the draft SHOULD be deleted.
+2. **XAttr.** Build the file XAttr (§20.4.7) with `Common.ModificationTime`
+   (if known), `Common.Size` (sum of plaintext block sizes),
+   `Common.BlockSizes` (plaintext size of each block in index order) and
+   `Common.Digests.SHA1`, merged with any media, location, camera or
+   platform members. Encrypt per §20.6.9.
+3. **Manifest.** Build and sign the manifest (§20.6.11).
+4. `PUT /drive/v2/volumes/{vol}/files/{link}/revisions/{rev}` with
+   `ManifestSignature`, `SignatureAddress` (signer e-mail, null when
+   anonymous), `XAttr`, `ChecksumVerified` and `Photo` (null outside the
+   photo volume; §20.18.3).
+
+On success the revision becomes active, the previous active revision (if
+any) becomes obsolete, and the node becomes Active.
+
+#### 20.12.9 Ambiguous Commit Failures
+
+If the commit request fails without a definitive answer (for example a
+network error after which the retry is rejected), the client MUST check the
+outcome with `POST /drive/v2/volumes/{vol}/links` for the node: the commit
+succeeded if `Link.State` = 1 and `File.ActiveRevision.RevisionID` equals
+the draft revision. Only if not, the original error is reported.
+
+#### 20.12.10 Abort and Cleanup
+
+On failure or cancellation before commit, a client SHOULD delete the draft:
+for a new file, `POST /drive/v2/volumes/{vol}/delete_multiple` with the
+LinkID; for a new revision, `DELETE …/files/{link}/revisions/{rev}`.
+Cleanup failures are ignored; the Service expires drafts anyway.
+
+#### 20.12.11 Finding an Available Name
+
+To find a free variant of *n* in folder *F*:
+
+1. Split *n* into stem and extension at the last `.`, unless the dot is the
+   first or last character (then the extension is empty). Folders and albums
+   have no extension.
+2. Candidates are *n* itself, then `stem (i).ext` for i = 1, 2, … (`stem
+   (i)` without extension; `(i).ext` with an empty stem; `(i)` if both are
+   empty).
+3. Hash candidates in batches of 10 under *H*_F and call
+   `checkAvailableHashes` (sending the own client UID so that the own drafts
+   do not block). The first candidate whose hash is returned in
+   `AvailableHashes` wins. Give up after 1000 candidates.
+
+#### 20.12.12 Media Type and Placeholder Conventions
+
+* `MIMEType` is the detected media type of the file, or
+  `application/octet-stream` if unknown.
+* Clients that upload folder trees MAY create a zero-length file named
+  `EMPTY_FOLDER_PLACEHOLDER_NAME` (§3.1) with media type
+  `application/x-empty-directory` to preserve empty folders; other clients
+  SHOULD hide such files.
+
+### 20.13 Download
+
+#### 20.13.1 Overview
+
+To download the active (or any) revision of a file, the client needs the
+file node key and content session key (§20.8.2), the block list with
+storage URLs, the manifest signature and the signer's verification keys.
+
+#### 20.13.2 Fetching the Block List
+
+`GET /drive/v2/volumes/{vol}/files/{link}/revisions/{rev}?PageSize=P&FromBlockIndex=i`
+returns up to *P* block descriptors starting at index *i* (the reference
+client uses *P* = 20). The first page (i = 1) also provides
+`ManifestSignature`, `SignatureEmail`, `Thumbnails` and `XAttr`. Continue
+with i = last index + 1 until a page returns no blocks.
+
+`NoBlockUrls=true` returns metadata without storage URLs.
+
+#### 20.13.3 Fetching and Decrypting Blocks
+
+For each block in index order (up to 10 in parallel per file; output MUST be
+assembled in index order):
+
+1. `GET <BareURL>` with `pm-storage-token` (§20.3.5).
+2. On 404, the URL expired: refetch that block's descriptor alone with
+   `PageSize=1&FromBlockIndex=<index>` and retry. Other failures are retried;
+   a client SHOULD fail a download only after 3 rapid consecutive failures.
+3. **Integrity:** B64(SHA-256(encrypted octets)) MUST equal the descriptor
+   `Hash`; otherwise the block is corrupt (integrity error).
+4. Decrypt with the content session key. Block signatures are not verified.
+
+#### 20.13.4 Manifest Verification
+
+After the last block:
+
+1. Build the manifest from the B64-decoded `Hash` of each thumbnail of the
+   revision (ascending type) followed by each block `Hash` (ascending index).
+2. Verify `ManifestSignature` over it with the verification keys of the
+   revision's `SignatureEmail` (§20.6.12), or with the file node key if
+   `SignatureEmail` is null (anonymous upload).
+3. A missing manifest signature, unavailable keys, or an invalid signature is
+   a **signature verification error**: the content is intact (hashes match)
+   but its author is unverified. A client MUST report it and SHOULD let the
+   user decide whether to keep the file.
+
+A client that streams content (for example media playback that downloads
+only part of a file) cannot verify the manifest and MUST NOT mark such
+content as verified.
+
+#### 20.13.5 Optional Checks
+
+* If the decrypted XAttr carries `Common.Digests.SHA1`, the client MAY
+  compute SHA-1 over the plaintext and compare. A mismatch indicates a
+  faulty uploader.
+* `Common.Size` and `Common.BlockSizes` let a client compute byte offsets
+  for random access: block *i* starts at the sum of the sizes of blocks
+  1 … *i*−1. Without them, offsets assume 4 MiB blocks.
+
+#### 20.13.6 Thumbnails
+
+1. Thumbnail IDs come from the active revision's `Thumbnails`.
+2. `POST /drive/volumes/{vol}/thumbnails` with up to 30 `ThumbnailIDs` per
+   request (grouped by volume). Per-ID failures appear in `Errors`.
+3. Download from `BareURL` with `Token` (§20.3.5) and decrypt with the
+   file's content session key. Signature verification is OPTIONAL. Retry a
+   failed thumbnail download at most once.
+
+#### 20.13.7 Malware Check (OPTIONAL)
+
+Before saving a file received through sharing, a client MAY submit the
+lower-case hex SHA-1 digest (from XAttr, or computed) to
+`POST /drive/v2/shares/{share}/security` (direct shares) or
+`POST /drive/urls/{token}/security` (public links). `Results[].Safe` = false
+marks the file as known malware; `Errors[]` carries a displayable reason when
+the check could not be made. The client SHOULD warn and let the user decide.
+
+### 20.14 Revisions
+
+* **List:** `GET /drive/v2/volumes/{vol}/files/{link}/revisions`. Clients
+  SHOULD present only Active and Obsolete revisions. Each revision's XAttr
+  and author are decrypted and verified as for the active revision
+  (§20.8.2 step 4), using the revision's own `SignatureEmail`.
+* **Download** an obsolete revision with §20.13 using its RevisionID.
+* **Restore:** `POST …/revisions/{rev}/restore` makes the revision active.
+  Code 1002 means the restore was queued; the change arrives through events.
+* **Delete:** `DELETE …/revisions/{rev}` deletes an obsolete revision (volume
+  owner) or a draft. Active revisions cannot be deleted (2511).
+* Document nodes have no revisions (200700, 200701).
+* The number of days and of revisions retained follows the user setting
+  (§20.21.1) bounded by `MaxRevisionDays` and `MaxRevisionCount`
+  (§20.21.2).
+
+### 20.15 Sharing with Users
+
+#### 20.15.1 Creating a Standard Share
+
+A node *N* (not a volume root) is shared by creating a standard share on it.
+Let *A* with key *K*ₐ be the context address of *N* (§20.6.3), *K*_N the node
+key, *k*ₚ the passphrase session key of *N* and *k*ₙ the name session key of
+*N* (decrypted from `Name` with the parent key).
+
+1. Generate the share key (§20.6.4) with encryption keys **[*K*_N, *K*ₐ]**
+   (node key first) and signer *K*ₐ: `ShareKey`, `SharePassphrase`,
+   `SharePassphraseSignature`. Using the node key lets any admin of an
+   ancestor manage the share.
+2. `PassphraseKeyPacket` = B64 of *k*ₚ wrapped to the new share key.
+3. `NameKeyPacket` = B64 of *k*ₙ wrapped to the new share key.
+4. `POST /drive/volumes/{vol}/shares` with `AddressID` = *A*, `RootLinkID` =
+   *N*, and the values above.
+5. On 2500 a share already exists (`Details.ConflictShareID`): refresh the
+   node and use the existing share.
+
+The node's details then carry `Sharing.ShareID`. The **share passphrase
+session key** *k*ₛ (the session key of `SharePassphrase`) is what
+invitations and public links distribute.
+
+To use an existing standard share, decrypt its passphrase as in §20.7.3 and
+keep *k*ₛ.
+
+#### 20.15.2 Determining Whether an Invitee Has an Account
+
+For each e-mail to invite, look up its public keys (§6.4). An internal
+recipient with at least one active key receives an **invitation**
+(§20.15.3). Any other address receives an **external invitation**
+(§20.15.6). If the e-mail is already a member or already invited, update the
+existing entry's permissions instead of inviting again.
+
+#### 20.15.3 Inviting a User
+
+1. Take the invitee's first active public key *K*ᵢ.
+2. `KeyPacket` = B64 of *k*ₛ wrapped to *K*ᵢ.
+3. `KeyPacketSignature` = B64 of a binary detached signature by the
+   inviter's context key *K*ₐ over the `KeyPacket` octets, with signature
+   context `drive.share-member.inviter` (critical).
+4. `POST /drive/v2/shares/{share}/invitations` with `Invitation` =
+   `{"InviterEmail": A, "InviteeEmail", "Permissions": 4|6|22, "KeyPacket",
+   "KeyPacketSignature"}` and optional `EmailDetails` = `{"Message"
+   (≤ 500 characters, clear text), "ItemName" (clear text)}`. Both
+   `EmailDetails` fields are sent to the Service in clear for the
+   notification e-mail; a client MUST make that clear to the user or omit
+   them.
+
+#### 20.15.4 Accepting or Rejecting an Invitation (Invitee)
+
+1. List pending invitations with `GET /drive/v2/shares/invitations`
+   (`ShareTargetTypes` filters by target type; file-storage clients
+   typically request 1, 2 and 5, photo clients 3 and 4).
+2. `GET /drive/v2/shares/invitations/{inv}` returns the invitation, the
+   share key and passphrase, and the encrypted node name.
+3. **Preview:** decrypt `Share.Passphrase` with the invitee address's keys
+   (unsigned), unlock `Share.ShareKey`, and decrypt `Link.Name` with the
+   share key (signature not checked). Verify `KeyPacketSignature` with the
+   keys of `InviterEmail` and context `drive.share-member.inviter`.
+4. **Accept:** decrypt *k*ₛ from `KeyPacket` with the keys of the address
+   whose e-mail equals `InviteeEmail`. `SessionKeySignature` = B64 of a
+   binary detached signature over the raw octets of *k*ₛ by that address's
+   **primary** key with context `drive.share-member.member` (critical).
+   `POST /drive/v2/shares/invitations/{inv}/accept`.
+5. **Reject:** `POST /drive/v2/shares/invitations/{inv}/reject`.
+
+Code 200201 means the user is already a member of a share in that volume
+through another address. After acceptance the share appears in
+`GET /drive/v2/sharedwithme`.
+
+#### 20.15.5 Members
+
+* `GET /drive/v2/shares/{share}/members` (Admin). For each member, verify
+  `KeyPacketSignature` with the keys of `InviterEmail` (context
+  `drive.share-member.inviter`). A failure is reported as an unverified
+  inviter but does not remove the member.
+* `PUT …/members/{member}` changes permissions (never above the caller's).
+* `DELETE …/members/{member}` removes a member; a non-admin member may
+  remove only itself, which is how a user leaves a share.
+
+#### 20.15.6 External Invitations
+
+1. `ExternalInvitationSignature` = B64 of a binary detached signature by the
+   inviter's context key over the UTF-8 octets of
+
+```
+<InviteeEmail> "|" B64(k_s)
+```
+
+   with context `drive.share-member.external-invitation` (critical).
+2. `POST /drive/v2/shares/{share}/external-invitations` with
+   `ExternalInvitation` = `{"InviterAddressID", "InviteeEmail",
+   "Permissions", "ExternalInvitationSignature"}` and optional
+   `EmailDetails`.
+3. The invitee receives an e-mail and can create an account. The external
+   invitation then moves to state 2 (user registered).
+
+#### 20.15.7 Converting External Invitations
+
+When an external invitation reaches state 2, an admin of the share
+converts it into a normal invitation, because only an admin holds *k*ₛ:
+
+1. Volume events (§20.20.2) list affected nodes in
+   `ConvertibleExternalInvitations`. A client that is an admin of those
+   shares SHOULD process them automatically.
+2. For each state-2 external invitation of the share: check that
+   `InviterEmail` is still an admin of the share (a member with permissions
+   22, or the share creator) **and** that `ExternalInvitationSignature`
+   verifies (§20.15.6 payload, keys of `InviterEmail`). If either check
+   fails, delete the external invitation.
+3. Otherwise build a normal invitation for `InviteeEmail` (§20.15.3),
+   refreshing the invitee's public keys (the account is new), with the same
+   `Permissions`, and send it with `ExternalInvitationID` set to the
+   external invitation's ID. The Service links and retires the external
+   invitation.
+
+`GET /drive/v2/shares/external-invitations` lists, for an invitee, the
+registered external invitations still awaiting conversion.
+
+#### 20.15.8 Removing Access and Unsharing
+
+* Delete individual invitations, external invitations or members with the
+  DELETE endpoints of §20.5.6, and the public link with §20.16.3.
+* When nothing remains, delete the share: `DELETE /drive/shares/{share}`.
+* To unshare completely in one step: `DELETE /drive/shares/{share}?Force=1`.
+* The Service deletes a standard share with no members, invitations or URLs
+  on its own after a while; clients SHOULD delete it explicitly.
+
+#### 20.15.9 Listings
+
+* **Shared by me:** `GET /drive/v2/volumes/{vol}/shares` (pages by
+  `AnchorID`) lists share roots in the user's volume that still have
+  members, invitations or a URL.
+* **Shared with me:** `GET /drive/v2/sharedwithme` lists share roots in
+  other users' volumes; `GET /drive/photos/albums/shared-with-me` lists
+  shared albums.
+* Shared-with-me roots have no accessible parent: they are decrypted with
+  the share key (§20.8.3) after decrypting the share passphrase with the
+  membership address keys.
+* The core change log signals changes to shared-with-me (§20.20.4).
+
+### 20.16 Public Links
+
+#### 20.16.1 Password and URL
+
+A public link password has two parts:
+
+* the **generated password**: exactly 12 characters drawn uniformly from
+  `A–Z a–z 0–9` (62 symbols) using a cryptographic random source;
+* an optional **custom password** chosen by the creator.
+
+The **full password** is the concatenation `generated ‖ custom`. The link
+URL is `PublicUrl` (from the API) followed by `#` and the generated password
+only; the custom password is transmitted out of band. If the API does not
+supply `PublicUrl`, it is `<FILE_PUBLIC_LINK_BASE_URL>/urls/<Token>`.
+
+Legacy links (Flags 0 or 1) have a random password of another length, or a
+custom password only. They can be opened and deleted, but MUST NOT be
+updated; a client MUST create a new link instead.
+
+#### 20.16.2 Creating a Public Link
+
+Only nodes in the user's own volume can be shared by link. The link belongs
+to a standard share (§20.15.1). Let *A* (primary key *K*ₐ) be the creator's
+context address, *P* the full password and *k*ₛ the share passphrase
+session key.
+
+1. `SharePasswordSalt` = B64 of 16 random octets.
+2. Derive the share-password key *P*′ = salted key passphrase of *P* with
+   salt `SharePasswordSalt` (exactly as §6.2 steps 2–3).
+3. `SharePassphraseKeyPacket` = B64 of a symmetric-key encrypted session-key
+   packet that wraps *k*ₛ with the passphrase *P*′.
+4. `Password` = *P* encrypted to *K*ₐ (armored message), so the creator and
+   other admins can later show the URL again.
+5. Generate an SRP verifier for *P* as for an account password (§16.4.3 step
+   4: fetch a modulus, verify it, random 10-octet salt, version 4):
+   `SRPModulusID`, `UrlPasswordSalt` (the SRP salt) and `SRPVerifier`.
+6. `POST /drive/shares/{share}/urls` with `CreatorEmail` = e-mail of *A*,
+   `Permissions` (4 viewer, 6 editor; 6 requires the `PublicCollaboration`
+   entitlement), `Flags` (2, or 3 with a custom password),
+   `ExpirationTime` (Unix seconds, at most 90 days ahead; null for none) or
+   `ExpirationDuration`, `MaxAccesses` = 0, and the values above.
+
+The Service combines `SharePassphraseKeyPacket` with the data packet of the
+share passphrase to serve visitors a passphrase that decrypts with *P*′.
+
+#### 20.16.3 Reading, Updating and Deleting a Public Link
+
+* `GET /drive/shares/{share}/urls` returns zero or one link. Decrypt
+  `Password` with the keys of `CreatorEmail`'s address. For Flags 2 and 3,
+  the first 12 characters are the generated password and the rest is the
+  custom password; for Flags 0 and 1 the whole value is the password.
+* **Update** (role, expiration, custom password): recompute steps 1–5 of
+  §20.16.2 with the **same generated password** and the new custom password,
+  and `PUT /drive/shares/{share}/urls/{url}` with `Permissions`, `Flags`,
+  `ExpirationTime` (null to remove), `SharePasswordSalt`,
+  `SharePassphraseKeyPacket`, `Password`, `UrlPasswordSalt`, `SRPVerifier`,
+  `SRPModulusID` and `MaxAccesses`. The password-related fields MUST be
+  updated together.
+* **Delete:** `DELETE /drive/shares/{share}/urls/{url}`.
+* An expiration in the past MUST be rejected before any request is made.
+
+#### 20.16.4 Opening a Public Link
+
+Input: URL `…/urls/<token>#<generated>` and, if needed, a custom password.
+
+1. Parse the token (last path segment) and the generated password (fragment).
+   Both MUST be non-empty.
+2. `GET /drive/urls/{token}/info` → `Modulus`, `ServerEphemeral`,
+   `UrlPasswordSalt`, `SRPSession`, `Version`, `Flags`, `VendorType`,
+   `DirectAccess`.
+   * `Flags & 1` set → a custom password is required.
+   * `VendorType` 1 (document) or 2 (spreadsheet) → the link targets a
+     document node (§20.19).
+   * `DirectAccess` set → the signed-in user already has direct access with
+     `DirectPermissions`; the client MAY open the node through the normal
+     authenticated path instead.
+3. Compute the password *P*: generated ‖ custom for Flags 3; the
+   generated password alone for Flags 2 and 0; the custom password alone for
+   Flags 1.
+4. Run SRP (§5.1.2–§5.1.5) with password *P*, salt `UrlPasswordSalt`,
+   version `Version`, `Modulus` and `ServerEphemeral`.
+5. `POST /drive/urls/{token}/auth` with `ClientEphemeral`, `ClientProof`,
+   `SRPSession`. If the visitor is signed in, the request carries the
+   visitor's own `x-pm-uid` so that the Service attributes access to the
+   account.
+6. The client MUST compare `ServerProof` with the expected value and abort
+   on mismatch.
+7. Code **2026** means invalid SRP parameters: the password is wrong (or a
+   custom password is needed). During step 2, 2026 or 2501 also means the
+   link does not exist, has expired or reached its download limit.
+
+The response carries `UID` and, for a new session, `AccessToken`
+(`TokenType` "Bearer", `ExpiresIn` seconds). Subsequent requests of an
+anonymous visitor carry `x-pm-uid: <UID>` and `Authorization: Bearer
+<AccessToken>`; a signed-in visitor keeps using its own session. On HTTP
+401 the client repeats steps 2–6 and retries once.
+
+#### 20.16.5 Decrypting the Shared Tree
+
+1. From the auth response `Share`: derive *P*′ from *P* and
+   `SharePasswordSalt` (§6.2 steps 2–3), decrypt `SharePassphrase` with the
+   password *P*′, and unlock `ShareKey`.
+2. The shared root node is (`Share.VolumeID`, `Share.LinkID`). Load it with
+   the details endpoint (unauthenticated form, §20.3.7). Its parent key is
+   the share key, even if the response reveals a `ParentLinkID`.
+3. Load and decrypt descendants as in §20.8. Signatures are verified with
+   public-key lookup only (the visitor has no own addresses for
+   comparison).
+4. The visitor's role is `PublicPermissions` (4 viewer, 6 editor).
+
+#### 20.16.6 Writing Through an Editor Link
+
+With `PublicPermissions` = 6 a visitor may create folders, upload, rename
+and remove own nodes, using the unauthenticated endpoints.
+
+* A **signed-in** visitor signs with the primary key of its own primary
+  address (§20.6.3) and sends its e-mail as the signer.
+* An **anonymous** visitor signs per the anonymous rules of §20.6.3 and
+  sends `null` in every signer field and as `AddressID` in block requests.
+* Visitors cannot trash; they may permanently remove their own recent nodes
+  with `remove-mine` (§20.11.4) and rename only their own nodes.
+* Deprecated endpoints returned an `AuthorizationToken` for anonymous
+  creations, to be sent back on later rename or deletion of the same node;
+  the current endpoints rely on the link session instead.
+
+#### 20.16.7 Owner Handling of Anonymous Nodes
+
+Nodes created anonymously have null signer fields and are signed with node
+keys (§20.6.3). The owner verifies them with the parent node key (name,
+passphrase) or own node key (content). When an authenticated user moves or
+copies such a node, it adds `NodePassphraseSignature` and `SignatureEmail`
+(and `NameSignatureEmail`) to adopt it (§20.10.2 step 5).
+
+#### 20.16.8 Bookmarks
+
+A signed-in user may save a public link:
+
+1. `EncryptedUrlPassword` = the full password *P* encrypted to, and signed
+   by, the primary key of the user's main-share address.
+2. `POST /drive/v2/urls/{token}/bookmark` with `BookmarkShareURL` =
+   `{"EncryptedUrlPassword", "AddressID", "AddressKeyID"}`.
+3. `GET /drive/v2/shared-bookmarks` returns each bookmark with a
+   `Token` object (§20.16.9). To open it: decrypt `EncryptedUrlPassword`
+   with the main-share address keys, split it (first 12 characters generated,
+   remainder custom), derive *P*′ with `Token.SharePasswordSalt`, decrypt
+   `Token.SharePassphrase`, unlock `Token.ShareKey` and decrypt `Token.Name`
+   with it. The URL is reconstructed from `Token.Token` and the generated
+   password.
+4. `DELETE /drive/v2/urls/{token}/bookmark` removes it.
+
+#### 20.16.9 Token Information Object
+
+`{ "Token", "LinkType", "VolumeID", "LinkID", "SharePasswordSalt",
+"SharePassphrase", "ShareKey", "NodePassphrase", "NodeKey", "Name",
+"ContentKeyPacket" (files only), "MIMEType", "Permissions", "Size" (files
+only), "ThumbnailURLInfo": {"BareURL", "Token"} or null, "NodeHashKey"
+(folders), "SignatureEmail" and "NodePassphraseSignature" (only for editor
+links) }`. It is the decryption material of a link's root node and appears
+in bookmarks and in the deprecated `GET /drive/urls/{token}`.
+
+### 20.17 Devices
+
+#### 20.17.1 Model
+
+A device is a synchronised computer. It has a root share (type 3) and a root
+folder on the user's **main** volume, separate from the main root. Its name
+is the encrypted name of its root folder.
+
+#### 20.17.2 Creating a Device
+
+With the main-share address *A* (primary key *K*ₐ):
+
+1. Generate the share key with encryption key *K*ₐ and signer *K*ₐ.
+2. Generate the root node key with parent key = share key and signer *K*ₐ.
+3. `Link.Name` = the device name encrypted to the share key, signed by *K*ₐ.
+4. `Link.NodeHashKey` = a new hash key for the root node key.
+5. `POST /drive/devices` with `Device` = `{"Type": 1|2|3, "SyncState": 0|1}`,
+   `Share` = `{"AddressID", "AddressKeyID", "Key", "Passphrase",
+   "PassphraseSignature"}` and `Link` = `{"Name", "NodeKey",
+   "NodePassphrase", "NodePassphraseSignature", "NodeHashKey"}`.
+
+#### 20.17.3 Listing, Renaming and Deleting
+
+* `GET /drive/devices` lists devices; decrypt each root folder (§20.8) to
+  obtain the name. The root folder's parent key is the device share key.
+* **Rename:** rename the root folder (§20.10.1, roots allowed; `Hash` is
+  ignored). If the device still has a clear-text `Share.Name`, first clear it
+  with `PUT /drive/devices/{device}` and `{"Share": {"Name": ""}}`.
+* Synchronisation clients update `SyncState` and `LastSyncTime` with
+  `PUT /drive/devices/{device}`.
+* `DELETE /drive/devices/{device}` deletes the device and its tree.
+
+### 20.18 Photos and Albums
+
+#### 20.18.1 Photo Volume
+
+Photos live in a dedicated volume of type 2 with a photo share (type 4) and
+a root folder. All photos are direct children of that root (the
+**timeline**); albums are also children of the root.
+
+* Locate it with `GET /drive/v2/shares/photos` (§20.7.1).
+* On 2501, create it like the main volume (§20.7.2 steps 1–4, root name
+  `root`), using the main-share address, and
+  `POST /drive/photos/volumes` with `Share` = `{"AddressID",
+  "AddressKeyID", "Key", "Passphrase", "PassphraseSignature"}` and `Link` =
+  `{"Name", "NodeKey", "NodePassphrase", "NodePassphraseSignature",
+  "NodeHashKey"}`.
+* Photo-volume nodes MUST be loaded with
+  `POST /drive/photos/volumes/{vol}/links`.
+
+Historical accounts kept photos in a photo share on the regular volume;
+those were migrated. Remaining legacy photos can be moved into the photo
+volume with `recover-multiple` (§20.18.6 payload).
+
+#### 20.18.2 Photo Details
+
+`POST /drive/photos/volumes/{vol}/links` returns details whose `Photo`
+member is:
+
+| Field | Meaning |
+|---|---|
+| `ActiveRevision` | As ActiveRevisionDto, without photo metadata. |
+| `CaptureTime` | Clear-text capture time (Unix seconds; negative before 1970). Null on drafts. |
+| `MainPhotoLinkID` | For a related photo, its main photo. |
+| `ContentHash` | Content hash under the timeline root hash key. Null on drafts. |
+| `RelatedPhotosLinkIDs` | For a main photo, its related photos. |
+| `Albums` | `[{"AlbumLinkID", "Hash", "ContentHash", "AddedTime"}]`: name and content hashes in each album's context. |
+| `Tags` | Tag numbers (§20.18.5). Empty for non-owners. |
+| `TotalEncryptedSize`, `ContentKeyPacket`, `ContentKeyPacketSignature`, `MediaType` | As FileDto. |
+
+Album nodes return `Album`, the root returns `Folder`.
+
+#### 20.18.3 Uploading a Photo
+
+A photo upload is a normal upload (§20.12) into the photo root, with these
+additions at commit time:
+
+* `ContentHash` = content hash of the plaintext under the **photo root**
+  hash key (§20.6.7).
+* `CaptureTime`: Unix seconds of capture. Sources in order: EXIF
+  `DateTimeOriginal`, `DateTimeDigitized`, `DateTime` (each with its
+  matching offset tag if it is of the form `±HH:MM`, otherwise interpreted in
+  the uploader's local time zone); for video, the container creation time;
+  otherwise the file modification time; otherwise now.
+* `MainPhotoLinkID`: for a related photo (for example the motion part of a
+  live photo), the LinkID of its main photo, which MUST be in the same
+  volume and committed first; null otherwise.
+* `Tags`: detected tags (§20.18.5).
+* Commit body `Photo` = `{"CaptureTime", "ContentHash", "MainPhotoLinkID",
+  "Tags", "Exif": null}`. (`Exif` is deprecated; camera metadata belongs in
+  XAttr.)
+* XAttr carries `Media`, `Location` and `Camera` (§20.4.7) where known.
+
+A photo commit fails with 200303 if it is a related photo whose main photo
+is already in an album. The small-upload path (§20.12.7) carries the same
+`Photo` object in its metadata; it fails with 2511 if a photo is missing
+photo metadata.
+
+#### 20.18.4 De-duplication
+
+Before uploading a photo named *n*:
+
+1. `NameHash` = Hash(*n*) under the photo root hash key.
+2. `POST /drive/volumes/{vol}/photos/duplicates` with `{"NameHashes":
+   [NameHash]}`.
+3. Ignore entries whose `LinkState` is not 1 (active) or whose `LinkID` or
+   `ContentHash` is null.
+4. Only if any entry remains, compute the content hash of the file and keep
+   entries whose `Hash` and `ContentHash` both match. Those nodes are
+   duplicates and the upload SHOULD be skipped.
+
+Content hashes derived from XAttr SHA-1 values are claims; a malicious
+uploader can only cause de-duplication to miss or misfire, never expose
+content.
+
+#### 20.18.5 Tags and Favourites
+
+**Tags:** 0 Favourites, 1 Screenshots, 2 Videos, 3 Live photos, 4 Motion
+photos, 5 Selfies, 6 Portraits, 7 Bursts, 8 Panoramas, 9 RAW.
+
+* Uploaders SHOULD detect: RAW (RAW media type or extension), Videos (video
+  media type), Screenshots (XMP user comment "Screenshot" or "screenshot" in
+  the name), Panoramas (XMP projection "equirectangular"), Motion photos
+  (XMP motion-photo flag), Portraits and Selfies (vendor maker notes or
+  vendor XMP special-type markers).
+* Add or remove tags with `POST`/`DELETE
+  /drive/photos/volumes/{vol}/links/{link}/tags` and `{"Tags": [...]}`.
+* **Favourite:** `POST /drive/photos/volumes/{vol}/links/{link}/favorite`.
+  For a photo already in the user's timeline the body is `{}` (or
+  `PhotoData` null). For a photo the user reaches only through a shared
+  album, the photo is copied into the user's timeline: `PhotoData` =
+  `{"Hash", "Name", "NameSignatureEmail", "NodePassphrase", "ContentHash",
+  "NodePassphraseSignature"?, "SignatureEmail"?, "RelatedPhotos": [...]}`,
+  prepared against the user's photo root exactly as an album addition
+  (§20.18.6).
+* **Tag migration.** Older photos may lack server-side tags. A client MAY
+  run a cooperative migration: read `GET …/tags-migration`; if not
+  finished and no other client holds it (`LastClientUID` null or own),
+  process photos older than the anchor, set their tags, and report progress
+  with `POST …/tags-migration`. A claim expires when its client has not
+  reported for one hour.
+* `PhotoTags` in user settings (§20.21.1) is the order and visibility of
+  tags in presentations; it does not change stored tags.
+
+#### 20.18.6 Albums
+
+**AlbumDto:** `{"Hidden", "Locked", "CoverLinkID", "LastActivityTime",
+"PhotoCount", "NodeHashKey", "XAttr"}`.
+
+* **Create:** generate a node key with parent key = photo root key, name
+  and hash under the root, and a hash key (§20.9 steps 2–4, Address
+  signer only; anonymous album creation is not supported).
+  `POST /drive/photos/volumes/{vol}/albums` with `Locked` = false and
+  `Link` = `{"Name", "Hash", "NodeKey", "NodePassphrase",
+  "NodePassphraseSignature", "SignatureEmail", "NodeHashKey", "XAttr":
+  null}`.
+* **Rename / cover:** re-encrypt the name with its session key (§20.10.1)
+  and `PUT /drive/photos/volumes/{vol}/albums/{link}` with `Link` =
+  `{"Name", "Hash", "OriginalHash", "NameSignatureEmail"}` and/or
+  `CoverLinkID`.
+* **List:** `GET /drive/photos/volumes/{vol}/albums`; children with
+  `GET …/albums/{link}/children?Sort=Captured&Desc=1`.
+* **Delete:** `DELETE …/albums/{link}?DeleteAlbumPhotos=0`. On 200302 the
+  album contains photos that are not in the owner's timeline (added by
+  other members); the client SHOULD offer to save them first and then repeat
+  with `DeleteAlbumPhotos=1`.
+* **Sharing:** an album is shared like a folder (§20.15) with target type 3.
+
+**Adding photos (same volume).** For each photo *p* (and each of its related
+photos) with name session key *k*ₙ, passphrase *P* and passphrase session key
+*k*ₚ, against album *L* (node key *K*_L, hash key *H*_L):
+
+1. `Name` = name of *p* encrypted with *k*ₙ to *K*_L, signed by the
+   Address key.
+2. `Hash` = Hash(name) under *H*_L; `ContentHash` = HMAC under *H*_L of the
+   photo's SHA-1 hex (from XAttr).
+3. `NodePassphrase` = *P* encrypted with *k*ₚ to *K*_L, signed (detached).
+4. `NameSignatureEmail` = signer; for anonymous photos also
+   `NodePassphraseSignature` and `SignatureEmail`.
+5. `POST /drive/photos/volumes/{vol}/albums/{link}/add-multiple` with
+   `AlbumData` holding the main photos **and all their related photos**, in
+   batches of 10 main photos. Per-item failures with `Details.Missing` list
+   related photos that were not sent.
+
+The Service records the album-context copy of the name and passphrase on
+the photo (`Photo.Albums`), which lets album members unlock it (§20.8.3).
+
+**Adding photos from another volume** (for example from a shared album into
+one's own album): use copy (§20.10.3) with `TargetVolumeID` /
+`TargetParentLinkID` = the album, payload prepared as above, and `Photos` =
+`{"ContentHash", "RelatedPhotos": [...]}`.
+
+**Removing:** `POST …/albums/{link}/remove-multiple` with LinkIDs, in
+batches of 10.
+
+**Transferring** photos between the timeline root and albums, or out of a
+deleted album: `PUT /drive/photos/volumes/{vol}/links/transfer-multiple`
+with `ParentLinkID`, `NameSignatureEmail` and `Links` prepared as a move
+(§20.10.2) plus `OriginalHash` and `ContentHash` under the target; main
+photos MUST be accompanied by their related photos (2000 otherwise).
+
+### 20.19 Document Nodes
+
+Collaborative documents and spreadsheets are file nodes with media type
+`DOC_MEDIA_TYPE` or `SHEET_MEDIA_TYPE` (§3.1). They have keys and a content
+key like files, but no blocks and no revisions; their content lives in the
+document-collaboration service.
+
+**Creating a document node** under folder *F*:
+
+1. Generate the node key (§20.6.4), `Name` and `Hash` as for a file.
+2. Generate the content key (§20.6.8).
+3. `ManifestSignature` = signature over the empty manifest (§20.6.11).
+4. `POST /drive/v2/volumes/{vol}/documents` with `{"ParentLinkID", "Name",
+   "Hash", "NodeKey", "NodePassphrase", "NodePassphraseSignature",
+   "SignatureAddress", "ContentKeyPacket", "ContentKeyPacketSignature",
+   "ManifestSignature", "DocumentType": 1 (document) | 2 (spreadsheet)}` →
+   `{"Document": {"VolumeID", "LinkID", "RevisionID"}}`.
+5. Code 2032 means the feature is disabled; clients SHOULD refresh feature
+   availability.
+
+The content session key of the node is the root secret of the document's
+content encryption. Node details report the document size in
+`DocumentProperties.Size` (legacy representation).
+
+**Document-collaboration endpoints (informative).** Relative to the same
+base, with `{base}` = `/docs/volumes/{vol}/documents/{link}` (or
+`/docs/urls/{token}/documents/{link}` in a public-link session):
+`GET {base}/meta` → `{"Document": {"VolumeID", "LinkID", "CommitIDs",
+"CreateTime", "ModifyTime"}}`; `GET {base}/commits/{commit}` (binary);
+`POST {base}/seed-initial-commit` (binary body) → `{"CommitID"}`;
+`POST {base}/lock` (`{"FetchCommitID"}`), `POST {base}/unlock`
+(`{"LockID"}`); `PUT {base}/commits/{commit}/squash` (binary body);
+`POST {base}/tokens` (`{"LastCommitID"}`) → `{"ValetToken": {"Token",
+"RtsApiUrl", "Preferences"}}`; comment threads under `{base}/threads…`;
+`GET /docs/recent` → `{"RecentDocuments": [{"VolumeID", "LinkID",
+"LastOpenTime", "ContextShareID", "AncestorIDs"}]}`. Content updates and
+comments are sealed with AES-256-GCM (16-octet IV) under a key derived with
+HKDF from the node's content session key (which MUST be an AES-256 key),
+with a 32-octet random HKDF salt prepended to each ciphertext and both the
+HKDF info and the GCM associated data set to the context string
+`docs.<context>.<associated data>`; the plaintext carries an optional
+detached signature made with the same context string as signature context. Their framing and the real-time protocol are outside this
+specification.
+
+### 20.20 Change Events
+
+#### 20.20.1 Event Sources
+
+| Source | Scope | Endpoints | Poll interval (reference) |
+|---|---|---|---|
+| Own volume | Every node change in the user's regular volume (and, separately, photo volume) | `/drive/volumes/{vol}/events/latest`, `/drive/v2/volumes/{vol}/events/{event}` | 30 s |
+| Other volume | Changes in another user's volume reachable through a share | same, with that volume | 60 s |
+| Core | Account-level changes, including "shared with me changed" | `/core/v4/events/latest`, `/core/v5/events/{event}` (§17.27) | 30 s |
+
+Clients SHOULD subscribe only to volumes whose nodes they currently present,
+SHOULD lower the frequency when in the background (reference: 10 min), and
+on failure SHOULD multiply the interval by the next Fibonacci factor (1, 1,
+2, 3, 5, 8, 13, capped at 13), resetting after a success.
+
+#### 20.20.2 Volume Events
+
+1. On first subscription, `GET /drive/volumes/{vol}/events/latest` gives the
+   starting `EventID`. A 2501 response means the volume is not accessible;
+   do not subscribe.
+2. Poll `GET /drive/v2/volumes/{vol}/events/{lastEventID}`:
+   * `Events[]`: `EventType` 0 delete, 1 create, 2 update (content), 3
+     update (metadata); `Link` = `{"LinkID", "ParentLinkID", "IsShared",
+     "IsTrashed"}`. Events carry no encrypted metadata: the client re-loads
+     created and updated nodes with the details endpoint and drops deleted
+     ones.
+   * `ConvertibleExternalInvitations[]`: nodes with external invitations
+     ready to convert (§20.15.7).
+   * `Refresh` = true: the event ID is too old. Discard all cached state of
+     the volume, reload what is presented, and continue from the returned
+     `EventID`.
+   * `More` = true: poll again immediately with the returned `EventID`.
+   * No events but a different `EventID`: fast-forward to it.
+   * `DisableSdkQuotaChecks` = true: skip client-side quota pre-checks (for
+     example during a free-upload window).
+3. Persist the last processed `EventID` only after the events up to it have
+   been applied. Process events in order; a failure in applying one stops the
+   batch so that it is retried from the same position.
+4. HTTP 422/2501 while polling means access to the volume was lost (for
+   example the user was removed from the only share in it): remove the
+   volume's nodes from the cache and stop polling it.
+
+The previous event format (`GET /drive/volumes/{vol}/events/{event}`)
+embeds full ExtendedLink objects, `ContextShareID`, `FromContextShareID`,
+`CreateTime`, `More`/`Refresh` as 0/1 and `Data` with `UrlID`,
+`FromParentLinkID`, `FLAG_RESTORE_COMPLETE`, `FLAG_RESTORE_FAILED`,
+`FLAG_RESTORE_REVISION_COMPLETE` and the deprecated `DeletedURLID`.
+
+#### 20.20.3 Applying Events to a Local Replica
+
+* **Create / update:** mark the node stale and re-load it when needed. If
+  the parent changed, update parent indexes. If `IsTrashed` became true,
+  move it to the trash view; if false, back.
+* **Delete:** remove the node and its descendants from the cache.
+* **Update of a share root:** re-load the share (keys may have rotated on
+  member removal) before decrypting descendants.
+
+#### 20.20.4 Core Events
+
+The core change log (§17.27) carries `DriveShareRefresh: {"Action"}`. On
+`Action` = 2, or on a core `Refresh`, the client MUST re-list shared-with-me
+items (§20.15.9) and pending invitations.
+
+### 20.21 Settings and Ancillary Endpoints
+
+#### 20.21.1 User Settings
+
+`GET /drive/me/settings` → `{"UserSettings": {...}, "Defaults": {...}}`.
+
+| Setting | Values | Meaning |
+|---|---|---|
+| `Layout` | 0 list, 1 grid | Presentation preference. |
+| `Sort` | 1 name ↑, 2 size ↑, 4 modified ↑, −1 name ↓, −2 size ↓, −4 modified ↓ | Presentation preference. |
+| `RevisionRetentionDays` | 0, 7, 30, 180, 365, 3650 | Days to keep obsolete revisions. Null means the default. Only paid plans may change it; free plans always use the default. |
+| `PhotoTags` | list of tag numbers | Order and visibility of photo tags; null = default, `[]` = show none. |
+| `DocsCommentsNotificationsEnabled`, `DocsCommentsNotificationsIncludeDocumentName` | bool or null | E-mail notifications for document comments. |
+| `DocsFontPreference` | string or null | Preferred document font. |
+| `B2BPhotosEnabled` | — | Deprecated (always null; default always true). |
+
+`Defaults` gives the defaults for `RevisionRetentionDays`, `PhotoTags` and
+the document notification settings. `PUT /drive/me/settings` requires at
+least one setting and returns the new state.
+
+#### 20.21.2 Entitlements
+
+`GET /drive/entitlements` → `{"Entitlements": {"MaxRevisionCount",
+"MaxRevisionDays", "PublicCollaboration"}}`: the revision retention limits
+of the plan and whether editor public links (permissions 6) may be created.
+The Service's schema descriptions of the two revision fields are swapped; a
+client MUST rely on the field names.
+
+#### 20.21.3 Activity Ping
+
+`GET /drive/me/active` marks the user as active. A client SHOULD send it at
+most once every 6 hours, and only while it is in active use.
+
+#### 20.21.4 Onboarding and Free-Upload Window
+
+* `GET /drive/v2/onboarding` → `{"HasPendingInvitations", "IsFreshAccount"}`.
+* `GET /drive/v2/onboarding/fresh-account` → `{"EndTime", "Quota"}`: if a
+  free-upload window is running, when it ends and how many bytes may be
+  uploaded during it (the Service allows 10 % over for zero-rating). Null
+  values mean not eligible. `POST` starts the window and returns the same
+  object.
+* `GET /drive/v2/checklist/get-started` and
+  `POST …/seen-completed-list` manage the onboarding checklist and its
+  storage reward.
+
+#### 20.21.5 Recently Accessed Items
+
+`POST /drive/recently-accessed-items` (photos:
+`/drive/photos/recently-accessed-items`) with `{"RecentlyAccessedItems":
+[{"VolumeID", "LinkID", "AccessTime"}]}`, at most 50 per request, reports
+opened items for cross-device "recent" views.
+
+### 20.22 Abuse Reporting
+
+`POST /drive/report/share` (unauthenticated form in link sessions):
+
+| Field | Meaning |
+|---|---|
+| `ShareID` | The reported share. |
+| `SharePassphrase` | B64 of the UTF-8 octets of the decrypted share passphrase, so that the operator can inspect the content. |
+| `MemberSessionKey` | B64 of the member's decrypted key-packet session key (§20.4.11); required for direct shares and invitations, absent for owners. |
+| `ShareURL`, `ShareURLPassword` | For public links: the full URL including fragment, and the full password including the custom part. |
+| `LinkID`, `RevisionID` | Optional: restrict the report to one node or revision. |
+| `AbuseCategory` | `spam`, `copyright`, `child-abuse`, `stolen-data`, `malware`, `non-consensual-intimate`, `other`. |
+| `ReporterMessage` | Required for `copyright` and `stolen-data`. |
+| `ReporterEmail` | Required in anonymous contexts for `copyright` and `stolen-data`. |
+| `BonaFide` | MUST be `true`, and MUST come from an explicit user confirmation. |
+
+A report discloses the decryption secret of the share to the operator. A
+client MUST obtain explicit user consent before sending it. To report a
+pending invitation, decrypt the invitation's share passphrase (§20.15.4
+step 3) and its key-packet session key.
+
+### 20.23 Maintenance Procedures
+
+#### 20.23.1 Share Key-Packet Migration
+
+Historical standard shares had their passphrase encrypted only to the
+creator's Address key. To let admins manage them, the owner adds a key
+packet to the node key:
+
+1. `GET /drive/migrations/shareaccesswithnode/unmigrated` → `ShareIDs`
+   (404 or 422/2000 means nothing to do).
+2. For each share (batches of at most 50): decrypt the share passphrase
+   session key with the Address keys; unlock the root node key;
+   `PassphraseNodeKeyPacket` = B64 of the session key wrapped to the root
+   node key. Shares that cannot be decrypted go to `UnreadableShareIDs`
+   (the Service locks them).
+3. `POST /drive/migrations/shareaccesswithnode`. The response lists migrated
+   shares and per-share errors.
+
+#### 20.23.2 Missing Hash Keys (Deprecated)
+
+`GET /drive/sanitization/mhk` lists folders without a hash key. For each,
+generate a hash key with the folder's node key (§20.6.7) and send them back
+with `POST /drive/sanitization/mhk`.
+
+#### 20.23.3 Content Hash Check
+
+`GET /drive/health/hash-check?ClientUID=…` → `{"Check": bool}` tells a
+synchronisation client whether it should re-verify local copies against the
+Service (after a known historical client defect). A client that performs
+the check reports twice with `POST /drive/health/hash-check`: once at the
+start with zero counts and `State` 1 (ongoing), and once at the end with
+`State` 2 (finished) or 3 (failed) and the counts of inspected, refreshed and
+failed items.
+
+### 20.24 Organisation Volumes (OPTIONAL)
+
+Organisations may own volumes (type 3) with an organisation root share
+(type 5).
+
+* `GET /drive/organization/volumes` → `{"Volumes": [{"ShareID", "VolumeID",
+  "Name", "CreateTime"}]}` lists those the user belongs to.
+* `GET /drive/organization/volumes/admin` lists all organisation volumes
+  for an administrator.
+* `POST /drive/organization/volumes` (administrators): the body of
+  §20.7.2 plus `OrganizationID`, `VolumeName` (clear text, displayed in
+  menus) and `MaxSpace` (bytes).
+
+Trash access in organisation volumes follows write permission
+(§20.5.4). Clients that do not implement organisation shares MUST ignore
+share type 5.
+
+### 20.25 Error Summary
+
+| Code | Meaning | Client behaviour |
+|---|---|---|
+| 1001 | Multi-status | Inspect each item (§20.4.12). |
+| 1002 | Accepted, processing asynchronously | Treat as success; observe the result through events. |
+| 2000 | Invalid requirements | On rename: node out of sync, refresh (§20.10.1). On moves/transfers: related photos missing. On copy: cannot copy a root. |
+| 2001 | Invalid value | Malformed PGP data or ID; do not retry unchanged. |
+| 2005 | Share not empty | Delete members, invitations and URLs first, or use `Force=1`. |
+| 2011 | Not enough permissions | Refresh the node's role; do not retry. |
+| 2026 | Invalid SRP parameters; not enough permissions to grant permissions | Public link: wrong or missing custom password, or link expired (§20.16.4). Sharing: the requested permissions exceed the caller's. |
+| 2028 | Feature disabled or abuse protection | Malware check unavailable. |
+| 2032 | Feature temporarily disabled | Refresh feature availability; sharing may be temporarily disabled for non-owners. |
+| 2500 | Already exists | Name or share conflict; read `Details` (§20.4.12). |
+| 2501 | Does not exist | Treat the object as deleted; for event polling, stop the volume. |
+| 2511 | Incompatible state | Operation not allowed in the current state (active revision, photo link, legacy share). |
+| 200001 | Insufficient quota (for example the bookmark limit) | |
+| 200002 | Storage quota exceeded | Stop uploading. |
+| 200003 | File too large (free plan or small-upload limit) | Use the regular upload path, or inform the user. |
+| 200004 | Editor public links not allowed for the plan | |
+| 200100 | Volume quota exceeded | |
+| 200101 | Device quota exceeded | |
+| 200201 | Already a member through another address | |
+| 200300 | Folder or album full (too many children) | |
+| 200301 | Folder nesting too deep | |
+| 200302 | Album contains photos outside the owner's timeline | §20.18.6. |
+| 200303 | Related photo's main photo already in an album | |
+| 200501 | Operation failed, client outdated | Upgrade. |
+| 200600 | Invitation quota exceeded | |
+| 200601 | Share quota exceeded | |
+| 200602 | Joined-shares quota exceeded | |
+| 200700, 200701 | Document nodes have no revisions | |
+| 200800 | Bookmark quota exceeded | |
+| 9001 | Human verification required | §5.3. |
+
+---
+
+## 21. Security Considerations
 
 1. **Loopback only.** Both listeners MUST bind to 127.0.0.1. They speak
    plaintext by default. Exposing them on other interfaces would leak
@@ -13817,17 +16339,66 @@ invalidation.
     could have altered, to limit the attack surface of signature
     malleability.
 63. **Invitation processing.** Received iCalendar data is untrusted
-    (§20, item 18). A client MUST NOT apply a received REPLY to an event when
+    (§21, item 18). A client MUST NOT apply a received REPLY to an event when
     the sender is not an attendee (party crasher) without the organizer's
     explicit action, and MUST ignore internal replies, which the Service
     applies itself (§19.13.7).
 64. **Key reset.** Resetting calendar keys (§19.6.5) makes all existing
     events of the calendar permanently unreadable. Clients MUST obtain
     explicit user confirmation.
+65. **File-storage key tree.** Possession of a node key gives access to the
+    node's subtree; possession of a share key gives access to the shared
+    subtree. Unlocked node keys, passphrases, hash keys and content session
+    keys MUST be held only in memory or in encrypted local storage (§20.8.2).
+66. **Session-key reuse on move.** Moving or renaming a node re-uses the name
+    and passphrase session keys (§20.10). Former members of a share that
+    covered the node keep the ability to decrypt the name and passphrase they
+    once held; removing a member does not re-key the subtree. Content that
+    must be protected from a removed member has to be re-uploaded as a new
+    node.
+67. **Lookup hashes.** Name hashes are keyed with the parent's hash key and
+    reveal only equality of names within one folder. Content hashes of photos
+    reveal equality of content within one folder or album to the Service.
+68. **Manifest and integrity.** Block hashes protect against storage
+    corruption; only the manifest signature authenticates the uploader
+    (§20.13.4). Content of a partially downloaded file (streaming) is not
+    authenticated. Clients MUST NOT present such content as verified.
+69. **Extended attributes are claims.** Sizes, digests, modification and
+    capture times in extended attributes are asserted by the uploader. They
+    are signed but not checked by the Service; a reader that relies on them
+    for security decisions MUST verify them against the content.
+70. **Verification tokens.** The block verifier (§20.12.4) prevents uploading
+    content encrypted under a key other than the file's, which would make the
+    file permanently unreadable for other clients. It does not protect
+    confidentiality and MUST NOT be skipped.
+71. **Public-link passwords.** The generated password is a bearer credential
+    carried in the URL fragment; it MUST NOT be sent to the Service other
+    than through SRP, and MUST NOT be logged. The full password is stored on
+    the Service only encrypted to the creator (§20.16.2). Twelve characters
+    from 62 symbols give about 71 bits; a custom password adds to that and is
+    never part of the URL. The server proof MUST be verified (§20.16.4).
+72. **Anonymous content.** Nodes created anonymously through an editor link
+    are authenticated only by node keys that any link holder can obtain.
+    Clients MUST present their authorship as unverified and SHOULD treat the
+    content as untrusted.
+73. **Notification e-mail text.** The optional message and item name of an
+    invitation (§20.15.3) are sent to the Service in clear text.
+74. **Abuse reports disclose keys.** A report sends the share passphrase (and
+    for links, the full password) to the operator (§20.22). Clients MUST
+    obtain explicit consent.
+75. **External-invitation conversion.** Before converting an external
+    invitation, an admin client MUST verify that the inviter is still an
+    admin and that the invitation signature is valid; otherwise an attacker
+    with Service access could grant themselves access by injecting an
+    invitation (§20.15.7).
+76. **Client identification.** Third-party file-storage clients MUST
+    identify themselves honestly (§20.3.2) and follow the operational rules
+    of §20.3.3; misidentification or excessive traversal can lead to the
+    client or the account being rate-limited or blocked.
 
 ---
 
-## 21. Appendix A — Message Fingerprint Algorithm
+## 22. Appendix A — Message Fingerprint Algorithm
 
 This fingerprint identifies "the same message" across SMTP submission and a
 subsequent IMAP APPEND, even though header ordering, boundaries and
@@ -13860,7 +16431,7 @@ fingerprint = B64( h.digest() )
 
 ---
 
-## 22. Appendix B — Default Values and Limits
+## 23. Appendix B — Default Values and Limits
 
 | Parameter | Value |
 |---|---|
@@ -14003,10 +16574,32 @@ fingerprint = B64( h.digest() )
 | Booking secret / key salt | 32 / 32 random octets |
 | Subscribed calendar staleness | 12 h |
 | Share invitation default permissions | 96 (full view) |
+| File-storage plaintext block size | 4 MiB (4 194 304 octets) |
+| File-storage encrypted block maximum | 5 300 000 octets |
+| File-storage thumbnails | Type 1: ≤ 512 px, ≤ 69 632 octets encrypted; type 2: ≤ 1920 px, ≤ 1 052 672 octets; type 3: ≤ 69 632 octets |
+| File-storage extended attributes maximum | 65 535 octets |
+| Draft revision lifetime | 4 h |
+| Storage token lifetime | Upload 3 h; download 30 min |
+| Small-upload threshold | Expected size < 128 KiB (Service limit 128 KiB encrypted) |
+| Intended upload size precision | Rounded down to 100 000 octets; null if ≤ 100 000 |
+| Node name length | 1 … 255 characters |
+| Node and share passphrase, hash key | B64 of 32 random octets |
+| Node key | Ed25519 (legacy EdDSA) + Curve25519, user ID name `Drive key`; AEAD-enabled for file keys |
+| Public-link generated password | 12 characters from `A–Z a–z 0–9`; share-password salt 16 octets; expiration ≤ 90 days |
+| File-storage revision page | 20 blocks (reference client) |
+| Node details batch | ≤ 100 IDs; thumbnails ≤ 30 IDs per request |
+| File-storage transfer concurrency | 5 files up, 5 files down; 5 blocks up, 10 blocks down per file; 15 buffered blocks |
+| File-storage metadata concurrency | 15 requests |
+| File-storage 429 / 5xx circuit breaker | 50 consecutive 429 or 10 consecutive 5xx → pause 60 s |
+| File-storage timeouts | Metadata 30 s; storage 600 s |
+| Volume event polling | Own volume 30 s, other volumes 60 s, core 30 s; background 10 min; Fibonacci back-off ×1,1,2,3,5,8,13 |
+| Activity ping | At most every 6 h |
+| Available-name search | 10 candidates per request, ≤ 1000 candidates |
+| Recently-accessed report | ≤ 50 items per request |
 
 ---
 
-## 23. Appendix C — Status and Error Code Tables
+## 24. Appendix C — Status and Error Code Tables
 
 ### C.1 SMTP Replies Used
 
@@ -14446,9 +17039,88 @@ conference service.
 
 0 = clear text, 1 = encrypted and signed.
 
+### C.60 File-Storage Volume, Share and Node Enumerations (§20.4)
+
+| Enumeration | Values |
+|---|---|
+| Volume type | 1 regular, 2 photo, 3 organisation |
+| Volume state | 1 active, 3 locked |
+| Volume restore status | 0 done, 1 in progress, −1 failed |
+| Share type | 1 main, 2 standard, 3 device, 4 photo, 5 organisation |
+| Share state | 1 active, 2 deleted, 3 restored, 6 locked |
+| Membership state | 1 active, 2 deleted, 3 locked |
+| Node (link) type | 1 folder, 2 file, 3 album |
+| Node (link) state | 0 draft, 1 active, 2 trashed |
+| Revision state | 0 draft, 1 active, 2 obsolete |
+| Thumbnail type | 1 preview, 2 HD preview, 3 machine learning |
+| Device type | 1 Windows, 2 macOS, 3 Linux |
+| Device sync state | 0 disabled, 1 enabled |
+| Document type | 1 document, 2 spreadsheet |
+| Share target type | 0 root, 1 folder, 2 file, 3 album, 4 photo, 5 document/spreadsheet |
+| Public-link vendor type | 0 files, 1 document, 2 spreadsheet |
+| Health-check state | 1 ongoing, 2 finished, 3 failed |
+| Bookmark state | 1 active, 3 deleted |
+
+### C.61 File-Storage Permissions (§20.4.8)
+
+| Bits | Role | Allowed on public links |
+|---|---|---|
+| 4 | Viewer | Yes |
+| 6 | Editor | Yes (plan permitting) |
+| 22 | Admin | No |
+
+### C.62 File-Storage Event Types (§20.20)
+
+0 delete, 1 create, 2 update (content), 3 update (metadata).
+
+### C.63 Public-Link Flags (§20.4.10)
+
+| Value | Meaning | Manageable |
+|---|---|---|
+| 0 | Legacy random password | Read and delete only |
+| 1 | Legacy custom password | Read and delete only |
+| 2 | Generated password | Yes |
+| 3 | Generated plus custom password | Yes |
+
+### C.64 Invitation States (§20.4.11)
+
+| Kind | Values |
+|---|---|
+| Invitation | 1 pending, 2 rejected, 3 deleted |
+| External invitation | 1 pending, 2 user registered, 4 deleted |
+
+### C.65 Photo Tags (§20.18.5)
+
+0 favourites, 1 screenshots, 2 videos, 3 live photos, 4 motion photos,
+5 selfies, 6 portraits, 7 bursts, 8 panoramas, 9 RAW.
+
+### C.66 File-Storage Settings Codes (§20.21.1)
+
+| Setting | Values |
+|---|---|
+| Layout | 0 list, 1 grid |
+| Sort | 1 name ascending, 2 size ascending, 4 modified ascending, −1 name descending, −2 size descending, −4 modified descending |
+| Revision retention days | 0, 7, 30, 180, 365, 3650 |
+
+### C.67 File-Storage Signature Contexts
+
+All are critical when signing and required when verifying with known keys.
+
+| Context value | Signed data | § |
+|---|---|---|
+| `drive.share-member.inviter` | Member key-packet octets | 20.15.3 |
+| `drive.share-member.member` | Share passphrase session-key octets | 20.15.4 |
+| `drive.share-member.external-invitation` | `<InviteeEmail>\|B64(session key)` | 20.15.6 |
+| `drive.search.index` | Local search-index key (local use only) | — |
+
+### C.68 Abuse Categories (§20.22)
+
+`spam`, `copyright`, `child-abuse`, `stolen-data`, `malware`,
+`non-consensual-intimate`, `other`.
+
 ---
 
-## 24. Appendix D — Organisation and Business-Account Endpoints (Optional)
+## 25. Appendix D — Organisation and Business-Account Endpoints (Optional)
 
 These endpoints serve accounts that belong to an organisation, and the
 administrators of such organisations. A mail client needs them only for
@@ -15310,7 +17982,7 @@ See §17.18.2 (retention rules), §17.18.3 (organisation sender rules) and
 
 ---
 
-## 25. Appendix E — Test Vectors
+## 26. Appendix E — Test Vectors
 
 All values in this appendix were computed independently from the algorithms
 in this document. Unless marked *illustrative*, they are exact. B64 values
@@ -15734,6 +18406,67 @@ With `CalendarUrlID` `ID1`, the full-access URL is
 | 1 day before at 00:00 | `-P1D` |
 | 2 days before at 17:30 | `-P1DT6H30M` |
 | 1 week before at 09:00 | `-P6DT15H` |
+
+
+### E.25 File-Storage Lookup Hash (§20.6.7)
+
+Hash key *H* (the B64 string of octets 0x00 … 0x1f; its ASCII octets are the
+HMAC key): `AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=`
+
+| Name (UTF-8) | `Hash` |
+|---|---|
+| `Documents` | `067558cbecb0fb7a275321185dc0deef7cb0e7fb835d43977ccb8c43b57b43b0` |
+| `photo.jpg` | `ec136a3a2cad8ce690bedc335cebf16756ea6910fd3f7d34a778cc79681728bd` |
+| `photo (1).jpg` | `cdf563fa753ae04a865603c5e5baf558ee54a249b1ad9bd45f876c99a3d4a6b3` |
+| `Résumé.pdf` (NFC) | `e539c67377c819b25c71b2c33c975b5e962614a0b67e34e8e20ee9ad470c2023` |
+
+### E.26 Photo Content Hash (§20.6.7)
+
+With the hash key of E.25 and plaintext `hello world` followed by one LF
+(12 octets): SHA-1 = `22596363b3de40b06f981fb85d82312e8c0ed511`;
+`ContentHash` = `38d9eb38e7d756866c7d2857b196a3b798ad7f83eb1b7d081549b80dc6e88868`.
+
+### E.27 Block Verifier Token (§20.12.4)
+
+| Item | Value |
+|---|---|
+| `VerificationCode` (octets 0x80 … 0x9f) | `gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8=` |
+| Encrypted block (20 octets, hex) | `c15e0609101112131415161718191a1b1c1d1e1f` |
+| `Verifier.Token` (block zero-padded to 32 octets) | `Qd+EipSUlJScnJyclJSUlIyMjIyUlZaXmJmam5ydnp8=` |
+
+### E.28 Manifest Composition (§20.6.11)
+
+With one type-1 thumbnail whose encrypted octets are the ASCII string
+`thumb-1` and two blocks `block-1`, `block-2` (illustrative contents):
+
+| Item | SHA-256 (B64) |
+|---|---|
+| Thumbnail type 1 | `vph0eIcUQuVMHMhf2jqxX1npn3weuM9XyTFivksZ/78=` |
+| Block 1 | `iaGpjnCfpnI3S0Y7vY1ZRv9PUwxeZb4HvxfvhHPsluk=` |
+| Block 2 | `JFNpVRSsK6TwbkCiDiDLx2t6bG2aQ4xKMOKs6jvjn1c=` |
+
+Manifest (96 octets, hex):
+`be987478871442e54c1cc85fda3ab15f59e99f7c1eb8cf57c93162be4b19ffbf`
+`89a1a98e709fa672374b463bbd8d5946ff4f530c5e65be07bf17ef8473ec96e9`
+`2453695514ac2ba4f06e40a20e20cbc76b7a6c6d9a438c4a30e2acea3be39f57`
+
+### E.29 External-Invitation Signature Payload (§20.15.6)
+
+Invitee `invitee@example.org`, share passphrase session key octets 0x00 …
+0x1f. The signed UTF-8 string is:
+
+`invitee@example.org|AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=`
+
+### E.30 Block Sizes and Intended Upload Size (§20.4.7, §20.12.2)
+
+| Plaintext size | `Common.BlockSizes` | `IntendedUploadSize` |
+|---|---|---|
+| 10 485 765 | `[4194304, 4194304, 2097157]` | 10 400 000 |
+| 0 | `[]` | null |
+| 99 999 | `[99999]` | null |
+| 100 000 | `[100000]` | null |
+| 100 001 | `[100001]` | 100 000 |
+| 1 234 567 | `[1234567]` | 1 200 000 |
 
 ---
 
