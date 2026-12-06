@@ -181,8 +181,12 @@ impl Transport {
         };
         // Storage requests carry no session headers, cookies or
         // credentials (§20.3.5).
-        let storage = reqwest::Client::builder()
-            .timeout(limits::STORAGE_TIMEOUT)
+        let mut storage = reqwest::Client::builder().timeout(limits::STORAGE_TIMEOUT);
+        // The same way to the network as the session's API requests.
+        if let Some(proxy) = api.proxy() {
+            storage = storage.proxy(proxy);
+        }
+        let storage = storage
             .build()
             .map_err(|e| Error::Network(e.to_string()))?;
         Ok(Self {

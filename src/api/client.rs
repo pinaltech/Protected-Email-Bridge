@@ -314,6 +314,11 @@ pub struct ClientOptions {
     /// and send the minimal body without `UID`, `State` and `AccessToken`
     /// (§5.5.1).
     pub refresh_with_uid_header: bool,
+    /// The proxy every request goes through (a `reqwest::Proxy::custom`
+    /// may choose one per request); `None`: reqwest's own default. Clients
+    /// that serve the same session (file storage) take it too, see
+    /// [`ApiClient::proxy`].
+    pub proxy: Option<reqwest::Proxy>,
 }
 
 /// Where requests go: the base URL, extra headers, DNS overrides and pins
@@ -408,6 +413,13 @@ impl ApiClient {
 
     pub fn config(&self) -> &DeploymentConfig {
         &self.inner.cfg
+    }
+
+    /// The proxy this client's requests go through, if one was given
+    /// ([`ClientOptions::proxy`]), for other clients serving the same
+    /// session.
+    pub fn proxy(&self) -> Option<reqwest::Proxy> {
+        self.inner.opts.proxy.clone()
     }
 
     /// Switch the route of later requests (alternative routing, §16.3.8).
@@ -998,6 +1010,9 @@ fn build_http(
     }
     if opts.cookies {
         builder = builder.cookie_provider(jar.clone());
+    }
+    if let Some(proxy) = &opts.proxy {
+        builder = builder.proxy(proxy.clone());
     }
     for (host, addrs) in &route.resolve {
         builder = builder.resolve_to_addrs(host, addrs);
