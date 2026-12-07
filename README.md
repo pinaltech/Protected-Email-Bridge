@@ -8,7 +8,7 @@ end-to-end encrypted mail Service's HTTPS/JSON API to standard mail clients.
 
 | Module | Spec | Contents |
 |---|---|---|
-| `api` | §4, §7, §8 | Transport (headers, retry/Retry-After, 401 → refresh, connectivity, clock sync), SPKI certificate pinning, back-off, every endpoint, data model |
+| `api` | §4, §7, §8 | Transport (headers, retry/Retry-After, 401 → refresh, connectivity, clock sync), SPKI certificate pinning, back-off, every endpoint, data model; connection observers (`observe`: each server's TLS version, certificate and, with the `tls-cipher` feature and a reqwest that reports it, cipher suite, and TLS failures, for the API and file-storage clients, throttled per server) |
 | `srp`, `auth` | §5 | SRP-6a (password versions 0–4, modulus verification, parameter validation, constant-time arithmetic for `a`/`x`/`S`), TOTP/FIDO2, human verification, resume |
 | `keys`, `crypto` | §6, §9 | Salted key passphrases, user/address key rings, decrypt/encrypt/sign, session keys, packet splitting, armor |
 | `literal` | §11.8 | RFC 5322 literal synthesis, including PGP/MIME, decryption-failure and build-failure placeholders |

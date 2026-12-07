@@ -6,6 +6,7 @@ pub mod client;
 pub mod contacts;
 pub mod core;
 pub mod mail;
+pub mod observe;
 pub mod pinning;
 pub mod push;
 pub mod types;
@@ -14,4 +15,5 @@ pub use client::{
     ApiClient, ClientOptions, FormPart, HumanVerification, HumanVerificationChallenge,
     HumanVerifier, LocaleProvider, Route, RouteRecovery, SessionTokens, SolvedVerification,
 };
+pub use observe::{ConnectionInfo, ConnectionObserver};
 pub use types::*;

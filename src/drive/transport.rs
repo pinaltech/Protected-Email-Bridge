@@ -153,6 +153,8 @@ pub struct Transport {
     pub api: ApiClient,
     pub cfg: Arc<DriveConfig>,
     storage: reqwest::Client,
+    /// Reports the storage connections to the session's observer.
+    watch: Option<crate::api::observe::Watch>,
     metadata: Semaphore,
     breaker: std::sync::Mutex<Breaker>,
     offline: AtomicBool,
@@ -186,6 +188,13 @@ impl Transport {
         if let Some(proxy) = api.proxy() {
             storage = storage.proxy(proxy);
         }
+        // Its connections reported where the session's are.
+        let watch = api
+            .connection_observer()
+            .map(|observer| crate::api::observe::Watch::new(observer, false));
+        if watch.is_some() {
+            storage = storage.tls_info(true);
+        }
         let storage = storage
             .build()
             .map_err(|e| Error::Network(e.to_string()))?;
@@ -193,6 +202,7 @@ impl Transport {
             api,
             cfg,
             storage,
+            watch,
             metadata: Semaphore::new(limits::METADATA_REQUESTS),
             breaker: std::sync::Mutex::new(Breaker::default()),
             offline: AtomicBool::new(false),
@@ -393,7 +403,15 @@ impl Transport {
     // ---- storage requests (§20.3.5) ------------------------------------
 
     async fn storage_once(&self, rb: reqwest::RequestBuilder) -> Result<Vec<u8>> {
-        let resp = rb.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        let resp = rb.send().await.map_err(|e| {
+            if let Some(w) = &self.watch {
+                w.error(&e);
+            }
+            Error::Network(e.to_string())
+        })?;
+        if let Some(w) = &self.watch {
+            w.response(&resp);
+        }
         let status = resp.status();
         let retry_after = resp
             .headers()

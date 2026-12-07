@@ -59,6 +59,13 @@ uuid = { version = "1.29.2", features = ["v4"] }
 x509-parser = "0.18"
 zeroize = "1.9.1"
 
+[features]
+# Connection observers (`api::observe`) hear each connection's cipher suite
+# too, through `reqwest::tls::TlsInfo::cipher`: a reqwest patched to say it
+# (Picacho's, Picacho-Patches' reqwest 0001). Off, they hear the TLS version
+# and certificate only, with reqwest as released.
+tls-cipher = []
+
 [dev-dependencies]
 time = "0.3"
 

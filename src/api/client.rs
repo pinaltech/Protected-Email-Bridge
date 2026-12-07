@@ -319,6 +319,12 @@ pub struct ClientOptions {
     /// that serve the same session (file storage) take it too, see
     /// [`ApiClient::proxy`].
     pub proxy: Option<reqwest::Proxy>,
+    /// Hears how each server's connections were secured (TLS version,
+    /// cipher suite, certificate) and connections that failed for TLS, for
+    /// an application's diagnostics; see [`super::observe`]. Clients that
+    /// serve the same session (file storage) report to it too, see
+    /// [`ApiClient::connection_observer`].
+    pub connection_observer: Option<Arc<dyn super::observe::ConnectionObserver>>,
 }
 
 /// Where requests go: the base URL, extra headers, DNS overrides and pins
@@ -341,6 +347,8 @@ struct HttpState {
     headers: Vec<(String, String)>,
     pins: Vec<String>,
     resolve: Vec<(String, Vec<std::net::SocketAddr>)>,
+    /// Reports connections to `ClientOptions::connection_observer`.
+    watch: Option<super::observe::Watch>,
 }
 
 /// What a WebSocket connection to the current route needs (§17.3.4): the
@@ -420,6 +428,17 @@ impl ApiClient {
     /// session.
     pub fn proxy(&self) -> Option<reqwest::Proxy> {
         self.inner.opts.proxy.clone()
+    }
+
+    /// The observer this client's connections are reported to, if one was
+    /// given ([`ClientOptions::connection_observer`]), for other clients
+    /// serving the same session.
+    pub fn connection_observer(&self) -> Option<Arc<dyn super::observe::ConnectionObserver>> {
+        self.inner.opts.connection_observer.clone()
+    }
+
+    fn watch(&self) -> Option<super::observe::Watch> {
+        self.inner.http.read().expect("route lock").watch.clone()
     }
 
     /// Switch the route of later requests (alternative routing, §16.3.8).
@@ -776,7 +795,16 @@ impl ApiClient {
             None
         };
         let rb = self.build_request(&req, tokens.as_ref()).await?;
-        let resp = rb.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        let watch = self.watch();
+        let resp = rb.send().await.map_err(|e| {
+            if let Some(w) = &watch {
+                w.error(&e);
+            }
+            Error::Network(e.to_string())
+        })?;
+        if let Some(w) = &watch {
+            w.response(&resp);
+        }
         let status = resp.status();
         if status.as_u16() >= 400 {
             let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
@@ -866,13 +894,20 @@ impl ApiClient {
         tokens: Option<&SessionTokens>,
     ) -> Result<RawResponse> {
         let rb = self.build_request(req, tokens).await?;
+        let watch = self.watch();
         let resp = match rb.send().await {
             Ok(r) => r,
             Err(e) => {
                 self.set_connected(false);
+                if let Some(w) = &watch {
+                    w.error(&e);
+                }
                 return Err(Error::Network(e.to_string()));
             }
         };
+        if let Some(w) = &watch {
+            w.response(&resp);
+        }
         self.set_connected(true);
         let status = resp.status();
         if let Some(date) = resp
@@ -1018,6 +1053,14 @@ fn build_http(
         builder = builder.resolve_to_addrs(host, addrs);
     }
     let pins = route.pins.as_ref().unwrap_or(&cfg.api_tls_pins);
+    // Each response carries its connection's TLS details for the observer.
+    let watch = opts
+        .connection_observer
+        .clone()
+        .map(|observer| super::observe::Watch::new(observer, !pins.is_empty()));
+    if watch.is_some() {
+        builder = builder.tls_info(true);
+    }
     if !pins.is_empty() {
         let tls = super::pinning::pinned_client_config(pins, opts.pin_failure.clone())?;
         builder = builder.tls_backend_preconfigured(tls);
@@ -1029,6 +1072,7 @@ fn build_http(
         headers: route.headers.clone(),
         pins: pins.clone(),
         resolve: route.resolve.clone(),
+        watch,
     })
 }
 
