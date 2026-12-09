@@ -243,6 +243,8 @@ pub fn decrypt_password_message(
     let sig = match &msg {
         Message::Signed { reader, .. } => reader
             .signature(0)
+            .ok()
+            .flatten()
             .and_then(|s| DetachedSignature::new(s.clone()).to_bytes().ok()),
         _ => None,
     };

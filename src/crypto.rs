@@ -238,10 +238,10 @@ impl EncTarget<'_> {
         let raw = RawSessionKey::from(sk.key.to_vec());
         Ok(match self {
             EncTarget::Subkey(k) => {
-                PublicKeyEncryptedSessionKey::from_session_key_v3(rng(), &raw, sk.algorithm, *k)?
+                PublicKeyEncryptedSessionKey::from_session_key_v3(rng(), &raw, sk.algorithm, *k, false)?
             }
             EncTarget::Primary(k) => {
-                PublicKeyEncryptedSessionKey::from_session_key_v3(rng(), &raw, sk.algorithm, *k)?
+                PublicKeyEncryptedSessionKey::from_session_key_v3(rng(), &raw, sk.algorithm, *k, false)?
             }
         })
     }
@@ -253,8 +253,8 @@ impl EncTarget<'_> {
     pub fn pkesk_v6(&self, sk: &SessionKey) -> Result<PublicKeyEncryptedSessionKey> {
         let raw = RawSessionKey::from(sk.key.to_vec());
         Ok(match self {
-            EncTarget::Subkey(k) => PublicKeyEncryptedSessionKey::from_session_key_v6(rng(), &raw, *k)?,
-            EncTarget::Primary(k) => PublicKeyEncryptedSessionKey::from_session_key_v6(rng(), &raw, *k)?,
+            EncTarget::Subkey(k) => PublicKeyEncryptedSessionKey::from_session_key_v6(rng(), &raw, *k, false)?,
+            EncTarget::Primary(k) => PublicKeyEncryptedSessionKey::from_session_key_v6(rng(), &raw, *k, false)?,
         })
     }
 }
@@ -457,7 +457,7 @@ impl SessionKey {
         let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
         let data = msg.as_data_vec()?;
         let signature = match &msg {
-            Message::Signed { reader, .. } => reader.signature(0).and_then(|s| {
+            Message::Signed { reader, .. } => reader.signature(0).ok().flatten().and_then(|s| {
                 DetachedSignature::new(s.clone())
                     .to_bytes()
                     .ok()
@@ -530,7 +530,7 @@ pub fn decrypt_with_password_signed(data: &[u8], password: &[u8]) -> Result<Decr
     let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
     let data = msg.as_data_vec()?;
     let signature = match &msg {
-        Message::Signed { reader, .. } => reader.signature(0).and_then(|s| {
+        Message::Signed { reader, .. } => reader.signature(0).ok().flatten().and_then(|s| {
             DetachedSignature::new(s.clone())
                 .to_bytes()
                 .ok()
@@ -918,7 +918,7 @@ impl KeyRing {
         };
         let data = msg.as_data_vec()?;
         let signature = match &msg {
-            Message::Signed { reader, .. } => reader.signature(0).and_then(|s| {
+            Message::Signed { reader, .. } => reader.signature(0).ok().flatten().and_then(|s| {
                 let hash = s
                     .hash_alg()
                     .map(hash_name)
@@ -1293,7 +1293,7 @@ impl KeyRing {
         let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
         let data = msg.as_data_vec()?;
         let signature = match &msg {
-            Message::Signed { reader, .. } => reader.signature(0).and_then(|s| {
+            Message::Signed { reader, .. } => reader.signature(0).ok().flatten().and_then(|s| {
                 DetachedSignature::new(s.clone())
                     .to_bytes()
                     .ok()

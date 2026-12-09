@@ -473,7 +473,7 @@ pub(crate) mod tests {
             )];
             p
         };
-        let log_key = KeyPair::generate().unwrap();
+        let log_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let log_id: [u8; 32] =
             Sha256::digest(rcgen::PublicKeyData::subject_public_key_info(&log_key)).into();
         let draft = params(sct_list(&log_id, 1, &[0u8; 8]))
