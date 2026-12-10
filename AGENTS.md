@@ -1,0 +1,48 @@
+# AGENTS.md
+
+protected_email_bridge: Rust library (edition 2024) implementing the Local Encrypted-Mail Gateway in `SPECIFICATION.md`: an end-to-end encrypted mail API bridged to IMAP/SMTP, plus the mobile, management, vault, calendar and file-storage client profiles. Picacho uses it (`../Picacho`, pinned by git `rev` with the `tls-cipher` feature).
+
+- Code map: the module table in `README.md` (module → spec section → contents). `src/lib.rs` has the same list in short.
+- Spec: `SPECIFICATION.md` is ~18k lines. Don't read it whole: `rg -n '^#+ 17\.6'` for a section heading, or grep the term. Code and comments cite it as `§N.N`; keep doing that.
+- What isn't implemented, and why: `README.md` → "Not included". Update it when that changes.
+- Tests: `README.md` → "Testing". Stub-Service integration tests are `src/mobile/tests.rs`, `src/calendar/tests.rs`, `src/drive/tests.rs`; OpenPGP round-trips are `tests/crypto_roundtrip.rs`.
+
+## Layout
+
+One module per profile: `api` (transport, endpoints, pinning, `observe`), `srp`/`auth`, `keys`/`crypto`/`keyops`, `imap`, `smtp`, `sync`, `account`/`gateway`, `push`, `mobile`, `manage`, `pass`, `calendar`, `drive`. Shared helpers in `util.rs`, `mime/`, `literal.rs`.
+
+Large files (`drive/api.rs`, `calendar/itip.rs`, `calendar/edit.rs`, `manage/fork.rs`): use `rg`, read around the symbol.
+
+## Before finishing
+
+```sh
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked          # run a subset first, e.g. `cargo test --locked drive::`
+```
+
+The tree isn't rustfmt-formatted. Don't run `cargo fmt`; match the surrounding style.
+
+## Don't
+
+- Raise `rust-version` (1.98) or change the `rand08` alias (rPGP 0.22 needs rand 0.8's traits).
+- Drop the `[profile.dev.package.*]` opt-levels: Argon2 and 4 MiB file blocks are unusably slow without them.
+- Break public API without saying so: Picacho calls it directly (`pass`, `drive`, `api::observe`, `push`…).
+- Use the local clock for data signatures: use `crypto::signature_time` (Service-synchronised).
+- Weaken constant-time code (`subtle`, SRP arithmetic) or zeroizing of secrets.
+- Touch `target` (a symlink to a shared cache).
+- Push, tag, or bump Picacho's pinned `rev` unless asked.
+
+## Code Comments & Writing Style
+### Code Comments
+- **Explain *why*, never *what*.** Do not narrate code (`// increment counter`, `// fetch user`, `// return early`). Only comment non-obvious workarounds, edge cases, constraints, or business rules. A `§` reference is often the best *why*.
+- **Keep comments sparse.** No section banners (`// === Helpers ===`), no inline change narration (`// added null check`), and no repeating what the function or variable name already says.
+- **No docstrings on internal helpers.** Skip docstrings/type-narration on private functions, small utilities, or self-explanatory methods. Public items get a short doc comment.
+
+### No AI-Speak (Docs, Commits & Replies)
+- **Ban AI buzzwords.** Avoid words like *delve, seamless, effortlessly, streamline, elevate, empower, unlock, robust, leverage, comprehensive,* and *crucial*.
+- **Avoid robotic phrasing.** Skip "Not just X — it's Y" constructions, excessive em-dashes, filler adverbs (*simply, easily, seamlessly*), and sycophantic or overly polite openers (*"Great!", "Feel free to..."*).
+- **Default to brevity.** Cut throat-clearing, hedging, and redundant adjectives. Say it in 5 words instead of 15; if a word adds no information, delete it.
+
+## Commits
+
+Conventional Commits in plain voice, naming the API that changed: `feat: a proxy for the API client's requests (ClientOptions::proxy)`. New or changed behaviour also goes in the README's module table or "Not included".
