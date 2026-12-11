@@ -78,8 +78,13 @@ cargo clippy --all-targets --locked -p safe_email_bridge --features aws-lc -- -D
 Unit tests sit next to the code (test vectors from RFC 6238, RFC 7748, RFC 8032
 and MurmurHash3; layout checks for every ciphertext version). Stub-service tests
 (`rest::stub::StubHttp`, an in-process router) cover the REST client, key
-resolution, authentication, blobs, mailbox reading (`src/mail/tests.rs`) and
-drafts and sending (`src/mail/send.rs`). `tests/catalogue.rs`
+resolution, authentication, blobs, mailbox reading (`src/mail/tests.rs`),
+drafts and sending (`src/mail/send.rs`), conversations, groups and sharing,
+contact-list groups, calendar storage (`src/calendar/store/tests.rs`: events,
+alarms decrypted the way a device does, updates, the UID index and
+invitations against a stateful stub) and drive files and folders
+(`src/drive/files/tests.rs`: uploads, listing, renames, moves, copies, trash,
+and a share opened and downloaded anonymously). `tests/catalogue.rs`
 checks that `src/model/catalogue.json` is exactly what Appendix C describes;
 after a spec change regenerate it with
 `SAFE_REGENERATE_CATALOGUE=1 cargo test -p safe_email_bridge --test catalogue`.
