@@ -552,6 +552,22 @@ impl<'a> MailClient<'a> {
         self.post(Method::Post, "listunsubscribeservice", 867, None, b).await.map(|_| ())
     }
 
+    /// Starts bulk-export mode (§11.15): a token from `mailexporttokenservice`
+    /// is sent as `mailExportToken` on every request until [`end_export`](Self::end_export).
+    /// Call it again for a new token after a 403.
+    pub async fn begin_export(&self) -> Result<String> {
+        let rest = self.entities.rest();
+        let ns = self.ns().to_string();
+        let req = rest.service_request(Method::Post, &ns, "mailexporttokenservice", None, Some(1605));
+        let token = rest.service(req, None).await?.and_then(|o| o.str(1607).map(str::to_string)).ok_or_else(|| Error::malformed("no mail export token"))?;
+        rest.set_header("mailExportToken", Some(&token));
+        Ok(token)
+    }
+
+    pub fn end_export(&self) {
+        self.entities.rest().set_header("mailExportToken", None);
+    }
+
     /// Loads one mail with its keys.
     pub async fn mail(&self, id: &IdTuple) -> Result<(Mail, ResolvedKeys)> {
         let model = self.model(97)?;

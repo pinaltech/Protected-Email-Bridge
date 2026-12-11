@@ -18,6 +18,7 @@ use crate::mail::rules::{ActionType, ConditionType, InboxRule};
 use crate::mail::settings::{OutOfOffice, OutOfOfficeAudience, OutOfOfficeMessage};
 use crate::mail::{EncryptionAuthStatus, MailClient, MailSet, MailSetKind, Mailbox};
 use crate::push::{PushApp, PushServiceType, register_push_identifier};
+use crate::rest::http::HttpResponse;
 use crate::rest::stub::{StubHttp, crud, json_response, last, record};
 
 struct Fixture {
@@ -25,12 +26,13 @@ struct Fixture {
     entities: EntityClient,
     ugk: AesKey,
     mk: AesKey,
+    ak: AesKey,
 }
 
 fn fixture(user_extra: Value) -> Fixture {
     let stub = StubHttp::new();
-    let (pk, ugk, mk) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
-    let mut user = json!({"86": "U", "99": ["CUST"], "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5)],
+    let (pk, ugk, mk, ak) = (AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let mut user = json!({"86": "U", "99": ["CUST"], "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5), membership_json("AG", &wrap_key(&ugk, &ak), 3, 0, 1)],
         "1210": [{"1207": "a", "1208": ["SESS"], "1209": ["SF"], "1416": null}], "638": [{"636": "p", "637": ["PL"]}]});
     if let (Some(u), Some(extra)) = (user.as_object_mut(), user_extra.as_object()) {
         u.extend(extra.clone());
@@ -38,7 +40,7 @@ fn fixture(user_extra: Value) -> Fixture {
     let wire = Entity::from_wire(user.clone()).unwrap();
     stub.on(Method::Get, "/rest/sys/user/U", move |_| json_response(user.clone()));
     let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &wire, &pk).unwrap()));
-    Fixture { stub, entities, ugk, mk }
+    Fixture { stub, entities, ugk, mk, ak }
 }
 
 #[tokio::test]
@@ -96,6 +98,43 @@ async fn sessions_factors_aliases_and_counters() {
     assert_eq!(manager.read_counter(CounterType::UnreadMails, "MG", "INBOX").await.unwrap(), Some(7));
     assert_eq!(manager.counter_values(CounterType::UnreadMails, "MG").await.unwrap(), vec![("INBOX".to_string(), 4)]);
     assert_eq!(last(&counters)["299"], "2");
+}
+
+#[tokio::test]
+async fn shared_mailboxes_and_export_mode() {
+    let f = fixture(json!({}));
+    let created = record(&f.stub, Method::Post, "/rest/tutanota/mailgroupservice", json!({"1669": "0", "1670": ["SMG"]}));
+    let deleted = record(&f.stub, Method::Delete, "/rest/tutanota/mailgroupservice", Value::Null);
+    let manager = AccountManager::new(&f.entities);
+    assert_eq!(manager.create_shared_mailbox("Team@example.org", "Team").await.unwrap(), "SMG");
+    let b = last(&created);
+    assert_eq!(b["709"], "team@example.org");
+    let data = &b["712"][0];
+    let gk = unwrap_key(&f.ak, &b64_decode(data["646"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+    let info_sk = unwrap_key(&f.ak, &b64_decode(data["647"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+    assert_eq!(decrypt_bytes(&info_sk, &b64_decode(b["710"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), b"Team");
+    unwrap_key(&gk, &b64_decode(b["711"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+    assert_eq!((data["1415"].as_str(), data["874"].clone()), (Some("3"), json!(["AG"])));
+    let pair = crate::keys::pairs::AsymmetricKeyPair::decrypt(
+        &Entity::new().with(2144, data["1342"].clone()).with(2145, data["1343"].clone()).with(2146, data["1344"].clone()).with(2147, data["1345"].clone()),
+        &gk,
+        0,
+    )
+    .unwrap();
+    assert!(pair.public_keys().is_pq());
+    manager.delete_shared_mailbox("SMG", false).await.unwrap();
+    assert_eq!(last(&deleted)["716"], json!(["SMG"]));
+
+    f.stub.on(Method::Post, "/rest/tutanota/mailexporttokenservice", |_| json_response(json!({"1606": "0", "1607": "EXPORT"})));
+    f.stub.on(Method::Get, "/rest/tutanota/mail/ML/M", |_| HttpResponse::new(404, ""));
+    let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
+    let client = MailClient::new(&f.entities, &blobs);
+    assert_eq!(client.begin_export().await.unwrap(), "EXPORT");
+    assert!(client.mail(&IdTuple::new("ML", "M")).await.is_err());
+    client.end_export();
+    assert_eq!(f.stub.requests().last().unwrap().header("mailExportToken"), Some("EXPORT"));
+    let _ = client.mail(&IdTuple::new("ML", "M")).await;
+    assert!(f.stub.requests().last().unwrap().header("mailExportToken").is_none());
 }
 
 #[tokio::test]

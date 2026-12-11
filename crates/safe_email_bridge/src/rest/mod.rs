@@ -242,6 +242,7 @@ pub struct RestClient {
     clock: ServerClock,
     suspended_until: Mutex<HashMap<String, Instant>>,
     announced_schema_hash: Mutex<Option<String>>,
+    extra_headers: RwLock<Vec<(String, String)>>,
 }
 
 impl RestClient {
@@ -261,6 +262,17 @@ impl RestClient {
             clock: ServerClock::default(),
             suspended_until: Mutex::new(HashMap::new()),
             announced_schema_hash: Mutex::new(None),
+            extra_headers: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Sets (or with `None` removes) a header sent on every non-simple request,
+    /// e.g. `mailExportToken` during a bulk export (§11.15).
+    pub fn set_header(&self, name: &str, value: Option<&str>) {
+        let mut h = self.extra_headers.write().unwrap();
+        h.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        if let Some(v) = value {
+            h.push((name.to_string(), v.to_string()));
         }
     }
 
@@ -330,6 +342,9 @@ impl RestClient {
                 headers.push(("Network-Debugging".into(), "enable-network-debugging".into()));
             }
             headers.push(("Accept".into(), if req.accept_binary { "application/octet-stream" } else { "application/json" }.into()));
+        }
+        if !req.simple {
+            headers.extend(self.extra_headers.read().unwrap().iter().cloned());
         }
         headers.extend(req.headers.iter().cloned());
         let (body, binary) = match &req.body {

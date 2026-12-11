@@ -212,6 +212,44 @@ impl<'a> AccountManager<'a> {
         self.call(Method::Post, "sys", "resetpasswordservice", 584, None, b).await.map(|_| ())
     }
 
+    /// Creates a shared mailbox (`mailgroupservice`, §11.14; administrators): a
+    /// new mail group key wrapped with the admin group key, a post-quantum key
+    /// pair under the new key, the group info session key wrapped with the admin
+    /// group key and the name encrypted with it, and a mailbox session key wrapped
+    /// with the new key. Returns the mail group; the creator joins it separately.
+    pub async fn create_shared_mailbox(&self, address: &str, name: &str) -> Result<String> {
+        let keys = self.entities.keys();
+        let admin = keys.membership_of_type(crate::keys::GroupType::Admin).ok_or_else(|| Error::MissingKey("admin group membership".into()))?;
+        let admin_key = keys.current_group_key(&admin.group).await?;
+        let group_key = crate::crypto::AesKey::generate();
+        let info_sk = crate::crypto::AesKey::generate();
+        let pair = crate::crypto::pq::PqKeyPair::generate();
+        let stored = crate::keys::pairs::encrypt_pq_key_pair(&pair, &group_key);
+        let mut data = Entity::new();
+        data.set_bytes(646, &wrap_key(&admin_key.key, &group_key))
+            .set_bytes(647, &wrap_key(&admin_key.key, &info_sk))
+            .set_raw(1342, stored.raw(2144).cloned().unwrap_or_default())
+            .set_raw(1343, stored.raw(2145).cloned().unwrap_or_default())
+            .set_raw(1344, stored.raw(2146).cloned().unwrap_or_default())
+            .set_raw(1345, stored.raw(2147).cloned().unwrap_or_default())
+            .set_number(1415, admin_key.version as i64)
+            .set_number(1416, admin_key.version as i64)
+            .set_refs(874, std::slice::from_ref(&admin.group));
+        let mut b = Entity::new().with(709, address.trim().to_lowercase());
+        b.set_bytes(710, &crate::crypto::sym::encrypt_bytes(&info_sk, name.as_bytes())).set_bytes(711, &wrap_key(&group_key, &crate::crypto::AesKey::generate())).set_aggregates(712, vec![data]);
+        let ns = self.rest().mail_namespace().to_string();
+        let out = self.call(Method::Post, &ns, "mailgroupservice", 707, Some(1668), b).await?.ok_or_else(|| Error::malformed("empty mail group response"))?;
+        out.single_ref(1670).ok_or_else(|| Error::malformed("mail group response without group"))
+    }
+
+    /// Deletes a shared mailbox, or restores a deleted one (§11.14).
+    pub async fn delete_shared_mailbox(&self, mail_group: &str, restore: bool) -> Result<()> {
+        let mut b = Entity::new();
+        b.set_bool(715, restore).set_refs(716, &[mail_group.to_string()]);
+        let ns = self.rest().mail_namespace().to_string();
+        self.call(Method::Delete, &ns, "mailgroupservice", 713, None, b).await.map(|_| ())
+    }
+
     /// One counter value (`GET /rest/monitor/counterservice`, §18).
     pub async fn read_counter(&self, kind: CounterType, row: &str, column: &str) -> Result<Option<i64>> {
         let b = Entity::new().with(14, row).with(15, column).with(299, (kind as u8).to_string());
