@@ -1,5 +1,6 @@
-//! The bundled HTTPS transport: reqwest over rustls with the ring provider and
-//! the operating system's certificate verifier.
+//! The bundled HTTPS transport: reqwest over rustls (the ring provider, or
+//! aws-lc with the `aws-lc` feature) and the operating system's certificate
+//! verifier.
 
 use std::sync::Arc;
 
@@ -11,14 +12,11 @@ use rustls_ring as rustls;
 use super::http::{HttpClient, HttpRequest, HttpResponse, Method};
 use crate::{Error, Result};
 
-/// A rustls client configuration on the ring provider with the platform verifier,
-/// shared by the HTTPS transport and the event channel.
+/// A rustls client configuration with the platform verifier, shared by the
+/// HTTPS transport and the event channel. The provider is aws-lc with the
+/// `aws-lc` feature, ring otherwise.
 pub fn tls_config(alpn: &[&[u8]]) -> Result<rustls::ClientConfig> {
-    // ring has no hybrid post-quantum key exchange (hence the deprecation); the
-    // aws-lc provider would, but aws-lc-sys does not link on every build host.
-    // Message content is end-to-end encrypted with the hybrid KEM regardless (§7.8.5).
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .and_then(|b| b.with_platform_verifier())
@@ -26,6 +24,20 @@ pub fn tls_config(alpn: &[&[u8]]) -> Result<rustls::ClientConfig> {
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Ok(config)
+}
+
+#[cfg(feature = "aws-lc")]
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+// ring has no hybrid post-quantum key exchange (hence the deprecation), but
+// aws-lc-sys does not link on every build host. Message content is end-to-end
+// encrypted with the hybrid KEM regardless (§7.8.5).
+#[cfg(not(feature = "aws-lc"))]
+#[allow(deprecated)]
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// HTTPS transport implementing [`HttpClient`].

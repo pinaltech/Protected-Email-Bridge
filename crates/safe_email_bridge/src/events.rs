@@ -257,7 +257,7 @@ pub struct EventConnection {
 }
 
 impl EventConnection {
-    /// Opens the WebSocket (TLS through rustls with the ring provider).
+    /// Opens the WebSocket (TLS from [`crate::rest::https::tls_config`]).
     pub async fn connect(url: &str) -> Result<Self> {
         let tls = crate::rest::https::tls_config(&[b"http/1.1"])?;
         let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls));
