@@ -2,6 +2,7 @@
 //! group keys, former keys, and group key pairs (§7.8.1, `pairs`).
 
 pub mod pairs;
+pub mod resolve;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
