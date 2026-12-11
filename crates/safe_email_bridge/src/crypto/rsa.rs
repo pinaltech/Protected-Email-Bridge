@@ -1,7 +1,8 @@
 //! Legacy RSA-2048 key encapsulation (§7.8.2): the key encoding and
 //! RSAES-OAEP-SHA256 with an empty label.
 
-use rsa::{BoxedUint, Oaep, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
+pub use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
+use rsa::{BoxedUint, Oaep};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
