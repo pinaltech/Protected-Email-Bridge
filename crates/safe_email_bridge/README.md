@@ -10,6 +10,7 @@ protocol described in `SPECIFICATION_SAFE.md`.
 |---|---|---|
 | `encoding` | §1.5, §4.2, §7.8.3 | B64, B64URL, the sortable B64EXT alphabet, length-prefixed byte arrays |
 | `ids` | §4.2, §5.7, §8.3 | Generated IDs (layout, synthetic IDs from timestamps), custom IDs, aggregate IDs, mail-set entry IDs, key-version IDs, root-instance IDs, session IDs from access tokens, `IdTuple` |
+| `auth` | §8 | Salt retrieval with address normalisation; session creation with `B64URL(AV)` (persistent sessions register an access key); second factors: challenge parsing, polling with connection retries, TOTP and WebAuthn submission, cancellation; post-login initialisation (user reload, verifier check with session deletion on mismatch, user group key, rollouts → AEAD scheme); bcrypt → Argon2id migration; persistent-session resume from the session record's access key; logout; password change; verifier tokens; recovery code creation, display and password reset (legacy fixed-IV unwrap); second-factor reset; external-mailbox links and login with the latest-salt-hash check |
 | `crypto` | §7, §4.6, §8.4, §11.12, §15.3 | `AesKey`; ciphertext versions 0–3 and key wrapping (`sym`); BLAKE3 instance keys and AEAD sub-keys, bcrypt/Argon2id passphrase keys and verifiers, key MACs, the user distribution key, drive share keys (`kdf`); RSA-2048 key encoding and OAEP (`rsa`); X25519, ML-KEM-1024 encodings and the hybrid KEM (`pq`); Ed25519 identity keys and public-key signatures (`identity`); LZ4 raw blocks (`lz4`); MurmurHash3 (`murmur`); TOTP and Base32 (`totp`) |
 | `entities` | §5, §7.5.1, §7.5.3 | `EntityClient`: load / range / load-multiple with key resolution and decryption; new-instance key material for the active scheme (session key wrapped with the current owner group key, or KDF nonce and instance key); create; update with patches, using the instance key under AEAD and asking `updatekdfnonceservice` for a nonce when missing |
 | `entity` | §4.3–§4.6, §5.4, §7.5–§7.7.7 | `Entity` (instance JSON keyed by attribute IDs, `__proto__` rejection, network-debugging keys, typed accessors); `codec`: encryption and decryption of every value type (LZ4 for compressed strings) with cipher versions 1/2/3, key-derivation contexts and attribute-path associated data, transfer aggregates as instances of their target type with maps-to IDs, the `1290→1298` / `1297/→1305/` canonicalisation, type defaults and error marking for undecryptable values, the repeat-rule end-value fix-up; `patch`: patch computation (values, reference lists, aggregates with recursion, add/remove and replace on reorder), patch-list encoding and application to cached instances |
@@ -19,7 +20,7 @@ protocol described in `SPECIFICATION_SAFE.md`.
 
 ## Not included
 
-Work in progress: authentication, the event channel, blob storage and the domain modules are not
+Work in progress: the event channel, blob storage and the domain modules are not
 written yet.
 
 TLS uses rustls with the ring provider, which lacks hybrid post-quantum key

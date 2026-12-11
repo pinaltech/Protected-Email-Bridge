@@ -565,6 +565,13 @@ impl RestClient {
         RestRequest::new(method, format!("/rest/{app}/{service}")).version(v, dv)
     }
 
+    /// Completes an unencrypted DTO of `app#type_id`: absent attributes become
+    /// `null`/`[]`/defaults, `format` becomes `"0"`, aggregates get IDs (§5.2).
+    pub fn dto(&self, app: &str, type_id: u64, plain: Entity) -> Result<Entity> {
+        let model = self.models.require(app, type_id)?;
+        crate::entity::codec::encrypt_instance(&self.models, model, &plain, None)
+    }
+
     /// Invokes a service (§6.1, §3.5): a GET request's DTO goes into `_body`.
     pub async fn service(&self, mut req: RestRequest, body: Option<Entity>) -> Result<Option<Entity>> {
         if let Some(b) = body {

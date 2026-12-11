@@ -29,6 +29,7 @@ pub mod user_attr {
     pub const EXTERNAL_AUTH_INFO: u64 = 98;
     pub const PUSH_IDENTIFIER_LIST: u64 = 638;
     pub const ALARM_INFO_LIST: u64 = 1552;
+    pub const AUTH: u64 = 1210;
 }
 
 /// Group attributes (sys#5).
