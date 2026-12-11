@@ -27,7 +27,7 @@ pub fn tls_config(alpn: &[&[u8]]) -> Result<rustls::ClientConfig> {
 }
 
 #[cfg(feature = "aws-lc")]
-fn provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
 }
 
@@ -36,7 +36,7 @@ fn provider() -> rustls::crypto::CryptoProvider {
 // encrypted with the hybrid KEM regardless (§7.8.5).
 #[cfg(not(feature = "aws-lc"))]
 #[allow(deprecated)]
-fn provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 

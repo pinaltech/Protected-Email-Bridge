@@ -30,6 +30,21 @@ pub enum Error {
     /// Some recipients cannot receive the mail (§11.8); the addresses are listed.
     #[error("recipients not resolvable: {}", .0.join(", "))]
     Recipients(Vec<String>),
+    /// A local I/O failure (listeners, the state store).
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// A message could not be parsed as MIME.
+    #[error("MIME error: {0}")]
+    Mime(String),
+    /// A local limit was exceeded (sizes, UID space).
+    #[error("limit exceeded: {0}")]
+    Limit(String),
+    /// A local object (mailbox, message, account) does not exist.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// Listener TLS could not be set up.
+    #[error("TLS error: {0}")]
+    Tls(String),
 }
 
 impl Error {

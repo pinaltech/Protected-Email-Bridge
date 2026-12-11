@@ -40,13 +40,22 @@ subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+aes-gcm.workspace = true
+encoding_rs.workspace = true
+hex.workspace = true
+mail-parser.workspace = true
+quoted_printable.workspace = true
+rcgen-ring.workspace = true
+tokio-rustls-ring.workspace = true
+tracing.workspace = true
+uuid.workspace = true
 zeroize.workspace = true
 
 [features]
 # TLS through rustls's aws-lc provider, which prefers the hybrid post-quantum
 # key exchange (X25519MLKEM768). Off, TLS uses the ring provider, which has no
 # post-quantum key exchange but links on hosts where aws-lc-sys does not.
-aws-lc = ["rustls-ring/aws_lc_rs", "rustls-ring/prefer-post-quantum"]
+aws-lc = ["rustls-ring/aws_lc_rs", "rustls-ring/prefer-post-quantum", "tokio-rustls-ring/aws_lc_rs"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

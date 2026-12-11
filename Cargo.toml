@@ -47,6 +47,8 @@ rand = "0.10.3"
 # used to feed RNGs into OpenPGP operations.
 rand08 = { package = "rand", version = "0.8.5" }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+# rcgen and tokio-rustls on the ring provider, for safe_email_bridge's listeners.
+rcgen-ring = { package = "rcgen", version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "query", "rustls", "http2", "cookies", "stream"] }
 # reqwest and rustls on the ring provider, for safe_email_bridge: its tests then
@@ -67,6 +69,7 @@ subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = "0.26.6"
+tokio-rustls-ring = { package = "tokio-rustls", version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }
 tracing = "0.1.44"
 url = "2.5.9"

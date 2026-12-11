@@ -2,7 +2,10 @@
 
 A Rust library (edition 2024, `rust-version = "1.98"`) implementing the client
 side of the end-to-end encrypted mail, calendar, contacts and storage service
-protocol described in `SPECIFICATION_SAFE.md`.
+protocol described in `SPECIFICATION_SAFE.md`, and a local gateway that
+bridges it to standard mail clients: an IMAP backend and an SMTP submission
+server on the loopback interface. The service itself offers neither (§12.1);
+the gateway maps them onto mail sets, drafts and sending, and the importer.
 
 ## Modules
 
@@ -13,6 +16,16 @@ protocol described in `SPECIFICATION_SAFE.md`.
 | `events` | §9 | Event-channel URL (model versions, client version, user, token, phishing-marker resume, `groupsToLastEventBatchIds`); parsing of `entityUpdate` (entity updates with embedded instances, blob instances and patch lists), `unreadCounterUpdate`, `phishingMarkers`, `leaderStatus`, `operationStatusUpdate`, `initialSyncWorkEstimate`, `initialSyncDone`, unknown types; the application-types hash carried by messages; `SyncState` (synthetic start IDs at server-now − 5 s, last batch per group, 44-day out-of-sync check); close-code policy with randomised reconnect delays; `EventConnection` over tokio-tungstenite with rustls (ring, or aws-lc with the `aws-lc` feature) |
 | `groups` | §13.1, §14.3, §14.5 | `GroupClient`: user-area groups (calendar, template, contact list) created with a fresh group key wrapped with the user group key, group root and group info session keys (the latter wrapped with the customer group key) and the name encrypted with the group info session key, and deleted (calendars by group root); invitations (invitation session key over the shared group key, group and inviter names; bucket key encrypted to each invitee through `mail::send::internal_recipient_key_data`; inviter and shared group info session and instance keys wrapped with the shared group key), received invitations from the user group root, acceptance, declining, membership removal |
 | `ids` | §4.2, §5.7, §8.3 | Generated IDs (layout, synthetic IDs from timestamps), custom IDs, aggregate IDs, mail-set entry IDs, key-version IDs, root-instance IDs, session IDs from access tokens, `IdTuple` |
+| `account` | — | Gateway password (16 random octets, B64URL display, constant-time check), persisted account state (persistent session §8.6, last event batch per group and sync time §9.3/§9.4), password archive keyed by SHA-256 of the primary address, client authentication, `EncryptedFileStore` (AES-256-GCM files, atomic writes) |
+| `config` | — | `GatewaySettings` (listener security, ALL mailbox visibility, recovery mailbox name, language for sent mail, import wait, event origin) and gateway limits |
+| `gateway` | §11.1, §8.6 | `AccountContext`: one IMAP mailbox set per mailbox (mail group) with its addresses from the group info (primary and enabled aliases), mail sets mapped to IMAP mailboxes, mails applied with their folder and labels while keeping local flags, literals built on demand; `Gateway`: signing sessions in, resuming persistent sessions, client authentication across accounts |
+| `imap` | §11.2, §11.6, §12.5 | `mailbox`: names (system sets by kind, `Folders/…` following parents, `Labels/…`), special-use attributes, flags, visibility, UIDVALIDITY, modified UTF-7; `store`: local state with UIDs, `\Deleted`/`\Recent`, membership and change notifications; `admission`: connection rate limit, per-client session caps, login throttle; `backend`: LIST, STATUS, FETCH literals, STORE (`\Seen` to the service, other flags local), COPY/MOVE (labels added or removed, folders moved), EXPUNGE (labels removed, Trash and Drafts deleted, other folders moved to Trash), APPEND (drafts, imports, re-APPEND and sent-copy recognition, a recovery mailbox for rejected messages), CREATE/RENAME/DELETE of folders and labels |
+| `import` | §12.5 | `Importer`: import state for the target folder, import records with the imported mail and details transfer aggregates (instance-key mode under AEAD, session-key mode otherwise), uploaded attachments, labels and threading headers, string-wrapped posting with the 8 MiB limit, polling the state for the new mail |
+| `literal` | §12.6 | RFC 5322 literals for IMAP from mail, details and attachments (stored headers reused), a local-ID header, placeholders for mails that cannot be decrypted |
+| `mime` | — | An order- and byte-preserving MIME tree (headers, multipart, RFC 2231 parameters), RFC 2047 words, quoted-printable and Base64, charsets, address lists, dates, and the message fingerprint used for duplicate suppression |
+| `smtp` | §11.7–§11.9, §12.2 | `server`: EHLO, STARTTLS or implicit TLS, AUTH PLAIN/LOGIN, MAIL/RCPT, DATA and BDAT with size caps; `parse`: charset normalisation, inline image content IDs, attachments and bodies; `dedup`: suppression of repeated submissions and failure throttling; `pipeline`: sender checked against the mailbox's addresses, envelope-only recipients as Bcc, threading from `In-Reply-To`/forwarded IDs, a draft then the send, confidential when every recipient is internal and otherwise with the session key disclosed for the server's MIME rendering |
+| `sync` | §9, §11.2 | `Synchroniser`: initial sync of mail sets and every folder's mails, entity updates for mails, mail sets and mail-set entries applied to the IMAP state, batch bookkeeping persisted per group, the out-of-sync reset, reconnects by close code |
+| `tls` | — | Self-signed ECDSA P-256 listener certificate for 127.0.0.1 (ring cannot generate RSA keys), renewal, the shared listener TLS configuration (TLS 1.2 minimum, no client certificates) |
 | `auth` | §8 | Salt retrieval with address normalisation; session creation with `B64URL(AV)` (persistent sessions register an access key); second factors: challenge parsing, polling with connection retries, TOTP and WebAuthn submission, cancellation; post-login initialisation (user reload, verifier check with session deletion on mismatch, user group key, rollouts → AEAD scheme); bcrypt → Argon2id migration; persistent-session resume from the session record's access key; logout; password change; verifier tokens; recovery code creation, display and password reset (legacy fixed-IV unwrap); second-factor reset; external-mailbox links and login with the latest-salt-hash check |
 | `blob` | §10 | Write and read access tokens (instance- or archive-scoped) cached until server-clock expiry; per-chunk v1 encryption of ≤ 10 MiB chunks; single uploads with `blobHash`, multi-blob upload body; server fallback on connection errors, 404 and 500; new token and full re-upload / re-download on 403; download body parsing with hash checks and reassembly in reference order; blob element reads (§10.7); blob references; extra query parameters for share-link access |
 | `calendar` | §13, §17.4 | Event IDs from randomly shifted start times, short-event range bounds, long/short classification, UIDs, hashed UIDs and UID-index IDs, `CalendarEvent` / `RepeatRule` / `Attendee` with their {M}#933 entity encoding, alarm triggers; `ics`: VCALENDAR export (UTC, `TZID` local and all-day times, RRULE with the UNTIL rules, EXDATE, VALARM, ORGANIZER/ATTENDEE, escaping, folding), invitation file names, import (unfolding, TZID conversion, DURATION, RRULE, EXDATE, VALARM triggers, participants; VTODO/VJOURNAL/VFREEBUSY ignored, sub-daily frequencies dropped); `store`: `CalendarClient` (§13.1, §13.2, §13.5–§13.7, §17.4): calendar creation and deletion as user-area groups, the calendar group root, short events by ID range filtered by decrypted times, long events, single events, UID-index lookups, event creation (UID assignment, shifted IDs in the short or long list), in-place updates that keep the key material and other users' alarm references, delete-and-create when the start moves or the event changes between short and long, deletion; alarms through `alarmservice` (a notification session key wrapped with the user group key and for every enabled push identifier, alarm notification and user alarm info transfer aggregates, the repeat rule copy; DELETE notifications and removal of the user's alarm infos on update and delete); received calendar updates of a mailbox, their `.ics` file, and REQUEST (create or update by UID and sequence, marked pending), REPLY (only the answering attendee's status) and CANCEL (event with its altered instances, or one occurrence as an excluded date), then deleting the update |
@@ -23,7 +36,7 @@ protocol described in `SPECIFICATION_SAFE.md`.
 | `push` | §17.3, §17.4 | SSE line parsing (heartbeats, heartbeat timeout, notification), reconnect back-off, the SSE request, missed notifications (`userIds`, `lastProcessedNotificationId`, 404 = nothing pending), alarm-notification decryption on a device (notification session key from the push identifier's key, then decryption as an aggregate of a notification with the `1714/<id>/` path) |
 | `rest` | §3, §5, §6.1 | `HttpClient` trait (bundled `HttpsClient`: reqwest over rustls with the platform verifier; ring provider, or aws-lc with the `aws-lc` feature), `RestClient`: `accessToken`/`v`/`dv`/`cv`/`cp`/`Client-Name`/`Network-Debugging` headers, simple requests with query parameters, `_body` for GET services, suspension on 429/503 with `Retry-After`/`Suspension-Time` (wait and replay, or fail), server clock from `Date`, `app-types-hash` tracking, request-size limits, binary timeouts, status errors with `Error-Id`/`Precondition`; load, range, load-multiple (batches of 100), create, create-multiple (413 halving, single creates with fresh keys at ≤ 20), PATCH, delete, delete-multiple, root instances |
 | `keys` | §7.2, §7.7, §7.8.1, §7.8.2, §7.8.5 | `KeyChain`: user group key from the passphrase key, memberships (`Membership`, group types), group keys via membership or admin-encrypted keys (also chained, as for external users), former-key resolution (range read plus fill-in by ID), group key pairs at any version with caching; `pairs`: key-pair decryption with the RSA-only-at-version-0 and AES-256-for-PQ rules, public keys from key pairs and the public-key service, encrypting a key to a recipient (hybrid or RSA-OAEP) and decrypting it; `resolve` (§7.7): session keys from owner-encrypted keys, bucket keys (public-key with the sender's X25519 key, or group-key encrypted through the admin chain), the update-session-keys service with encryption auth status and key verification state (retried once on 423), symmetric / public / external permissions and bucket permissions, instance keys via permissions with former instance keys, public-key-encrypted service responses |
-| `mail` | §11, §12.6, §7.8.7 | `MailClient`: mailbox via the mail group's root instance, mail sets, newest-first folder listing (entries range-read in reverse, mails loaded per list), typed `Mail` / `MailSet` / `MailDetails` / `Attachment`, mail details from the MailDetails archive (blob elements) or draft details, attachments with session keys from the bucket key or owner key, attachment download, read/unread, move (grouped per list), move to a system folder, delete, labels, spam/phishing reports, folder create (mail-set transfer aggregate), rename, move, delete; `rules`: inbox-rule conditions (addresses, bare domains, `/pattern/flags` regular expressions, envelope sender, contains, attachments) and ordered evaluation; `phishing`: MurmurHash3 markers, marker updates and the suspicion score; `export`: `.eml` rendering with reused or synthesised headers; `send`: draft creation and update (mail, details-blob and file transfer aggregates under the mail session key, attachment uploads, the 1 MiB body limit), recipient public-key lookup, sending (raw keys for non-confidential mail; bucket key, hybrid or RSA encryption per internal recipient, sender key version, the `4` auth status, duplicated send parameters for confidential mail), unknown recipients failing the send, unschedule/undo; `conversations`: conversation entries of a mail's conversation list (Message-ID, type, previous entry, mail), the thread's mails loaded per mail list in entry order, `resolveconversationsservice` |
+| `mail` | §11, §12.6, §7.8.7 | `MailClient`: mailbox via the mail group's root instance, mail sets, newest-first folder listing (entries range-read in reverse, mails loaded per list), typed `Mail` / `MailSet` / `MailDetails` / `Attachment`, mail details from the MailDetails archive (blob elements) or draft details, attachments with session keys from the bucket key or owner key, attachment download, read/unread, move (grouped per list), move to a system folder, delete, labels, spam/phishing reports, folder create (mail-set transfer aggregate), rename, move, delete; labels created, changed and deleted (`managelabelservice`), one-click unsubscribe; `rules`: inbox-rule conditions (addresses, bare domains, `/pattern/flags` regular expressions, envelope sender, contains, attachments) and ordered evaluation; `phishing`: MurmurHash3 markers, marker updates and the suspicion score; `export`: `.eml` rendering with reused or synthesised headers; `send`: draft creation and update (mail, details-blob and file transfer aggregates under the mail session key, attachment uploads, the 1 MiB body limit), recipient public-key lookup, sending (raw keys for non-confidential mail; bucket key, hybrid or RSA encryption per internal recipient, sender key version, the `4` auth status, duplicated send parameters for confidential mail), unknown recipients failing the send, unschedule/undo; `conversations`: conversation entries of a mail's conversation list (Message-ID, type, previous entry, mail), the thread's mails loaded per mail list in entry order, `resolveconversationsservice` |
 | `model` | §4.1, §6.3, App. C | Type models (kinds, value types, cardinalities, associations, transfer-aggregate mappings, system attributes), the built-in catalogue generated from Appendix C with `{M}` replaced by the deployment's mail namespace, the schema-distribution document and its hash (`schema`) |
 
 ## Not included
@@ -42,10 +55,9 @@ any type of Appendix C; the items below have no dedicated API yet.
 * Account registration (§8.11), admin password reset, closing other sessions,
   account deletion and address take-over (§8.8, §8.9).
 * Mail: external password-protected recipients and replies from external users
-  (§11.10), inbox processing and client spam classification (§11.11 step 4), label
-  management and list-unsubscribe services, mailbox settings
-  (§11.14), the export token (§11.15), IMAP migration and the import service
-  (§12.4, §12.5).
+  (§11.10), inbox processing and client spam classification (§11.11 step 4),
+  mailbox settings (§11.14), the export token (§11.15), IMAP migration from other
+  providers (§12.4), and deduplicated imported attachments (§12.5).
 * Calendar: recurrence expansion, the birthday calendar (§13.9), and sending
   invitations (compose them from `calendar::ics::export` and a draft with the
   method set). The alarm service has no response, so `store` relies on the
@@ -58,9 +70,22 @@ any type of Appendix C; the items below have no dedicated API yet.
   note or task types.
 * Counters, telemetry, billing and administration services (§18); client-local
   storage (§19, informative).
-* An event-loop driver: `events` provides the connection, parsing, bookkeeping and
-  reconnect policy, but no task that reconnects and applies updates.
-* SMTP, IMAP servers, OpenPGP and SRP: not part of this protocol (§12.1).
+* **IMAP wire protocol.** As in `protected_email_bridge`, there is no IMAP
+  command parser or response renderer; `imap::backend::ImapBackend` holds the
+  mailbox model, state and command semantics for a front-end.
+* **Gateway semantics the service imposes.** A mail is in exactly one folder, so
+  COPY into a folder moves it (the source loses it when the service's update
+  arrives), and EXPUNGE outside Trash and Drafts moves to Trash. The service has
+  no starred state: `\Flagged` and keywords are local, as are `\Answered` and
+  `$Forwarded` set by the client (the service sets the reply type itself).
+  APPEND answers without a UID when the import is not processed within
+  `GatewaySettings::import_wait`; the mail then arrives through sync.
+* **Gateway sending.** Mail to any recipient without public keys is sent
+  non-confidentially (the server renders it, §12.2); password-protected
+  external delivery (§11.10) is not offered.
+* **Address modes.** Each mailbox (mail group) is one IMAP account for all its
+  addresses; there is no combined view of several mailboxes.
+* OpenPGP and SRP: not part of this protocol (§12.1).
 
 By default TLS uses rustls with the ring provider, which lacks hybrid
 post-quantum key exchange. The `aws-lc` feature switches to the aws-lc
@@ -84,7 +109,11 @@ contact-list groups, calendar storage (`src/calendar/store/tests.rs`: events,
 alarms decrypted the way a device does, updates, the UID index and
 invitations against a stateful stub) and drive files and folders
 (`src/drive/files/tests.rs`: uploads, listing, renames, moves, copies, trash,
-and a share opened and downloaded anonymously). `tests/catalogue.rs`
+and a share opened and downloaded anonymously), and the gateway
+(`src/gateway/tests.rs`: sync, LIST/STATUS/FETCH, STORE, COPY/MOVE/EXPUNGE,
+CREATE, APPEND through the importer with the record decrypted, drafts,
+re-APPEND, the recovery mailbox, events, SMTP submission with duplicate and
+sent-copy recognition, and an SMTP session). `tests/catalogue.rs`
 checks that `src/model/catalogue.json` is exactly what Appendix C describes;
 after a spec change regenerate it with
 `SAFE_REGENERATE_CATALOGUE=1 cargo test -p safe_email_bridge --test catalogue`.
