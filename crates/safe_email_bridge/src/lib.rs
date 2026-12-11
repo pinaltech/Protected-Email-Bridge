@@ -10,10 +10,11 @@
 //! * [`auth`]: salt, sessions, second factors, post-login checks, persistent sessions, logout, password change,
 //!   KDF migration, recovery codes, external mailboxes (§8)
 //! * [`blob`]: blob access tokens, chunk encryption, uploads with server fallback, downloads, blob elements (§10)
-//! * [`calendar`]: event IDs, UIDs, the event model, alarm triggers, iCalendar export and import; calendars,
-//!   events, alarms and received invitations in `store` (§13, §17.4)
+//! * [`calendar`]: event IDs, UIDs, the event model, alarm triggers, iCalendar export and import, recurrence
+//!   expansion, birthdays, sending invitations; calendars, events, alarms and received invitations in `store`
+//!   (§13, §17.4)
 //! * [`config`]: gateway settings and limits
-//! * [`contacts`]: the contact model, vCard export/import and contact-list groups (§14)
+//! * [`contacts`]: the contact model, vCard export/import, the user's contacts and contact-list groups (§14)
 //! * [`crypto`]: ciphertext versions 0–3, key wrapping, AEAD sub-keys, password KDFs, key MACs,
 //!   RSA, X25519, ML-KEM-1024, the hybrid KEM, Ed25519 identity signatures, LZ4, MurmurHash3, TOTP (§7, §4.6, §8.4)
 //! * [`drive`]: files and folders; public share links: share keys, passwords, link format, create, update,
@@ -44,6 +45,7 @@
 //!   persistence operations and service invocation (§3, §5, §6.1)
 //! * [`smtp`]: the SMTP submission server, MIME normalisation, duplicate suppression and the send pipeline
 //! * [`sync`]: initial sync and the event loop driving the gateway's IMAP state (§9)
+//! * [`templates`]: template groups, e-mail templates and the knowledge base (§16.1)
 //! * [`tls`]: the listener certificate and TLS configuration
 
 pub mod account;
@@ -74,6 +76,7 @@ pub mod push;
 pub mod rest;
 pub mod smtp;
 pub mod sync;
+pub mod templates;
 pub mod tls;
 
 pub use error::{Error, Result, StatusError, StatusKind};

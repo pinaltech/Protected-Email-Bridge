@@ -1,9 +1,13 @@
 //! Calendar (§13): event identifiers with randomised times, UIDs and the UID
 //! index, the event model and its entity encoding, alarm triggers (§17.4),
-//! iCalendar export and import (`ics`), and storage: calendars, events,
-//! alarms and received invitations (`store`).
+//! iCalendar export and import (`ics`), recurrence expansion (`rrule`),
+//! sending invitations, replies and cancellations (`invite`), the
+//! birthday calendar, and storage: calendars, events, alarms and received
+//! invitations (`store`).
 
 pub mod ics;
+pub mod invite;
+pub mod rrule;
 pub mod store;
 
 use rand::RngExt;
@@ -185,6 +189,101 @@ pub struct CalendarEvent {
     pub invited_confidentially: Option<bool>,
     pub pending_invitation: Option<bool>,
     pub sender: Option<String>,
+}
+
+impl RepeatRule {
+    /// The rule as an RRULE (§13.4, §13.8): the exclusive end becomes `UNTIL`
+    /// (end − 1 day as a date for all-day events, end − 1 s in UTC otherwise)
+    /// and advanced rules their BYxxx parts.
+    pub fn to_rrule(&self, all_day: bool) -> Result<rrule::RRule> {
+        let freq = match self.frequency {
+            Frequency::Daily => "DAILY",
+            Frequency::Weekly => "WEEKLY",
+            Frequency::Monthly => "MONTHLY",
+            Frequency::Annually => "YEARLY",
+        };
+        let mut value = format!("FREQ={freq};INTERVAL={}", self.interval.max(1));
+        match self.end {
+            RepeatEnd::Never => {}
+            RepeatEnd::Count(n) => value.push_str(&format!(";COUNT={n}")),
+            RepeatEnd::Until(t) => {
+                let until = chrono::DateTime::from_timestamp_millis(if all_day { t - DAY_MS } else { t - 1000 }).ok_or_else(|| Error::malformed("repeat end out of range"))?;
+                value.push_str(&if all_day { format!(";UNTIL={}", until.format("%Y%m%d")) } else { format!(";UNTIL={}", until.format("%Y%m%dT%H%M%SZ")) });
+            }
+        }
+        for (kind, v) in &self.advanced {
+            if let Some(name) = ADVANCED_RULE_NAMES.get(*kind as usize) {
+                value.push_str(&format!(";{name}={v}"));
+            }
+        }
+        rrule::RRule::parse(&value)
+    }
+}
+
+/// Occurrences of an event overlapping `[from, to)` as `(start, end)` in ms,
+/// at most `max`: the event itself when it does not repeat, otherwise its
+/// series in the rule's time zone without the excluded dates (§13.4).
+pub fn occurrences(event: &CalendarEvent, from_ms: i64, to_ms: i64, max: usize) -> Result<Vec<(i64, i64)>> {
+    let duration = event.end_ms - event.start_ms;
+    let Some(rule) = &event.repeat_rule else {
+        return Ok(if overlaps(event, from_ms, to_ms) && max > 0 { vec![(event.start_ms, event.end_ms)] } else { Vec::new() });
+    };
+    let utc = chrono::DateTime::from_timestamp_millis(event.start_ms).ok_or_else(|| Error::malformed("event start out of range"))?;
+    let tz: Option<chrono_tz::Tz> = if event.all_day { None } else { rule.time_zone.parse().ok().or_else(|| event.start_time_zone.as_deref().and_then(|z| z.parse().ok())) };
+    let local = match tz {
+        Some(tz) => utc.with_timezone(&tz).naive_local(),
+        None => utc.naive_utc(),
+    };
+    let start = rrule::Start { local, tz, all_day: event.all_day };
+    let exdates: Vec<i64> = rule.excluded_dates.iter().map(|d| d.div_euclid(1000)).collect();
+    // Occurrences that started before `from` may still overlap it.
+    let mut out = Vec::new();
+    for o in rrule::expand(&rule.to_rrule(event.all_day)?, &start, &exdates, Some(to_ms.div_euclid(1000) + 1), usize::MAX) {
+        let s = o.utc * 1000;
+        if s >= to_ms {
+            break;
+        }
+        if s + duration > from_ms {
+            out.push((s, s + duration));
+            if out.len() >= max {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// When an alarm fires for the occurrences of an event starting in `[from, to)` (§17.4).
+pub fn alarm_times(event: &CalendarEvent, trigger: &Trigger, from_ms: i64, to_ms: i64, max: usize) -> Result<Vec<i64>> {
+    let offset = trigger.offset_ms();
+    Ok(occurrences(event, from_ms + offset, to_ms + offset, max)?.into_iter().map(|(s, _)| s - offset).filter(|t| (from_ms..to_ms).contains(t)).collect())
+}
+
+/// Reserved UID prefix of virtual birthday events (§13.9).
+pub const BIRTHDAY_UID_PREFIX: &str = "birthday-";
+
+/// A virtual, yearly all-day event for a contact's birthday (§13.9); never
+/// stored. `birthday` is `YYYY-MM-DD` or `--MM-DD`; years before 1970 or
+/// unknown years start the series in 1970.
+pub fn birthday_event(contact_id: &str, name: &str, birthday: &str) -> Option<CalendarEvent> {
+    let (year, md) = match birthday.strip_prefix("--") {
+        Some(md) => (1970, md),
+        None => {
+            let (y, md) = birthday.split_once('-')?;
+            (y.parse::<i32>().ok()?.max(1970), md)
+        }
+    };
+    let date = chrono::NaiveDate::parse_from_str(&format!("{year}-{md}"), "%Y-%m-%d").ok()?;
+    let start_ms = date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis();
+    Some(CalendarEvent {
+        uid: Some(format!("{BIRTHDAY_UID_PREFIX}{contact_id}")),
+        summary: name.to_string(),
+        start_ms,
+        end_ms: start_ms + DAY_MS,
+        all_day: true,
+        repeat_rule: Some(RepeatRule { frequency: Frequency::Annually, interval: 1, end: RepeatEnd::Never, time_zone: "UTC".into(), excluded_dates: Vec::new(), advanced: Vec::new() }),
+        ..Default::default()
+    })
 }
 
 /// Whether the event is stored in the long-events list: repeating or longer than 15 days (§13.3).
@@ -371,6 +470,39 @@ mod tests {
         assert_eq!(Trigger::parse("1W").unwrap().offset_ms(), 7 * DAY_MS);
         assert_eq!(Trigger::parse("-2H").unwrap().as_wire(), "-2H");
         assert!(Trigger::parse("5X").is_err());
+    }
+
+    #[test]
+    fn repeating_occurrences_and_alarms() {
+        let start = 1_736_157_600_000; // 2025-01-06 10:00 UTC, a Monday
+        let mut e = CalendarEvent { start_ms: start, end_ms: start + 3_600_000, start_time_zone: Some("Europe/Zurich".into()), ..Default::default() };
+        assert_eq!(occurrences(&e, start - DAY_MS, start + DAY_MS, 10).unwrap(), vec![(start, start + 3_600_000)]);
+        e.repeat_rule = Some(RepeatRule { frequency: Frequency::Weekly, interval: 1, end: RepeatEnd::Count(4), time_zone: "Europe/Zurich".into(), excluded_dates: vec![start + 7 * DAY_MS + 2 * DAY_MS], advanced: vec![(2, "MO,WE".into())] });
+        let occ = occurrences(&e, start, start + 30 * DAY_MS, 10).unwrap();
+        // Monday, Wednesday, (excluded Wednesday), Monday: COUNT includes the excluded one.
+        assert_eq!(occ.iter().map(|o| (o.0 - start) / DAY_MS).collect::<Vec<_>>(), [0, 2, 7]);
+        assert_eq!(alarm_times(&e, &Trigger::parse("1H").unwrap(), start, start + 3 * DAY_MS, 10).unwrap(), vec![start + 2 * DAY_MS - 3_600_000]);
+        // An occurrence that started before the window still overlaps it.
+        assert_eq!(occurrences(&e, start + 1_800_000, start + DAY_MS, 10).unwrap().len(), 1);
+
+        let until = RepeatRule { frequency: Frequency::Daily, interval: 1, end: RepeatEnd::Until(start + 2 * DAY_MS), time_zone: "UTC".into(), excluded_dates: vec![], advanced: vec![] };
+        assert_eq!(until.to_rrule(false).unwrap().to_value(), "FREQ=DAILY;UNTIL=20250108T095959Z;INTERVAL=1");
+        assert_eq!(until.to_rrule(true).unwrap().to_value(), "FREQ=DAILY;UNTIL=20250107;INTERVAL=1");
+        e.repeat_rule = Some(until);
+        assert_eq!(occurrences(&e, start, start + 10 * DAY_MS, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn birthdays() {
+        let b = birthday_event("C1", "Ann", "1990-03-15").unwrap();
+        assert_eq!(b.uid.as_deref(), Some("birthday-C1"));
+        let year_2030 = chrono::NaiveDate::from_ymd_opt(2030, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis();
+        let occ = occurrences(&b, year_2030, year_2030 + 365 * DAY_MS, 5).unwrap();
+        assert_eq!(occ.len(), 1);
+        assert_eq!(chrono::DateTime::from_timestamp_millis(occ[0].0).unwrap().format("%m-%d").to_string(), "03-15");
+        assert!(birthday_event("C2", "Bo", "--02-29").is_none(), "1970 has no 29 February");
+        assert!(birthday_event("C3", "Cy", "--12-24").is_some());
+        assert!(birthday_event("C4", "Di", "garbage").is_none());
     }
 
     #[test]

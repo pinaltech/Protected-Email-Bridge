@@ -1,7 +1,8 @@
 //! Contacts (§14): the contact model with its {M}#64 entity encoding,
-//! vCard export (3.0) and import (2.1/3.0/4.0, §14.4), and contact-list
-//! groups (`lists`, §14.3).
+//! vCard export (3.0) and import (2.1/3.0/4.0, §14.4), the user's contacts
+//! (`book`, §14.1) and contact-list groups (`lists`, §14.3).
 
+pub mod book;
 pub mod lists;
 
 use crate::entity::Entity;

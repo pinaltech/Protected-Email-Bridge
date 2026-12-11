@@ -117,6 +117,17 @@ pub async fn public_keys_at(rest: &RestClient, mail_address: &str, version: Opti
     }
 }
 
+/// Whether every address belongs to an internal user (has public keys), so a
+/// mail to them can be sent confidentially (§11.9).
+pub async fn all_internal(rest: &RestClient, addresses: &[String]) -> Result<bool> {
+    for a in addresses {
+        if public_keys(rest, a).await?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Internal recipient key data ({M}#527) for each address: the bucket key
 /// encrypted to the recipient's public key, hybrid-authenticated with the
 /// user's key pair where the recipient has a post-quantum key (§11.9). Also

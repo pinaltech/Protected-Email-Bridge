@@ -13,7 +13,7 @@ use super::parse::{ParsedMessage, parse_message, trim_end_of_data};
 use crate::gateway::{AccountContext, MailboxContext};
 use crate::ids::IdTuple;
 use crate::imap::backend::sent_mail_ref;
-use crate::mail::send::{ConversationType, DraftContent, NewAttachment, Recipient, SendOptions, public_keys};
+use crate::mail::send::{ConversationType, DraftContent, NewAttachment, Recipient, SendOptions, all_internal};
 use crate::mail::{MailAddress, MailDetails};
 use crate::mime::canonical_email;
 use crate::mime::fingerprint::fingerprint_part;
@@ -174,14 +174,8 @@ async fn send(ctx: &AccountContext, mbx: &MailboxContext, login_address: &str, e
             content.bcc.push(Recipient::new("", r.clone()));
         }
     }
-    let mut all_internal = true;
-    for r in content.to.iter().chain(&content.cc).chain(&content.bcc) {
-        if public_keys(ctx.entities.rest(), &r.address).await?.is_none() {
-            all_internal = false;
-            break;
-        }
-    }
-    content.confidential = all_internal;
+    let addresses: Vec<String> = content.to.iter().chain(&content.cc).chain(&content.bcc).map(|r| r.address.clone()).collect();
+    content.confidential = all_internal(ctx.entities.rest(), &addresses).await?;
     let client = ctx.mail();
     let draft = client.create_draft(&mbx.mail_group, &content, conversation, previous.as_deref()).await?;
     let details = MailDetails {
