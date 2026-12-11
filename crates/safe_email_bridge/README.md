@@ -8,6 +8,7 @@ protocol described in `SPECIFICATION_SAFE.md`.
 
 | Module | Spec | Contents |
 |---|---|---|
+| `drive` | §15.3 | Share secrets (BLAKE3 share key, wrapped file session key, password salt, Argon2id password key, verifier, owner-encrypted password), link fragments and links, link parsing, share creation, anonymous opening with the access-token and verifier headers |
 | `encoding` | §1.5, §4.2, §7.8.3 | B64, B64URL, the sortable B64EXT alphabet, length-prefixed byte arrays |
 | `events` | §9 | Event-channel URL (model versions, client version, user, token, phishing-marker resume, `groupsToLastEventBatchIds`); parsing of `entityUpdate` (entity updates with embedded instances, blob instances and patch lists), `unreadCounterUpdate`, `phishingMarkers`, `leaderStatus`, `operationStatusUpdate`, `initialSyncWorkEstimate`, `initialSyncDone`, unknown types; the application-types hash carried by messages; `SyncState` (synthetic start IDs at server-now − 5 s, last batch per group, 44-day out-of-sync check); close-code policy with randomised reconnect delays; `EventConnection` over tokio-tungstenite with rustls/ring |
 | `ids` | §4.2, §5.7, §8.3 | Generated IDs (layout, synthetic IDs from timestamps), custom IDs, aggregate IDs, mail-set entry IDs, key-version IDs, root-instance IDs, session IDs from access tokens, `IdTuple` |
@@ -26,8 +27,37 @@ protocol described in `SPECIFICATION_SAFE.md`.
 
 ## Not included
 
-Work in progress: calendar storage operations (event create/update with alarms, invitations, sharing), contacts, drive, push and alarms
-are not written yet.
+The generic layers (`rest`, `entity`, `entities`, `keys`) can read and write
+any type of Appendix C; the items below have no dedicated API yet.
+
+* Schema refresh (§6.3): `model::schema::ServerSchema` parses and verifies the
+  document and `RestClient` tracks `app-types-hash`, but nothing refetches it
+  automatically; decryption uses the built-in Appendix C models.
+* Key rotation (§7.10), identity-key creation and upload, and the key-verification
+  trust database (§7.9.1, §7.9.3); the Ed25519 signature and key-MAC primitives exist.
+* The leader's persisted shortcut for public permissions (§7.7.4) and computing the
+  encryption auth status of received mail (§7.8.6); `KeyChain::update_session_keys`
+  sends whatever status the caller decides.
+* Account registration (§8.11), admin password reset, closing other sessions,
+  account deletion and address take-over (§8.8, §8.9).
+* Mail: external password-protected recipients and replies from external users
+  (§11.10), inbox processing and client spam classification (§11.11 step 4), label
+  management and list-unsubscribe services, conversations, mailbox settings
+  (§11.14), the export token (§11.15), IMAP migration and the import service
+  (§12.4, §12.5).
+* Calendar: calendar groups, event create/update through the API with alarms
+  (`alarmservice`), UID-index lookups, invitation processing (§13.1, §13.6,
+  §13.7), recurrence expansion, the birthday calendar; group sharing (§14.5).
+* Contacts: contact-list groups (§14.3).
+* Drive: file and folder operations (§15.1, §15.2), share update and delete, the
+  share blob-token service.
+* Templates and knowledge base (§16.1) beyond the generic layer; §16.2 defines no
+  note or task types.
+* Counters, telemetry, billing and administration services (§18); client-local
+  storage (§19, informative).
+* An event-loop driver: `events` provides the connection, parsing, bookkeeping and
+  reconnect policy, but no task that reconnects and applies updates.
+* SMTP, IMAP servers, OpenPGP and SRP: not part of this protocol (§12.1).
 
 TLS uses rustls with the ring provider, which lacks hybrid post-quantum key
 exchange; aws-lc would provide it but does not link on every build host. The
@@ -40,7 +70,10 @@ cargo test --locked -p safe_email_bridge
 ```
 
 Unit tests sit next to the code (test vectors from RFC 6238, RFC 7748, RFC 8032
-and MurmurHash3; layout checks for every ciphertext version). `tests/catalogue.rs`
+and MurmurHash3; layout checks for every ciphertext version). Stub-service tests
+(`rest::stub::StubHttp`, an in-process router) cover the REST client, key
+resolution, authentication, blobs, mailbox reading (`src/mail/tests.rs`) and
+drafts and sending (`src/mail/send.rs`). `tests/catalogue.rs`
 checks that `src/model/catalogue.json` is exactly what Appendix C describes;
 after a spec change regenerate it with
 `SAFE_REGENERATE_CATALOGUE=1 cargo test -p safe_email_bridge --test catalogue`.

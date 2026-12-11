@@ -1,0 +1,180 @@
+//! Drive public share links (§15.3): share keys, password protection, link
+//! format, creating a share and opening one anonymously.
+
+use sha2::{Digest, Sha256};
+
+use crate::crypto::kdf::{argon2id, drive_share_key, drive_share_salt};
+use crate::crypto::sym::{Legacy, encrypt_bytes, unwrap_key, wrap_key};
+use crate::crypto::{AesKey, random_array};
+use crate::encoding::{b64, b64_decode};
+use crate::entity::Entity;
+use crate::entity::codec::{KeyMaterial, decrypt_instance};
+use crate::ids::IdTuple;
+use crate::rest::RestClient;
+use crate::rest::http::Method;
+use crate::{Error, Result};
+
+/// Password material of a protected share (§15.3 step 5).
+pub struct SharePassword {
+    pub salt: [u8; 16],
+    /// `PWK = Argon2id(P, SLT)`.
+    pub password_key: AesKey,
+    /// `SHA256(PWK)`.
+    pub verifier: [u8; 32],
+    /// `v1(FGK_v, UTF8(P))`.
+    pub owner_encrypted_password: Vec<u8>,
+}
+
+/// The secrets of a new share (§15.3 steps 1–5).
+pub struct ShareSecrets {
+    pub nonce: [u8; 32],
+    pub share_key: AesKey,
+    /// `SHK(file-session-key)`.
+    pub encrypted_file_session_key: Vec<u8>,
+    pub password: Option<SharePassword>,
+}
+
+fn password_key(password: &str, salt: &[u8]) -> Result<AesKey> {
+    AesKey::from_bytes(&*argon2id(password.as_bytes(), salt)?)
+}
+
+/// Derives the share key and wraps the file session key (§15.3).
+pub fn create_share_secrets(file_group_key: &AesKey, file_session_key: &AesKey, password: Option<&str>) -> Result<ShareSecrets> {
+    let nonce = random_array::<32>();
+    let share_key = drive_share_key(file_group_key, &nonce);
+    let encrypted_file_session_key = wrap_key(&share_key, file_session_key);
+    let password = match password {
+        Some(p) => {
+            let salt = drive_share_salt(&share_key, &nonce);
+            let pwk = password_key(p, &salt)?;
+            Some(SharePassword { salt, verifier: Sha256::digest(pwk.as_bytes()).into(), owner_encrypted_password: encrypt_bytes(file_group_key, p.as_bytes()), password_key: pwk })
+        }
+        None => None,
+    };
+    Ok(ShareSecrets { nonce, share_key, encrypted_file_session_key, password })
+}
+
+/// The link fragment: `shareKey=<B64(SHK)>`, or `shareKey=<B64(PWK(SHK))>&salt=<B64(SLT)>` with a password.
+pub fn share_fragment(secrets: &ShareSecrets) -> String {
+    match &secrets.password {
+        None => format!("shareKey={}", b64(secrets.share_key.as_bytes())),
+        Some(p) => format!("shareKey={}&salt={}", b64(wrap_key(&p.password_key, &secrets.share_key)), b64(p.salt)),
+    }
+}
+
+/// `<base>/<share-id>?fileShareAccessToken=<token>#<fragment>` (§15.3).
+pub fn share_link(base: &str, share_id: &str, access_token: &str, fragment: &str) -> String {
+    format!("{}/{share_id}?fileShareAccessToken={access_token}#{fragment}", base.trim_end_matches('/'))
+}
+
+/// A parsed share link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareLink {
+    pub share_id: String,
+    pub access_token: String,
+    /// The `shareKey` fragment value: SHK, or SHK wrapped with the password key.
+    pub share_key: Vec<u8>,
+    pub salt: Option<Vec<u8>>,
+}
+
+impl ShareLink {
+    pub fn parse(url: &str) -> Result<Self> {
+        let (before, fragment) = url.split_once('#').ok_or_else(|| Error::malformed("share link without fragment"))?;
+        let (path, query) = before.split_once('?').ok_or_else(|| Error::malformed("share link without access token"))?;
+        let access_token = query
+            .split('&')
+            .find_map(|p| p.strip_prefix("fileShareAccessToken="))
+            .ok_or_else(|| Error::malformed("share link without access token"))?
+            .to_string();
+        let share_id = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string();
+        let mut share_key = None;
+        let mut salt = None;
+        for p in fragment.split('&') {
+            if let Some(v) = p.strip_prefix("shareKey=") {
+                share_key = Some(b64_decode(v)?);
+            } else if let Some(v) = p.strip_prefix("salt=") {
+                salt = Some(b64_decode(v)?);
+            }
+        }
+        Ok(ShareLink { share_id, access_token, share_key: share_key.ok_or_else(|| Error::malformed("share link without share key"))?, salt })
+    }
+
+    /// The share key and, for protected shares, the `verifier` header value (§15.3 "Open" step 1).
+    pub fn share_key(&self, password: Option<&str>) -> Result<(AesKey, Option<String>)> {
+        match (&self.salt, password) {
+            (None, _) => Ok((AesKey::from_bytes(&self.share_key)?, None)),
+            (Some(salt), Some(p)) => {
+                let pwk = password_key(p, salt)?;
+                let verifier = b64(Sha256::digest(pwk.as_bytes()));
+                Ok((unwrap_key(&pwk, &self.share_key, Legacy::Reject)?, Some(verifier)))
+            }
+            (Some(_), None) => Err(Error::invalid("this share needs a password")),
+        }
+    }
+}
+
+/// Creates a share for a file (`POST /rest/drive/drivefileshareservice`, §15.3 steps 4–5).
+pub async fn create_share(rest: &RestClient, file: &IdTuple, file_group_key: &AesKey, group_key_version: u64, file_session_key: &AesKey, password: Option<&str>, expiration_ms: Option<i64>) -> Result<ShareSecrets> {
+    let secrets = create_share_secrets(file_group_key, file_session_key, password)?;
+    let mut data = Entity::new();
+    data.set_ref_tuples(170, std::slice::from_ref(file)).set_bytes(172, &secrets.encrypted_file_session_key).set_number(174, group_key_version as i64).set_bytes(176, &secrets.nonce);
+    data.set_opt_str(171, expiration_ms.map(|t| t.to_string()));
+    if let Some(p) = &secrets.password {
+        data.set_bytes(175, &p.verifier).set_bytes(173, &p.owner_encrypted_password);
+    }
+    let body = rest.dto("drive", 168, data)?;
+    let req = rest.service_request(Method::Post, "drive", "drivefileshareservice", Some(168), None);
+    rest.service(req, Some(body)).await?;
+    Ok(secrets)
+}
+
+/// Opens a share anonymously (§15.3 "Open" steps 1–2): loads the share and the
+/// file and returns the decrypted drive file with its session key.
+pub async fn open_share(rest: &RestClient, link: &ShareLink, password: Option<&str>) -> Result<(Entity, AesKey)> {
+    let (share_key, verifier) = link.share_key(password)?;
+    let share_model = rest.models().require("drive", 153)?.clone();
+    let mut req = rest.resource_request(Method::Get, &share_model, None, Some(&link.share_id)).unauthenticated().header("driveFileShareAccessToken", link.access_token.clone());
+    if let Some(v) = verifier {
+        req = req.header("verifier", v);
+    }
+    let share = rest.load_with(req).await?;
+    let fsk = unwrap_key(&share_key, &share.bytes(163)?.unwrap_or_default(), Legacy::Reject)?;
+    let file_ref = share.single_ref_tuple(159).ok_or_else(|| Error::malformed("share without file"))?;
+    let file_model = rest.models().require("drive", 14)?.clone();
+    let req = rest.resource_request(Method::Get, &file_model, Some(&file_ref.list_id), Some(&file_ref.element_id)).unauthenticated().header("driveFileShareAccessToken", link.access_token.clone());
+    let file = rest.load_with(req).await?;
+    let d = decrypt_instance(rest.models(), &file_model, &file, &KeyMaterial::session(fsk.clone()));
+    if d.has_errors() {
+        return Err(Error::crypto("shared file does not decrypt with the share key"));
+    }
+    Ok((d.entity, fsk))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_without_and_with_password() {
+        let fgk = AesKey::generate();
+        let fsk = AesKey::generate();
+        let s = create_share_secrets(&fgk, &fsk, None).unwrap();
+        let url = share_link("https://share.example/d/", "S1", "TOK", &share_fragment(&s));
+        let link = ShareLink::parse(&url).unwrap();
+        assert_eq!((link.share_id.as_str(), link.access_token.as_str()), ("S1", "TOK"));
+        let (shk, verifier) = link.share_key(None).unwrap();
+        assert!(verifier.is_none());
+        assert_eq!(unwrap_key(&shk, &s.encrypted_file_session_key, Legacy::Reject).unwrap(), fsk);
+
+        let s = create_share_secrets(&fgk, &fsk, Some("pw")).unwrap();
+        let p = s.password.as_ref().unwrap();
+        assert_eq!(p.salt, drive_share_salt(&s.share_key, &s.nonce));
+        assert_eq!(crate::crypto::sym::decrypt_bytes(&fgk, &p.owner_encrypted_password, Legacy::Reject).unwrap(), b"pw");
+        let link = ShareLink::parse(&share_link("https://x", "S2", "T", &share_fragment(&s))).unwrap();
+        assert!(link.share_key(None).is_err());
+        let (shk, verifier) = link.share_key(Some("pw")).unwrap();
+        assert_eq!(shk, s.share_key);
+        assert_eq!(verifier.unwrap(), b64(p.verifier));
+        assert!(link.share_key(Some("wrong")).is_err());
+    }
+}

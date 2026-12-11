@@ -8,6 +8,7 @@
 //! * [`auth`]: salt, sessions, second factors, post-login checks, persistent sessions, logout, password change,
 //!   KDF migration, recovery codes, external mailboxes (§8)
 //! * [`blob`]: blob access tokens, chunk encryption, uploads with server fallback, downloads, blob elements (§10)
+//! * [`drive`]: public share links: share keys, passwords, link format, create and open (§15.3)
 //! * [`encoding`]: B64 / B64URL / B64EXT and length-prefixed byte arrays (§1.5, §4.2, §7.8.3)
 //! * [`events`]: event-channel URL, message parsing, batch bookkeeping, close-code policy, WebSocket connection (§9)
 //! * [`ids`]: generated, custom, aggregate, mail-set-entry, key-version, root-instance and session IDs (§4.2, §5.7, §8.3)
@@ -30,6 +31,7 @@ pub mod blob;
 pub mod calendar;
 pub mod contacts;
 pub mod crypto;
+pub mod drive;
 pub mod encoding;
 pub mod entities;
 pub mod entity;
