@@ -1,0 +1,10 @@
+[package]
+name = "safe_email_bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Client library for the end-to-end encrypted mail, calendar, contacts and file-storage service in SPECIFICATION_SAFE.md."
+publish = false
+
+[dependencies]

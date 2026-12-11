@@ -1,0 +1,70 @@
+[package]
+name = "protected_email_bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local encrypted-mail gateway library: bridges an end-to-end encrypted mail API to standard mail clients (IMAP backend + SMTP submission), with the mobile push, contacts/calendar and mail client profiles, the account/key/mail-management profile, the password-manager profile, the calendar profile and the file-storage profile."
+publish = false
+
+[dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
+bip39.workspace = true
+base64.workspace = true
+bcrypt.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+curve25519-dalek.workspace = true
+crypto-bigint.workspace = true
+encoding_rs.workspace = true
+fcm_receiver_rs.workspace = true
+flate2.workspace = true
+futures.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+httpdate.workspace = true
+imbl.workspace = true
+mail-parser.workspace = true
+md-5.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
+percent-encoding.workspace = true
+pgp.workspace = true
+quoted_printable.workspace = true
+rand.workspace = true
+# rPGP 0.22 is built against the rand 0.8 trait family; this alias is only
+# used to feed RNGs into OpenPGP operations.
+rand08.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+rustls-webpki.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+smallvec.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true
+
+[features]
+# Connection observers (`api::observe`) hear each connection's cipher suite
+# too, through `reqwest::tls::TlsInfo::cipher`: a reqwest patched to say it
+# (Picacho's, Picacho-Patches' reqwest 0001). Off, they hear the TLS version
+# and certificate only, with reqwest as released.
+tls-cipher = []
+
+[dev-dependencies]
+time.workspace = true

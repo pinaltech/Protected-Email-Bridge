@@ -1,13 +1,22 @@
 # AGENTS.md
 
-protected_email_bridge: Rust library (edition 2024) implementing the Local Encrypted-Mail Gateway in `SPECIFICATION.md`: an end-to-end encrypted mail API bridged to IMAP/SMTP, plus the mobile, management, vault, calendar and file-storage client profiles. Picacho uses it (`../Picacho`, pinned by git `rev` with the `tls-cipher` feature).
+Cargo workspace (edition 2024) with two independent library crates, one per service protocol. Both crates live under `crates/`, and the root README lists them.
 
-- Code map: the module table in `README.md` (module → spec section → contents). `src/lib.rs` has the same list in short.
-- Spec: `SPECIFICATION.md` is ~18k lines. Don't read it whole: `rg -n '^#+ 17\.6'` for a section heading, or grep the term. Code and comments cite it as `§N.N`; keep doing that.
-- What isn't implemented, and why: `README.md` → "Not included". Update it when that changes.
-- Tests: `README.md` → "Testing". Stub-Service integration tests are `src/mobile/tests.rs`, `src/calendar/tests.rs`, `src/drive/tests.rs`; OpenPGP round-trips are `tests/crypto_roundtrip.rs`.
+- `crates/protected_email_bridge`: implements the Local Encrypted-Mail Gateway in `SPECIFICATION_PROTECTED.md`: an end-to-end encrypted mail API bridged to IMAP/SMTP, plus the mobile, management, vault, calendar and file-storage client profiles. Picacho uses it (`../Picacho`, pinned by git `rev` with the `tls-cipher` feature).
+- `crates/safe_email_bridge`: implements the service in `SPECIFICATION_SAFE.md` (mail, calendar, contacts, drive, push over an entity/blob protocol). Currently an empty skeleton.
 
-## Layout
+The crates share no code; don't add a dependency between them or a third crate. Dependency versions go in the root `[workspace.dependencies]`; members use `name.workspace = true`.
+
+Each crate's spec, README and tests sit in its directory. Paths below are relative to the crate.
+
+- Code map: the module table in the crate's `README.md` (module → spec section → contents). `src/lib.rs` has the same list in short.
+- Spec: `SPECIFICATION_PROTECTED.md` is ~18k lines, `SPECIFICATION_SAFE.md` ~11k. Don't read either whole: `rg -n '^#+ 17\.6'` for a section heading, or grep the term. Section numbers differ between the two specs. Code and comments cite them as `§N.N`; keep doing that.
+- What isn't implemented, and why: the crate's `README.md` → "Not included". Update it when that changes.
+- Tests: the crate's `README.md` → "Testing".
+
+## protected_email_bridge
+
+Stub-Service integration tests are `src/mobile/tests.rs`, `src/calendar/tests.rs`, `src/drive/tests.rs`; OpenPGP round-trips are `tests/crypto_roundtrip.rs`.
 
 One module per profile: `api` (transport, endpoints, pinning, `observe`), `srp`/`auth`, `keys`/`crypto`/`keyops`, `imap`, `smtp`, `sync`, `account`/`gateway`, `push`, `mobile`, `manage`, `pass`, `calendar`, `drive`. Shared helpers in `util.rs`, `mime/`, `literal.rs`.
 
@@ -17,7 +26,7 @@ Large files (`drive/api.rs`, `calendar/itip.rs`, `calendar/edit.rs`, `manage/for
 
 ```sh
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked          # run a subset first, e.g. `cargo test --locked drive::`
+cargo test --locked          # run a subset first, e.g. `cargo test --locked -p protected_email_bridge drive::`
 ```
 
 The tree isn't rustfmt-formatted. Don't run `cargo fmt`; match the surrounding style.
@@ -25,8 +34,8 @@ The tree isn't rustfmt-formatted. Don't run `cargo fmt`; match the surrounding s
 ## Don't
 
 - Raise `rust-version` (1.98) or change the `rand08` alias (rPGP 0.22 needs rand 0.8's traits).
-- Drop the `[profile.dev.package.*]` opt-levels: Argon2 and 4 MiB file blocks are unusably slow without them.
-- Break public API without saying so: Picacho calls it directly (`pass`, `drive`, `api::observe`, `push`…).
+- Drop the `[profile.dev.package.*]` opt-levels (root `Cargo.toml`; Cargo ignores profiles in members): Argon2 and 4 MiB file blocks are unusably slow without them.
+- Break `protected_email_bridge`'s public API without saying so: Picacho calls it directly (`pass`, `drive`, `api::observe`, `push`…).
 - Use the local clock for data signatures: use `crypto::signature_time` (Service-synchronised).
 - Weaken constant-time code (`subtle`, SRP arithmetic) or zeroizing of secrets.
 - Touch `target` (a symlink to a shared cache).

@@ -1,13 +1,14 @@
-[package]
-name = "protected_email_bridge"
-license = "MIT"
+[workspace]
+resolver = "3"
+members = ["crates/protected_email_bridge", "crates/safe_email_bridge"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
-description = "Local encrypted-mail gateway library: bridges an end-to-end encrypted mail API to standard mail clients (IMAP backend + SMTP submission), with the mobile push, contacts/calendar and mail client profiles, the account/key/mail-management profile, the password-manager profile, the calendar profile and the file-storage profile."
-publish = false
+license = "MIT"
 
-[dependencies]
+[workspace.dependencies]
 aes-gcm = "0.11.1"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 bip39 = "3"
@@ -58,15 +59,6 @@ url = "2.5.9"
 uuid = { version = "1.29.2", features = ["v4"] }
 x509-parser = "0.18"
 zeroize = "1.9.1"
-
-[features]
-# Connection observers (`api::observe`) hear each connection's cipher suite
-# too, through `reqwest::tls::TlsInfo::cipher`: a reqwest patched to say it
-# (Picacho's, Picacho-Patches' reqwest 0001). Off, they hear the TLS version
-# and certificate only, with reqwest as released.
-tls-cipher = []
-
-[dev-dependencies]
 time = "0.3"
 
 # Argon2id (offline keys, §17.19.6) is slow without optimisation.

@@ -1,7 +1,7 @@
 //! # protected_email_bridge
 //!
 //! A library implementation of the *Local Encrypted-Mail Gateway* functional
-//! specification (`SPECIFICATION.md`). It bridges an end-to-end encrypted
+//! specification (`SPECIFICATION_PROTECTED.md`). It bridges an end-to-end encrypted
 //! mail Service (reached through its HTTPS/JSON API) to standard mail
 //! clients:
 //!
