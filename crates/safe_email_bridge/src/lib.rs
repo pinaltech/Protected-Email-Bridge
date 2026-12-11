@@ -21,6 +21,7 @@
 //! * [`mail`]: mailbox, mail sets, mails, details, attachments, state changes, folders, inbox rules,
 //!   phishing markers, `.eml` export (§11, §12.6)
 //! * [`model`]: type models, the built-in Appendix C catalogue and the server schema document (§4.1, §6.3, App. C)
+//! * [`push`]: SSE lines and back-off, missed notifications, alarm-notification decryption (§17)
 //! * [`rest`]: the HTTP transport (headers, simple requests, `_body`, suspension, server time, size limits),
 //!   persistence operations and service invocation (§3, §5, §6.1)
 
@@ -38,6 +39,7 @@ pub mod ids;
 pub mod keys;
 pub mod mail;
 pub mod model;
+pub mod push;
 pub mod rest;
 
 pub use error::{Error, Result, StatusError, StatusKind};
