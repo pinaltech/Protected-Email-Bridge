@@ -1,0 +1,360 @@
+//! The real-time event channel (§9): connection URL, message framing, entity
+//! updates, batch bookkeeping with out-of-sync detection, close-code policy and
+//! the WebSocket connection itself.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use rand::RngExt;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+use crate::entity::Entity;
+use crate::entity::patch::{Patch, parse_patch_list};
+use crate::ids::generated_id_from_timestamp;
+use crate::rest::ClientConfig;
+use crate::{Error, Result};
+
+/// Event batches are retained for 45 days; a client older than 44 days is out of sync (§9.4).
+pub const OUT_OF_SYNC_MS: i64 = 44 * 24 * 3600 * 1000;
+
+/// Entity update operations (Appendix A.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Create,
+    Update,
+    Delete,
+}
+
+/// One entity update (sys#462, §9.3).
+#[derive(Debug, Clone)]
+pub struct EntityUpdate {
+    pub app: String,
+    pub type_id: u64,
+    /// Empty for element types.
+    pub list_id: String,
+    pub instance_id: String,
+    pub operation: Operation,
+    /// The full wire instance, when embedded.
+    pub instance: Option<Entity>,
+    /// For mails: the mail-details-blob instance.
+    pub blob_instance: Option<Entity>,
+    pub patches: Option<Vec<Patch>>,
+}
+
+impl EntityUpdate {
+    fn from_entity(e: &Entity) -> Result<Self> {
+        let operation = match e.number(624) {
+            Some(0) => Operation::Create,
+            Some(1) => Operation::Update,
+            Some(2) => Operation::Delete,
+            other => return Err(Error::malformed(format!("unknown entity update operation {other:?}"))),
+        };
+        let parse_json = |attr| -> Result<Option<Entity>> {
+            match e.str(attr).filter(|s| !s.is_empty()) {
+                Some(s) => Ok(Some(Entity::from_wire(serde_json::from_str(s).map_err(|err| Error::malformed(format!("embedded instance: {err}")))?)?)),
+                None => Ok(None),
+            }
+        };
+        Ok(EntityUpdate {
+            app: e.string(464),
+            type_id: e.unsigned(2556).unwrap_or(0),
+            list_id: e.string(466),
+            instance_id: e.string(467),
+            operation,
+            instance: parse_json(2617)?,
+            blob_instance: parse_json(2701)?,
+            patches: e.aggregate(2618).map(|p| parse_patch_list(&p)).transpose()?,
+        })
+    }
+}
+
+/// One event batch (sys#1483).
+#[derive(Debug, Clone)]
+pub struct EventBatch {
+    pub batch_id: String,
+    pub owner_group: String,
+    pub updates: Vec<EntityUpdate>,
+}
+
+/// A parsed event-channel message (§9.2).
+#[derive(Debug, Clone)]
+pub enum EventMessage {
+    EntityUpdate(EventBatch),
+    /// Mail group and unread counts per folder (counter ID = folder element ID).
+    UnreadCounters { mail_group: String, counters: Vec<(String, i64)> },
+    /// Phishing markers ({M}#1034): last marker ID and `(marker, status)` pairs (§11.12).
+    PhishingMarkers { last_id: String, markers: Vec<(String, u64)> },
+    LeaderStatus(bool),
+    /// Long-running operation progress: ID, status (Appendix A.19), optional status code.
+    OperationStatus { operation_id: String, status: u64, status_code: Option<u64> },
+    InitialSyncWorkEstimate(u64),
+    InitialSyncDone,
+    /// A message type this client does not know; ignored.
+    Unknown(String),
+}
+
+/// What the message said about the schema: the application types hash, if carried (§9.2).
+pub fn message_schema_hash(text: &str) -> Option<String> {
+    let (kind, payload) = text.split_once(';')?;
+    let attr = match kind {
+        "entityUpdate" => 2558,
+        "unreadCounterUpdate" => 2560,
+        "leaderStatus" => 2562,
+        "operationStatusUpdate" => 2695,
+        "phishingMarkers" => 1653,
+        _ => return None,
+    };
+    let e = Entity::from_wire(serde_json::from_str(payload).ok()?).ok()?;
+    e.str(attr).filter(|h| !h.is_empty()).map(str::to_string)
+}
+
+/// Parses `<type>;<payload>`, split at the first `;` (§9.2).
+pub fn parse_message(text: &str) -> Result<EventMessage> {
+    let (kind, payload) = text.split_once(';').unwrap_or((text, ""));
+    let json = || -> Result<Entity> { Entity::from_wire(serde_json::from_str(payload).map_err(|e| Error::malformed(format!("{kind} payload: {e}")))?) };
+    Ok(match kind {
+        "entityUpdate" => {
+            let e = json()?;
+            EventMessage::EntityUpdate(EventBatch {
+                batch_id: e.string(1485),
+                owner_group: e.string(1486),
+                updates: e.aggregates(1487).iter().map(EntityUpdate::from_entity).collect::<Result<_>>()?,
+            })
+        }
+        "unreadCounterUpdate" => {
+            let e = json()?;
+            EventMessage::UnreadCounters { mail_group: e.string(1494), counters: e.aggregates(1495).iter().map(|c| (c.string(1490), c.number(1491).unwrap_or(0))).collect() }
+        }
+        "phishingMarkers" => {
+            let e = json()?;
+            EventMessage::PhishingMarkers { last_id: e.string(1036), markers: e.aggregates(1037).iter().map(|m| (m.string(1025), m.unsigned(1026).unwrap_or(0))).collect() }
+        }
+        "leaderStatus" => EventMessage::LeaderStatus(json()?.bool(1768)),
+        "operationStatusUpdate" => {
+            let e = json()?;
+            EventMessage::OperationStatus { operation_id: e.string(2696), status: e.unsigned(2697).unwrap_or(0), status_code: e.unsigned(2698) }
+        }
+        "initialSyncWorkEstimate" => EventMessage::InitialSyncWorkEstimate(payload.trim().parse().unwrap_or(0)),
+        "initialSyncDone" => EventMessage::InitialSyncDone,
+        other => EventMessage::Unknown(other.to_string()),
+    })
+}
+
+/// Per-group batch bookkeeping (§9.3, §9.4); persist it with the offline cache.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SyncState {
+    pub last_batch_ids: BTreeMap<String, String>,
+    /// Server time (ms) of the last synchronisation.
+    pub last_sync_ms: Option<i64>,
+}
+
+impl SyncState {
+    /// Whether the cache must be purged and a fresh login required (§9.4).
+    pub fn is_out_of_sync(&self, server_now_ms: i64) -> bool {
+        self.last_sync_ms.is_some_and(|t| server_now_ms - t > OUT_OF_SYNC_MS)
+    }
+
+    /// Starts groups without a known batch at a synthetic ID for `server-now − 5 s` (§9.4).
+    pub fn initialise_groups(&mut self, groups: &[String], server_now_ms: i64) {
+        let start = generated_id_from_timestamp((server_now_ms - 5_000).max(0) as u64);
+        for g in groups {
+            self.last_batch_ids.entry(g.clone()).or_insert_with(|| start.clone());
+        }
+        self.last_sync_ms.get_or_insert(server_now_ms);
+    }
+
+    /// Records a processed batch; batches of a group arrive in order.
+    pub fn record(&mut self, batch: &EventBatch, server_now_ms: i64) {
+        self.last_batch_ids.insert(batch.owner_group.clone(), batch.batch_id.clone());
+        self.last_sync_ms = Some(server_now_ms);
+    }
+}
+
+/// Parameters of the WebSocket URL (§9.1).
+pub struct ConnectParams<'a> {
+    pub event_origin: &'a str,
+    pub sys_version: u64,
+    pub mail_version: u64,
+    pub user_id: &'a str,
+    pub access_token: &'a str,
+    pub last_phishing_markers_id: Option<&'a str>,
+    pub sync: &'a SyncState,
+}
+
+/// Builds `wss://<event-origin>/event?…` (§9.1).
+pub fn event_url(config: &ClientConfig, p: &ConnectParams<'_>) -> String {
+    let enc = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
+    let origin = p.event_origin.trim_end_matches('/').replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
+    let mut url = format!(
+        "{origin}/event?modelVersions={}.{}&clientVersion={}&userId={}&accessToken={}",
+        p.sys_version,
+        p.mail_version,
+        enc(&config.client_version),
+        enc(p.user_id),
+        enc(p.access_token)
+    );
+    if let Some(id) = p.last_phishing_markers_id {
+        url.push_str(&format!("&lastPhishingMarkersId={}", enc(id)));
+    }
+    if let Some(name) = &config.client_name {
+        url.push_str(&format!("&clientName={}", enc(name)));
+    }
+    if config.network_debugging {
+        url.push_str("&network-debugging=enable-network-debugging");
+    }
+    if !p.sync.last_batch_ids.is_empty() {
+        let groups: Vec<String> = p.sync.last_batch_ids.iter().map(|(g, b)| format!("{g}={b}")).collect();
+        url.push_str(&format!("&groupsToLastEventBatchIds={}", enc(&groups.join(";"))));
+    }
+    url
+}
+
+/// What to do after the server closed the channel (§9.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// 4401, 4470, 4472: stop and surface the error.
+    Terminate,
+    /// 4440: session expired; wait for a new login.
+    SuspendUntilLogin,
+    /// Reconnect after a random delay in `[min, max)` seconds.
+    Reconnect { min_secs: u64, max_secs: u64 },
+}
+
+/// The close-code policy of §9.6; `failures` counts consecutive failed attempts (1 for the first).
+pub fn close_action(code: Option<u16>, failures: u32) -> CloseAction {
+    match code {
+        Some(4401 | 4470 | 4472) => CloseAction::Terminate,
+        Some(4440) => CloseAction::SuspendUntilLogin,
+        Some(4001 | 4429) => CloseAction::Reconnect { min_secs: 60, max_secs: 120 },
+        _ => match failures {
+            0 | 1 => CloseAction::Reconnect { min_secs: 5, max_secs: 10 },
+            2 => CloseAction::Reconnect { min_secs: 20, max_secs: 40 },
+            _ => CloseAction::Reconnect { min_secs: 60, max_secs: 120 },
+        },
+    }
+}
+
+impl CloseAction {
+    /// A random delay for [`CloseAction::Reconnect`].
+    pub fn delay(self) -> Option<Duration> {
+        match self {
+            CloseAction::Reconnect { min_secs, max_secs } => Some(Duration::from_millis(rand::rng().random_range(min_secs * 1000..max_secs * 1000))),
+            _ => None,
+        }
+    }
+}
+
+type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// An open event channel.
+pub struct EventConnection {
+    stream: WsStream,
+    close_code: Option<u16>,
+}
+
+impl EventConnection {
+    /// Opens the WebSocket (TLS through rustls with the ring provider).
+    pub async fn connect(url: &str) -> Result<Self> {
+        let tls = crate::rest::https::tls_config(&[b"http/1.1"])?;
+        let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls));
+        let (stream, _) = tokio_tungstenite::connect_async_tls_with_config(url, None, false, Some(connector)).await.map_err(|e| Error::Connection(format!("event channel: {e}")))?;
+        Ok(EventConnection { stream, close_code: None })
+    }
+
+    /// The next message in arrival order (§9.2); `None` once the server closed the channel.
+    pub async fn next(&mut self) -> Result<Option<(EventMessage, Option<String>)>> {
+        while let Some(msg) = self.stream.next().await {
+            match msg.map_err(|e| Error::Connection(format!("event channel: {e}")))? {
+                WsMessage::Text(t) => {
+                    let text = t.as_str();
+                    return Ok(Some((parse_message(text)?, message_schema_hash(text))));
+                }
+                WsMessage::Close(frame) => {
+                    self.close_code = frame.map(|f| u16::from(f.code));
+                    return Ok(None);
+                }
+                WsMessage::Ping(p) => self.stream.send(WsMessage::Pong(p)).await.map_err(|e| Error::Connection(e.to_string()))?,
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// The close code the server sent, if any (`4000 + HTTP status`, §9.6).
+    pub fn close_code(&self) -> Option<u16> {
+        self.close_code
+    }
+
+    pub async fn close(mut self) -> Result<()> {
+        let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame { code: CloseCode::Normal, reason: "".into() };
+        self.stream.close(Some(frame)).await.map_err(|e| Error::Connection(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::generated_id_timestamp;
+    use serde_json::json;
+
+    #[test]
+    fn parses_entity_updates_with_instances_and_patches() {
+        let instance = json!({"99": ["L", "E"], "105": "enc"}).to_string();
+        let payload = json!({"1484": "0", "1485": "B1", "1486": "G", "2557": "0", "2558": "HASH",
+            "1487": [
+                {"463": "u", "464": "tutanota", "2556": "97", "466": "L", "467": "E", "624": "0", "2617": instance, "2701": null, "2618": []},
+                {"463": "v", "464": "tutanota", "2556": "429", "466": "L", "467": "F", "624": "1", "2617": null, "2701": null,
+                 "2618": [{"2615": "p", "2616": [{"2568": "x", "2569": "2", "2570": "435", "2571": "AQ=="}]}]}
+            ]});
+        let text = format!("entityUpdate;{payload}");
+        let EventMessage::EntityUpdate(batch) = parse_message(&text).unwrap() else { panic!() };
+        assert_eq!((batch.batch_id.as_str(), batch.owner_group.as_str()), ("B1", "G"));
+        assert_eq!(batch.updates[0].operation, Operation::Create);
+        assert_eq!(batch.updates[0].instance.as_ref().unwrap().str(105), Some("enc"));
+        assert_eq!(batch.updates[1].patches.as_ref().unwrap()[0].attribute_path, "435");
+        assert_eq!(message_schema_hash(&text).as_deref(), Some("HASH"));
+    }
+
+    #[test]
+    fn parses_other_message_types() {
+        assert!(matches!(parse_message(r#"leaderStatus;{"1767":"0","1768":"1"}"#).unwrap(), EventMessage::LeaderStatus(true)));
+        assert!(matches!(parse_message("initialSyncWorkEstimate;42").unwrap(), EventMessage::InitialSyncWorkEstimate(42)));
+        assert!(matches!(parse_message("initialSyncDone;").unwrap(), EventMessage::InitialSyncDone));
+        let EventMessage::UnreadCounters { mail_group, counters } =
+            parse_message(r#"unreadCounterUpdate;{"1494":"MG","1495":[{"1489":"c","1490":"F1","1491":"3"}]}"#).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((mail_group.as_str(), counters), ("MG", vec![("F1".to_string(), 3)]));
+        assert!(matches!(parse_message("somethingNew;{}").unwrap(), EventMessage::Unknown(_)));
+    }
+
+    #[test]
+    fn sync_state_and_url() {
+        let now = 1_700_000_000_000;
+        let mut s = SyncState::default();
+        s.initialise_groups(&["G1".into(), "G2".into()], now);
+        assert_eq!(generated_id_timestamp(&s.last_batch_ids["G1"]).unwrap(), (now - 5_000) as u64);
+        assert!(!s.is_out_of_sync(now + OUT_OF_SYNC_MS));
+        assert!(s.is_out_of_sync(now + OUT_OF_SYNC_MS + 1));
+        s.record(&EventBatch { batch_id: "B9".into(), owner_group: "G2".into(), updates: vec![] }, now);
+        let config = ClientConfig::new("https://api.test", "tutanota", "1.0.0");
+        let url = event_url(&config, &ConnectParams { event_origin: "https://ev.test", sys_version: 160, mail_version: 119, user_id: "U", access_token: "T", last_phishing_markers_id: None, sync: &s });
+        assert!(url.starts_with("wss://ev.test/event?modelVersions=160.119&clientVersion=1%2E0%2E0&userId=U&accessToken=T"));
+        assert!(url.ends_with(&format!("&groupsToLastEventBatchIds=G1%3D{}%3BG2%3DB9", s.last_batch_ids["G1"].replace('-', "%2D"))));
+    }
+
+    #[test]
+    fn close_code_policy() {
+        assert_eq!(close_action(Some(4401), 1), CloseAction::Terminate);
+        assert_eq!(close_action(Some(4440), 1), CloseAction::SuspendUntilLogin);
+        assert_eq!(close_action(Some(4429), 1), CloseAction::Reconnect { min_secs: 60, max_secs: 120 });
+        assert_eq!(close_action(None, 2), CloseAction::Reconnect { min_secs: 20, max_secs: 40 });
+        let d = close_action(Some(1006), 1).delay().unwrap();
+        assert!(d >= Duration::from_secs(5) && d < Duration::from_secs(10));
+    }
+}
