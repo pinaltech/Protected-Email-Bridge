@@ -1,8 +1,10 @@
 //! Calendar (§13): event identifiers with randomised times, UIDs and the UID
 //! index, the event model and its entity encoding, alarm triggers (§17.4),
-//! and iCalendar export and import (`ics`).
+//! iCalendar export and import (`ics`), and storage: calendars, events,
+//! alarms and received invitations (`store`).
 
 pub mod ics;
+pub mod store;
 
 use rand::RngExt;
 use sha2::{Digest, Sha256};
