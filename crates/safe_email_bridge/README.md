@@ -41,6 +41,38 @@ the gateway maps them onto mail sets, drafts and sending, and the importer.
 | `mail` | §11, §12.6, §7.8.6, §7.8.7 | `MailClient`: mailbox via the mail group's root instance, mail sets, newest-first folder listing (entries range-read in reverse, mails loaded per list), typed `Mail` / `MailSet` / `MailDetails` / `Attachment`, mail details from the MailDetails archive (blob elements) or draft details, attachments with session keys from the bucket key or owner key, attachment download, read/unread, move (grouped per list), move to a system folder, delete, labels, spam/phishing reports, folder create (mail-set transfer aggregate), rename, move, delete; labels created, changed and deleted (`managelabelservice`), one-click unsubscribe; bulk-export mode with the `mailExportToken` header (§11.15); `rules`: inbox-rule conditions (addresses, bare domains, `/pattern/flags` regular expressions, envelope sender, contains, attachments) and ordered evaluation; `phishing`: MurmurHash3 markers, marker updates and the suspicion score; `export`: `.eml` rendering with reused or synthesised headers; `send`: draft creation and update (mail, details-blob and file transfer aggregates under the mail session key, attachment uploads, the 1 MiB body limit), recipient public-key lookup, sending (raw keys for non-confidential mail; bucket key, hybrid or RSA encryption per internal recipient, sender key version, the `4` auth status, duplicated send parameters for confidential mail), unknown recipients failing the send, unschedule/undo; `conversations`: conversation entries of a mail's conversation list (Message-ID, type, previous entry, mail), the thread's mails loaded per mail list in entry order, `resolveconversationsservice`; `settings`: mail-account properties (default sender, plaintext and confidentiality defaults, signature types, legacy inbox rules), sender names per address, the out-of-office notification, expanded inbox rules created, changed, deleted and ordered; `inbox`: encryption-auth status (hybrid sender check against the sender or system sender key, RSA and RSA-despite-PQ, AES), session keys stored through the update service, the first matching enabled rule applied (move, label, mark read), `processinboxservice` in batches of 50 with an empty feature vector |
 | `model` | §4.1, §6.3, App. C | Type models (kinds, value types, cardinalities, associations, transfer-aggregate mappings, system attributes), the built-in catalogue generated from Appendix C with `{M}` replaced by the deployment's mail namespace, the schema-distribution document and its hash (`schema`) |
 
+## Usage sketch
+
+```rust,ignore
+use std::sync::Arc;
+use safe_email_bridge::{account::EncryptedFileStore, auth, config::*, gateway::Gateway,
+    imap::backend::ImapBackend, rest::{ClientConfig, RestClient}, smtp::server::SmtpServer, sync::Synchroniser,
+    tls::TlsIdentity};
+
+let rest = Arc::new(RestClient::new(ClientConfig::new("https://api.example.org", "tutanota", "1.0.0"))?);
+let store = Arc::new(EncryptedFileStore::new("state", key_from_os_keychain)?);
+let gw = Gateway::new(GatewaySettings::default(), store)?;
+
+// Sign in (§8) with a persistent session, then hand it to the gateway.
+let pending = auth::login(rest.clone(), "alice@example.org", "password", "desktop-gateway", true).await?;
+if pending.needs_second_factor() { pending.submit_totp("123456").await?; }
+let session = pending.finish(Some("password")).await?;
+let account = gw.add_session(&session, "alice@example.org").await?;
+println!("Gateway password: {}", account.gateway_password()?.display());
+
+// Keep the IMAP state in step (§9) and process the inbox as leader (§11.11).
+Synchroniser::new(account.clone()).start();
+
+// SMTP submission on 127.0.0.1:1025.
+let tls = TlsIdentity::generate()?.acceptor()?;
+tokio::spawn(SmtpServer { auth: gw.clone(), tls: tls.clone(), security: ListenerSecurity::StartTls }.serve(1025));
+
+// An IMAP front-end authenticates and drives the backend per session.
+let (ctx, mailbox, address) = gw.authenticate("alice@example.org", &password_from_client).unwrap();
+let imap = ImapBackend::new(ctx, mailbox, address);
+let inbox = imap.status("INBOX")?;
+```
+
 ## Not included
 
 The generic layers (`rest`, `entity`, `entities`, `keys`) can read and write
