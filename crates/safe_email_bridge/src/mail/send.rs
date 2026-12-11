@@ -47,6 +47,17 @@ pub enum ConversationType {
     Unknown = 3,
 }
 
+impl ConversationType {
+    pub fn from_number(n: u64) -> Self {
+        match n {
+            0 => ConversationType::New,
+            1 => ConversationType::Reply,
+            2 => ConversationType::Forward,
+            _ => ConversationType::Unknown,
+        }
+    }
+}
+
 /// The content of a draft.
 #[derive(Debug, Clone, Default)]
 pub struct DraftContent {

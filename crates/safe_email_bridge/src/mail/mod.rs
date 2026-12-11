@@ -1,8 +1,9 @@
 //! Mail (§11): mailbox structure, mail sets, mails and their details,
-//! attachments, state changes and folder management; inbox rules (`rules`),
-//! phishing markers (`phishing`), `.eml` export (`export`), drafts and
-//! sending (`send`).
+//! attachments, state changes and folder management; conversations
+//! (`conversations`), inbox rules (`rules`), phishing markers (`phishing`),
+//! `.eml` export (`export`), drafts and sending (`send`).
 
+pub mod conversations;
 pub mod export;
 pub mod phishing;
 pub mod rules;
@@ -125,6 +126,8 @@ pub struct Mail {
     pub mail_details: Option<IdTuple>,
     pub mail_details_draft: Option<IdTuple>,
     pub sets: Vec<IdTuple>,
+    /// The mail's entry in its conversation list (§11.13).
+    pub conversation_entry: Option<IdTuple>,
     pub owner_group: Option<String>,
     /// Whether some values could not be decrypted (§7.7.7).
     pub decryption_errors: bool,
@@ -156,6 +159,7 @@ impl Mail {
             mail_details: e.single_ref_tuple(1308),
             mail_details_draft: e.single_ref_tuple(1309),
             sets: e.ref_tuples(1465),
+            conversation_entry: e.single_ref_tuple(117),
             owner_group: e.str(587).map(str::to_string),
             decryption_errors,
         })
