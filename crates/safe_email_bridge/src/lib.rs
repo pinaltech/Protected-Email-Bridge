@@ -7,6 +7,7 @@
 //!
 //! * [`auth`]: salt, sessions, second factors, post-login checks, persistent sessions, logout, password change,
 //!   KDF migration, recovery codes, external mailboxes (§8)
+//! * [`blob`]: blob access tokens, chunk encryption, uploads with server fallback, downloads, blob elements (§10)
 //! * [`encoding`]: B64 / B64URL / B64EXT and length-prefixed byte arrays (§1.5, §4.2, §7.8.3)
 //! * [`ids`]: generated, custom, aggregate, mail-set-entry, key-version, root-instance and session IDs (§4.2, §5.7, §8.3)
 //! * [`crypto`]: ciphertext versions 0–3, key wrapping, AEAD sub-keys, password KDFs, key MACs,
@@ -19,6 +20,7 @@
 //!   persistence operations and service invocation (§3, §5, §6.1)
 
 pub mod auth;
+pub mod blob;
 pub mod crypto;
 pub mod encoding;
 pub mod entities;
