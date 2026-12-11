@@ -236,12 +236,12 @@ impl EntityClient {
 
     /// Patches an instance from its last-known wire form to `modified` (plaintext, §5.4).
     pub async fn update(&self, model: &TypeModel, original: &Entity, modified: &Entity) -> Result<()> {
-        let key = self.update_key(model, original).await?;
+        let key = if model.has_encrypted_values() || model.encrypted { Some(self.update_key(model, original).await?) } else { None };
         let decrypted = self.decrypt(model, original).await?;
         if decrypted.has_errors() {
             return Err(Error::invalid("cannot update an instance with decryption errors"));
         }
-        let patches = compute_patches(self.models(), model, &decrypted.entity, modified, Some(&key))?;
+        let patches = compute_patches(self.models(), model, &decrypted.entity, modified, key.as_ref())?;
         let (list, id) = match original.id_tuple(model) {
             Some(t) => (Some(t.list_id), t.element_id),
             None => (None, original.element_id(model).ok_or_else(|| Error::malformed("instance without ID"))?),

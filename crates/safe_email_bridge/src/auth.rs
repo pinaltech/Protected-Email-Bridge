@@ -28,6 +28,12 @@ pub enum SecondFactorType {
     WebAuthn = 2,
 }
 
+impl SecondFactorType {
+    pub fn from_number(n: u64) -> Option<Self> {
+        [SecondFactorType::U2f, SecondFactorType::Totp, SecondFactorType::WebAuthn].into_iter().find(|t| *t as u64 == n)
+    }
+}
+
 /// A second-factor challenge (sys#1187).
 #[derive(Debug, Clone)]
 pub struct Challenge {
@@ -308,6 +314,11 @@ impl Session {
 
     pub fn user_id(&self) -> &str {
         self.keys.user_id()
+    }
+
+    /// `AV` of the session's passphrase key (§8.2), for services that ask for proof of the password.
+    pub fn auth_verifier(&self) -> [u8; 32] {
+        auth_verifier(&self.passphrase_key)
     }
 
     /// Rollout types the server asked for (Appendix A.17).

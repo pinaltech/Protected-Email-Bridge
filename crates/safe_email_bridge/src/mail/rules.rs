@@ -64,6 +64,25 @@ impl InboxRule {
             actions: e.aggregates(2015).iter().filter_map(|a| Some((ActionType::from_number(a.str(2001)?.parse().ok()?)?, a.single_ref_tuple(2002)))).collect(),
         }
     }
+
+    /// The plaintext rule values ({M}#2003) without system attributes.
+    pub fn to_entity(&self) -> Entity {
+        let mut e = Entity::new().with(2012, self.name.clone());
+        e.set_bool(2013, self.enabled);
+        e.set_aggregates(2014, self.conditions.iter().map(|(t, v)| Entity::new().with(1997, (*t as u8).to_string()).with(1998, v.clone())).collect());
+        e.set_aggregates(
+            2015,
+            self.actions
+                .iter()
+                .map(|(t, target)| {
+                    let mut a = Entity::new().with(2001, (*t as u8).to_string());
+                    a.set_ref_tuples(2002, target.as_slice());
+                    a
+                })
+                .collect(),
+        );
+        e
+    }
 }
 
 /// The parts of a mail inbox rules look at.

@@ -7,7 +7,8 @@ use crate::calendar::Trigger;
 use crate::crypto::AesKey;
 use crate::crypto::sym::{Legacy, unwrap_key};
 use crate::entity::Entity;
-use crate::entity::codec::{Codec, KeyMaterial};
+use crate::entities::EntityClient;
+use crate::entity::codec::{Codec, KeyMaterial, encrypt_instance};
 use crate::ids::{IdTuple, custom_id_from_text};
 use crate::model::TypeModels;
 use crate::rest::http::Method;
@@ -24,6 +25,66 @@ pub enum PushServiceType {
     Ios = 1,
     Email = 2,
     Sse = 3,
+}
+
+/// Apps a push identifier belongs to. The spec names mail and calendar without
+/// codes (§17.1); 0 and 1 are assumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushApp {
+    Mail = 0,
+    Calendar = 1,
+}
+
+/// A registered push identifier (§17.1): its ID and the session key the device
+/// keeps to decrypt alarm notification keys.
+#[derive(Debug, Clone)]
+pub struct PushRegistration {
+    pub id: IdTuple,
+    pub session_key: AesKey,
+}
+
+fn push_list(user: &Entity) -> Result<String> {
+    user.aggregate(crate::keys::user_attr::PUSH_IDENTIFIER_LIST).and_then(|l| l.single_ref(637)).ok_or_else(|| Error::malformed("user without push identifier list"))
+}
+
+/// Registers this device's push identifier (§17.1). It is always created with
+/// its own session key, even under the AEAD scheme, because alarm notifications
+/// wrap their key with it (§17.4).
+pub async fn register_push_identifier(entities: &EntityClient, service: PushServiceType, identifier: &str, language: &str, display_name: &str, app: PushApp) -> Result<PushRegistration> {
+    let keys = entities.keys();
+    let list = push_list(&keys.load_user().await?)?;
+    let model = entities.models().require("sys", 625)?.clone();
+    let user_group = keys.user_group_id().to_string();
+    let mut plain = Entity::new()
+        .with(630, user_group.clone())
+        .with(631, "0")
+        .with(632, (service as u8).to_string())
+        .with(633, identifier)
+        .with(634, language)
+        .with(1498, display_name)
+        .with(1704, entities.rest().clock().now_ms().to_string())
+        .with(2426, (app as u8).to_string());
+    plain.set_bool(1476, false);
+    let sk = AesKey::generate();
+    let key = entities.session_key_mode(&model, &mut plain, &user_group, &sk).await?;
+    let wire = encrypt_instance(entities.models(), &model, &plain, Some(&key))?;
+    let id = entities.rest().create(&model, Some(&list), &wire).await?.ok_or_else(|| Error::malformed("create returned no ID"))?;
+    Ok(PushRegistration { id: IdTuple::new(list, id), session_key: sk })
+}
+
+/// Disables or re-enables a push identifier.
+pub async fn set_push_identifier_disabled(entities: &EntityClient, id: &IdTuple, disabled: bool) -> Result<()> {
+    let model = entities.models().require("sys", 625)?.clone();
+    let wire = entities.rest().load(&model, Some(&id.list_id), &id.element_id).await?;
+    let mut e = entities.decrypt(&model, &wire).await?.entity;
+    e.set_bool(1476, disabled);
+    entities.update(&model, &wire, &e).await
+}
+
+/// Removes a push identifier (also possible at logout, §8.7).
+pub async fn delete_push_identifier(entities: &EntityClient, id: &IdTuple) -> Result<()> {
+    let model = entities.models().require("sys", 625)?.clone();
+    entities.rest().delete(&model, Some(&id.list_id), &id.element_id).await
 }
 
 /// One line of the SSE stream (§17.3).

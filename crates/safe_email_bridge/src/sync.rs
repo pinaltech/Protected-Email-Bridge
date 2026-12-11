@@ -2,9 +2,12 @@
 //! mailbox (mail sets and the mails of every folder, §11.2), and the event
 //! loop that applies entity updates from the event channel (§9) with the
 //! reconnect policy of §9.6 and per-group batch bookkeeping (§9.3, §9.4).
+//! While the server names this client the leader, it also processes the
+//! inbox (§11.11).
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -23,11 +26,40 @@ const MAIL_SET_ENTRY: u64 = 1450;
 /// Keeps one account's IMAP state in step with the service.
 pub struct Synchroniser {
     ctx: Arc<AccountContext>,
+    leader: AtomicBool,
 }
 
 impl Synchroniser {
     pub fn new(ctx: Arc<AccountContext>) -> Arc<Self> {
-        Arc::new(Synchroniser { ctx })
+        Arc::new(Synchroniser { ctx, leader: AtomicBool::new(false) })
+    }
+
+    /// Whether the server named this client the leader (`leaderStatus`, §9.2).
+    pub fn is_leader(&self) -> bool {
+        self.leader.load(Ordering::Relaxed)
+    }
+
+    /// Processes every mailbox's inbox (§11.11). Failures are logged per mailbox,
+    /// so one mailbox cannot stall the others.
+    pub async fn process_inboxes(&self) {
+        if !self.ctx.settings.process_inbox {
+            return;
+        }
+        let system_sender = self.ctx.settings.system_sender_address.as_deref();
+        for mbx in self.ctx.mailboxes() {
+            let client = self.ctx.mail();
+            let rules = match client.inbox_rules(&mbx.mailbox).await {
+                Ok(r) => r.into_iter().map(|r| r.rule).collect::<Vec<_>>(),
+                Err(e) => {
+                    warn!(mailbox = %mbx.mail_group, "inbox rules: {e}");
+                    continue;
+                }
+            };
+            let sets: Vec<_> = mbx.sets().into_values().collect();
+            if let Err(e) = client.process_inbox(&mbx.mailbox, &sets, &rules, system_sender).await {
+                warn!(mailbox = %mbx.mail_group, "inbox processing: {e}");
+            }
+        }
     }
 
     /// Loads every mailbox's mail sets and the mails of its folders; local
@@ -195,6 +227,15 @@ impl Synchroniser {
                         self.handle_batch(&batch).await?;
                         state.record(&batch, rest.clock().now_ms());
                         self.save_state(&state)?;
+                        if self.is_leader() {
+                            self.process_inboxes().await;
+                        }
+                    }
+                    Ok(Some((EventMessage::LeaderStatus(leader), _))) => {
+                        self.leader.store(leader, Ordering::Relaxed);
+                        if leader {
+                            self.process_inboxes().await;
+                        }
                     }
                     Ok(Some((other, _))) => debug!("event channel: {other:?}"),
                     Ok(None) => break,

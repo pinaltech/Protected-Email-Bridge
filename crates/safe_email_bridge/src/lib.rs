@@ -32,10 +32,14 @@
 //!   session-key resolution (§7.2, §7.7, §7.8)
 //! * [`literal`]: RFC 5322 literals for IMAP clients (§12.6)
 //! * [`mail`]: mailbox, mail sets, mails, details, attachments, state changes, folders, inbox rules,
-//!   conversations, phishing markers, `.eml` export, drafts and sending (§11, §12.6)
+//!   conversations, phishing markers, `.eml` export, drafts and sending, mailbox settings, inbox processing
+//!   (§11, §12.6)
+//! * [`manage`]: sessions, second factors, aliases, the primary address, account deletion, password resets, counters
+//!   (§8, §11.14, §18)
 //! * [`mime`]: a byte-preserving MIME model, encodings and the message fingerprint
 //! * [`model`]: type models, the built-in Appendix C catalogue and the server schema document (§4.1, §6.3, App. C)
-//! * [`push`]: SSE lines and back-off, missed notifications, alarm-notification decryption (§17)
+//! * [`push`]: push identifier registration, SSE lines and back-off, missed notifications, alarm-notification
+//!   decryption (§17)
 //! * [`rest`]: the HTTP transport (headers, simple requests, `_body`, suspension, server time, size limits),
 //!   persistence operations and service invocation (§3, §5, §6.1)
 //! * [`smtp`]: the SMTP submission server, MIME normalisation, duplicate suppression and the send pipeline
@@ -63,6 +67,7 @@ pub mod import;
 pub mod keys;
 pub mod literal;
 pub mod mail;
+pub mod manage;
 pub mod mime;
 pub mod model;
 pub mod push;

@@ -1,13 +1,16 @@
 //! Mail (§11): mailbox structure, mail sets, mails and their details,
 //! attachments, state changes and folder management; conversations
 //! (`conversations`), inbox rules (`rules`), phishing markers (`phishing`),
-//! `.eml` export (`export`), drafts and sending (`send`).
+//! `.eml` export (`export`), drafts and sending (`send`), mailbox settings
+//! (`settings`) and inbox processing (`inbox`).
 
 pub mod conversations;
 pub mod export;
+pub mod inbox;
 pub mod phishing;
 pub mod rules;
 pub mod send;
+pub mod settings;
 #[cfg(test)]
 mod tests;
 

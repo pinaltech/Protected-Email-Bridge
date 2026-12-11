@@ -31,6 +31,11 @@ pub struct GatewaySettings {
     pub import_wait: Duration,
     /// Origin of the event channel (§9.1); the API origin when unset.
     pub event_origin: Option<String>,
+    /// Process the inbox (§11.11) while the server names this client the leader.
+    pub process_inbox: bool,
+    /// The deployment's system sender address, which authenticates non-confidential
+    /// mail (§7.8.6); without it their auth status is left undecided.
+    pub system_sender_address: Option<String>,
 }
 
 impl Default for GatewaySettings {
@@ -44,6 +49,8 @@ impl Default for GatewaySettings {
             service_domain: String::new(),
             import_wait: Duration::from_secs(10),
             event_origin: None,
+            process_inbox: true,
+            system_sender_address: None,
         }
     }
 }

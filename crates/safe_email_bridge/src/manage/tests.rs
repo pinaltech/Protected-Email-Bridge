@@ -1,0 +1,382 @@
+//! Account and mailbox management against a stub service: sessions, second
+//! factors, aliases, counters, push identifiers, mailbox settings, inbox rules
+//! and inbox processing.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::crypto::AesKey;
+use crate::crypto::pq::{PqKeyPair, X25519KeyPair};
+use crate::crypto::sym::{Legacy, decrypt_bytes, unwrap_key};
+use crate::encoding::{b64, b64_decode};
+use crate::entity::codec::{EncryptionKey, KeyMaterial, decrypt_instance, encrypt_instance};
+use crate::entity::patch::{apply_patches, parse_patch_list};
+use crate::ids::{MailSetEntryId, generated_id, root_instance_id};
+use crate::keys::KeyChain;
+use crate::keys::pairs::{PublicKeys, encrypt_pq_key_pair};
+use crate::keys::tests::{membership_json, rest};
+use crate::mail::rules::{ActionType, ConditionType, InboxRule};
+use crate::mail::settings::{OutOfOffice, OutOfOfficeAudience, OutOfOfficeMessage};
+use crate::mail::{EncryptionAuthStatus, MailClient, MailSet, MailSetKind, Mailbox};
+use crate::push::{PushApp, PushServiceType, register_push_identifier};
+use crate::rest::http::{HttpRequest, HttpResponse};
+use crate::rest::stub::StubHttp;
+
+type Store = Arc<Mutex<BTreeMap<String, Value>>>;
+
+fn json_response(v: Value) -> HttpResponse {
+    HttpResponse::new(200, serde_json::to_vec(&v).unwrap())
+}
+
+fn body(req: &HttpRequest) -> Value {
+    if req.method == Method::Get {
+        return serde_json::from_str(&req.query("_body").unwrap_or_else(|| "null".into())).unwrap();
+    }
+    serde_json::from_slice(req.body.as_ref().unwrap()).unwrap()
+}
+
+/// Element or list-element storage under `/rest/<app>/<resource>`: GET one or a
+/// list, POST (IDs `N0`, `N1`, …), PATCH applying patch lists, DELETE.
+fn crud(stub: &StubHttp, models: &Arc<crate::model::TypeModels>, app: &str, type_id: u64, list: Option<&str>) -> Store {
+    let model = models.require(app, type_id).unwrap().clone();
+    let id_attr = model.system().id.unwrap();
+    let base = format!("/rest/{app}/{}", model.resource_name());
+    let store: Store = Arc::default();
+    let s = store.clone();
+    let list_owned = list.map(str::to_string);
+    stub.on_prefix(Method::Post, &base, move |req| {
+        let mut v = body(req);
+        let mut s = s.lock().unwrap();
+        let id = format!("N{}", s.len());
+        v[id_attr.to_string()] = match &list_owned {
+            Some(l) => json!([l, id]),
+            None => json!(id),
+        };
+        s.insert(id.clone(), v);
+        json_response(json!({"1": "0", "2": id}))
+    });
+    let s = store.clone();
+    let list_owned = list.map(str::to_string);
+    stub.on_prefix(Method::Get, &base, move |req| {
+        let last = req.path().rsplit('/').next().unwrap().to_string();
+        let s = s.lock().unwrap();
+        if list_owned.as_deref() == Some(last.as_str()) {
+            return json_response(json!(s.values().collect::<Vec<_>>()));
+        }
+        s.get(&last).map_or_else(|| HttpResponse::new(404, ""), |v| json_response(v.clone()))
+    });
+    let (s, m, md) = (store.clone(), models.clone(), model.clone());
+    stub.on_prefix(Method::Patch, &base, move |req| {
+        let id = req.path().rsplit('/').next().unwrap().to_string();
+        let patches = parse_patch_list(&Entity::from_wire(body(req)).unwrap()).unwrap();
+        let mut s = s.lock().unwrap();
+        let mut e = Entity::from_wire(s[&id].clone()).unwrap();
+        apply_patches(&m, &md, &mut e, &patches).unwrap();
+        s.insert(id, e.into_value());
+        HttpResponse::new(200, "")
+    });
+    let s = store.clone();
+    stub.on_prefix(Method::Delete, &base, move |req| {
+        let mut s = s.lock().unwrap();
+        match req.query("ids") {
+            Some(ids) => ids.split(',').for_each(|i| {
+                s.remove(i);
+            }),
+            None => {
+                s.remove(req.path().rsplit('/').next().unwrap());
+            }
+        }
+        HttpResponse::new(200, "")
+    });
+    store
+}
+
+/// Service calls by `METHOD service`.
+fn record(stub: &StubHttp, method: Method, path: &str, response: Value) -> Store {
+    let store: Store = Arc::default();
+    let s = store.clone();
+    stub.on(method, path, move |req| {
+        let mut s = s.lock().unwrap();
+        let n = s.len();
+        s.insert(format!("{n:03}"), body(req));
+        if response.is_null() { HttpResponse::new(200, "") } else { json_response(response.clone()) }
+    });
+    store
+}
+
+fn last(store: &Store) -> Value {
+    store.lock().unwrap().values().last().cloned().unwrap()
+}
+
+struct Fixture {
+    stub: Arc<StubHttp>,
+    entities: EntityClient,
+    ugk: AesKey,
+    mk: AesKey,
+}
+
+fn fixture(user_extra: Value) -> Fixture {
+    let stub = StubHttp::new();
+    let (pk, ugk, mk) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let mut user = json!({"86": "U", "99": ["CUST"], "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5)],
+        "1210": [{"1207": "a", "1208": ["SESS"], "1209": ["SF"], "1416": null}], "638": [{"636": "p", "637": ["PL"]}]});
+    if let (Some(u), Some(extra)) = (user.as_object_mut(), user_extra.as_object()) {
+        u.extend(extra.clone());
+    }
+    let wire = Entity::from_wire(user.clone()).unwrap();
+    stub.on(Method::Get, "/rest/sys/user/U", move |_| json_response(user.clone()));
+    let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &wire, &pk).unwrap()));
+    Fixture { stub, entities, ugk, mk }
+}
+
+#[tokio::test]
+async fn sessions_factors_aliases_and_counters() {
+    let f = fixture(json!({}));
+    let models = f.entities.models().clone();
+    let sk = AesKey::generate();
+    let session = encrypt_instance(
+        &models,
+        models.require("sys", 1191).unwrap(),
+        &Entity::new().with(1193, json!(["SESS", "S1"])).with(1196, "UG").with(1197, b64(wrap_key(&f.ugk, &sk))).with(1198, "desktop").with(1199, "1700000000000").with(1201, "1700000100000").with(1203, "0"),
+        Some(&EncryptionKey::CbcSession(sk)),
+    )
+    .unwrap()
+    .into_value();
+    f.stub.on(Method::Get, "/rest/sys/session/SESS", move |_| json_response(json!([session.clone()])));
+    let factors = crud(&f.stub, &models, "sys", 1169, Some("SF"));
+    let closes = record(&f.stub, Method::Post, "/rest/sys/closesessionservice", Value::Null);
+    let aliases_get = record(&f.stub, Method::Get, "/rest/sys/mailaddressaliasservice", json!({"693": "0", "694": "3", "1069": "5", "1070": "2", "1071": "2"}));
+    let aliases_post = record(&f.stub, Method::Post, "/rest/sys/mailaddressaliasservice", Value::Null);
+    let aliases_delete = record(&f.stub, Method::Delete, "/rest/sys/mailaddressaliasservice", Value::Null);
+    let primary = record(&f.stub, Method::Put, "/rest/tutanota/changeprimaryaddressservice", Value::Null);
+    let delete = record(&f.stub, Method::Delete, "/rest/sys/customerservice", Value::Null);
+    let counters = record(&f.stub, Method::Get, "/rest/monitor/counterservice", json!({"17": "0", "18": "7", "304": [{"301": "c", "302": "INBOX", "303": "4"}]}));
+    let manager = AccountManager::new(&f.entities);
+
+    let sessions = manager.sessions().await.unwrap();
+    assert_eq!((sessions[0].client_identifier.as_str(), sessions[0].login_ms, sessions[0].state), ("desktop", 1_700_000_000_000, 0));
+    manager.close_session(&sessions[0].id).await.unwrap();
+    assert_eq!((last(&closes)["1597"].as_str(), last(&closes)["1598"].clone()), (Some("T"), json!([["SESS", "S1"]])));
+
+    let (secret, uri) = new_totp("alice@example.org");
+    assert!(uri.starts_with("otpauth://totp/"));
+    let code = totp::code(&secret, crate::config::now_unix() as u64);
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    assert!(manager.add_totp("phone", &secret, wrong).await.is_err());
+    let id = manager.add_totp("phone", &secret, &code).await.unwrap();
+    let listed = manager.second_factors().await.unwrap();
+    assert_eq!((listed[0].kind, listed[0].name.as_str(), listed[0].id.clone()), (Some(SecondFactorType::Totp), "phone", id.clone()));
+    assert_eq!(b64_decode(factors.lock().unwrap()["N0"]["1242"].as_str().unwrap()).unwrap(), secret);
+    manager.delete_second_factor(&id).await.unwrap();
+    assert!(manager.second_factors().await.unwrap().is_empty());
+
+    assert_eq!(manager.alias_counts("MG").await.unwrap(), AliasCounts { free: 3, total: 5, used: 2, enabled: 2 });
+    assert_eq!(last(&aliases_get)["2097"], json!(["MG"]));
+    manager.add_alias("MG", " New@Example.org ").await.unwrap();
+    assert_eq!(last(&aliases_post)["690"], "new@example.org");
+    manager.set_alias_enabled("MG", "new@example.org", false).await.unwrap();
+    assert_eq!(last(&aliases_delete)["788"], "0");
+    manager.change_primary_address("new@example.org").await.unwrap();
+    assert_eq!(last(&primary)["1673"], json!(["U"]));
+    manager.delete_account(&[7; 32], Some("moving"), None).await.unwrap();
+    assert_eq!((last(&delete)["645"].clone(), last(&delete)["1325"].as_str()), (json!(["CUST"]), Some(b64([7u8; 32]).as_str())));
+
+    assert_eq!(manager.read_counter(CounterType::UnreadMails, "MG", "INBOX").await.unwrap(), Some(7));
+    assert_eq!(manager.counter_values(CounterType::UnreadMails, "MG").await.unwrap(), vec![("INBOX".to_string(), 4)]);
+    assert_eq!(last(&counters)["299"], "2");
+}
+
+#[tokio::test]
+async fn admin_password_reset_and_push_identifier() {
+    let f = fixture(json!({}));
+    let models = f.entities.models().clone();
+    // The admin reaches the other user's group key through the admin-encrypted key.
+    let other_ugk = AesKey::generate();
+    let admin_key = f.mk.clone();
+    f.stub.on(Method::Get, "/rest/sys/user/OTHER", |_| json_response(json!({"86": "OTHER", "95": [{"26": "m", "27": "", "29": ["OUG"], "30": [["x", "y"]], "230": [["x", "y"]]}]})));
+    let wrapped = b64(wrap_key(&admin_key, &other_ugk));
+    f.stub.on(Method::Get, "/rest/sys/group/OUG", move |_| json_response(json!({"7": "OUG", "2271": "2", "224": ["MG"], "11": wrapped, "2270": "0"})));
+    let reset = record(&f.stub, Method::Post, "/rest/sys/resetpasswordservice", Value::Null);
+    AccountManager::new(&f.entities).reset_user_password("OTHER", "new password").await.unwrap();
+    let b = last(&reset);
+    let salt = b64_decode(b["587"].as_str().unwrap()).unwrap();
+    let pk = passphrase_key(KdfType::Argon2id, "new password", &salt).unwrap();
+    assert_eq!(unwrap_key(&pk, &b64_decode(b["588"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), other_ugk);
+    assert_eq!((b["2409"].as_str(), b["589"].clone()), (Some("2"), json!(["OTHER"])));
+
+    let pushes = crud(&f.stub, &models, "sys", 625, Some("PL"));
+    f.entities.set_aead(true);
+    let reg = register_push_identifier(&f.entities, PushServiceType::Sse, "device-1", "en", "Laptop", PushApp::Mail).await.unwrap();
+    assert_eq!(reg.id, IdTuple::new("PL", "N0"));
+    let stored = pushes.lock().unwrap()["N0"].clone();
+    assert_eq!(unwrap_key(&f.ugk, &b64_decode(stored["1497"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), reg.session_key);
+    assert_eq!((stored["630"].as_str(), stored["632"].as_str(), stored["633"].as_str()), (Some("UG"), Some("3"), Some("device-1")));
+    let d = decrypt_instance(&models, models.require("sys", 625).unwrap(), &Entity::from_wire(stored).unwrap(), &KeyMaterial::session(reg.session_key.clone()));
+    assert_eq!(d.entity.str(1498), Some("Laptop"));
+    f.stub.on(Method::Post, "/rest/sys/updatekdfnonceservice", |_| json_response(json!({"2756": "0", "2757": b64([5u8; 32])})));
+    crate::push::set_push_identifier_disabled(&f.entities, &reg.id, true).await.unwrap();
+    assert_eq!(pushes.lock().unwrap()["N0"]["1476"], "1");
+    crate::push::delete_push_identifier(&f.entities, &reg.id).await.unwrap();
+    assert!(pushes.lock().unwrap().is_empty());
+}
+
+fn mailbox(group_root: Value) -> Mailbox {
+    Mailbox { mail_group: "MG".into(), group_root: Entity::from_wire(group_root).unwrap(), mailbox: Entity::new(), mail_sets_list: "SETS".into(), mail_details_drafts_list: None, current_mail_bag: Some("ML".into()) }
+}
+
+#[tokio::test]
+async fn mailbox_settings_and_inbox_rules() {
+    let f = fixture(json!({}));
+    let models = f.entities.models().clone();
+    let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
+    let client = MailClient::new(&f.entities, &blobs);
+
+    let rid = root_instance_id("tutanota", 216);
+    f.stub.on(Method::Get, &format!("/rest/sys/rootinstance/UG/{rid}"), |_| json_response(json!({"236": "N0"})));
+    let props = crud(&f.stub, &models, "tutanota", 216, None);
+    let sk = AesKey::generate();
+    props.lock().unwrap().insert(
+        "N0".into(),
+        encrypt_instance(&models, models.require("tutanota", 216).unwrap(), &Entity::new().with(218, "N0").with(597, "UG").with(598, b64(wrap_key(&f.ugk, &sk))).with(676, "0").with(472, "0"), Some(&EncryptionKey::CbcSession(sk))).unwrap().into_value(),
+    );
+    let mut p = client.account_properties().await.unwrap();
+    assert!(!p.send_plaintext_only);
+    p.send_plaintext_only = true;
+    p.default_sender = Some("alias@example.org".into());
+    p.inbox_rules.push(crate::mail::settings::LegacyInboxRule { kind: "0".into(), value: "boss@example.org".into(), target: Some(IdTuple::new("SETS", "W")), exclude_from_spam: false });
+    client.save_account_properties(&p).await.unwrap();
+    let p = client.account_properties().await.unwrap();
+    assert_eq!((p.send_plaintext_only, p.default_sender.as_deref()), (true, Some("alias@example.org")));
+    assert_eq!(p.inbox_rules[0].value, "boss@example.org");
+
+    let mbox_props = crud(&f.stub, &models, "tutanota", 1195, None);
+    let ooo = crud(&f.stub, &models, "tutanota", 1131, None);
+    let rules = crud(&f.stub, &models, "tutanota", 2003, Some("RL"));
+    let without = mailbox(json!({"695": "GR", "699": ["MB"], "2019": [{"2017": "r", "2018": ["RL"]}]}));
+    assert!(client.sender_names(&without).await.unwrap().is_empty());
+    client.set_sender_name(&without, "alice@example.org", "Alice").await.unwrap();
+    let with = mailbox(json!({"695": "GR", "699": ["MB"], "1203": ["N0"], "1150": null, "2019": [{"2017": "r", "2018": ["RL"]}]}));
+    assert_eq!(client.sender_names(&with).await.unwrap(), vec![("alice@example.org".to_string(), "Alice".to_string())]);
+    client.set_sender_name(&with, "Alice@example.org", "Alice A.").await.unwrap();
+    client.set_sender_name(&with, "alias@example.org", "Team").await.unwrap();
+    assert_eq!(client.sender_names(&with).await.unwrap().len(), 2);
+    assert_eq!(client.sender_names(&with).await.unwrap()[0].1, "Alice A.");
+    assert!(mbox_props.lock().unwrap()["N0"]["1267"][0]["1266"].as_str().unwrap() != "Alice A.", "sender names are encrypted");
+
+    let away = OutOfOffice { enabled: true, start_ms: Some(1), end_ms: None, messages: vec![OutOfOfficeMessage { audience: OutOfOfficeAudience::External, subject: "Away".into(), message: "Back soon".into() }] };
+    assert!(client.set_out_of_office(&with, &OutOfOffice { enabled: true, ..Default::default() }).await.is_err());
+    client.set_out_of_office(&with, &away).await.unwrap();
+    assert_eq!(ooo.lock().unwrap()["N0"]["1140"][0]["1128"], "Away");
+    let with_ooo = mailbox(json!({"695": "GR", "699": ["MB"], "1203": ["N0"], "1150": ["N0"], "2019": [{"2017": "r", "2018": ["RL"]}]}));
+    assert_eq!(client.out_of_office(&with_ooo).await.unwrap().unwrap(), away);
+    client.set_out_of_office(&with_ooo, &OutOfOffice { enabled: false, ..away.clone() }).await.unwrap();
+    assert!(!client.out_of_office(&with_ooo).await.unwrap().unwrap().enabled);
+
+    let rule = |name: &str| InboxRule { id: None, name: name.into(), enabled: true, conditions: vec![(ConditionType::FromEquals, "boss@example.org".into())], actions: vec![(ActionType::Move, Some(IdTuple::new("SETS", "W")))] };
+    let a = client.create_inbox_rule(&with, &rule("first")).await.unwrap();
+    let b = client.create_inbox_rule(&with, &rule("second")).await.unwrap();
+    client.set_inbox_rule_order(&with, &[b.clone(), a.clone()]).await.unwrap();
+    let stored = client.inbox_rules(&with).await.unwrap();
+    assert_eq!(stored.iter().map(|r| r.rule.name.as_str()).collect::<Vec<_>>(), ["second", "first"]);
+    assert_eq!(stored[0].rule.actions, vec![(ActionType::Move, Some(IdTuple::new("SETS", "W")))]);
+    client.update_inbox_rule(&stored[0], &InboxRule { enabled: false, ..stored[0].rule.clone() }).await.unwrap();
+    assert!(!client.inbox_rules(&with).await.unwrap()[0].rule.enabled);
+    client.delete_inbox_rule(&a).await.unwrap();
+    assert_eq!(rules.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn inbox_processing_authenticates_and_applies_rules() {
+    let f = fixture(json!({}));
+    let models = f.entities.models().clone();
+    let pair = PqKeyPair::generate();
+    let group = json!({"7": "MG", "2271": "0", "13": [encrypt_pq_key_pair(&pair, &f.mk).into_value()]});
+    f.stub.on(Method::Get, "/rest/sys/group/MG", move |_| json_response(group.clone()));
+    let sender = X25519KeyPair::generate();
+    let sender_public = sender.public;
+    f.stub.on(Method::Get, "/rest/sys/publickeyservice", move |req| {
+        let q: Value = serde_json::from_str(&req.query("_body").unwrap()).unwrap();
+        assert_eq!((q["411"].as_str(), q["2244"].as_str()), (Some("boss@example.org"), Some("0")));
+        json_response(json!({"413": "0", "415": "0", "414": null, "2148": b64(sender_public), "2149": b64([0u8; 4])}))
+    });
+    let sessions = record(&f.stub, Method::Post, "/rest/sys/updatesessionkeysservice", Value::Null);
+    let processed = record(&f.stub, Method::Post, "/rest/tutanota/processinboxservice", Value::Null);
+    let labels = record(&f.stub, Method::Post, "/rest/tutanota/applylabelservice", Value::Null);
+
+    let sk = AesKey::generate();
+    let bk = AesKey::generate();
+    let public = PublicKeys::from_key_pair(&encrypt_pq_key_pair(&pair, &f.mk)).unwrap();
+    let (ct, protocol) = public.encrypt_key(&bk, Some(&sender)).unwrap();
+    let id = generated_id(1_700_000_000_000, 1, 0);
+    let bucket = json!({"2044": "b", "2045": b64(ct), "2046": null, "2158": (protocol as u8).to_string(), "2252": "0", "2253": "0", "2047": ["MG"],
+        "2048": [{"2038": "i", "2040": "ML", "2041": id, "2042": b64(wrap_key(&bk, &sk)), "2254": "0", "2039": [{"1870": "t", "1871": "tutanota", "1872": "97"}]}]});
+    let mail = encrypt_instance(
+        &models,
+        models.require("tutanota", 97).unwrap(),
+        &Entity::new()
+            .with(99, json!(["ML", id]))
+            .with(105, "Quarterly")
+            .with(426, "1")
+            .with(587, "MG")
+            .with(1769, "1")
+            .with(111, json!([{"93": "s", "94": "Boss", "95": "boss@example.org", "96": []}]))
+            .with(1309, json!([["DDL", id]]))
+            .with(1310, json!([bucket])),
+        Some(&EncryptionKey::CbcSession(sk.clone())),
+    )
+    .unwrap()
+    .into_value();
+    let done = enc_simple(&models, &f.mk, generated_id(1_700_000_000_000, 2, 0));
+    let mails = json!([mail, done.0]);
+    f.stub.on(Method::Get, "/rest/tutanota/mail/ML", move |_| json_response(mails.clone()));
+    let (i1, i2) = (id.clone(), done.1.clone());
+    f.stub.on(Method::Get, "/rest/tutanota/mailsetentry/EI", move |_| {
+        json_response(json!([{"1452": ["EI", MailSetEntryId::encode(1_700_000_000_000, &i1).unwrap()], "1456": [["ML", i1]]}, {"1452": ["EI", MailSetEntryId::encode(1_700_000_000_000, &i2).unwrap()], "1456": [["ML", i2]]}]))
+    });
+    let details = encrypt_instance(
+        &models,
+        models.require("tutanota", 1290).unwrap(),
+        &Entity::new().with(1292, json!(["DDL", id])).with(1297, json!([{"1283": "d", "1284": "0", "1289": "0", "1285": [], "1286": [{"1278": "r", "1279": [], "1280": [], "1281": []}], "1288": [{"1274": "b", "1276": "x"}]}])),
+        Some(&EncryptionKey::CbcSession(sk.clone())),
+    )
+    .unwrap()
+    .into_value();
+    f.stub.on_prefix(Method::Get, "/rest/tutanota/maildetailsdraft/DDL/", move |_| json_response(details.clone()));
+
+    let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
+    let client = MailClient::new(&f.entities, &blobs);
+    let set = |id: &str, kind| MailSet { id: IdTuple::new("SETS", id), name: id.into(), kind: Some(kind), color: None, parent: None, entries: format!("E{id}") };
+    let sets = vec![set("I", MailSetKind::Inbox), set("W", MailSetKind::Custom)];
+    let rules = vec![
+        InboxRule { id: None, name: "off".into(), enabled: false, conditions: vec![(ConditionType::FromEquals, "boss@example.org".into())], actions: vec![(ActionType::Move, Some(IdTuple::new("SETS", "I")))] },
+        InboxRule {
+            id: None,
+            name: "boss".into(),
+            enabled: true,
+            conditions: vec![(ConditionType::FromEquals, "example.org".into())],
+            actions: vec![(ActionType::Move, Some(IdTuple::new("SETS", "W"))), (ActionType::Label, Some(IdTuple::new("SETS", "L")))],
+        },
+    ];
+    let out = client.process_inbox(&mailbox(json!({})), &sets, &rules, None).await.unwrap();
+    assert_eq!(out, vec![crate::mail::inbox::Processed { mail: IdTuple::new("ML", id.clone()), target: IdTuple::new("SETS", "W"), auth_status: Some(EncryptionAuthStatus::HybridAuthenticationSucceeded) }]);
+    let update = last(&sessions);
+    let status = b64_decode(update["2051"][0]["2159"].as_str().unwrap()).unwrap();
+    assert_eq!(decrypt_bytes(&sk, &status, Legacy::Reject).unwrap(), b"1");
+    let datum = &last(&processed)["1767"][0];
+    assert_eq!((datum["1760"].clone(), datum["1761"].clone()), (json!([["ML", id]]), json!([["SETS", "W"]])));
+    assert_eq!(unwrap_key(&f.mk, &b64_decode(datum["1811"][0]["2042"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), sk);
+    assert_eq!(last(&processed)["1766"], "MG");
+    assert_eq!(last(&labels)["1507"], json!([["SETS", "L"]]));
+}
+
+/// A plain received mail that needs no processing.
+fn enc_simple(models: &crate::model::TypeModels, mk: &AesKey, id: String) -> (Value, String) {
+    let sk = AesKey::generate();
+    let wire = encrypt_instance(models, models.require("tutanota", 97).unwrap(), &Entity::new().with(99, json!(["ML", id])).with(105, "old").with(587, "MG").with(102, b64(wrap_key(mk, &sk))).with(1769, "0"), Some(&EncryptionKey::CbcSession(sk)))
+        .unwrap()
+        .into_value();
+    (wire, id)
+}

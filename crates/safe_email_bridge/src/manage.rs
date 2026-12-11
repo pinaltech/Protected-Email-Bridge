@@ -1,0 +1,254 @@
+//! Account management: sessions (§8.7), second factors (§8.4), aliases and
+//! the primary address (§11.14), account deletion and address take-over
+//! (§8.9), administrator password resets (§8.8) and counters (§18).
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use crate::auth::SecondFactorType;
+use crate::crypto::kdf::{KdfType, auth_verifier, passphrase_key};
+use crate::crypto::random_array;
+use crate::crypto::sym::wrap_key;
+use crate::crypto::totp;
+use crate::encoding::b64url;
+use crate::entities::EntityClient;
+use crate::entity::Entity;
+use crate::ids::IdTuple;
+use crate::keys::user_attr;
+use crate::model::TypeModel;
+use crate::rest::RestClient;
+use crate::rest::http::Method;
+use crate::{Error, Result};
+
+/// A session of the user (sys#1191).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: IdTuple,
+    pub client_identifier: String,
+    pub login_ms: i64,
+    pub login_ip: Option<String>,
+    pub last_access_ms: i64,
+    /// Appendix A.5: 0 active, 1 expired, 2 deleted, 3 pending a second factor.
+    pub state: u64,
+}
+
+/// A registered second factor (sys#1169).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecondFactorInfo {
+    pub id: IdTuple,
+    pub kind: Option<SecondFactorType>,
+    pub name: String,
+}
+
+/// Alias quota of a mail group (sys#692).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AliasCounts {
+    pub free: u64,
+    pub total: u64,
+    pub used: u64,
+    pub enabled: u64,
+}
+
+/// Counter types (Appendix A.49).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CounterType {
+    Default = 0,
+    Signup = 1,
+    UnreadMails = 2,
+    UserStorageLegacy = 3,
+    GroupStorageLegacy = 4,
+    UserStorage = 5,
+    GroupStorage = 6,
+}
+
+/// Account management for a logged-in user.
+pub struct AccountManager<'a> {
+    pub entities: &'a EntityClient,
+}
+
+impl<'a> AccountManager<'a> {
+    pub fn new(entities: &'a EntityClient) -> Self {
+        AccountManager { entities }
+    }
+
+    fn rest(&self) -> &Arc<RestClient> {
+        self.entities.rest()
+    }
+
+    fn sys(&self, type_id: u64) -> Result<Arc<TypeModel>> {
+        Ok(self.entities.models().require("sys", type_id)?.clone())
+    }
+
+    async fn call(&self, method: Method, app: &str, service: &str, type_id: u64, response: Option<u64>, body: Entity) -> Result<Option<Entity>> {
+        let body = self.rest().dto(app, type_id, body)?;
+        let req = self.rest().service_request(method, app, service, Some(type_id), response);
+        self.rest().service(req, Some(body)).await
+    }
+
+    async fn user_auth(&self) -> Result<Entity> {
+        let user = self.entities.keys().load_user().await?;
+        user.aggregate(user_attr::AUTH).ok_or_else(|| Error::malformed("user without authentication data"))
+    }
+
+    /// The user's sessions (§8.3), from the user's authentication data.
+    pub async fn sessions(&self) -> Result<Vec<SessionInfo>> {
+        let list = self.user_auth().await?.single_ref(1208).ok_or_else(|| Error::malformed("no sessions list"))?;
+        let model = self.sys(1191)?;
+        let mut out = Vec::new();
+        for d in self.entities.load_all(&model, &list).await? {
+            let e = d.entity;
+            out.push(SessionInfo {
+                id: e.id_tuple(&model).ok_or_else(|| Error::malformed("session without ID"))?,
+                client_identifier: e.string(1198),
+                login_ms: e.number(1199).unwrap_or(0),
+                login_ip: e.str(1200).filter(|s| !s.is_empty()).map(str::to_string),
+                last_access_ms: e.number(1201).unwrap_or(0),
+                state: e.unsigned(1203).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Closes another session (`closesessionservice`, §8.7; administrators).
+    pub async fn close_session(&self, session: &IdTuple) -> Result<()> {
+        let mut b = Entity::new().with(1597, self.rest().access_token().unwrap_or_default());
+        b.set_ref_tuples(1598, std::slice::from_ref(session));
+        self.call(Method::Post, "sys", "closesessionservice", 1595, None, b).await.map(|_| ())
+    }
+
+    /// The registered second factors (§8.4).
+    pub async fn second_factors(&self) -> Result<Vec<SecondFactorInfo>> {
+        let list = self.user_auth().await?.single_ref(1209).ok_or_else(|| Error::malformed("no second factors list"))?;
+        let model = self.sys(1169)?;
+        let mut out = Vec::new();
+        for e in self.rest().load_all(&model, &list).await? {
+            out.push(SecondFactorInfo {
+                id: e.id_tuple(&model).ok_or_else(|| Error::malformed("second factor without ID"))?,
+                kind: e.unsigned(1175).and_then(SecondFactorType::from_number),
+                name: e.string(1176),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Registers a TOTP second factor after checking a code generated from
+    /// `secret` (RFC 6238, §8.4), so a mistyped secret cannot lock the user out.
+    pub async fn add_totp(&self, name: &str, secret: &[u8], code: &str) -> Result<IdTuple> {
+        let now = (self.rest().clock().now_ms() / 1000).max(0) as u64;
+        if !totp::verify(secret, code, now) {
+            return Err(Error::invalid("the TOTP code does not match the secret"));
+        }
+        let list = self.user_auth().await?.single_ref(1209).ok_or_else(|| Error::malformed("no second factors list"))?;
+        let model = self.sys(1169)?;
+        let mut plain = Entity::new().with(1175, (SecondFactorType::Totp as u8).to_string()).with(1176, name);
+        plain.set_bytes(1242, secret);
+        let id = self.entities.create(&model, Some(&list), plain, self.entities.keys().user_group_id()).await?.ok_or_else(|| Error::malformed("create returned no ID"))?;
+        Ok(IdTuple::new(list, id))
+    }
+
+    /// Removes a second factor.
+    pub async fn delete_second_factor(&self, id: &IdTuple) -> Result<()> {
+        self.rest().delete(&*self.sys(1169)?, Some(&id.list_id), &id.element_id).await
+    }
+
+    /// Alias quota of a mail group (§11.14).
+    pub async fn alias_counts(&self, mail_group: &str) -> Result<AliasCounts> {
+        let mut b = Entity::new();
+        b.set_refs(2097, &[mail_group.to_string()]);
+        let out = self.call(Method::Get, "sys", "mailaddressaliasservice", 2095, Some(692), b).await?.unwrap_or_default();
+        Ok(AliasCounts { free: out.unsigned(694).unwrap_or(0), total: out.unsigned(1069).unwrap_or(0), used: out.unsigned(1070).unwrap_or(0), enabled: out.unsigned(1071).unwrap_or(0) })
+    }
+
+    /// Adds an alias to a mail group (§11.14).
+    pub async fn add_alias(&self, mail_group: &str, address: &str) -> Result<()> {
+        let mut b = Entity::new().with(690, address.trim().to_lowercase());
+        b.set_refs(691, &[mail_group.to_string()]);
+        self.call(Method::Post, "sys", "mailaddressaliasservice", 688, None, b).await.map(|_| ())
+    }
+
+    /// Disables an alias, or enables a disabled one again (§11.14).
+    pub async fn set_alias_enabled(&self, mail_group: &str, address: &str, enabled: bool) -> Result<()> {
+        let mut b = Entity::new().with(787, address.trim().to_lowercase());
+        b.set_bool(788, enabled).set_refs(789, &[mail_group.to_string()]);
+        self.call(Method::Delete, "sys", "mailaddressaliasservice", 785, None, b).await.map(|_| ())
+    }
+
+    /// Makes one of the user's addresses the primary one (§11.14).
+    pub async fn change_primary_address(&self, address: &str) -> Result<()> {
+        let mut b = Entity::new().with(1674, address.trim().to_lowercase());
+        b.set_refs(1673, &[self.entities.keys().user_id().to_string()]);
+        let ns = self.rest().mail_namespace().to_string();
+        self.call(Method::Put, &ns, "changeprimaryaddressservice", 1671, None, b).await.map(|_| ())
+    }
+
+    /// Deletes the customer account (§8.9). `auth_verifier` proves the password
+    /// ([`Session::auth_verifier`](crate::auth::Session::auth_verifier)).
+    pub async fn delete_account(&self, auth_verifier: &[u8], reason: Option<&str>, takeover_address: Option<&str>) -> Result<()> {
+        let user = self.entities.keys().load_user().await?;
+        let customer = user.single_ref(user_attr::CUSTOMER).ok_or_else(|| Error::malformed("user without customer"))?;
+        let mut b = Entity::new();
+        b.set_bool(643, false).set_opt_str(644, reason).set_opt_str(1077, takeover_address.map(|a| a.trim().to_lowercase())).set_bytes(1325, auth_verifier).set_refs(645, &[customer]);
+        self.call(Method::Delete, "sys", "customerservice", 641, None, b).await.map(|_| ())
+    }
+
+    /// Resets another user's password as their administrator (§8.8): the user
+    /// group key, obtained through the admin-encrypted key, is wrapped with the
+    /// new Argon2id passphrase key.
+    pub async fn reset_user_password(&self, user_id: &str, new_password: &str) -> Result<()> {
+        let user = self.rest().load(&*self.sys(84)?, None, user_id).await?;
+        let group = user.aggregate(user_attr::USER_GROUP).and_then(|m| m.single_ref(29)).ok_or_else(|| Error::malformed("user without user group"))?;
+        let ugk = self.entities.keys().current_group_key(&group).await?;
+        let salt = random_array::<16>();
+        let pk = passphrase_key(KdfType::Argon2id, new_password, &salt)?;
+        let mut b = Entity::new();
+        b.set_bytes(586, &auth_verifier(&pk))
+            .set_bytes(587, &salt)
+            .set_bytes(588, &wrap_key(&pk, &ugk.key))
+            .set_number(2135, KdfType::Argon2id.number() as i64)
+            .set_number(2409, ugk.version as i64)
+            .set_refs(589, &[user_id.to_string()]);
+        self.call(Method::Post, "sys", "resetpasswordservice", 584, None, b).await.map(|_| ())
+    }
+
+    /// One counter value (`GET /rest/monitor/counterservice`, §18).
+    pub async fn read_counter(&self, kind: CounterType, row: &str, column: &str) -> Result<Option<i64>> {
+        let b = Entity::new().with(14, row).with(15, column).with(299, (kind as u8).to_string());
+        Ok(self.call(Method::Get, "monitor", "counterservice", 12, Some(16), b).await?.and_then(|o| o.number(18)))
+    }
+
+    /// Every counter of a row, e.g. unread mails per folder of a mail group (§11.6).
+    pub async fn counter_values(&self, kind: CounterType, row: &str) -> Result<Vec<(String, i64)>> {
+        let mut b = Entity::new().with(14, row).with(299, (kind as u8).to_string());
+        b.set_null(15);
+        let out = self.call(Method::Get, "monitor", "counterservice", 12, Some(16), b).await?.unwrap_or_default();
+        Ok(out.aggregates(304).iter().map(|v| (v.string(302), v.number(303).unwrap_or(0))).collect())
+    }
+
+    /// Corrects a counter (`POST /rest/monitor/counterservice`).
+    pub async fn write_counter(&self, kind: CounterType, row: &str, column: &str, value: i64) -> Result<()> {
+        let b = Entity::new().with(51, row).with(52, column).with(53, value.to_string()).with(215, (kind as u8).to_string());
+        self.call(Method::Post, "monitor", "counterservice", 49, None, b).await.map(|_| ())
+    }
+}
+
+/// Takes over the address of a deleted account into another account of the
+/// same customer (§8.9), proving the deleted account's password (and its
+/// recovery code when it had second factors).
+pub async fn take_over_deleted_address(rest: &RestClient, address: &str, password: &str, recovery_code: Option<&[u8]>, target_address: &str) -> Result<()> {
+    let (salt, kdf) = crate::auth::salt(rest, address).await?;
+    let av = auth_verifier(&passphrase_key(kdf, password, &salt)?);
+    let mut b = Entity::new().with(1761, address.trim().to_lowercase()).with(1762, b64url(av)).with(1764, target_address.trim().to_lowercase());
+    b.set_opt_str(1763, recovery_code.map(|r| b64url(<sha2::Sha256 as sha2::Digest>::digest(r))));
+    let body = rest.dto("sys", 1759, b)?;
+    let req = rest.service_request(Method::Post, "sys", "takeoverdeletedaddressservice", Some(1759), None);
+    rest.service(req, Some(body)).await.map(|_| ())
+}
+
+/// The `otpauth://` enrolment URI and a fresh secret for a TOTP factor (§8.4).
+pub fn new_totp(label: &str) -> ([u8; 16], String) {
+    let secret = totp::generate_secret();
+    let uri = totp::enrolment_uri(label, &secret);
+    (secret, uri)
+}
