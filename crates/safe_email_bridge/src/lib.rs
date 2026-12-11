@@ -12,6 +12,7 @@
 //! * [`events`]: event-channel URL, message parsing, batch bookkeeping, close-code policy, WebSocket connection (§9)
 //! * [`ids`]: generated, custom, aggregate, mail-set-entry, key-version, root-instance and session IDs (§4.2, §5.7, §8.3)
 //! * [`calendar`]: event IDs, UIDs, the event model, alarm triggers, iCalendar export and import (§13, §17.4)
+//! * [`contacts`]: the contact model and vCard export/import (§14)
 //! * [`crypto`]: ciphertext versions 0–3, key wrapping, AEAD sub-keys, password KDFs, key MACs,
 //!   RSA, X25519, ML-KEM-1024, the hybrid KEM, Ed25519 identity signatures, LZ4, MurmurHash3, TOTP (§7, §4.6, §8.4)
 //! * [`entities`]: load-and-decrypt, create with the active scheme, update with KDF-nonce assignment (§5, §7.5)
@@ -26,6 +27,7 @@
 pub mod auth;
 pub mod blob;
 pub mod calendar;
+pub mod contacts;
 pub mod crypto;
 pub mod encoding;
 pub mod entities;
