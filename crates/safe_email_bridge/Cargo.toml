@@ -8,3 +8,25 @@ description = "Client library for the end-to-end encrypted mail, calendar, conta
 publish = false
 
 [dependencies]
+aes.workspace = true
+argon2.workspace = true
+base64.workspace = true
+bcrypt.workspace = true
+blake3.workspace = true
+cbc.workspace = true
+ctr.workspace = true
+curve25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+lz4_flex.workspace = true
+ml-kem.workspace = true
+rand.workspace = true
+rsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

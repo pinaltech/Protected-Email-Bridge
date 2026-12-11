@@ -1,20 +1,32 @@
 # safe_email_bridge
 
-A Rust library (edition 2024, `rust-version = "1.98"`) that will implement the
-end-to-end encrypted mail, calendar, contacts and storage service protocol
-described in `SPECIFICATION_SAFE.md`.
+A Rust library (edition 2024, `rust-version = "1.98"`) implementing the client
+side of the end-to-end encrypted mail, calendar, contacts and storage service
+protocol described in `SPECIFICATION_SAFE.md`.
 
 ## Modules
 
 | Module | Spec | Contents |
 |---|---|---|
+| `encoding` | §1.5, §4.2, §7.8.3 | B64, B64URL, the sortable B64EXT alphabet, length-prefixed byte arrays |
+| `ids` | §4.2, §5.7, §8.3 | Generated IDs (layout, synthetic IDs from timestamps), custom IDs, aggregate IDs, mail-set entry IDs, key-version IDs, root-instance IDs, session IDs from access tokens, `IdTuple` |
+| `crypto` | §7, §4.6, §8.4, §11.12, §15.3 | `AesKey`; ciphertext versions 0–3 and key wrapping (`sym`); BLAKE3 instance keys and AEAD sub-keys, bcrypt/Argon2id passphrase keys and verifiers, key MACs, the user distribution key, drive share keys (`kdf`); RSA-2048 key encoding and OAEP (`rsa`); X25519, ML-KEM-1024 encodings and the hybrid KEM (`pq`); Ed25519 identity keys and public-key signatures (`identity`); LZ4 raw blocks (`lz4`); MurmurHash3 (`murmur`); TOTP and Base32 (`totp`) |
+| `model` | §4.1, §6.3, App. C | Type models (kinds, value types, cardinalities, associations, transfer-aggregate mappings, system attributes), the built-in catalogue generated from Appendix C with `{M}` replaced by the deployment's mail namespace, the schema-distribution document and its hash (`schema`) |
 
 ## Not included
 
-Everything: the crate is an empty skeleton.
+Work in progress: the REST transport, entity encoding, authentication, key
+loading, the event channel, blob storage and the domain modules are not
+written yet.
 
 ## Testing
 
 ```sh
 cargo test --locked -p safe_email_bridge
 ```
+
+Unit tests sit next to the code (test vectors from RFC 6238, RFC 7748, RFC 8032
+and MurmurHash3; layout checks for every ciphertext version). `tests/catalogue.rs`
+checks that `src/model/catalogue.json` is exactly what Appendix C describes;
+after a spec change regenerate it with
+`SAFE_REGENERATE_CATALOGUE=1 cargo test -p safe_email_bridge --test catalogue`.

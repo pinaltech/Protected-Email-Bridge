@@ -9,15 +9,20 @@ rust-version = "1.98"
 license = "MIT"
 
 [workspace.dependencies]
+aes = "0.9.4"
 aes-gcm = "0.11.1"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 bip39 = "3"
 base64 = "0.23.1"
 bcrypt = "0.19.3"
+blake3 = "1.8.9"
+cbc = { version = "0.2.1", features = ["alloc"] }
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
 curve25519-dalek = "5.1"
 crypto-bigint = { version = "0.7", features = ["zeroize"] }
+ctr = "0.10.1"
+ed25519-dalek = "3.0.0"
 encoding_rs = "0.8.44"
 fcm_receiver_rs = { git = "https://github.com/agusibrahim/fcm_receiver.rs", rev = "fc4309843e7cc8220d382b5fe09b3e7697e08d83" }
 flate2 = "1.1"
@@ -27,8 +32,10 @@ hkdf = "0.13"
 hmac = "0.13"
 httpdate = "1.0.3"
 imbl = { version = "7.0.2", features = ["serde"] }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 mail-parser = "1.0.1"
 md-5 = "0.11.0"
+ml-kem = { version = "0.2.3", features = ["deterministic"] }
 num-bigint = "0.5.1"
 num-integer = "0.1.47"
 num-traits = "0.2.19"
@@ -41,6 +48,7 @@ rand = "0.10.3"
 rand08 = { package = "rand", version = "0.8.5" }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "query", "rustls", "http2", "cookies", "stream"] }
+rsa = { version = "0.10.0", default-features = false, features = ["std"] }
 rustls = "0.23"
 rustls-platform-verifier = "0.7"
 rustls-webpki = { version = "0.103", features = ["aws-lc-rs"] }

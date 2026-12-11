@@ -1,0 +1,292 @@
+//! X25519 (§7.8.4), ML-KEM-1024 encodings (§7.8.3) and the hybrid
+//! post-quantum key encapsulation, protocol version 2 (§7.8.5).
+
+use curve25519_dalek::montgomery::MontgomeryPoint;
+use ml_kem::kem::Decapsulate;
+use ml_kem::{B32, EncapsulateDeterministic, EncodedSizeUser, KemCore, MlKem1024};
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
+
+use super::sym::{Legacy, decrypt_bytes, encrypt_bytes};
+use super::{AesKey, kdf::hkdf_sha256, random_array};
+use crate::encoding::{decode_byte_arrays, encode_byte_arrays};
+use crate::{Error, Result};
+
+type DecapsulationKey = <MlKem1024 as KemCore>::DecapsulationKey;
+type EncapsulationKey = <MlKem1024 as KemCore>::EncapsulationKey;
+
+const T_LEN: usize = 1536;
+const RHO_LEN: usize = 32;
+const EK_LEN: usize = T_LEN + RHO_LEN;
+const CT_LEN: usize = 1568;
+
+/// Clamps an X25519 private key before storage (§7.8.4).
+pub fn clamp(mut key: [u8; 32]) -> [u8; 32] {
+    key[0] &= 0b1111_1000;
+    key[31] &= 0b0111_1111;
+    key[31] |= 0b0100_0000;
+    key
+}
+
+/// An X25519 key pair; the private key is stored clamped.
+#[derive(Clone)]
+pub struct X25519KeyPair {
+    pub private: Zeroizing<[u8; 32]>,
+    pub public: [u8; 32],
+}
+
+impl X25519KeyPair {
+    pub fn generate() -> Self {
+        let mut raw = random_array::<32>();
+        let pair = Self::from_private(&raw);
+        raw.zeroize();
+        pair
+    }
+
+    pub fn from_private(private: &[u8; 32]) -> Self {
+        let private = Zeroizing::new(clamp(*private));
+        let public = MontgomeryPoint::mul_base_clamped(*private).to_bytes();
+        X25519KeyPair { private, public }
+    }
+}
+
+/// X25519 shared secret; an all-zero result is rejected (§7.8.4).
+pub fn x25519(private: &[u8; 32], public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+    let shared = Zeroizing::new(MontgomeryPoint(*public).mul_clamped(*private).to_bytes());
+    if bool::from(shared.ct_eq(&[0u8; 32])) {
+        return Err(Error::crypto("X25519 shared secret is zero"));
+    }
+    Ok(shared)
+}
+
+/// An ML-KEM-1024 encapsulation (public) key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KemPublicKey(EncapsulationKey);
+
+impl KemPublicKey {
+    /// Wire encoding `[t (1536), ρ (32)]` (§7.8.3).
+    pub fn encode(&self) -> Vec<u8> {
+        let ek = self.0.as_bytes();
+        encode_byte_arrays(&[&ek[..T_LEN], &ek[T_LEN..]]).expect("short arrays")
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        let parts = decode_byte_arrays(data, Some(2))?;
+        if parts[0].len() != T_LEN || parts[1].len() != RHO_LEN {
+            return Err(Error::crypto("ML-KEM public key has wrong component sizes"));
+        }
+        Self::from_raw(&[parts[0].as_slice(), parts[1].as_slice()].concat())
+    }
+
+    /// The standard 1568-byte encapsulation key `t ‖ ρ`, as used in key MACs (§7.9.4).
+    pub fn raw(&self) -> Vec<u8> {
+        self.0.as_bytes().to_vec()
+    }
+
+    pub fn from_raw(raw: &[u8]) -> Result<Self> {
+        let enc = raw.try_into().map_err(|_| Error::crypto("ML-KEM encapsulation key must be 1568 bytes"))?;
+        Ok(KemPublicKey(EncapsulationKey::from_bytes(enc)))
+    }
+
+    fn encapsulate(&self) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+        let mut m = random_array::<32>();
+        let (ct, ss) = self.0.encapsulate_deterministic(&B32::from(m)).map_err(|_| Error::crypto("ML-KEM encapsulation"))?;
+        m.zeroize();
+        let mut shared = Zeroizing::new([0u8; 32]);
+        shared.copy_from_slice(&ss);
+        Ok((ct.to_vec(), shared))
+    }
+}
+
+/// An ML-KEM-1024 decapsulation (private) key.
+pub struct KemPrivateKey(DecapsulationKey);
+
+impl KemPrivateKey {
+    /// Wire encoding `[s, H(ek), z, t, ρ]`, a re-ordering of the standard
+    /// decapsulation key `s ‖ t ‖ ρ ‖ H(ek) ‖ z` (§7.8.3).
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let dk = Zeroizing::new(self.0.as_bytes().to_vec());
+        let s = &dk[..T_LEN];
+        let t = &dk[T_LEN..T_LEN * 2];
+        let rho = &dk[T_LEN * 2..T_LEN * 2 + RHO_LEN];
+        let h = &dk[T_LEN + EK_LEN..T_LEN + EK_LEN + 32];
+        let z = &dk[T_LEN + EK_LEN + 32..];
+        Zeroizing::new(encode_byte_arrays(&[s, h, z, t, rho]).expect("short arrays"))
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        let parts: Vec<Zeroizing<Vec<u8>>> = decode_byte_arrays(data, Some(5))?.into_iter().map(Zeroizing::new).collect();
+        let sizes = [T_LEN, 32, 32, T_LEN, RHO_LEN];
+        if parts.iter().zip(sizes).any(|(p, n)| p.len() != n) {
+            return Err(Error::crypto("ML-KEM private key has wrong component sizes"));
+        }
+        let mut dk = Zeroizing::new(Vec::with_capacity(3168));
+        for i in [0, 3, 4, 1, 2] {
+            dk.extend_from_slice(&parts[i]);
+        }
+        let enc = dk.as_slice().try_into().expect("3168 bytes");
+        Ok(KemPrivateKey(DecapsulationKey::from_bytes(enc)))
+    }
+
+    fn decapsulate(&self, ct: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        let ct = ct.try_into().map_err(|_| Error::crypto("ML-KEM ciphertext must be 1568 bytes"))?;
+        let ss = self.0.decapsulate(ct).map_err(|_| Error::crypto("ML-KEM decapsulation"))?;
+        let mut shared = Zeroizing::new([0u8; 32]);
+        shared.copy_from_slice(&ss);
+        Ok(shared)
+    }
+}
+
+/// The public half of a post-quantum (hybrid) key pair.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PqPublicKeys {
+    pub x25519: [u8; 32],
+    pub kem: KemPublicKey,
+}
+
+/// A post-quantum key pair (§7.8.1): X25519 plus ML-KEM-1024.
+pub struct PqKeyPair {
+    pub x25519: X25519KeyPair,
+    pub kem_private: KemPrivateKey,
+    pub kem_public: KemPublicKey,
+}
+
+impl PqKeyPair {
+    pub fn generate() -> Self {
+        let mut d = random_array::<32>();
+        let mut z = random_array::<32>();
+        let (dk, ek) = MlKem1024::generate_deterministic(&B32::from(d), &B32::from(z));
+        d.zeroize();
+        z.zeroize();
+        PqKeyPair { x25519: X25519KeyPair::generate(), kem_private: KemPrivateKey(dk), kem_public: KemPublicKey(ek) }
+    }
+
+    /// Rebuilds a key pair from its decoded parts; the ML-KEM public key is part of the private encoding.
+    pub fn from_parts(x25519_private: &[u8; 32], kem_private: KemPrivateKey) -> Self {
+        let dk = Zeroizing::new(kem_private.0.as_bytes().to_vec());
+        let kem_public = KemPublicKey::from_raw(&dk[T_LEN..T_LEN + EK_LEN]).expect("1568 bytes");
+        PqKeyPair { x25519: X25519KeyPair::from_private(x25519_private), kem_private, kem_public }
+    }
+
+    pub fn public_keys(&self) -> PqPublicKeys {
+        PqPublicKeys { x25519: self.x25519.public, kem: self.kem_public.clone() }
+    }
+}
+
+fn hybrid_kek(
+    sender_pub: &[u8; 32],
+    ephemeral_pub: &[u8; 32],
+    recipient: &PqPublicKeys,
+    kem_ct: &[u8],
+    secrets: [&[u8; 32]; 3],
+) -> AesKey {
+    let mut ctx = Vec::with_capacity(32 * 3 + 1600 + CT_LEN + 1);
+    ctx.extend_from_slice(sender_pub);
+    ctx.extend_from_slice(ephemeral_pub);
+    ctx.extend_from_slice(&recipient.x25519);
+    ctx.extend_from_slice(&recipient.kem.encode());
+    ctx.extend_from_slice(kem_ct);
+    ctx.push(2);
+    let mut ikm = Zeroizing::new(Vec::with_capacity(96));
+    for s in secrets {
+        ikm.extend_from_slice(s);
+    }
+    let mut kek = Zeroizing::new([0u8; 32]);
+    hkdf_sha256(&ctx, &ikm, b"kek", &mut *kek);
+    AesKey::from_bytes(&*kek).expect("32 bytes")
+}
+
+/// Encrypts `key` from `sender` to `recipient` with the hybrid protocol (§7.8.5).
+/// Returns the message `[S_pub, E_pub, ct_kem, W]`.
+pub fn hybrid_encrypt(sender: &X25519KeyPair, recipient: &PqPublicKeys, key: &[u8]) -> Result<Vec<u8>> {
+    let ephemeral = X25519KeyPair::generate();
+    let ss_eph = x25519(&ephemeral.private, &recipient.x25519)?;
+    let ss_auth = x25519(&sender.private, &recipient.x25519)?;
+    let (kem_ct, ss_kem) = recipient.kem.encapsulate()?;
+    let kek = hybrid_kek(&sender.public, &ephemeral.public, recipient, &kem_ct, [&ss_eph, &ss_auth, &ss_kem]);
+    let wrapped = encrypt_bytes(&kek, key);
+    encode_byte_arrays(&[&sender.public[..], &ephemeral.public[..], &kem_ct, &wrapped])
+}
+
+/// Result of [`hybrid_decrypt`]: the key and the sender's identity X25519 key for authentication (§7.8.6).
+pub struct HybridDecrypted {
+    pub key: Zeroizing<Vec<u8>>,
+    pub sender_x25519: [u8; 32],
+}
+
+/// Decrypts a hybrid message with the recipient's key pair (§7.8.5).
+pub fn hybrid_decrypt(recipient: &PqKeyPair, message: &[u8]) -> Result<HybridDecrypted> {
+    let parts = decode_byte_arrays(message, Some(4))?;
+    let sender_pub: [u8; 32] = parts[0].as_slice().try_into().map_err(|_| Error::crypto("sender key must be 32 bytes"))?;
+    let eph_pub: [u8; 32] = parts[1].as_slice().try_into().map_err(|_| Error::crypto("ephemeral key must be 32 bytes"))?;
+    let ss_eph = x25519(&recipient.x25519.private, &eph_pub)?;
+    let ss_auth = x25519(&recipient.x25519.private, &sender_pub)?;
+    let ss_kem = recipient.kem_private.decapsulate(&parts[2])?;
+    let kek = hybrid_kek(&sender_pub, &eph_pub, &recipient.public_keys(), &parts[2], [&ss_eph, &ss_auth, &ss_kem]);
+    let key = Zeroizing::new(decrypt_bytes(&kek, &parts[3], Legacy::Reject)?);
+    Ok(HybridDecrypted { key, sender_x25519: sender_pub })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamping() {
+        let c = clamp([0xff; 32]);
+        assert_eq!(c[0], 0xf8);
+        assert_eq!(c[31], 0x7f);
+        assert_eq!(clamp([0; 32])[31], 0x40);
+    }
+
+    #[test]
+    fn x25519_rfc7748_vector() {
+        let a: [u8; 32] = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let b_pub: [u8; 32] = hex32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared = x25519(&a, &b_pub).unwrap();
+        assert_eq!(*shared, hex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"));
+        let pair = X25519KeyPair::from_private(&a);
+        assert_eq!(pair.public, hex32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"));
+        assert!(x25519(&a, &[0u8; 32]).is_err());
+    }
+
+    fn hex32(s: &str) -> [u8; 32] {
+        let v: Vec<u8> = (0..64).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect();
+        v.try_into().unwrap()
+    }
+
+    #[test]
+    fn kem_encodings_round_trip() {
+        let pair = PqKeyPair::generate();
+        let pub_enc = pair.kem_public.encode();
+        assert_eq!(pub_enc.len(), 2 + T_LEN + 2 + RHO_LEN);
+        assert_eq!(KemPublicKey::decode(&pub_enc).unwrap(), pair.kem_public);
+
+        let priv_enc = pair.kem_private.encode();
+        let parts = decode_byte_arrays(&priv_enc, Some(5)).unwrap();
+        assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), vec![1536, 32, 32, 1536, 32]);
+        // t and ρ in the private encoding equal the public key's components.
+        assert_eq!([parts[3].clone(), parts[4].clone()].concat(), pair.kem_public.raw());
+        let back = KemPrivateKey::decode(&priv_enc).unwrap();
+        let rebuilt = PqKeyPair::from_parts(&pair.x25519.private, back);
+        assert_eq!(rebuilt.kem_public, pair.kem_public);
+        assert_eq!(rebuilt.x25519.public, pair.x25519.public);
+    }
+
+    #[test]
+    fn hybrid_round_trip_and_sender_key() {
+        let sender = X25519KeyPair::generate();
+        let recipient = PqKeyPair::generate();
+        let bucket_key = [9u8; 32];
+        let msg = hybrid_encrypt(&sender, &recipient.public_keys(), &bucket_key).unwrap();
+        let parts = decode_byte_arrays(&msg, Some(4)).unwrap();
+        assert_eq!(parts[0], sender.public);
+        assert_eq!(parts[2].len(), CT_LEN);
+        let out = hybrid_decrypt(&recipient, &msg).unwrap();
+        assert_eq!(&out.key[..], &bucket_key);
+        assert_eq!(out.sender_x25519, sender.public);
+
+        let other = PqKeyPair::generate();
+        assert!(hybrid_decrypt(&other, &msg).is_err());
+    }
+}
