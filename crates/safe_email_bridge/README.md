@@ -8,7 +8,7 @@ protocol described in `SPECIFICATION_SAFE.md`.
 
 | Module | Spec | Contents |
 |---|---|---|
-| `drive` | §15.3 | Share secrets (BLAKE3 share key, wrapped file session key, password salt, Argon2id password key, verifier, owner-encrypted password), link fragments and links, link parsing, share creation, anonymous opening with the access-token and verifier headers |
+| `drive` | §15 | Share secrets (BLAKE3 share key, wrapped file session key, password salt, Argon2id password key, verifier, owner-encrypted password), link fragments and links, link parsing, share creation, anonymous opening with the access-token and verifier headers; share updates (password and expiration, secrets re-derived from the share record), deletion, and anonymous downloads through `drivefilesharetokenservice` with the access token on blob requests; `files`: `DriveClient` (§15.1, §15.2): initialisation, the drive group root, folders and files with their session keys, folder listing through file refs, uploads (drive-file archive, file transfer aggregate in session-key mode), folder creation, renames re-using the item's key material, moves (per source list, 50 per call, not into the trash or a moved folder), copies with names encrypted under each item's session key, trash and restore (50 per call), deletion, downloads, sharing a file with the file group key of its owner key version |
 | `encoding` | §1.5, §4.2, §7.8.3 | B64, B64URL, the sortable B64EXT alphabet, length-prefixed byte arrays |
 | `events` | §9 | Event-channel URL (model versions, client version, user, token, phishing-marker resume, `groupsToLastEventBatchIds`); parsing of `entityUpdate` (entity updates with embedded instances, blob instances and patch lists), `unreadCounterUpdate`, `phishingMarkers`, `leaderStatus`, `operationStatusUpdate`, `initialSyncWorkEstimate`, `initialSyncDone`, unknown types; the application-types hash carried by messages; `SyncState` (synthetic start IDs at server-now − 5 s, last batch per group, 44-day out-of-sync check); close-code policy with randomised reconnect delays; `EventConnection` over tokio-tungstenite with rustls (ring, or aws-lc with the `aws-lc` feature) |
 | `groups` | §13.1, §14.3, §14.5 | `GroupClient`: user-area groups (calendar, template, contact list) created with a fresh group key wrapped with the user group key, group root and group info session keys (the latter wrapped with the customer group key) and the name encrypted with the group info session key, and deleted (calendars by group root); invitations (invitation session key over the shared group key, group and inviter names; bucket key encrypted to each invitee through `mail::send::internal_recipient_key_data`; inviter and shared group info session and instance keys wrapped with the shared group key), received invitations from the user group root, acceptance, declining, membership removal |
@@ -52,8 +52,8 @@ any type of Appendix C; the items below have no dedicated API yet.
   server to add the new user alarm infos to the event (§17.4) and deletes the
   user's old alarm infos itself.
 * Contacts: contact create/update/delete beyond the generic layer, photos.
-* Drive: file and folder operations (§15.1, §15.2), share update and delete, the
-  share blob-token service.
+* Drive: moves that also rename (rename first), and following copy and delete
+  operations to completion (watch `operationStatusUpdate` on the event channel).
 * Templates and knowledge base (§16.1) beyond the generic layer; §16.2 defines no
   note or task types.
 * Counters, telemetry, billing and administration services (§18); client-local

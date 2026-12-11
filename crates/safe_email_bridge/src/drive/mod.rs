@@ -1,5 +1,11 @@
-//! Drive public share links (§15.3): share keys, password protection, link
-//! format, creating a share and opening one anonymously.
+//! Drive (§15): files and folders (`files`, §15.1, §15.2) and public share
+//! links (§15.3): share keys, password protection, link format, creating,
+//! updating and deleting a share, opening one anonymously and downloading
+//! the shared file.
+
+pub mod files;
+
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -8,6 +14,7 @@ use crate::crypto::sym::{Legacy, encrypt_bytes, unwrap_key, wrap_key};
 use crate::crypto::{AesKey, random_array};
 use crate::encoding::{b64, b64_decode};
 use crate::entity::Entity;
+use crate::blob::{BlobAccessInfo, BlobClient, BlobRef};
 use crate::entity::codec::{KeyMaterial, decrypt_instance};
 use crate::ids::IdTuple;
 use crate::rest::RestClient;
@@ -148,6 +155,74 @@ pub async fn open_share(rest: &RestClient, link: &ShareLink, password: Option<&s
         return Err(Error::crypto("shared file does not decrypt with the share key"));
     }
     Ok((d.entity, fsk))
+}
+
+/// Re-derives the secrets of an existing share from its record (drive#153): the
+/// share key from the file group key of the recorded version and the nonce.
+pub fn share_secrets_of(share: &Entity, file_group_key: &AesKey, password: Option<&str>) -> Result<ShareSecrets> {
+    let nonce: [u8; 32] = share.bytes(166)?.unwrap_or_default().try_into().map_err(|_| Error::malformed("share nonce is not 32 bytes"))?;
+    let share_key = drive_share_key(file_group_key, &nonce);
+    let password = match password {
+        Some(p) => {
+            let salt = drive_share_salt(&share_key, &nonce);
+            let pwk = password_key(p, &salt)?;
+            Some(SharePassword { salt, verifier: Sha256::digest(pwk.as_bytes()).into(), owner_encrypted_password: encrypt_bytes(file_group_key, p.as_bytes()), password_key: pwk })
+        }
+        None => None,
+    };
+    Ok(ShareSecrets { nonce, share_key, encrypted_file_session_key: share.bytes(163)?.unwrap_or_default(), password })
+}
+
+/// Updates a share (`PUT /rest/drive/drivefileshareservice`, §15.3): a new
+/// password (`None` keeps the current one) and the expiration date. Returns the
+/// secrets for the new link fragment.
+pub async fn update_share(rest: &RestClient, share: &Entity, file_group_key: &AesKey, password: Option<&str>, expiration_ms: Option<i64>) -> Result<ShareSecrets> {
+    let model = rest.models().require("drive", 153)?.clone();
+    let share_id = share.element_id(&model).ok_or_else(|| Error::malformed("share without ID"))?;
+    let secrets = share_secrets_of(share, file_group_key, password)?;
+    let mut data = Entity::new();
+    data.set_refs(183, &[share_id]).set_number(186, share.unsigned(165).unwrap_or(0) as i64);
+    data.set_opt_str(185, expiration_ms.map(|t| t.to_string()));
+    if let Some(p) = &secrets.password {
+        let mut update = Entity::new();
+        update.set_bytes(179, &p.verifier).set_bytes(180, &p.owner_encrypted_password);
+        data.set_aggregates(184, vec![update]);
+    }
+    let body = rest.dto("drive", 181, data)?;
+    let req = rest.service_request(Method::Put, "drive", "drivefileshareservice", Some(181), None);
+    rest.service(req, Some(body)).await?;
+    Ok(secrets)
+}
+
+/// Deletes the share of a file (§15.3).
+pub async fn delete_share(rest: &RestClient, file: &IdTuple) -> Result<()> {
+    let mut data = Entity::new();
+    data.set_ref_tuples(189, std::slice::from_ref(file));
+    let body = rest.dto("drive", 187, data)?;
+    let req = rest.service_request(Method::Delete, "drive", "drivefileshareservice", Some(187), None);
+    rest.service(req, Some(body)).await.map(|_| ())
+}
+
+/// Downloads a shared file opened with [`open_share`] (§15.3 "Open" step 3): a
+/// blob token from `drivefilesharetokenservice`, then the blobs with the access
+/// token as a query parameter.
+pub async fn download_share(rest: Arc<RestClient>, link: &ShareLink, file: &Entity, file_session_key: &AesKey) -> Result<Vec<u8>> {
+    let file_model = rest.models().require("drive", 14)?.clone();
+    let id = file.id_tuple(&file_model).ok_or_else(|| Error::malformed("shared file without ID"))?;
+    let mut data = Entity::new();
+    data.set_ref_tuples(202, std::slice::from_ref(&id));
+    let body = rest.dto("drive", 200, data)?;
+    let req = rest.service_request(Method::Post, "drive", "drivefilesharetokenservice", Some(200), Some(203)).unauthenticated().header("driveFileShareAccessToken", link.access_token.clone());
+    let out = rest.service(req, Some(body)).await?.ok_or_else(|| Error::malformed("empty share token response"))?;
+    let info = out.aggregate(205).ok_or_else(|| Error::malformed("share token response without access info"))?;
+    let info = BlobAccessInfo {
+        token: info.string(196),
+        expires_ms: info.number(197).unwrap_or(0),
+        kind: info.unsigned(198).unwrap_or(0),
+        servers: info.aggregates(199).iter().map(|s| s.string(193).trim_end_matches('/').to_string()).collect(),
+    };
+    let blobs: Vec<BlobRef> = file.aggregates(28).iter().map(BlobRef::from_entity).collect();
+    BlobClient::new(rest).with_query("driveFileShareAccessToken", &link.access_token).download_with_token(&info, &blobs, file_session_key).await
 }
 
 #[cfg(test)]
