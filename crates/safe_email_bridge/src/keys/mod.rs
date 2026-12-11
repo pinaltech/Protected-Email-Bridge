@@ -1,6 +1,8 @@
 //! The key hierarchy (§7.2): the user group key, memberships, admin-encrypted
-//! group keys, former keys, and group key pairs (§7.8.1, `pairs`).
+//! group keys, former keys, group key pairs (§7.8.1, `pairs`), and identity
+//! keys with key verification (§7.9, `identity`).
 
+pub mod identity;
 pub mod pairs;
 pub mod resolve;
 

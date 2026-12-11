@@ -30,7 +30,7 @@
 //! * [`imap`]: the IMAP backend: mailboxes over mail sets, local state, admission, command semantics
 //! * [`import`]: importing messages into a mailbox (§12.5)
 //! * [`keys`]: user group key, memberships, admin-encrypted and former group keys, key pairs,
-//!   session-key resolution (§7.2, §7.7, §7.8)
+//!   session-key resolution, identity keys and key verification (§7.2, §7.7, §7.8, §7.9)
 //! * [`literal`]: RFC 5322 literals for IMAP clients (§12.6)
 //! * [`mail`]: mailbox, mail sets, mails, details, attachments, state changes, folders, inbox rules,
 //!   conversations, phishing markers, `.eml` export, drafts and sending, mailbox settings, inbox processing
