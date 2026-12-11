@@ -9,10 +9,12 @@
 //! * [`ids`]: generated, custom, aggregate, mail-set-entry, key-version, root-instance and session IDs (§4.2, §5.7, §8.3)
 //! * [`crypto`]: ciphertext versions 0–3, key wrapping, AEAD sub-keys, password KDFs, key MACs,
 //!   RSA, X25519, ML-KEM-1024, the hybrid KEM, Ed25519 identity signatures, LZ4, MurmurHash3, TOTP (§7, §4.6, §8.4)
+//! * [`entity`]: instances, attribute encryption bound to type and path, patch lists (§4.3–§4.6, §5.4, §7.5, §7.6)
 //! * [`model`]: type models, the built-in Appendix C catalogue and the server schema document (§4.1, §6.3, App. C)
 
 pub mod crypto;
 pub mod encoding;
+pub mod entity;
 mod error;
 pub mod ids;
 pub mod model;

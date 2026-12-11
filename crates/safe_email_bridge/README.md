@@ -11,12 +11,12 @@ protocol described in `SPECIFICATION_SAFE.md`.
 | `encoding` | §1.5, §4.2, §7.8.3 | B64, B64URL, the sortable B64EXT alphabet, length-prefixed byte arrays |
 | `ids` | §4.2, §5.7, §8.3 | Generated IDs (layout, synthetic IDs from timestamps), custom IDs, aggregate IDs, mail-set entry IDs, key-version IDs, root-instance IDs, session IDs from access tokens, `IdTuple` |
 | `crypto` | §7, §4.6, §8.4, §11.12, §15.3 | `AesKey`; ciphertext versions 0–3 and key wrapping (`sym`); BLAKE3 instance keys and AEAD sub-keys, bcrypt/Argon2id passphrase keys and verifiers, key MACs, the user distribution key, drive share keys (`kdf`); RSA-2048 key encoding and OAEP (`rsa`); X25519, ML-KEM-1024 encodings and the hybrid KEM (`pq`); Ed25519 identity keys and public-key signatures (`identity`); LZ4 raw blocks (`lz4`); MurmurHash3 (`murmur`); TOTP and Base32 (`totp`) |
+| `entity` | §4.3–§4.6, §5.4, §7.5–§7.7.7 | `Entity` (instance JSON keyed by attribute IDs, `__proto__` rejection, network-debugging keys, typed accessors); `codec`: encryption and decryption of every value type (LZ4 for compressed strings) with cipher versions 1/2/3, key-derivation contexts and attribute-path associated data, transfer aggregates as instances of their target type with maps-to IDs, the `1290→1298` / `1297/→1305/` canonicalisation, type defaults and error marking for undecryptable values, the repeat-rule end-value fix-up; `patch`: patch computation (values, reference lists, aggregates with recursion, add/remove and replace on reorder), patch-list encoding and application to cached instances |
 | `model` | §4.1, §6.3, App. C | Type models (kinds, value types, cardinalities, associations, transfer-aggregate mappings, system attributes), the built-in catalogue generated from Appendix C with `{M}` replaced by the deployment's mail namespace, the schema-distribution document and its hash (`schema`) |
 
 ## Not included
 
-Work in progress: the REST transport, entity encoding, authentication, key
-loading, the event channel, blob storage and the domain modules are not
+Work in progress: the REST transport, authentication, key loading, the event channel, blob storage and the domain modules are not
 written yet.
 
 ## Testing
