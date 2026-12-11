@@ -47,6 +47,7 @@ rand = "0.10.3"
 # used to feed RNGs into OpenPGP operations.
 rand08 = { package = "rand", version = "0.8.5" }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "query", "rustls", "http2", "cookies", "stream"] }
 # reqwest and rustls on the ring provider, for safe_email_bridge: its tests then
 # link on hosts where aws-lc-sys does not.

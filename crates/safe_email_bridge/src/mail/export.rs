@@ -1,0 +1,176 @@
+//! Exporting a mail as an RFC 5322 message (§12.6).
+
+use chrono::{TimeZone, Utc};
+
+use crate::crypto::random_bytes;
+use crate::encoding::b64;
+
+/// A display name and address.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Address {
+    pub name: String,
+    pub address: String,
+}
+
+/// An attachment to export.
+#[derive(Debug, Clone, Default)]
+pub struct ExportAttachment {
+    pub name: String,
+    pub mime_type: String,
+    pub content_id: Option<String>,
+    pub data: Vec<u8>,
+}
+
+/// The decrypted parts of a mail needed for export.
+#[derive(Debug, Clone, Default)]
+pub struct ExportMail {
+    /// The stored RFC 5322 header block, if any.
+    pub headers: Option<String>,
+    pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub subject: String,
+    pub sent_date_ms: i64,
+    pub body: String,
+    pub body_is_html: bool,
+    pub attachments: Vec<ExportAttachment>,
+}
+
+fn escape_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, ',' | '<' | '>' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn format_addresses(list: &[Address]) -> String {
+    list.iter()
+        .map(|a| if a.name.is_empty() { a.address.clone() } else { format!("{} <{}>", escape_name(&a.name), a.address) })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// RFC 2047 encoded word with UTF-8 and Base64.
+pub fn encoded_word(text: &str) -> String {
+    format!("=?UTF-8?B?{}?=", b64(text.as_bytes()))
+}
+
+/// `Ddd, D Mon YYYY HH:MM:SS +0000`.
+pub fn format_date(ms: i64) -> String {
+    Utc.timestamp_millis_opt(ms).single().unwrap_or_default().format("%a, %-d %b %Y %H:%M:%S +0000").to_string()
+}
+
+fn base64_lines(data: &[u8]) -> String {
+    let encoded = b64(data);
+    encoded.as_bytes().chunks(78).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("\r\n")
+}
+
+/// Keeps a MIME type token's safe characters only.
+fn clean_mime_type(mime: &str) -> String {
+    let token = mime.split([';', '"']).next().unwrap_or_default().trim();
+    let cleaned: String = token.chars().filter(|c| c.is_ascii_alphanumeric() || "/+-.".contains(*c)).collect();
+    if cleaned.contains('/') { cleaned } else { "application/octet-stream".into() }
+}
+
+/// Drops `Content-Type` headers (with their folded continuation lines) and any line with `boundary=`.
+fn reusable_headers(headers: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skipping = false;
+    for line in headers.split('\n').map(|l| l.trim_end_matches('\r')) {
+        if line.is_empty() {
+            continue;
+        }
+        let continuation = line.starts_with(' ') || line.starts_with('\t');
+        if !continuation {
+            skipping = line.to_ascii_lowercase().starts_with("content-type:");
+        }
+        if skipping || line.to_ascii_lowercase().contains("boundary=") {
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    out
+}
+
+/// Renders the mail as `message/rfc822` with CRLF line endings (§12.6).
+pub fn export_eml(mail: &ExportMail) -> String {
+    let boundary = format!("------------{}", crate::encoding::b64url(random_bytes(18)));
+    let mut lines: Vec<String> = match &mail.headers {
+        Some(h) if !h.trim().is_empty() => reusable_headers(h),
+        _ => {
+            let mut l = vec![format!("From: {}", format_addresses(std::slice::from_ref(&mail.from))), "MIME-Version: 1.0".to_string()];
+            for (name, list) in [("To", &mail.to), ("CC", &mail.cc), ("BCC", &mail.bcc)] {
+                if !list.is_empty() {
+                    l.push(format!("{name}: {}", format_addresses(list)));
+                }
+            }
+            l.push(format!("Subject: {}", encoded_word(&mail.subject)));
+            l.push(format!("Date: {}", format_date(mail.sent_date_ms)));
+            l
+        }
+    };
+    lines.push(format!("Content-Type: multipart/related; boundary=\"{boundary}\""));
+    lines.push(String::new());
+    lines.push(format!("--{boundary}"));
+    lines.push(format!("Content-Type: {}; charset=UTF-8", if mail.body_is_html { "text/html" } else { "text/plain" }));
+    lines.push("Content-Transfer-Encoding: base64".into());
+    lines.push(String::new());
+    lines.push(base64_lines(mail.body.as_bytes()));
+    for a in &mail.attachments {
+        let name = encoded_word(&a.name);
+        lines.push(format!("--{boundary}"));
+        lines.push(format!("Content-Type: {}; name=\"{name}\"", clean_mime_type(&a.mime_type)));
+        lines.push("Content-Transfer-Encoding: base64".into());
+        lines.push(format!("Content-Disposition: attachment; filename=\"{name}\""));
+        if let Some(cid) = &a.content_id {
+            lines.push(format!("Content-ID: <{cid}>"));
+        }
+        lines.push(String::new());
+        lines.push(base64_lines(&a.data));
+    }
+    lines.push(format!("--{boundary}--"));
+    lines.push(String::new());
+    lines.join("\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthesised_headers() {
+        let mail = ExportMail {
+            from: Address { name: "Doe, John <x>".into(), address: "john@example.org".into() },
+            to: vec![Address { name: "".into(), address: "a@example.org".into() }],
+            subject: "Grüße".into(),
+            sent_date_ms: 1_700_000_000_000,
+            body: "x".repeat(200),
+            attachments: vec![ExportAttachment { name: "a.txt".into(), mime_type: "text/plain\"; x".into(), content_id: Some("cid1".into()), data: b"hi".to_vec() }],
+            ..Default::default()
+        };
+        let eml = export_eml(&mail);
+        assert!(eml.starts_with("From: Doe\\, John \\<x\\> <john@example.org>\r\nMIME-Version: 1.0\r\nTo: a@example.org\r\n"));
+        assert!(eml.contains(&format!("Subject: =?UTF-8?B?{}?=\r\n", b64("Grüße".as_bytes()))));
+        assert!(eml.contains("Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n"));
+        assert!(eml.contains("Content-Type: text/plain; charset=UTF-8\r\n"));
+        assert!(eml.contains("Content-Type: text/plain; name=\"=?UTF-8?B?YS50eHQ=?=\""));
+        assert!(eml.contains("Content-ID: <cid1>\r\n"));
+        assert!(eml.lines().all(|l| l.trim_end_matches('\r').len() <= 998));
+        assert!(eml.split("\r\n").filter(|l| l.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)) && !l.is_empty()).all(|l| l.len() <= 78));
+        assert!(!eml.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn stored_headers_drop_content_type_and_boundary() {
+        let headers = "From: a@b.c\r\nContent-Type: multipart/mixed;\r\n\tboundary=\"old\"\r\nSubject: Hi\r\nX-Other: boundary=zzz\r\n";
+        let eml = export_eml(&ExportMail { headers: Some(headers.into()), body: "<p>x</p>".into(), body_is_html: true, ..Default::default() });
+        assert!(eml.starts_with("From: a@b.c\r\nSubject: Hi\r\nContent-Type: multipart/related; boundary="));
+        assert!(!eml.contains("old"));
+        assert!(eml.contains("Content-Type: text/html; charset=UTF-8"));
+    }
+}

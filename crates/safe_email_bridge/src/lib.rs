@@ -16,6 +16,8 @@
 //! * [`entities`]: load-and-decrypt, create with the active scheme, update with KDF-nonce assignment (§5, §7.5)
 //! * [`entity`]: instances, attribute encryption bound to type and path, patch lists (§4.3–§4.6, §5.4, §7.5, §7.6)
 //! * [`keys`]: user group key, memberships, admin-encrypted and former group keys, key pairs (§7.2, §7.8)
+//! * [`mail`]: mailbox, mail sets, mails, details, attachments, state changes, folders, inbox rules,
+//!   phishing markers, `.eml` export (§11, §12.6)
 //! * [`model`]: type models, the built-in Appendix C catalogue and the server schema document (§4.1, §6.3, App. C)
 //! * [`rest`]: the HTTP transport (headers, simple requests, `_body`, suspension, server time, size limits),
 //!   persistence operations and service invocation (§3, §5, §6.1)
@@ -30,6 +32,7 @@ pub mod events;
 mod error;
 pub mod ids;
 pub mod keys;
+pub mod mail;
 pub mod model;
 pub mod rest;
 
