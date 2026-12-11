@@ -20,6 +20,32 @@ use crate::{Error, Result};
 /// Rollout type that switches new writes to the AEAD scheme (Appendix A.17).
 pub const ROLLOUT_AEAD: u64 = 5;
 
+/// The key material of an existing instance, for transfer aggregates that must
+/// re-use it (e.g. a rename, §15.2).
+#[derive(Clone)]
+pub struct ExistingKey {
+    pub key: EncryptionKey,
+    pub owner_enc_session_key: Option<Vec<u8>>,
+    pub owner_key_version: u64,
+    pub kdf_nonce: Option<Vec<u8>>,
+}
+
+impl ExistingKey {
+    /// Copies the key fields onto a transfer aggregate of `model`.
+    pub fn apply(&self, model: &TypeModel, plain: &mut Entity) {
+        let s = model.system();
+        if let (Some(a), Some(k)) = (s.owner_enc_session_key, &self.owner_enc_session_key) {
+            plain.set_bytes(a, k);
+        }
+        if let Some(a) = s.owner_key_version {
+            plain.set_number(a, self.owner_key_version as i64);
+        }
+        if let (Some(a), Some(n)) = (s.kdf_nonce, &self.kdf_nonce) {
+            plain.set_bytes(a, n);
+        }
+    }
+}
+
 /// Encrypted-instance access for a logged-in user.
 pub struct EntityClient {
     keys: Arc<KeyChain>,
@@ -103,6 +129,51 @@ impl EntityClient {
             plain.set_bytes(a, &wrap_key(&current.key, &sk));
         }
         Ok(EncryptionKey::CbcSession(sk))
+    }
+
+    /// Session-key mode (§6.1): wraps `session_key` with the current key of
+    /// `owner_group` into the DTO or transfer aggregate and returns the key its
+    /// values are encrypted with.
+    pub async fn session_key_mode(&self, model: &TypeModel, plain: &mut Entity, owner_group: &str, session_key: &AesKey) -> Result<EncryptionKey> {
+        let current = self.keys.current_group_key(owner_group).await?;
+        let s = model.system();
+        if let Some(a) = s.owner_group {
+            plain.set_str(a, owner_group);
+        }
+        if let Some(a) = s.owner_enc_session_key {
+            plain.set_bytes(a, &wrap_key(&current.key, session_key));
+        }
+        if let Some(a) = s.owner_key_version {
+            plain.set_number(a, current.version as i64);
+        }
+        Ok(EncryptionKey::session(session_key.clone(), self.aead()))
+    }
+
+    /// The key an existing instance's values are encrypted with: its session key
+    /// when it has one, else the instance key from its KDF nonce (§7.5.5).
+    pub async fn existing_key(&self, model: &TypeModel, wire: &Entity) -> Result<ExistingKey> {
+        let owner_enc_session_key = wire.owner_enc_session_key(model)?;
+        let owner_key_version = wire.owner_key_version(model);
+        let kdf_nonce = wire.kdf_nonce(model)?;
+        let owner = wire.owner_group(model);
+        let key = match (&owner_enc_session_key, &kdf_nonce, owner.as_deref()) {
+            (None, Some(nonce), Some(owner)) if self.keys.is_member(owner) => EncryptionKey::instance(owner_key_version, &self.keys.group_key(owner, owner_key_version).await?, nonce),
+            _ => {
+                let resolved = self.keys.resolve_keys(model, wire).await?;
+                let sk = resolved.session_key().cloned().ok_or_else(|| Error::MissingKey("session key of the instance".into()))?;
+                EncryptionKey::session(sk, self.aead())
+            }
+        };
+        Ok(ExistingKey { key, owner_enc_session_key, owner_key_version, kdf_nonce })
+    }
+
+    /// Decrypts every instance of a list, paging through it in ascending order.
+    pub async fn load_all(&self, model: &TypeModel, list_id: &str) -> Result<Vec<Decrypted>> {
+        let mut out = Vec::new();
+        for wire in self.rest().load_all(model, list_id).await? {
+            out.push(self.decrypt(model, &wire).await?);
+        }
+        Ok(out)
     }
 
     /// Encrypts and creates an instance (§5.2); returns the generated element ID.

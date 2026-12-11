@@ -457,6 +457,24 @@ impl RestClient {
         Entity::list_from_wire(self.send_json(req).await?.unwrap_or(Value::Array(Vec::new())))
     }
 
+    /// Every element of a list, read in pages of 1000 from the smallest ID of the
+    /// list's ID type (§4.2, §5.1).
+    pub async fn load_all(&self, model: &TypeModel, list_id: &str) -> Result<Vec<Entity>> {
+        let custom = model.system().id.and_then(|a| model.value(a)).is_some_and(|v| v.value_type == crate::model::ValueType::CustomId);
+        let mut start = if custom { crate::ids::CUSTOM_MIN_ID } else { crate::ids::GENERATED_MIN_ID }.to_string();
+        let mut out = Vec::new();
+        loop {
+            let page = self.load_range(model, list_id, &start, MAX_RANGE_COUNT, false).await?;
+            let full = page.len() == MAX_RANGE_COUNT;
+            let last = page.last().and_then(|e| e.id_tuple(model)).map(|t| t.element_id);
+            out.extend(page);
+            match last {
+                Some(id) if full => start = id,
+                _ => return Ok(out),
+            }
+        }
+    }
+
     /// Loads several instances by ID, in requests of at most 100 (§5.1); missing ones are omitted.
     pub async fn load_multiple(&self, model: &TypeModel, list_id: Option<&str>, ids: &[String]) -> Result<Vec<Entity>> {
         let mut out = Vec::with_capacity(ids.len());

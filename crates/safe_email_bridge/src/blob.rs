@@ -300,6 +300,26 @@ impl BlobClient {
         Ok(out)
     }
 
+    /// Downloads and decrypts blobs with a token obtained elsewhere, e.g. from a
+    /// public share's token service (§15.3 "Open" step 3).
+    pub async fn download_with_token(&self, info: &BlobAccessInfo, blobs: &[BlobRef], session_key: &AesKey) -> Result<Vec<u8>> {
+        let mut archives: Vec<&str> = blobs.iter().map(|b| b.archive_id.as_str()).collect();
+        archives.dedup();
+        let mut fetched: HashMap<String, Vec<u8>> = HashMap::new();
+        for archive in archives {
+            let ids: Vec<String> = blobs.iter().filter(|b| b.archive_id == archive).map(|b| b.blob_id.clone()).collect();
+            for (id, data) in self.download_raw(info, archive, &ids).await? {
+                fetched.insert(crate::encoding::b64ext(id), data);
+            }
+        }
+        let mut out = Vec::new();
+        for b in blobs {
+            let data = fetched.get(&b.blob_id).ok_or_else(|| Error::malformed(format!("blob {} missing from download", b.blob_id)))?;
+            out.extend(decrypt_bytes(session_key, data, Legacy::Reject)?);
+        }
+        Ok(out)
+    }
+
     /// Reads blob element instances (e.g. mail details blobs) from a blob server (§10.7).
     pub async fn load_blob_elements(&self, model: &TypeModel, archive_id: &str, ids: &[String], data_type: ArchiveDataType) -> Result<Vec<Entity>> {
         let scope = ReadScope::Archive { archive_id: archive_id.to_string() };

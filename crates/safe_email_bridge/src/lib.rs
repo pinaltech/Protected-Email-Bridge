@@ -37,6 +37,7 @@ pub mod encoding;
 pub mod entities;
 pub mod entity;
 pub mod events;
+pub mod groups;
 mod error;
 pub mod ids;
 pub mod keys;

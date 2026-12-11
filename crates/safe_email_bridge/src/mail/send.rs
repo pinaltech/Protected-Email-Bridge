@@ -10,7 +10,9 @@ use crate::crypto::sym::{encrypt_bytes, wrap_key};
 use crate::entity::Entity;
 use crate::entity::codec::{EncryptionKey, encrypt_instance};
 use crate::ids::IdTuple;
+use crate::keys::KeyChain;
 use crate::keys::pairs::{CryptoProtocol, PublicKeys};
+use crate::rest::RestClient;
 use crate::rest::http::Method;
 use crate::{Error, Result};
 
@@ -83,6 +85,50 @@ pub struct SentMail {
     pub sent_ms: i64,
     pub sent_mail: Option<IdTuple>,
     pub send_job: Option<IdTuple>,
+}
+
+/// The current public keys for a mail address (§7.8.7); `None` for 404 (no internal recipient).
+pub async fn public_keys(rest: &RestClient, mail_address: &str) -> Result<Option<(u64, PublicKeys)>> {
+    let body = rest.dto("sys", 409, Entity::new().with(411, mail_address.trim().to_lowercase()).with(2468, "0"))?;
+    let req = rest.service_request(Method::Get, "sys", "publickeyservice", Some(409), Some(412));
+    match rest.service(req, Some(body)).await {
+        Ok(Some(out)) => Ok(Some((out.unsigned(415).unwrap_or(0), PublicKeys::from_public_key_get_out(&out)?))),
+        Ok(None) => Err(Error::malformed("empty public key response")),
+        Err(e) if e.status() == Some(404) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Internal recipient key data ({M}#527) for each address: the bucket key
+/// encrypted to the recipient's public key, hybrid-authenticated with the
+/// user's key pair where the recipient has a post-quantum key (§11.9). Also
+/// returns whether every recipient got the hybrid protocol. Addresses without
+/// public keys fail with [`Error::Recipients`].
+pub async fn internal_recipient_key_data(keys: &KeyChain, bucket_key: &AesKey, addresses: &[String]) -> Result<(Vec<Entity>, bool)> {
+    let sender_group = keys.user_group_id().to_string();
+    let (sender_version, sender_pair) = keys.current_key_pair(&sender_group).await?;
+    let mut out = Vec::new();
+    let mut all_hybrid = true;
+    let mut unresolved = Vec::new();
+    for address in addresses {
+        match public_keys(keys.rest(), address).await? {
+            None => unresolved.push(address.clone()),
+            Some((version, public)) => {
+                let (ct, protocol) = public.encrypt_key(bucket_key, sender_pair.x25519())?;
+                all_hybrid &= protocol == CryptoProtocol::Hybrid;
+                let mut e = Entity::new().with(529, address.clone()).with(531, version.to_string()).with(1352, (protocol as u8).to_string());
+                e.set_bytes(530, &ct);
+                if protocol == CryptoProtocol::Hybrid {
+                    e.set_number(1431, sender_version as i64);
+                }
+                out.push(e);
+            }
+        }
+    }
+    if !unresolved.is_empty() {
+        return Err(Error::Recipients(unresolved));
+    }
+    Ok((out, all_hybrid))
 }
 
 fn mail_address_ta(r: &Recipient) -> Entity {
@@ -177,15 +223,7 @@ impl MailClient<'_> {
 
     /// The current public keys for a mail address (§7.8.7); `None` for 404 (no internal recipient).
     pub async fn public_keys(&self, mail_address: &str) -> Result<Option<(u64, PublicKeys)>> {
-        let rest = self.entities.rest();
-        let body = rest.dto("sys", 409, Entity::new().with(411, mail_address.trim().to_lowercase()).with(2468, "0"))?;
-        let req = rest.service_request(Method::Get, "sys", "publickeyservice", Some(409), Some(412));
-        match rest.service(req, Some(body)).await {
-            Ok(Some(out)) => Ok(Some((out.unsigned(415).unwrap_or(0), PublicKeys::from_public_key_get_out(&out)?))),
-            Ok(None) => Err(Error::malformed("empty public key response")),
-            Err(e) if e.status() == Some(404) => Ok(None),
-            Err(e) => Err(e),
-        }
+        public_keys(self.entities.rest(), mail_address).await
     }
 
     /// Sends a draft (§11.8). Confidential drafts are encrypted to every
@@ -210,31 +248,13 @@ impl MailClient<'_> {
             attachment_data.push(e);
         }
 
-        let mut recipient_data = Vec::new();
-        let mut all_hybrid = true;
-        if let Some(bk) = &bucket_key {
-            let sender_group = self.entities.keys().user_group_id().to_string();
-            let (sender_version, sender_pair) = self.entities.keys().current_key_pair(&sender_group).await?;
-            let mut unresolved = Vec::new();
-            for r in details.to.iter().chain(&details.cc).chain(&details.bcc) {
-                match self.public_keys(&r.address).await? {
-                    None => unresolved.push(r.address.clone()),
-                    Some((version, public)) => {
-                        let (ct, protocol) = public.encrypt_key(bk, sender_pair.x25519())?;
-                        all_hybrid &= protocol == CryptoProtocol::Hybrid;
-                        let mut e = Entity::new().with(529, r.address.clone()).with(531, version.to_string()).with(1352, (protocol as u8).to_string());
-                        e.set_bytes(530, &ct);
-                        if protocol == CryptoProtocol::Hybrid {
-                            e.set_number(1431, sender_version as i64);
-                        }
-                        recipient_data.push(e);
-                    }
-                }
+        let (recipient_data, all_hybrid) = match &bucket_key {
+            Some(bk) => {
+                let addresses: Vec<String> = details.to.iter().chain(&details.cc).chain(&details.bcc).map(|r| r.address.clone()).collect();
+                internal_recipient_key_data(self.entities.keys(), bk, &addresses).await?
             }
-            if !unresolved.is_empty() {
-                return Err(Error::Recipients(unresolved));
-            }
-        }
+            None => (Vec::new(), true),
+        };
 
         let calendar = mail.method != 0;
         let mut params = Entity::new().with(1791, options.language.clone());

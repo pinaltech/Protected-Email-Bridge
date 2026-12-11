@@ -171,11 +171,29 @@ impl KeyChain {
         self.user_group_key.read().unwrap().clone()
     }
 
+    /// The user group membership (its group info is the user's own group info).
+    pub fn user_group_membership(&self) -> &Membership {
+        &self.user_group
+    }
+
     /// Replaces the memberships after the user record changed (e.g. a new shared group).
     pub fn update_memberships(&self, user: &Entity) -> Result<()> {
         let (_, others) = user_memberships(user)?;
         *self.memberships.write().unwrap() = others;
         Ok(())
+    }
+
+    /// Loads the user record (sys#84).
+    pub async fn load_user(&self) -> Result<Entity> {
+        let model = self.rest.models().require("sys", 84)?.clone();
+        self.rest.load(&model, None, &self.user_id).await
+    }
+
+    /// Reloads the user record and its memberships, e.g. after creating or joining a group.
+    pub async fn refresh_memberships(&self) -> Result<Entity> {
+        let user = self.load_user().await?;
+        self.update_memberships(&user)?;
+        Ok(user)
     }
 
     pub fn memberships(&self) -> Vec<Membership> {

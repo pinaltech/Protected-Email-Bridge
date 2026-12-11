@@ -481,7 +481,12 @@ i.e. to address a field inside an existing embedded aggregate, prefix with the a
    * If only the *order* changed, emit `replace` with all aggregates.
 5. If no patch results, the client SHOULD NOT send a request.
 
-When the AEAD scheme is active and the instance has no KDF nonce yet, the client MUST first obtain one via `POST /rest/sys/updatekdfnonceservice` (§7.5.3.2) and then encrypt patched values with the derived instance key.
+**Encryption of patched values:**
+
+* **AES-CBC scheme**: re-encrypt with the instance's session key, cipher version 1.
+* **AEAD scheme**: re-encrypt with the **instance key, cipher version 2**. This applies to every type, including instances whose other attributes were written with the session key (v1/v3), such as received mails. The instance key is derived from the **current** owner group key and the instance's KDF nonce. The group key version written into the ciphertext header (§7.3) identifies which key was used, so the instance's (final) owner key version attribute is not changed. A client that writes on behalf of a group whose current key it cannot load MAY instead use the key of the instance's owner key version. If the instance has no KDF nonce yet, the client MUST first obtain one via `POST /rest/sys/updatekdfnonceservice` (§7.5.3.2). The patch MUST NOT add or change the KDF nonce attribute itself; it is final and set by that service.
+
+As a result, one instance can hold ciphertexts of different versions. Receivers select the key per value from the ciphertext header (§7.5.5), and MUST NOT assume that all attributes of an instance share one cipher version.
 
 The server applies patches atomically and emits an UPDATE event carrying the patch (§9.3).
 
@@ -533,12 +538,65 @@ Encrypted **responses** are decrypted using one of: a session key the client sup
 { "applicationTypesHash": "<opaque>", "applicationTypesJson": "<JSON string>" }
 ```
 
-`applicationTypesJson` is itself a JSON string encoding a map `namespace → { "name", "version", "types": { type-id → type model } }`. A type model describes, for each type: `id`, `name`, `type` (kind), `encrypted`, `rootId`, `targetTypeId`, `values` (by attribute ID: `id`, `type`, `cardinality`, `encrypted`, `final`, `transferredAttributeId`) and `associations` (by attribute ID: `id`, `type`, `cardinality`, `refTypeId`, `dependency`, `final`). The content corresponds to Appendix C.
+`applicationTypesJson` is itself a JSON string. Its structure and spelling are normative (§6.4).
 
 The hash is computed as `B64( SHA256( UTF8(applicationTypesJson) )[0..5) )`, which lets a client verify a locally persisted copy against the hash announced by the server.
 
 Clients SHOULD cache this document keyed by the hash and refresh it whenever `app-types-hash` (§3.11) or the application-types hash carried in WebSocket messages (§9.2) changes. Concurrent refresh requests SHOULD be coalesced (≥ 1 s apart).
 
+### 6.4 Schema Document Format (normative)
+
+The decoded `applicationTypesJson` is a JSON object keyed by namespace name. Every namespace the client knows MUST be present; unknown namespaces are ignored.
+
+```json
+{
+  "sys": {
+    "name": "sys",
+    "version": "160",
+    "types": {
+      "84": {
+        "id": "84", "name": "User", "type": "ELEMENT_TYPE", "since": "1",
+        "versioned": "false", "encrypted": "false", "isPublic": "true",
+        "rootId": "A3N5cwBU", "targetTypeId": null,
+        "values": {
+          "91": { "id": "91", "name": "verifier", "type": "Bytes", "cardinality": "One",
+                  "encrypted": "false", "final": "true", "transferredAttributeId": null }
+        },
+        "associations": {
+          "95": { "id": "95", "name": "userGroup", "type": "AGGREGATION", "cardinality": "One",
+                  "refTypeId": "25", "dependency": null, "final": "true", "transferredAttributeId": null }
+        }
+      }
+    }
+  }
+}
+```
+
+(Values in the example are illustrative.)
+
+**Field encoding.** Receivers MUST accept:
+
+* numbers (`version`, `id`, `since`, `refTypeId`, `targetTypeId`, `transferredAttributeId`) as either JSON numbers or decimal strings; `targetTypeId`, `transferredAttributeId` and `dependency` MAY be `null`;
+* booleans (`versioned`, `encrypted`, `isPublic`, `final`) as JSON booleans or the strings `"true"` / `"false"` (any other string is false);
+* `name` and `rootId` as strings. `rootId` is the root-instance ID of §5.7.
+
+**Enumerated strings.** These are case-sensitive. A receiver MUST reject the whole document if it contains any other value:
+
+| Field | Allowed values |
+|---|---|
+| type `type` (kind) | `ELEMENT_TYPE`, `LIST_ELEMENT_TYPE`, `DATA_TRANSFER_TYPE`, `AGGREGATED_TYPE`, `BLOB_ELEMENT_TYPE` |
+| value `type` | `String`, `Number`, `Bytes`, `Date`, `Boolean`, `GeneratedId`, `CustomId`, `CompressedString` |
+| `cardinality` (values and associations) | `ZeroOrOne`, `One`, `Any` |
+| association `type` | `ELEMENT_ASSOCIATION`, `LIST_ASSOCIATION`, `LIST_ELEMENT_ASSOCIATION_GENERATED`, `LIST_ELEMENT_ASSOCIATION_CUSTOM`, `BLOB_ELEMENT_ASSOCIATION`, `AGGREGATION` |
+| association `dependency` | a namespace name (§3.2), or `null` for the same namespace |
+
+Appendix C uses descriptive renderings of these: "Element", "1", "0..1", "0..n", "embedded", "ref → …". Each maps one-to-one to the strings above.
+
+**Compatibility checks.** For attributes known to both client and server, the client SHOULD treat the server model as incompatible ("client too old") when:
+
+* a value the client considers encrypted is unencrypted on the server;
+* a value type changed in any way other than client Boolean → server Number, or client Number → server String;
+* an association with cardinality `One` in the client model is missing on the server.
 
 ---
 
@@ -738,9 +796,20 @@ To update an instance that has no nonce, the client calls `POST /rest/sys/update
 |---|---|
 | Instance created by owner, AES-CBC scheme | random session key, wrapped by owner group key (v1 values) |
 | Instance created by owner, AEAD scheme | instance key from owner group key + nonce (v2 values) |
-| Instance whose session key must be shared with other parties (mails, files, drafts, imports, alarms, shared data) | session key (v1 or v3 values) |
+| Instance whose session key must be shared with other parties (mails, files, drafts, imports, alarms, shared data), when the values are written **through a service** (draft, import, alarm, drive services) | session key (v1 or v3 values) |
+| **Any** persistent instance updated by PATCH (§5.4), including mails | AES-CBC scheme: session key (v1); AEAD scheme: instance key (v2) |
 | Service DTO in session-key mode | session key wrapped by owner group key (v1 or v3) |
 | Service DTO in instance-key mode | instance key (v2) |
+
+**Mail-related writes under the AEAD scheme:**
+
+| Write | Path | Cipher version |
+|---|---|---|
+| Create/update draft content (subject, body, recipients, attachments) | `draftservice` POST/PUT (§11.7) | 3 (session key) |
+| Change a received or sent mail's mutable encrypted fields: reply type [466] (set after replying/forwarding), list-unsubscribe [866] (cleared after a client-side unsubscribe) | PATCH `/rest/{M}/mail/{listId}/{id}` | 2 (instance key) |
+| Read/unread, move, labels, delete | services (§11.6) | no encrypted values |
+| Imported mails | `importmailservice` (§12.5) | 2 (instance-key mode) |
+| Encryption auth status, key verification state | `updatesessionkeysservice` (§7.7.2) | 1 (`v1(mailSK, …)`) |
 
 Decryption selects the key purely from the ciphertext version: v0/v1/v3 require the session key; v2 requires either the instance key (if provided by a permission) or the owner group key of the indicated version plus the instance's KDF nonce.
 
@@ -2441,6 +2510,8 @@ All services are invoked at `<api-origin>/rest/<namespace>/<service>`. "In" is t
 | GET | `/rest/base/applicationtypesservice` | — | — |
 
 ## Appendix C. Data Model Catalogue (normative)
+
+Kind, Type, Card and association Kind are descriptive renderings of the schema-document strings defined in §6.4 (e.g. "Element" = `ELEMENT_TYPE`, "0..1" = `ZeroOrOne`, "embedded" = `AGGREGATION`).
 
 Each entry lists: the numeric type identifier, a descriptive title, the type kind, the REST resource segment (for persistent types), the schema version in which the namespace is currently published, and whether the type carries encrypted attributes.
 
