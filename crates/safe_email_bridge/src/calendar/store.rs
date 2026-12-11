@@ -239,7 +239,7 @@ impl<'a> CalendarClient<'a> {
             Some(t) => t.to_vec(),
             None => own.iter().filter_map(|a| a.trigger).collect(),
         };
-        self.delete_alarms(stored, &own).await?;
+        // The event changes first, so that a failed write leaves the old alarms in place.
         let recreate = event.start_ms != stored.event.start_ms || is_long_event(&event) != is_long_event(&stored.event);
         let id = if recreate {
             let model = self.model("M", 933)?;
@@ -257,6 +257,7 @@ impl<'a> CalendarClient<'a> {
             self.entities.update(&model, &stored.wire, &modified).await?;
             stored.id.clone()
         };
+        self.delete_alarms(stored, &own).await?;
         self.save_alarms(&id, &event, &triggers).await?;
         Ok(id)
     }
