@@ -238,6 +238,16 @@ impl TypeModel {
         assoc.dependency.as_deref().unwrap_or(&self.app)
     }
 
+    /// The REST resource segment (§3.1): the lower-cased type name without separators.
+    pub fn resource_name(&self) -> String {
+        self.name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase()
+    }
+
+    /// The `dv` header (§3.3): the first namespace other than the type's own that an association points into.
+    pub fn dependency_namespace(&self) -> Option<&str> {
+        self.associations.values().find_map(|a| a.dependency.as_deref())
+    }
+
     /// Whether any value is encrypted (the "Encrypted" flag of Appendix C covers only the type's own values).
     pub fn has_encrypted_values(&self) -> bool {
         self.values.values().any(|v| v.encrypted)
@@ -295,6 +305,7 @@ impl TypeModels {
             let mut types = HashMap::new();
             for (_, mut t) in ns.types {
                 t.app = app.clone();
+                t.name = t.name.replace(MAIL_NAMESPACE_PLACEHOLDER, mail_namespace);
                 if t.root_id.is_empty() {
                     t.root_id = root_instance_id(&app, t.id as u16);
                 }
@@ -380,6 +391,10 @@ mod tests {
         assert_eq!(bucket.dependency.as_deref(), Some("sys"));
         assert_eq!(m.resolve(mail, bucket).unwrap().id, 2043);
         assert_eq!(mail.root_id, root_instance_id("tutanota", 97));
+        assert_eq!(mail.resource_name(), "mail");
+        assert_eq!(mail.dependency_namespace(), Some("sys"));
+        assert_eq!(m.require("tutanota", 216).unwrap().resource_name(), "tutanotaproperties");
+        assert_eq!(m.require("sys", 14).unwrap().resource_name(), "groupinfo");
     }
 
     #[test]

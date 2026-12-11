@@ -11,6 +11,8 @@
 //!   RSA, X25519, ML-KEM-1024, the hybrid KEM, Ed25519 identity signatures, LZ4, MurmurHash3, TOTP (§7, §4.6, §8.4)
 //! * [`entity`]: instances, attribute encryption bound to type and path, patch lists (§4.3–§4.6, §5.4, §7.5, §7.6)
 //! * [`model`]: type models, the built-in Appendix C catalogue and the server schema document (§4.1, §6.3, App. C)
+//! * [`rest`]: the HTTP transport (headers, simple requests, `_body`, suspension, server time, size limits),
+//!   persistence operations and service invocation (§3, §5, §6.1)
 
 pub mod crypto;
 pub mod encoding;
@@ -18,5 +20,6 @@ pub mod entity;
 mod error;
 pub mod ids;
 pub mod model;
+pub mod rest;
 
 pub use error::{Error, Result, StatusError, StatusKind};

@@ -48,8 +48,12 @@ rand = "0.10.3"
 rand08 = { package = "rand", version = "0.8.5" }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "query", "rustls", "http2", "cookies", "stream"] }
+# reqwest and rustls on the ring provider, for safe_email_bridge: its tests then
+# link on hosts where aws-lc-sys does not.
+reqwest-ring = { package = "reqwest", version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2"] }
 rsa = { version = "0.10.0", default-features = false, features = ["std"] }
 rustls = "0.23"
+rustls-ring = { package = "rustls", version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 rustls-webpki = { version = "0.103", features = ["aws-lc-rs"] }
 serde = { version = "1.0.229", features = ["derive"] }

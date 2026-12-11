@@ -12,12 +12,17 @@ protocol described in `SPECIFICATION_SAFE.md`.
 | `ids` | §4.2, §5.7, §8.3 | Generated IDs (layout, synthetic IDs from timestamps), custom IDs, aggregate IDs, mail-set entry IDs, key-version IDs, root-instance IDs, session IDs from access tokens, `IdTuple` |
 | `crypto` | §7, §4.6, §8.4, §11.12, §15.3 | `AesKey`; ciphertext versions 0–3 and key wrapping (`sym`); BLAKE3 instance keys and AEAD sub-keys, bcrypt/Argon2id passphrase keys and verifiers, key MACs, the user distribution key, drive share keys (`kdf`); RSA-2048 key encoding and OAEP (`rsa`); X25519, ML-KEM-1024 encodings and the hybrid KEM (`pq`); Ed25519 identity keys and public-key signatures (`identity`); LZ4 raw blocks (`lz4`); MurmurHash3 (`murmur`); TOTP and Base32 (`totp`) |
 | `entity` | §4.3–§4.6, §5.4, §7.5–§7.7.7 | `Entity` (instance JSON keyed by attribute IDs, `__proto__` rejection, network-debugging keys, typed accessors); `codec`: encryption and decryption of every value type (LZ4 for compressed strings) with cipher versions 1/2/3, key-derivation contexts and attribute-path associated data, transfer aggregates as instances of their target type with maps-to IDs, the `1290→1298` / `1297/→1305/` canonicalisation, type defaults and error marking for undecryptable values, the repeat-rule end-value fix-up; `patch`: patch computation (values, reference lists, aggregates with recursion, add/remove and replace on reorder), patch-list encoding and application to cached instances |
+| `rest` | §3, §5, §6.1 | `HttpClient` trait (bundled `HttpsClient`: reqwest over rustls/ring with the platform verifier), `RestClient`: `accessToken`/`v`/`dv`/`cv`/`cp`/`Client-Name`/`Network-Debugging` headers, simple requests with query parameters, `_body` for GET services, suspension on 429/503 with `Retry-After`/`Suspension-Time` (wait and replay, or fail), server clock from `Date`, `app-types-hash` tracking, request-size limits, binary timeouts, status errors with `Error-Id`/`Precondition`; load, range, load-multiple (batches of 100), create, create-multiple (413 halving, single creates with fresh keys at ≤ 20), PATCH, delete, delete-multiple, root instances |
 | `model` | §4.1, §6.3, App. C | Type models (kinds, value types, cardinalities, associations, transfer-aggregate mappings, system attributes), the built-in catalogue generated from Appendix C with `{M}` replaced by the deployment's mail namespace, the schema-distribution document and its hash (`schema`) |
 
 ## Not included
 
-Work in progress: the REST transport, authentication, key loading, the event channel, blob storage and the domain modules are not
+Work in progress: authentication, key loading, the event channel, blob storage and the domain modules are not
 written yet.
+
+TLS uses rustls with the ring provider, which lacks hybrid post-quantum key
+exchange; aws-lc would provide it but does not link on every build host. The
+transport is pluggable through `rest::http::HttpClient`.
 
 ## Testing
 
