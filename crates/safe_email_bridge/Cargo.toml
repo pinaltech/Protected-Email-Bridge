@@ -14,6 +14,7 @@ base64.workspace = true
 bcrypt.workspace = true
 blake3.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 cbc.workspace = true
 ctr.workspace = true
 curve25519-dalek.workspace = true
