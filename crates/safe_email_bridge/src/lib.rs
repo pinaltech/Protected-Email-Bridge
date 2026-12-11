@@ -8,19 +8,20 @@
 //! * [`auth`]: salt, sessions, second factors, post-login checks, persistent sessions, logout, password change,
 //!   KDF migration, recovery codes, external mailboxes (§8)
 //! * [`blob`]: blob access tokens, chunk encryption, uploads with server fallback, downloads, blob elements (§10)
-//! * [`drive`]: public share links: share keys, passwords, link format, create and open (§15.3)
-//! * [`encoding`]: B64 / B64URL / B64EXT and length-prefixed byte arrays (§1.5, §4.2, §7.8.3)
-//! * [`events`]: event-channel URL, message parsing, batch bookkeeping, close-code policy, WebSocket connection (§9)
-//! * [`ids`]: generated, custom, aggregate, mail-set-entry, key-version, root-instance and session IDs (§4.2, §5.7, §8.3)
 //! * [`calendar`]: event IDs, UIDs, the event model, alarm triggers, iCalendar export and import (§13, §17.4)
 //! * [`contacts`]: the contact model and vCard export/import (§14)
 //! * [`crypto`]: ciphertext versions 0–3, key wrapping, AEAD sub-keys, password KDFs, key MACs,
 //!   RSA, X25519, ML-KEM-1024, the hybrid KEM, Ed25519 identity signatures, LZ4, MurmurHash3, TOTP (§7, §4.6, §8.4)
+//! * [`drive`]: public share links: share keys, passwords, link format, create and open (§15.3)
+//! * [`encoding`]: B64 / B64URL / B64EXT and length-prefixed byte arrays (§1.5, §4.2, §7.8.3)
 //! * [`entities`]: load-and-decrypt, create with the active scheme, update with KDF-nonce assignment (§5, §7.5)
 //! * [`entity`]: instances, attribute encryption bound to type and path, patch lists (§4.3–§4.6, §5.4, §7.5, §7.6)
-//! * [`keys`]: user group key, memberships, admin-encrypted and former group keys, key pairs (§7.2, §7.8)
+//! * [`events`]: event-channel URL, message parsing, batch bookkeeping, close-code policy, WebSocket connection (§9)
+//! * [`ids`]: generated, custom, aggregate, mail-set-entry, key-version, root-instance and session IDs (§4.2, §5.7, §8.3)
+//! * [`keys`]: user group key, memberships, admin-encrypted and former group keys, key pairs,
+//!   session-key resolution (§7.2, §7.7, §7.8)
 //! * [`mail`]: mailbox, mail sets, mails, details, attachments, state changes, folders, inbox rules,
-//!   phishing markers, `.eml` export (§11, §12.6)
+//!   phishing markers, `.eml` export, drafts and sending (§11, §12.6)
 //! * [`model`]: type models, the built-in Appendix C catalogue and the server schema document (§4.1, §6.3, App. C)
 //! * [`push`]: SSE lines and back-off, missed notifications, alarm-notification decryption (§17)
 //! * [`rest`]: the HTTP transport (headers, simple requests, `_body`, suspension, server time, size limits),
