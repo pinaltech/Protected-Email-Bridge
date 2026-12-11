@@ -505,6 +505,80 @@ impl<'a> MailClient<'a> {
         self.post(Method::Delete, "mailfolderservice", 458, None, b).await.map(|_| ())
     }
 
+    /// Creates a label (§11.2, `managelabelservice`) with a label transfer aggregate; returns its ID.
+    pub async fn create_label(&self, mail_group: &str, name: &str, color: Option<&str>, parent: Option<&IdTuple>) -> Result<IdTuple> {
+        let ta_model = self.model(2088)?;
+        let mut ta = Entity::new().with(2094, name);
+        ta.set_opt_str(2096, color);
+        ta.set_ref_tuples(2095, parent.map(std::slice::from_ref).unwrap_or_default());
+        let key = self.entities.new_instance_key(&ta_model, &mut ta, mail_group).await?;
+        let ta = encrypt_instance(self.entities.models(), &ta_model, &ta, Some(&key))?;
+        let mut b = Entity::new().with(1488, mail_group);
+        b.set_aggregates(2098, vec![ta]);
+        let out = self.post(Method::Post, "managelabelservice", 1484, Some(1490), b).await?.ok_or_else(|| Error::malformed("empty create label response"))?;
+        out.single_ref_tuple(1492).ok_or_else(|| Error::malformed("create label response without label"))
+    }
+
+    /// Changes a label's name and colour (§11.2), re-using its key material.
+    pub async fn update_label(&self, wire: &Entity, name: &str, color: Option<&str>) -> Result<()> {
+        let model = self.model(429)?;
+        let id = wire.id_tuple(&model).ok_or_else(|| Error::malformed("label without ID"))?;
+        let existing = self.entities.existing_key(&model, wire).await?;
+        let ta_model = self.model(2080)?;
+        let mut ta = Entity::new().with(2085, name);
+        ta.set_opt_str(2087, color);
+        ta.set_ref_tuples(2086, wire.ref_tuples(439).as_slice());
+        existing.apply(&ta_model, &mut ta);
+        let ta = encrypt_instance(self.entities.models(), &ta_model, &ta, Some(&existing.key))?;
+        let mut b = Entity::new();
+        b.set_ref_tuples(1498, std::slice::from_ref(&id)).set_aggregates(2097, vec![ta]);
+        self.post(Method::Put, "managelabelservice", 1493, None, b).await.map(|_| ())
+    }
+
+    /// Deletes a label (§11.2).
+    pub async fn delete_label(&self, label: &IdTuple) -> Result<()> {
+        let mut b = Entity::new();
+        b.set_ref_tuples(1502, std::slice::from_ref(label));
+        self.post(Method::Delete, "managelabelservice", 1500, None, b).await.map(|_| ())
+    }
+
+    /// One-click unsubscribe through the server with the `List-Unsubscribe` POST link (§11.6).
+    pub async fn unsubscribe(&self, mail: &IdTuple, post_link: &str) -> Result<()> {
+        let mut b = Entity::new().with(871, post_link);
+        b.set_ref_tuples(869, std::slice::from_ref(mail));
+        self.post(Method::Post, "listunsubscribeservice", 867, None, b).await.map(|_| ())
+    }
+
+    /// Loads one mail with its keys.
+    pub async fn mail(&self, id: &IdTuple) -> Result<(Mail, ResolvedKeys)> {
+        let model = self.model(97)?;
+        let wire = self.entities.rest().load(&model, Some(&id.list_id), &id.element_id).await?;
+        self.decrypt_mail(&wire).await
+    }
+
+    /// Loads mails by ID, grouped per mail list; missing ones are omitted.
+    pub async fn mails(&self, ids: &[IdTuple]) -> Result<Vec<(Mail, ResolvedKeys)>> {
+        let model = self.model(97)?;
+        let mut by_list: HashMap<&str, Vec<String>> = HashMap::new();
+        for t in ids {
+            by_list.entry(&t.list_id).or_default().push(t.element_id.clone());
+        }
+        let mut out = Vec::new();
+        for (list, ids) in by_list {
+            for wire in self.entities.rest().load_multiple(&model, Some(list), &ids).await? {
+                out.push(self.decrypt_mail(&wire).await?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The mails referenced by every entry of a mail set, newest first.
+    pub async fn mail_set_mail_ids(&self, set: &MailSet) -> Result<Vec<IdTuple>> {
+        let model = self.model(1450)?;
+        let entries = self.entities.rest().load_all(&model, &set.entries).await?;
+        Ok(entries.iter().rev().filter_map(|e| e.single_ref_tuple(1456)).collect())
+    }
+
     /// Renames a folder or label by patching its name (§11.2).
     pub async fn rename_mail_set(&self, wire: &Entity, name: &str) -> Result<()> {
         let model = self.model(429)?;
