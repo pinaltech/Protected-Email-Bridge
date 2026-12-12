@@ -77,6 +77,9 @@ pub struct ReceivedInvitation {
     pub group_type: Option<GroupType>,
 }
 
+/// A wrapped group-info session key and, if any, the wrapped instance key with its version.
+type WrappedGroupInfoKeys = (Vec<u8>, Option<(Vec<u8>, u64)>);
+
 /// Keys of a group info (sys#14): its session key and, under the AEAD scheme,
 /// its instance key with the owner key version it derives from.
 #[derive(Default)]
@@ -86,10 +89,12 @@ struct GroupInfoKeys {
 }
 
 impl GroupInfoKeys {
-    /// Session key and instance key wrapped with `key`; the session-key field is
-    /// mandatory on the wire, so a group info without one sends empty bytes.
-    fn wrapped(&self, key: &AesKey) -> (Vec<u8>, Option<(Vec<u8>, u64)>) {
-        (self.session_key.as_ref().map(|sk| wrap_key(key, sk)).unwrap_or_default(), self.instance_key.as_ref().map(|(v, ik)| (wrap_key(key, ik), *v)))
+    /// Session key and instance key wrapped with `key`. Group infos get a
+    /// session key at creation and the wire field is mandatory, so a missing
+    /// one fails the invitation (§14.5).
+    fn wrapped(&self, key: &AesKey) -> Result<WrappedGroupInfoKeys> {
+        let sk = self.session_key.as_ref().ok_or_else(|| Error::MissingKey("group info session key".into()))?;
+        Ok((wrap_key(key, sk), self.instance_key.as_ref().map(|(v, ik)| (wrap_key(key, ik), *v))))
     }
 }
 
@@ -183,8 +188,8 @@ impl<'a> GroupClient<'a> {
         let shared = keys.current_group_key(shared_group).await?;
         let shared_info = membership.group_info.as_ref().ok_or_else(|| Error::malformed("membership without group info"))?;
         let inviter_info = keys.user_group_membership().group_info.clone().ok_or_else(|| Error::malformed("user group membership without group info"))?;
-        let (inviter_sk, inviter_ik) = self.group_info_keys(&inviter_info).await?.wrapped(&shared.key);
-        let (shared_sk, shared_ik) = self.group_info_keys(shared_info).await?.wrapped(&shared.key);
+        let (inviter_sk, inviter_ik) = self.group_info_keys(&inviter_info).await?.wrapped(&shared.key)?;
+        let (shared_sk, shared_ik) = self.group_info_keys(shared_info).await?.wrapped(&shared.key)?;
 
         let invitation_key = AesKey::generate();
         let bucket_key = AesKey::generate();
@@ -246,7 +251,7 @@ impl<'a> GroupClient<'a> {
         let keys = self.entities.keys();
         let user_key = keys.user_group_key();
         let info = keys.user_group_membership().group_info.clone().ok_or_else(|| Error::malformed("user group membership without group info"))?;
-        let (info_sk, info_ik) = self.group_info_keys(&info).await?.wrapped(&invitation.shared_group_key);
+        let (info_sk, info_ik) = self.group_info_keys(&info).await?.wrapped(&invitation.shared_group_key)?;
         let mut put = Entity::new();
         put.set_bytes(1013, &wrap_key(&user_key.key, &invitation.shared_group_key))
             .set_number(1418, user_key.version as i64)
@@ -297,6 +302,17 @@ mod tests {
 
     fn bytes(v: &Value) -> Vec<u8> {
         b64_decode(v.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn group_info_without_session_key_is_refused() {
+        let key = AesKey::generate();
+        let keys = GroupInfoKeys { session_key: None, instance_key: Some((0, AesKey::generate())) };
+        assert!(matches!(keys.wrapped(&key), Err(Error::MissingKey(_))));
+        let sk = AesKey::generate();
+        let (wrapped, ik) = GroupInfoKeys { session_key: Some(sk.clone()), instance_key: None }.wrapped(&key).unwrap();
+        assert_eq!(unwrap_key(&key, &wrapped, Legacy::Reject).unwrap(), sk);
+        assert!(ik.is_none());
     }
 
     fn json_response(v: Value) -> HttpResponse {

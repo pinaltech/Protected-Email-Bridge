@@ -162,6 +162,7 @@ async fn admin_password_reset_and_push_identifier() {
     let stored = pushes.lock().unwrap()["N0"].clone();
     assert_eq!(unwrap_key(&f.ugk, &b64_decode(stored["1497"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), reg.session_key);
     assert_eq!((stored["630"].as_str(), stored["632"].as_str(), stored["633"].as_str()), (Some("UG"), Some("3"), Some("device-1")));
+    assert_eq!((stored["631"].as_str(), stored["1029"].as_str(), stored["2426"].as_str()), (Some("0"), Some("UG"), Some("1")));
     let d = decrypt_instance(&models, models.require("sys", 625).unwrap(), &Entity::from_wire(stored).unwrap(), &KeyMaterial::session(reg.session_key.clone()));
     assert_eq!(d.entity.str(1498), Some("Laptop"));
     f.stub.on(Method::Post, "/rest/sys/updatekdfnonceservice", |_| json_response(json!({"2756": "0", "2757": b64([5u8; 32])})));

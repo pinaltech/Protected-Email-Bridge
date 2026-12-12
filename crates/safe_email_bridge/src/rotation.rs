@@ -557,7 +557,11 @@ impl<'a> KeyRotation<'a> {
     /// of §7.10.1. 401 and 423 abort the attempt; it is retried at a later login.
     pub async fn process(&self, rollouts: &[u64]) -> Result<RotationReport> {
         let mut report = RotationReport::default();
-        match self.process_inner(rollouts, &mut report).await {
+        let result = self.process_inner(rollouts, &mut report).await;
+        for group in &report.rotated {
+            self.keys().note_rotated(group);
+        }
+        match result {
             Err(e) if is_lock_or_auth(&e) => {
                 report.aborted = true;
                 Ok(report)

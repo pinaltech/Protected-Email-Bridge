@@ -162,6 +162,7 @@ async fn single_admin_rotation_and_macs_for_other_users() {
 
     let report = KeyRotation::new(&p.entities, Some(&pk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap();
     assert_eq!(report.rotated, vec!["AG".to_string(), "UG".to_string()]);
+    assert!(p.entities.keys().rotated_here("AG") && p.entities.keys().rotated_here("UG"));
     let body = last(&posted);
     let user_data = &body["2367"][0];
     let new_ugk = unwrap_key(&pk, &bytes(&user_data["2354"]), Legacy::Reject).unwrap();
@@ -198,6 +199,7 @@ async fn multi_admin_rotation_reaches_the_other_admin() {
     let put = record(&p.stub, Method::Put, "/rest/sys/admingroupkeyrotationservice", Value::Null);
     let report = KeyRotation::new(&p.entities, Some(&pk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap();
     assert!(report.published_distribution_key && report.rotated.is_empty());
+    assert!(!p.entities.keys().rotated_here("UG"));
     let dist = last(&put);
     let own_dist = AsymmetricKeyPair::decrypt(&Entity::from_wire(dist["2539"][0].clone()).unwrap(), &distribution_pair_key(&pk, "AG", "UG", 0, 0), 0).unwrap();
     assert!(verify_key_mac(&agk, key_mac_domain::ADMIN_DIST_KEY_PAIR, &rotation_salt::admin_distribution("AG", "UG", 0, 0), &pq_mac_data(&own_dist.public_keys()).unwrap(), &bytes(&dist["2538"][0]["2481"])));

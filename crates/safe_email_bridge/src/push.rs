@@ -27,12 +27,15 @@ pub enum PushServiceType {
     Sse = 3,
 }
 
-/// Apps a push identifier belongs to. The spec names mail and calendar without
-/// codes (§17.1); 0 and 1 are assumed.
+/// Apps a push identifier belongs to (Appendix A.48a). Not the app codes of
+/// account creation (§17.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushApp {
-    Mail = 0,
-    Calendar = 1,
+    /// Combined web/desktop client.
+    Combined = 0,
+    Mail = 1,
+    Calendar = 2,
+    Drive = 3,
 }
 
 /// A registered push identifier (§17.1): its ID and the session key the device

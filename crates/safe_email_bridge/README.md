@@ -94,20 +94,18 @@ any type of Appendix C; the items below have no dedicated API yet.
 * The leader's persisted shortcut for public permissions (§7.7.4). The
   encryption-auth status needs `GatewaySettings::system_sender_address` (a
   deployment constant) for non-confidential hybrid mail; without it the status is
-  left undecided. "RSA despite PQ keys" is reported whenever the recipient
-  group's current key pair is post-quantum: the spec's "never rotated" condition
-  cannot hold for a mail that still decrypts with RSA.
+  left undecided.
 * Inbox processing runs no client spam classifier (§11.11 step 3); the feature
   vector is sent empty.
-* Push identifier apps: the spec names mail and calendar without codes; 0 and 1
-  are assumed.
 * Account registration (§8.11).
 * Mail: external password-protected recipients and replies from external users
   (§11.10), custom and company signatures (§11.14), IMAP migration from other
   providers (§12.4), and deduplicated imported attachments (§12.5).
-* Calendar: the alarm service has no response, so `store` relies on the server
-  to add the new user alarm infos to the event (§17.4) and deletes the user's
-  old alarm infos itself. Recurrence expansion stops at 2100.
+* Calendar: the server links new user alarm infos into the event (§17.4,
+  inferred from the reference client); on an update `store` also deletes the
+  user's old alarm infos itself, which the server would otherwise do. A new
+  device does not schedule existing alarms locally. Recurrence expansion stops
+  at 2100.
 * Contacts: photos (§14.2).
 * Drive: moves that also rename (rename first), and following copy and delete
   operations to completion (watch `operationStatusUpdate` on the event channel).
@@ -123,7 +121,9 @@ any type of Appendix C; the items below have no dedicated API yet.
   no starred state: `\Flagged` and keywords are local, as are `\Answered` and
   `$Forwarded` set by the client (the service sets the reply type itself).
   APPEND answers without a UID when the import is not processed within
-  `GatewaySettings::import_wait`; the mail then arrives through sync.
+  `GatewaySettings::import_wait`; the mail then arrives through sync. A
+  front-end must therefore not advertise UIDPLUS (RFC 4315). File imports carry
+  no source ID, so the UID cannot be matched up later.
 * **Gateway sending.** Mail to any recipient without public keys is sent
   non-confidentially (the server renders it, §12.2); password-protected
   external delivery (§11.10) is not offered.

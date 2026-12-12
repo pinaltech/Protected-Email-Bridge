@@ -36,9 +36,11 @@ impl MailClient<'_> {
             BucketKeySource::Group | BucketKeySource::Public { protocol: CryptoProtocol::Symmetric, .. } => EncryptionAuthStatus::AesNoAuthentication,
             BucketKeySource::Public { protocol: CryptoProtocol::Rsa, .. } => {
                 let owner = mail.owner_group.as_deref().ok_or_else(|| Error::malformed("mail without owner group"))?;
-                // A recipient that can be reached with post-quantum keys should not get RSA mail.
-                match self.entities.keys().current_key_pair(owner).await?.1.as_ref() {
-                    AsymmetricKeyPair::Pq(_) => EncryptionAuthStatus::RsaDespitePq,
+                // A recipient that can be reached with post-quantum keys should not get RSA mail,
+                // unless this client just rotated to them and the sender used the old key (§7.8.6).
+                let keys = self.entities.keys();
+                match keys.current_key_pair(owner).await?.1.as_ref() {
+                    AsymmetricKeyPair::Pq(_) if !keys.rotated_here(owner) => EncryptionAuthStatus::RsaDespitePq,
                     _ => EncryptionAuthStatus::RsaNoAuthentication,
                 }
             }

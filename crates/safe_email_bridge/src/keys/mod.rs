@@ -6,7 +6,7 @@ pub mod identity;
 pub mod pairs;
 pub mod resolve;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::crypto::sym::{Legacy, unwrap_key};
@@ -161,6 +161,7 @@ pub struct KeyChain {
     key_pairs: Mutex<HashMap<(String, u64), Arc<AsymmetricKeyPair>>>,
     /// `Kdist` for the next user group key version (§7.10.10), derived at login.
     distribution_key: Mutex<Option<(u64, AesKey)>>,
+    rotated_here: Mutex<HashSet<String>>,
 }
 
 impl KeyChain {
@@ -188,6 +189,7 @@ impl KeyChain {
             keys: Mutex::new(HashMap::new()),
             key_pairs: Mutex::new(HashMap::new()),
             distribution_key: Mutex::new(None),
+            rotated_here: Mutex::new(HashSet::new()),
         };
         chain.keys.lock().unwrap().insert((chain.user_group.group.clone(), version), ugk);
         chain
@@ -362,6 +364,16 @@ impl KeyChain {
         self.remember(&self.user_group.group, key.version, &key.key);
         *self.user_group_key.write().unwrap() = key;
         *self.distribution_key.lock().unwrap() = None;
+    }
+
+    /// Records that this client rotated `group`'s key during this login (§7.8.6).
+    pub fn note_rotated(&self, group: &str) {
+        self.rotated_here.lock().unwrap().insert(group.to_string());
+    }
+
+    /// Whether this client rotated `group`'s key during this login.
+    pub fn rotated_here(&self, group: &str) -> bool {
+        self.rotated_here.lock().unwrap().contains(group)
     }
 
     /// Keeps `Kdist` for the next user group key version (§7.10.10); the session derives it at login.
