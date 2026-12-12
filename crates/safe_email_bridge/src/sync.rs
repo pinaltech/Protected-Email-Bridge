@@ -267,6 +267,7 @@ impl Synchroniser {
                     }
                     Ok(Some((EventMessage::LeaderStatus(leader), _))) => {
                         self.leader.store(leader, Ordering::Relaxed);
+                        self.ctx.entities.keys().set_persist_public_shortcuts(leader);
                         if leader {
                             self.process_inboxes().await;
                         }

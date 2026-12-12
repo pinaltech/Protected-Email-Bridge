@@ -287,9 +287,30 @@ impl KeyChain {
             let Some(bp) = bps.iter().find(|bp| bp.string(bucket_permission::OWNER_GROUP) == owner) else { continue };
             let bucket_key = self.bucket_permission_key(bp, t == PermissionType::External as u64).await?;
             let sk = unwrap_key(&bucket_key, &besk, Legacy::Reject)?;
+            if t == PermissionType::Public as u64
+                && self.persists_public_shortcuts()
+                && let Err(e) = self.persist_public_shortcut(p, bp, &owner, &sk).await
+            {
+                tracing::warn!("persisting a public permission's session key: {e}");
+            }
             return Ok(Some(sk));
         }
         Ok(None)
+    }
+
+    /// The leader's symmetric shortcut for a public permission (§7.7.4): the
+    /// session key wrapped with the permission owner's current group key, so
+    /// later reads need no private key operation.
+    async fn persist_public_shortcut(&self, permission: &Entity, bucket_permission: &Entity, owner: &str, session_key: &AesKey) -> Result<()> {
+        let models = self.rest().models().clone();
+        let pid = permission.id_tuple(models.require("sys", 132)?).ok_or_else(|| Error::malformed("permission without ID"))?;
+        let bid = bucket_permission.id_tuple(models.require("sys", 118)?).ok_or_else(|| Error::malformed("bucket permission without ID"))?;
+        let key = self.current_group_key(owner).await?;
+        let mut body = Entity::new();
+        body.set_bytes(1031, &wrap_key(&key.key, session_key)).set_number(2245, key.version as i64).set_ref_tuples(450, &[pid]).set_ref_tuples(451, &[bid]);
+        let body = self.rest().dto("sys", 445, body)?;
+        let req = self.rest().service_request(Method::Post, "sys", "updatepermissionkeyservice", Some(445), None);
+        self.rest().service(req, Some(body)).await.map(|_| ())
     }
 
     async fn bucket_permission_key(&self, bp: &Entity, external: bool) -> Result<AesKey> {
@@ -449,5 +470,39 @@ mod tests {
         let plain = Entity::new().with(431, json!(["l", "e"])).with(432, "P").with(435, "Shared").with(436, "0").with(589, "OTHER");
         let wire = encrypt_instance(&models, set, &plain, Some(&EncryptionKey::CbcSession(sk.clone()))).unwrap();
         assert_eq!(chain.resolve_keys(set, &wire).await.unwrap().session_key(), Some(&sk));
+    }
+
+    #[tokio::test]
+    async fn public_permission_and_the_leaders_shortcut() {
+        let stub = StubHttp::new();
+        let (pk, ugk, mk) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
+        let pair = PqKeyPair::generate();
+        let group = json!({"7": "MG", "2271": "0", "13": [encrypt_pq_key_pair(&pair, &mk).into_value()]});
+        stub.on(Method::Get, "/rest/sys/group/MG", move |_| HttpResponse::new(200, serde_json::to_vec(&group).unwrap()));
+        let (sk, bk) = (AesKey::generate(), AesKey::generate());
+        let public = PublicKeys::from_key_pair(&encrypt_pq_key_pair(&pair, &mk)).unwrap();
+        let (ct, protocol) = public.encrypt_key(&bk, Some(&X25519KeyPair::generate())).unwrap();
+        let perm = json!([{"134": ["P", "p1"], "137": "0", "1002": "MG", "139": b64(wrap_key(&bk, &sk)), "142": [{"129": "b", "131": ["BP"]}]}]);
+        stub.on(Method::Get, "/rest/sys/permission/P", move |_| HttpResponse::new(200, serde_json::to_vec(&perm).unwrap()));
+        let bp = json!([{"120": ["BP", "b1"], "1000": "MG", "128": ["MG"], "125": b64(ct), "126": "0", "2157": (protocol as u8).to_string()}]);
+        stub.on(Method::Get, "/rest/sys/bucketpermission/BP", move |_| HttpResponse::new(200, serde_json::to_vec(&bp).unwrap()));
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let p2 = posted.clone();
+        stub.on(Method::Post, "/rest/sys/updatepermissionkeyservice", move |req| {
+            p2.lock().unwrap().push(serde_json::from_slice::<serde_json::Value>(req.body.as_ref().unwrap()).unwrap());
+            HttpResponse::new(200, "")
+        });
+        let chain = chain(&stub, &pk, &ugk, &mk);
+        let models = chain.rest().models().clone();
+        let set = models.require("tutanota", 429).unwrap();
+        let plain = Entity::new().with(431, json!(["l", "e"])).with(432, "P").with(435, "Shared").with(436, "0").with(589, "OTHER");
+        let wire = encrypt_instance(&models, set, &plain, Some(&EncryptionKey::CbcSession(sk.clone()))).unwrap();
+        assert_eq!(chain.resolve_keys(set, &wire).await.unwrap().session_key(), Some(&sk));
+        assert!(posted.lock().unwrap().is_empty(), "only the leader persists the shortcut");
+        chain.set_persist_public_shortcuts(true);
+        assert_eq!(chain.resolve_keys(set, &wire).await.unwrap().session_key(), Some(&sk));
+        let body = posted.lock().unwrap()[0].clone();
+        assert_eq!((body["450"].clone(), body["451"].clone(), body["2245"].as_str()), (json!([["P", "p1"]]), json!([["BP", "b1"]]), Some("0")));
+        assert_eq!(unwrap_key(&mk, &crate::encoding::b64_decode(body["1031"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), sk);
     }
 }

@@ -163,6 +163,7 @@ pub struct KeyChain {
     distribution_key: Mutex<Option<(u64, AesKey)>>,
     rotated_here: Mutex<HashSet<String>>,
     trust: Mutex<identity::TrustDatabase>,
+    public_shortcuts: std::sync::atomic::AtomicBool,
 }
 
 impl KeyChain {
@@ -192,6 +193,7 @@ impl KeyChain {
             distribution_key: Mutex::new(None),
             rotated_here: Mutex::new(HashSet::new()),
             trust: Mutex::new(identity::TrustDatabase::default()),
+            public_shortcuts: std::sync::atomic::AtomicBool::new(false),
         };
         chain.keys.lock().unwrap().insert((chain.user_group.group.clone(), version), ugk);
         chain
@@ -366,6 +368,16 @@ impl KeyChain {
         self.remember(&self.user_group.group, key.version, &key.key);
         *self.user_group_key.write().unwrap() = key;
         *self.distribution_key.lock().unwrap() = None;
+    }
+
+    /// Whether resolving a public permission persists a symmetric shortcut
+    /// (§7.7.4); set while the server names this client the leader.
+    pub fn set_persist_public_shortcuts(&self, on: bool) {
+        self.public_shortcuts.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn persists_public_shortcuts(&self) -> bool {
+        self.public_shortcuts.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Records that this client rotated `group`'s key during this login (§7.8.6).
