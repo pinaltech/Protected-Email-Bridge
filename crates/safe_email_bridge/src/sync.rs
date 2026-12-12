@@ -251,6 +251,8 @@ impl Synchroniser {
                             self.process_inboxes().await;
                         }
                     }
+                    // Scheduled rotations wait for the missed batches (§7.10.1, §8.5).
+                    Ok(Some((EventMessage::InitialSyncDone, _))) => self.ctx.run_scheduled_rotation().await,
                     Ok(Some((other, _))) => debug!("event channel: {other:?}"),
                     Ok(None) => break,
                     Err(e) => {

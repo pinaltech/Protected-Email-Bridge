@@ -75,6 +75,42 @@ pub struct PendingRotation {
     pub record: Entity,
 }
 
+/// Instance reference data (sys#2857) for [`KeyRotation::share_instance_keys`] candidates.
+pub fn instance_reference(app: &str, type_id: u64, list: Option<&str>, element: &str) -> Entity {
+    let mut type_info = Entity::new();
+    type_info.set_str(1871, app).set_number(1872, type_id as i64);
+    let mut r = Entity::new().with(2861, element);
+    r.set_opt_str(2860, list.map(str::to_string)).set_aggregates(2859, vec![type_info]);
+    r
+}
+
+/// A login's scheduled key rotation work (§7.10.1): the passphrase key when the
+/// login has one, and the rollouts the server listed. Run it once the event
+/// channel has synchronised.
+#[derive(Clone)]
+pub struct RotationJob {
+    pub passphrase_key: Option<AesKey>,
+    pub rollouts: Vec<u64>,
+}
+
+impl RotationJob {
+    /// Processes pending rotations, then applies pending group key updates
+    /// (rollout 4) and instance-key sharing (rollout 7).
+    pub async fn run(&self, entities: &EntityClient) -> Result<RotationReport> {
+        let rotation = KeyRotation::new(entities, self.passphrase_key.as_ref());
+        let report = rotation.process(&self.rollouts).await?;
+        if self.rollouts.contains(&ROLLOUT_GROUP_KEY_UPDATES) {
+            rotation.apply_group_key_updates().await?;
+        }
+        if self.rollouts.contains(&ROLLOUT_INSTANCE_KEYS) {
+            for kind in [RotationType::InstanceKeysCustomer, RotationType::InstanceKeysMailGroup] {
+                rotation.share_instance_keys(Some(kind), &[]).await?;
+            }
+        }
+        Ok(report)
+    }
+}
+
 /// What one processing run did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RotationReport {

@@ -12,6 +12,7 @@ use crate::keys::GroupType;
 use crate::mail::MailAddress;
 use crate::mail::send::internal_recipient_key_data;
 use crate::rest::http::Method;
+use crate::rotation::{KeyRotation, instance_reference};
 use crate::{Error, Result};
 
 /// The kinds of group created with the user-area-group pattern (§13.1).
@@ -188,6 +189,9 @@ impl<'a> GroupClient<'a> {
         let shared = keys.current_group_key(shared_group).await?;
         let shared_info = membership.group_info.as_ref().ok_or_else(|| Error::malformed("membership without group info"))?;
         let inviter_info = keys.user_group_membership().group_info.clone().ok_or_else(|| Error::malformed("user group membership without group info"))?;
+        // Both group infos' permissions must hold their current instance keys before they are shared (§7.10.9).
+        let candidates: Vec<Entity> = [&inviter_info, shared_info].iter().map(|i| instance_reference("sys", 14, Some(&i.list_id), &i.element_id)).collect();
+        KeyRotation::new(self.entities, None).share_instance_keys(None, &candidates).await?;
         let (inviter_sk, inviter_ik) = self.group_info_keys(&inviter_info).await?.wrapped(&shared.key)?;
         let (shared_sk, shared_ik) = self.group_info_keys(shared_info).await?.wrapped(&shared.key)?;
 
@@ -404,9 +408,18 @@ mod tests {
             *p2.lock().unwrap() = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
             json_response(json!({"1007": "0", "1008": [], "1009": [], "1010": [{"93": "a", "94": "", "95": "bob@example.org", "96": []}]}))
         });
+        let candidates = Arc::new(Mutex::new(Value::Null));
+        let c2 = candidates.clone();
+        f.stub.on(Method::Get, "/rest/sys/instancekeypermissionservice", move |req| {
+            *c2.lock().unwrap() = serde_json::from_str(&req.query("_body").unwrap()).unwrap();
+            json_response(json!({"2876": "0", "2877": []}))
+        });
         let groups = GroupClient::new(&f.entities);
         let result = groups.invite("CAL", ShareCapability::Write, "Family", "Alice", &["bob@example.org".into()]).await.unwrap();
         assert_eq!(result.invited, vec!["bob@example.org".to_string()]);
+        let candidates = candidates.lock().unwrap().clone();
+        assert!(candidates["2873"].is_null());
+        assert_eq!(candidates["2874"].as_array().unwrap().iter().map(|r| r["2859"][0]["1872"].as_str()).collect::<Vec<_>>(), vec![Some("14"), Some("14")]);
 
         let body = posted.lock().unwrap().clone();
         let data = &body["1004"][0];

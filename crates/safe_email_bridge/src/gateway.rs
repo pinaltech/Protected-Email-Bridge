@@ -12,7 +12,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::account::{GatewayPassword, PasswordArchive, PersistedAccount, StateStore, authenticate_client};
 use crate::auth::Session;
@@ -26,6 +26,7 @@ use crate::imap::store::{ImapSet, LocalMessage, MessageFlags};
 use crate::keys::GroupType;
 use crate::mail::{Mail, MailClient, MailSet, MailSetKind, Mailbox};
 use crate::mime::canonical_email;
+use crate::rotation::RotationJob;
 use crate::smtp::dedup::{FailureThrottle, SendDedup};
 use crate::Result;
 
@@ -122,6 +123,7 @@ pub struct AccountContext {
     uidv: Arc<UidValidityGenerator>,
     pub dedup: SendDedup,
     pub smtp_throttle: Mutex<FailureThrottle>,
+    rotation: Mutex<Option<RotationJob>>,
 }
 
 impl AccountContext {
@@ -138,6 +140,7 @@ impl AccountContext {
             uidv: Arc::new(UidValidityGenerator::new()),
             dedup: SendDedup::new(),
             smtp_throttle: Mutex::new(FailureThrottle::default()),
+            rotation: Mutex::new(None),
         })
     }
 
@@ -158,6 +161,28 @@ impl AccountContext {
             p.clone()
         };
         self.store.save(&snapshot)
+    }
+
+    /// Keeps a login's key rotation work until the event channel has synchronised (§7.10.1).
+    pub fn schedule_rotation(&self, job: RotationJob) {
+        *self.rotation.lock().unwrap() = Some(job);
+    }
+
+    /// Runs the scheduled key rotation work once. Failures are logged; the
+    /// rotations stay pending on the server for the next login.
+    pub async fn run_scheduled_rotation(&self) {
+        let Some(job) = self.rotation.lock().unwrap().take() else { return };
+        match job.run(&self.entities).await {
+            Ok(report) => {
+                if !report.rotated.is_empty() || !report.skipped.is_empty() || report.aborted {
+                    info!(rotated = ?report.rotated, skipped = ?report.skipped, aborted = report.aborted, "key rotation");
+                }
+            }
+            Err(e) => warn!("key rotation: {e}"),
+        }
+        if let Err(e) = self.save_trust() {
+            warn!("saving the key-verification trust database: {e}");
+        }
     }
 
     /// Saves the key chain's trust database when it changed (trust on first use during a send).
@@ -332,6 +357,7 @@ impl Gateway {
         let entities = EntityClient::new(session.keys().clone());
         entities.set_aead(session.entities().aead());
         let ctx = AccountContext::new(entities, self.settings.clone(), self.store.clone(), persisted);
+        ctx.schedule_rotation(session.rotation_job());
         ctx.load_mailboxes().await?;
         self.accounts.write().unwrap().retain(|a| a.user_id() != ctx.user_id());
         self.accounts.write().unwrap().push(ctx.clone());

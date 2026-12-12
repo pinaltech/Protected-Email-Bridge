@@ -401,18 +401,12 @@ impl Session {
     /// session's rollouts allow, and applies pending group key updates
     /// (rollout 4) and instance-key sharing (rollout 7).
     pub async fn rotate_keys(&self) -> Result<crate::rotation::RotationReport> {
-        use crate::rotation::*;
-        let rotation = KeyRotation::new(&self.entities, Some(&self.passphrase_key));
-        let report = rotation.process(&self.rollouts).await?;
-        if self.rollouts.contains(&ROLLOUT_GROUP_KEY_UPDATES) {
-            rotation.apply_group_key_updates().await?;
-        }
-        if self.rollouts.contains(&ROLLOUT_INSTANCE_KEYS) {
-            for kind in [RotationType::InstanceKeysCustomer, RotationType::InstanceKeysMailGroup] {
-                rotation.share_instance_keys(Some(kind), &[]).await?;
-            }
-        }
-        Ok(report)
+        self.rotation_job().run(&self.entities).await
+    }
+
+    /// The session's key rotation work, to run later (after the event channel synchronised, §7.10.1).
+    pub fn rotation_job(&self) -> crate::rotation::RotationJob {
+        crate::rotation::RotationJob { passphrase_key: Some(self.passphrase_key.clone()), rollouts: self.rollouts.clone() }
     }
 
     /// Migrates a bcrypt-derived passphrase key to Argon2id (§8.8).
