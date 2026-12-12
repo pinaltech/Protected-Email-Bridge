@@ -265,6 +265,11 @@ async fn folders_files_and_shares() {
     let (_, in_docs) = drive.list(&docs_folder).await.unwrap();
     assert_eq!(in_docs.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["b.txt"]);
     assert!(drive.list(&root_folder).await.unwrap().1.is_empty());
+    drive.move_and_rename(&[file.named("d.txt").unwrap()], &root.root).await.unwrap();
+    let moved = server.call("PUT /rest/drive/drivefolderservice");
+    let name = crate::encoding::b64_decode(moved["99"][0]["94"].as_str().unwrap()).unwrap();
+    assert_eq!(decrypt_bytes(file.session_key.as_ref().unwrap(), &name, Legacy::Reject).unwrap(), b"d.txt");
+    assert!(drive.move_and_rename(&[file.named("x").unwrap()], &root.trash).await.is_err());
 
     assert_eq!(drive.copy(&[file.named("c.txt").unwrap()], &root.root).await.unwrap(), "OP1");
     let copy = server.call("POST /rest/drive/drivecopyservice");

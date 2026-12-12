@@ -381,9 +381,32 @@ impl<'a> DriveClient<'a> {
         Ok(())
     }
 
+    /// Moves items into `destination` and renames them in the same request:
+    /// each new name is encrypted with the item's session key (§15.2).
+    pub async fn move_and_rename(&self, items: &[NamedItem], destination: &IdTuple) -> Result<()> {
+        for i in items {
+            check_name(&i.name)?;
+        }
+        let plain: Vec<DriveItem> = items.iter().map(|i| i.item.clone()).collect();
+        self.check_destination(&plain, destination).await?;
+        let mut by_list: BTreeMap<&str, Vec<&NamedItem>> = BTreeMap::new();
+        for i in items {
+            by_list.entry(&i.item.id().list_id).or_default().push(i);
+        }
+        for group in by_list.values() {
+            for chunk in group.chunks(DRIVE_BATCH) {
+                let mut put = Entity::new();
+                put.set_aggregates(99, chunk.iter().map(|i| rename_data(&i.item, Some(encrypt_bytes(&i.session_key, i.name.as_bytes())))).collect()).set_ref_tuples(100, std::slice::from_ref(destination));
+                self.call(Method::Put, "drivefolderservice", 97, None, put).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Copies items into `destination` under new names encrypted with each
     /// item's session key (§15.2); returns the asynchronous operation ID, whose
-    /// progress arrives as `operationStatusUpdate` messages (§9).
+    /// progress arrives as `operationStatusUpdate` messages (§9); wait for it
+    /// with [`OperationTracker`](crate::events::OperationTracker).
     pub async fn copy(&self, items: &[NamedItem], destination: &IdTuple) -> Result<String> {
         for i in items {
             check_name(&i.name)?;

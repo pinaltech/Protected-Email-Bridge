@@ -123,6 +123,8 @@ pub struct AccountContext {
     uidv: Arc<UidValidityGenerator>,
     pub dedup: SendDedup,
     pub smtp_throttle: Mutex<FailureThrottle>,
+    /// Long-running operations, fed by the synchroniser's event channel.
+    pub operations: Arc<crate::events::OperationTracker>,
     rotation: Mutex<Option<RotationJob>>,
 }
 
@@ -140,6 +142,7 @@ impl AccountContext {
             uidv: Arc::new(UidValidityGenerator::new()),
             dedup: SendDedup::new(),
             smtp_throttle: Mutex::new(FailureThrottle::default()),
+            operations: Arc::new(crate::events::OperationTracker::default()),
             rotation: Mutex::new(None),
         })
     }

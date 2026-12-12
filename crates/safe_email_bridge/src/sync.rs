@@ -247,8 +247,11 @@ impl Synchroniser {
             failures = 0;
             loop {
                 let next = conn.next().await;
-                if let Ok(Some((_, Some(hash)))) = &next {
-                    rest.note_schema_hash(hash);
+                if let Ok(Some((message, hash))) = &next {
+                    if let Some(hash) = hash {
+                        rest.note_schema_hash(hash);
+                    }
+                    self.ctx.operations.observe(message);
                 }
                 if rest.schema_refresh_needed() {
                     self.refresh_schema().await;

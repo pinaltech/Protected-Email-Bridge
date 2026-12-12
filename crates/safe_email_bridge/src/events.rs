@@ -97,6 +97,49 @@ pub enum EventMessage {
     Unknown(String),
 }
 
+/// How a long-running server operation ended (Appendix A.19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationOutcome {
+    Success,
+    /// With the status code the server gave, if any.
+    Failure(Option<u64>),
+}
+
+/// Follows long-running operations (drive copies and deletions, §15.2) by
+/// their `operationStatusUpdate` messages. Feed it every event message with
+/// [`observe`](Self::observe); a status that arrives before anyone waits is kept.
+#[derive(Default)]
+pub struct OperationTracker {
+    finished: std::sync::Mutex<std::collections::HashMap<String, OperationOutcome>>,
+    changed: tokio::sync::Notify,
+}
+
+impl OperationTracker {
+    pub fn observe(&self, message: &EventMessage) {
+        let EventMessage::OperationStatus { operation_id, status, status_code } = message else { return };
+        let outcome = match status {
+            0 => OperationOutcome::Success,
+            2 => OperationOutcome::Failure(*status_code),
+            _ => return,
+        };
+        self.finished.lock().unwrap().insert(operation_id.clone(), outcome);
+        self.changed.notify_waiters();
+    }
+
+    /// Waits until the operation succeeds or fails.
+    pub async fn wait(&self, operation_id: &str) -> OperationOutcome {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(o) = self.finished.lock().unwrap().remove(operation_id) {
+                return o;
+            }
+            changed.await;
+        }
+    }
+}
+
 /// What the message said about the schema: the application types hash, if carried (§9.2).
 pub fn message_schema_hash(text: &str) -> Option<String> {
     let (kind, payload) = text.split_once(';')?;
@@ -297,6 +340,22 @@ impl EventConnection {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn operations_are_followed_to_completion() {
+        let tracker = std::sync::Arc::new(OperationTracker::default());
+        let status = |id: &str, status, status_code| EventMessage::OperationStatus { operation_id: id.into(), status, status_code };
+        tracker.observe(&status("early", 0, None));
+        assert_eq!(tracker.wait("early").await, OperationOutcome::Success, "a status before the wait is kept");
+        let t = tracker.clone();
+        let waiting = tokio::spawn(async move { t.wait("op").await });
+        tokio::task::yield_now().await;
+        tracker.observe(&status("op", 1, None));
+        tracker.observe(&status("other", 0, None));
+        assert!(!waiting.is_finished());
+        tracker.observe(&status("op", 2, Some(7)));
+        assert_eq!(waiting.await.unwrap(), OperationOutcome::Failure(Some(7)));
+    }
+
     use super::*;
     use crate::ids::generated_id_timestamp;
     use serde_json::json;
