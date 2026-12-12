@@ -1014,18 +1014,235 @@ Kdist = HKDF-SHA256( salt = SHA256(UTF8("userGroup: <user-group-id>, newUserGrou
 
 (The unversioned predecessor used domain `userGroupKeyDistributionKey`.) Other registered HKDF domains: `adminGroupDistributionKeyPairEncryptionKey`, `driveFileShareKey`, `driveFileSharePassword`.
 
-### 7.10 Key Rotation *(summary)*
+### 7.10 Key Rotation
 
-The server schedules rotations via rollouts `2` (admin or user group), `3` (other groups), `4` (pending group-key updates), `7` (instance-key sharing). Rotation types: Appendix A.18. In all cases the rotating client:
+Key rotation replaces a group's symmetric key (and its key pair, if it has one) with a fresh AES-256 key of version *c+1*. The server decides *when* a rotation happens and records it. The client performs it, because only clients hold the keys. This section specifies every payload. Field numbers refer to Appendix C (`sys` namespace unless stated otherwise).
 
-1. Generates a new AES-256 group key (version *c+1*) and, for groups with key pairs, a new PQ key pair encrypted under the new key.
-2. Wraps the previous key with the new key ("group encrypted previous group key") → becomes the former-key record for version *c*.
-3. Provides the new key to members: wraps it with each member's user group key (membership update data: user ID, user-encrypted group key, user key version); for members whose keys it cannot access, publishes a *group key update* encrypted for the member's public key (bucket key → session key → group key) which members apply later (rollout `4`, `POST /rest/sys/membershipservice` PUT with membership key data).
-4. Provides admin-encrypted copies (symmetric or public-key based with key MACs).
-5. Submits via `POST /rest/sys/groupkeyrotationservice` (non-user groups), `POST /rest/sys/usergroupkeyrotationservice` (user group: includes passphrase-encrypted new key, distribution-key-encrypted new key, new verifier, optional new recovery code data), or `POST/PUT /rest/sys/admingroupkeyrotationservice` (admin groups, possibly multi-step with distribution key pairs).
-6. Re-shares instance keys where required (`GET/POST /rest/sys/instancekeypermissionservice`).
+Notation: `GK_c` is a group's current key (version *c*), `GK'` the new key (version *c+1*), `UGK` the user group key, `AGK` the admin group key, `PK` the passphrase key. `K(X)` is key wrapping (§7.4). `v1(K, b)` is cipher-version-1 encryption of bytes with PKCS#7 padding. "Versioned wrap" means the wrapped key is sent together with the wrapping key's version.
 
-Pending invitations to shared groups are re-issued with the new key.
+#### 7.10.1 Pending Rotations and Triggers
+
+* Pending rotations are *key rotation* records (sys#2283) in the list referenced by the user group root's "key rotations" [2294] (`GET /rest/sys/usergrouproot/{user-group-id}`, then range-read `/rest/sys/keyrotation/{list-id}`).
+* A record's **element ID is the ID of the group to rotate**. Its fields: target key version [2289], rotation type [2290] (Appendix A.18), and depending on the type, an admin public-key MAC [2482], a distribution-encrypted admin key [2528] with its MAC [2529], and an admin distribution key pair [2530].
+* Rotations are processed when `GET /rest/sys/rolloutservice` lists rollout `2` (admin or user group) or `3` (all other groups), after the event channel has synchronised.
+
+Preconditions. If any of these fail, skip the rotation and leave the record pending:
+
+| Condition | Applies to |
+|---|---|
+| Not a temporary session, not an external user, not an administration-only console | all |
+| Password-derived key is available, i.e. the rollout runs during a login with a password, and its KDF is Argon2id (256-bit key) | admin and user group rotations (types 0, 1, 5, 6) |
+| Current `UGK` is AES-256 | user-area groups (type 3) |
+| User is a member of the admin group, and `UGK` and `AGK` are both AES-256 | team and customer groups (types 2, 4) |
+
+**Processing order:**
+
+1. If there is a rotation of type 1, 5, 6 or 0, take the first such record and perform §7.10.4, §7.10.5 or §7.10.3 respectively. Each sends its own request.
+2. Prepare every type 2 and type 4 rotation (§7.10.6) and every type 3 rotation (§7.10.7). Send them together as **one** `POST /rest/sys/groupkeyrotationservice` request (sys#2338) whose list [2340] contains one *group key rotation data* element per group.
+3. Afterwards:
+   * reload the user record, unless the user group itself was rotated in step 1;
+   * if the customer group was rotated, run instance-key sharing with type 7;
+   * if the user's internal mail group was rotated, run instance-key sharing with type 8 (§7.10.9);
+   * re-send any prepared group invitations (§7.10.7).
+4. A `423 Locked` or `401` response aborts the attempt silently. The rotation is retried at a later login.
+
+#### 7.10.2 Common Building Blocks
+
+**New key material for a group G** (current version *c*):
+
+* `GK' ← random AES-256`, version *c+1*.
+* If G currently has a key pair (group attr [13] is set), generate a new **PQ key pair** (§7.8.1) and encrypt its private keys with `GK'`. RSA key pairs are never regenerated.
+* If G has an identity key pair (§7.9.1), sign the new public key (§7.9.2) with signed version *c+1* and attach the signature to the key pair [2589].
+
+**Group key rotation data** (sys#2328), used for every group other than the user group:
+
+| Field | Value |
+|---|---|
+| group [2336] | ID of G |
+| group key version [2332] | *c+1* |
+| group encrypted previous group key [2333] | `GK'(GK_c)` (§7.4). The server stores it as the former-key record for version *c* (§7.2.4). |
+| admin group encrypted group key [2334], admin group key version [2335] | `AGK(GK')` and the AGK version, if G is administered by key (G has attr [11] or [2475]); otherwise null |
+| key pair [2337] | the new encrypted PQ key pair, or null |
+| group membership update data [2432] | list of (user [2429], user-encrypted group key [2430] = `UGK_user(GK')`, user key version [2431]) |
+| group key updates for members [2397] | asymmetric updates (§7.10.7), otherwise empty |
+
+**User group key rotation data** (sys#2352), for the user group (new version *n = c+1*):
+
+| Field | Value |
+|---|---|
+| group [2361] | user group ID |
+| user group key version [2356] | *n* |
+| user group encrypted previous group key [2357] | `UGK'(UGK_c)` |
+| passphrase encrypted user group key [2354] | `PK(UGK')` |
+| distribution key encrypted user group key [2355] | `Kdist(UGK')`, where `Kdist` is the user distribution key for version *n* (§7.9.4) |
+| auth verifier [2362] | `SHA256(PK)`, unchanged. It proves knowledge of the password. |
+| key pair [2358] | new PQ key pair encrypted with `UGK'`, signed if the user has an identity key |
+| recovery code data [2363] | if the user has a recovery code: §7.10.8; otherwise null |
+| admin group encrypted user group key [2359], user group encrypted admin group key [2550], public-admin encrypted user group key [2470], admin group key version [2360] | depend on the rotation type (below) |
+
+#### 7.10.3 User Group Key Rotation (type 0)
+
+Performed by the user for their own user group. The admin group *A* is the user group's admin [224]. Build the user group key rotation data and choose one of the two variants below, then send `POST /rest/sys/usergroupkeyrotationservice` (sys#2471) containing it [2473]. On success, `UGK'` becomes the current user group key.
+
+**Variant "as user"** (the record has **no** distribution-encrypted admin key):
+
+1. Read the record's admin public-key MAC [2482] (sys#2477). Its *tagging key version* MUST equal the current UGK version. Otherwise fail.
+2. `GET /rest/sys/publickeyservice` with identifier = *A*, identifier type `1` (group ID). The returned version MUST equal the MAC's *tagged key version*, and the key MUST be PQ.
+3. Verify the MAC with purpose *new admin public key* (§7.9.4): trusted key = current UGK; binding = (A, user group, current UGK version, admin public key version); data = `X25519 pub ‖ raw ML-KEM pub`. On mismatch, abort.
+4. Encrypt `UGK'` to A's public key with the hybrid protocol (§7.8.5), using as **sender** the X25519 key pair of the *new* user key pair (sender key version *n*).
+5. Compute a MAC with purpose *new user group key*: trusted key = current UGK; binding = (A, user group, current UGK version *c*, A's public key version, *n*); data = raw `UGK'`.
+6. Set public-admin encrypted user group key [2470] to a *public encrypted key data* (sys#2384):
+   * recipient identifier = A, recipient identifier type `1`, recipient key version = A's key version;
+   * public encrypted symmetric key = the hybrid ciphertext; protocol version `2`;
+   * sender identifier = user group ID, sender identifier type `1`, sender key version *n*;
+   * symmetric key MAC = (tagging group = user group, tag, tagged key version *n*, tagging key version *c*).
+7. Admin group key version [2360] = A's public key version. Fields [2359] and [2550] are null.
+
+**Variant "as admin"** (the record has a distribution-encrypted admin key [2528] and an admin distribution key pair [2530]). This is the second half of a multi-admin rotation (§7.10.5):
+
+1. Derive the distribution-key-pair key with `HKDF-SHA256(salt = SHA256(UTF8(s)), IKM = PK, info = "adminGroupDistributionKeyPairEncryptionKey", L = 32)`, where `s = "adminGroup: <A>, userGroup: <U>, currentUserGroupKeyVersion: <c>, currentAdminGroupKeyVersion: <a>"`. Here *a* is the AGK version from the user's membership, which has not yet been rotated.
+2. Decrypt the distribution key pair with that key.
+3. Decrypt the new AGK from the public encrypted key data [2528] with the distribution key pair, then authenticate the sender. Look up the sender's public key by the sender identifier and type given in the data, at the sender key version; its X25519 key MUST equal the sender identity key from the message (§7.8.6). Otherwise abort.
+4. Verify the MAC [2528]→symmetric key MAC with purpose *new admin symmetric key*: trusted key = own current UGK; binding = (A, own user group, own current UGK version, new AGK version = the MAC's tagged key version); data = raw new AGK.
+5. Set [2359] = `AGK'(UGK')`, [2550] = `UGK'(AGK')`, [2360] = new AGK version. Field [2470] is null.
+
+#### 7.10.4 Admin Group Rotation, Single Admin (types 1 and 5)
+
+Rotates both the admin group *A* and the rotating admin's user group *U* in one request: `POST /rest/sys/admingroupkeyrotationservice` with *admin group key rotation post in* (sys#2364).
+
+1. Generate new material for A (`AGK'`, version *a+1*, new PQ key pair) and for U (`UGK'`, version *n*, new PQ key pair).
+2. **Admin group key data** [2366]: group key rotation data for A where:
+   * the admin-encrypted group key is `AGK'(AGK')` with admin group key version *a+1*, because the admin group administers itself;
+   * the previous key field is `AGK'(AGK_a)`;
+   * there is exactly one membership update for the rotating user: `UGK'(AGK')` with user key version *n*;
+   * member key updates are empty.
+3. **User group key data** [2367]: user group key rotation data for U with [2359] = `AGK'(UGK')`, [2360] = *a+1*, and [2470] = [2550] = null.
+4. **Admin public-key MAC list** [2483]. For every *other* user of the customer, enumerated via the customer's user group-info list:
+   * obtain that user's current UGK through the admin-encrypted key (§7.2.3);
+   * compute a MAC with purpose *new admin public key*: trusted key = that user's UGK; binding = (A, that user's group, that user's UGK version, *a+1*); data = `X25519 pub ‖ raw ML-KEM pub` of A's new key pair;
+   * emit a key MAC with tagging group = that user's group, tagged key version *a+1*, tagging key version = that user's UGK version.
+
+   The server attaches each MAC to a type-0 rotation record for that user, who then performs §7.10.3 "as user".
+5. Distribution [2535]: empty.
+
+On success, `UGK'` becomes the current user group key.
+
+#### 7.10.5 Admin Group Rotation, Multiple Admins (type 6)
+
+When the admin group has several members, the new AGK is distributed through per-admin **distribution key pairs**. Each admin calls `GET /rest/sys/admingroupkeyrotationservice` → (sys#2546): user groups still missing distribution keys [2548], and the distribution keys already published [2549] (each sys#2540: user group, X25519 public key, ML-KEM public key in the encoding of §7.8.3, and a key MAC). The admin then acts as follows:
+
+| Situation | Action |
+|---|---|
+| No admin is missing a key, or only this admin is | **Perform** the rotation |
+| Others are missing keys, and this admin has published one | **Wait** |
+| This admin has not published a key, and at least one other admin is also missing one | **Create** a distribution key pair |
+
+**Create:**
+
+1. Derive the distribution-key-pair key as in §7.10.3 step 1, using the current AGK and UGK versions.
+2. Generate a PQ key pair and encrypt its private keys with that key.
+3. Compute a MAC with purpose *admin distribution public key*: trusted key = current AGK; binding = (A, own user group, current UGK version, current AGK version); data = `X25519 pub ‖ raw ML-KEM pub`.
+4. `PUT /rest/sys/admingroupkeyrotationservice` (sys#2536) with key pair [2539] and key MAC [2538]: tagging group A, tagged key version `"0"` (distribution keys are unversioned), tagging key version = current AGK version.
+
+**Perform:**
+
+1. Build the request exactly as in §7.10.4.
+2. For every published distribution key belonging to *another* admin:
+   1. Obtain that admin's current UGK through the admin-encrypted key.
+   2. Verify their distribution key MAC (purpose *admin distribution public key*): trusted key = current AGK; binding = (A, their user group, their UGK version, current AGK version). Abort on mismatch.
+   3. Encrypt `AGK'` with the hybrid protocol to their distribution public key (treated as version 0). As sender, use the X25519 key pair of **the rotating admin's new user key pair** (version *n*).
+   4. Compute a MAC with purpose *new admin symmetric key*: trusted key = **their** current UGK; binding = (A, their user group, *receiving-user key version*, *a+1*); data = raw `AGK'`.
+   5. Append an *admin group key distribution element* (sys#2531) to [2535]: their user group [2533] and a public encrypted key data [2534] with:
+      * recipient identifier type `1`, recipient identifier = a placeholder (the reference client sends the literal string `dummy`), recipient key version `"0"`;
+      * protocol `2`;
+      * sender identifier = own user group, sender identifier type `1`, sender key version *n*;
+      * symmetric key MAC = (tagging group A, tagged key version *a+1*, tagging key version = current AGK version, tag).
+3. `POST /rest/sys/admingroupkeyrotationservice`. The server then gives every other admin a type-0 rotation carrying their distribution element and distribution key pair, which they process with §7.10.3 "as admin".
+
+> **Interoperability note (the "receiving-user key version" in step 2.4).** The receiver verifies this MAC using *its own* current UGK version (§7.10.3 "as admin", step 4). The reference client, however, puts the **rotating** admin's own current UGK version into the binding when computing it. The two only agree when both admins' user group keys have the same version. A new sender SHOULD use the receiving admin's UGK version, which always verifies. A new receiver should expect reference senders to fail verification whenever the versions differ.
+
+#### 7.10.6 Team and Customer Groups (types 2 and 4)
+
+Performed by an administrator, who need not be a member of the group:
+
+1. Current key: from the admin's own membership if present; otherwise via the group's admin-encrypted key at the group's current version.
+2. Build the group key rotation data (§7.10.2) with:
+   * admin-encrypted group key = `AGK_current(GK')`, if the group is administered by key;
+   * one membership update for the admin, if they are a member: `UGK(GK')` with the admin's UGK version;
+   * one membership update for **every other member** (members via the group's member list [229], sys#216). Obtain each member's UGK through the admin-encrypted key, at the version recorded in that member's user record (user-group membership, group key version [2246]), and send `UGK_member(GK')` with that version;
+   * member key updates empty.
+
+#### 7.10.7 User-Area Groups (type 3: calendars, templates, contact lists, mail groups)
+
+Performed by a member of the group. No admin copy is produced: [2334] and [2335] are null.
+
+1. Group key rotation data with `GK'(GK_c)`, a new key pair if applicable, and one membership update for the rotating user: `UGK(GK')`.
+2. **Asymmetric updates for the other members** [2397]. For each other member:
+   1. Load the member's user group info. If it is marked deleted, remove the member (`DELETE /rest/sys/membershipservice`) and skip them.
+   2. Generate a random bucket key `BK` and session key `SK`.
+   3. Emit a *group key update data* (sys#2391):
+      * session-key encrypted group key [2394] = `v1(SK, raw GK')`;
+      * its version [2393] = *c+1*;
+      * bucket-key encrypted session key [2395] = `BK(SK)`;
+      * public encrypted bucket key data [2396] = `BK` encrypted to the member's **mail address** public key (identifier type `0`), with the rotating user's user group as sender, exactly as for mail (§11.9).
+   4. If a member's key cannot be resolved (not found or key-verification mismatch), remove that member and rebuild the list without them.
+3. **Pending invitations.** For each sent invitation of the group ([228], sys#195), grouped by capability, prepare a new group invitation (§14.5) using `GK'`. Invitees that cannot be resolved are dropped. These invitations are sent *after* the rotation request has succeeded.
+
+**Receiving an asymmetric update.** The server creates a *group key update* record (sys#2369) in the member's user group root list [2383]. Its element ID is the group ID, it carries a bucket key [2379], an encrypted group key [2377] and a version [2378]. The member:
+
+1. Decrypts the record through its bucket key (§7.7.2); the decrypted value of [2377] is the raw `GK'`.
+2. Sends `PUT /rest/sys/membershipservice` (sys#2404) with a list of *group membership key data* (sys#2398): group [2400], `UGK_current(GK')` [2403], group key version [2401], symmetric key version [2402] = current UGK version.
+
+This is done on each CREATE event for that type, and when rollout `4` is listed (processing all pending records).
+
+#### 7.10.8 Recovery Code Re-Encryption
+
+If the user has a recovery code, a user group rotation re-wraps the **same** recovery code `R` under the new user key:
+
+1. Obtain `R`: `GET /rest/sys/recovercode/{id}` with header `authVerifier: B64URL(SHA256(PK))`, then unwrap `R` from [1413] with the UGK of version [2281].
+2. Send *recovery code data* (sys#2346):
+   * user key version [2348] = *n*;
+   * recovery-code encrypted user group key [2349] = `R(UGK')`;
+   * user-encrypted recovery code [2350] = `UGK'(R)`;
+   * verifier [2351] = `SHA256(R)`.
+
+#### 7.10.9 Instance-Key Sharing
+
+Instances of types that carry a "former instance keys" association (currently group infos) can be read by non-members through permissions holding the **instance key** (§7.7.5). After the owner group rotates, those permissions must receive the new instance key.
+
+**Finding the instances:**
+
+* after a customer rotation (type 7) or internal-mail-group rotation (type 8), or when rollout `7` lists pending records of those types: `GET /rest/sys/instancekeypermissionservice` with `_body` = (sys#2871) rotation type [2873] and an empty list. The response [2877] lists *instance reference data* (sys#2857: namespace and type ID, list ID, element ID);
+* before inviting someone to a shared group (§14.5): send the inviter's and the shared group's group-info references in [2874] with rotation type null. The server returns those that still need migration.
+
+**For each instance**, load it and build *instance key instance data* (sys#2862):
+
+1. Reference [2864] to the instance.
+2. Ensure the instance has a KDF nonce (§7.5.3.2). Compute the current instance key `IK_c` per §7.5.3 from `GK_c` of the owner group and the nonce. The owner group key comes from membership or the admin-encrypted key.
+3. **Former instance keys** [2865]. Let *m* be the "symmetric key version" of the newest existing former-instance-key record: range-read the instance's former-instance-key list in reverse from the maximum ID with count 1; *m* = 0 if the list is empty. For each `i` from *c−1* down to *m*, emit (sys#2852): instance key version *i*, `IK_{i+1}(IK_i)`, symmetric key version *i+1*. Each `IK_i` is derived from the owner group key of version *i*.
+4. **Permissions** [2866]. Load *all* permissions of the instance with query parameter `permissionParentInstanceReference=<namespace>/<type-id>/<list-id>/<element-id>` (omit the list ID for elements). Skip permissions whose instance key version [2880] already equals *c*. The permission's owner group is its owner group attribute, or else the permission's element ID. Obtain that group's current key: via membership or the admin-encrypted key, or, for group infos of external users or mailboxes, via the external-user chain (§11.10). Then emit an *instance key permission data* (sys#2844):
+   * **Symmetric**, if the key was obtained: sharing permission [2846]; symmetric encrypted instance key [2849] = `GK_owner(IK_c)` and symmetric key version [2847]; instance key version [2850] = *c*; symmetric encrypted session key [2848] = `GK_owner(SK)` (no version field; same version as [2847]).
+   * **Asymmetric**, otherwise: generate `BK`; [2849] = `BK(IK_c)`; [2848] = `BK(SK)`; [2847] null; public encrypted key data [2851] = `BK` encrypted to the permission owner group's public key (identifier type `1`), with the **instance's owner group** as sender.
+
+   If the owner group's key cannot be obtained at all, skip the permission.
+
+Submit all instances in one `POST /rest/sys/instancekeypermissionservice` (sys#2867) with rotation type [2869] (7, 8, or null).
+
+#### 7.10.10 Propagation to the User's Other Clients
+
+When the user group key changes, through rotation or an admin-initiated rotation, the server maintains a *user group key distribution* element (sys#2320). Its element ID is the user group ID; it holds `Kdist(UGK')` [2326] and version [2327]. Every logged-in client keeps `Kdist` for version *current+1*, derived at login from the passphrase key (§7.9.4). On a CREATE or UPDATE event for this element, the client loads it, unwraps the new UGK and makes it current. If unwrapping fails, ignore it; the next login yields the correct key.
+
+All other group-key changes reach clients as updates of the user record (new membership entries) and of group records. On a version mismatch, clients reload the user and group before retrying (§7.2.4).
+
+#### 7.10.11 Admins Reading a User Key Published Asymmetrically
+
+After a §7.10.3 "as user" rotation, the user group carries a public-admin encrypted group key [2475] instead of a symmetric admin copy. An administrator obtains the user's key as follows:
+
+1. Load the admin group key pair at the data's recipient key version and decrypt. Authenticate the sender: identifier = user group, type `1`, at the sender key version (§7.8.6).
+2. Take the key version from the data's symmetric key MAC → tagged key version.
+3. Verify that MAC with purpose *new user group key*: binding = (admin group, user group, previous version = MAC's tagging key version, new version, admin key version = data's recipient key version). The trusted key is the **previous** user group key. Obtain it from the former-group-key record of that version (§7.2.4), via either its symmetric admin copy ([2263]/[2265]) or, recursively, its public-admin copy [2476].
+
+The chain MUST end in a symmetric admin copy. Version 0 is always symmetric, so a chain that reaches tagged version 0 asymmetrically is invalid.
 
 ### 7.11 Password-Derived Keys and Verifiers
 
