@@ -91,7 +91,7 @@ pub fn open_folder(fd: &FolderData, parent: &SymKey, sealer: &Sealer<'_>) -> Res
 pub async fn list(api: &ApiClient, share_id: &str) -> Result<Vec<FolderData>> {
     paginate(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/folder")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/folder", share_id)),
         "/Folders/Folders",
         "/Folders/LastToken",
         "Since",
@@ -103,7 +103,7 @@ pub async fn list(api: &ApiClient, share_id: &str) -> Result<Vec<FolderData>> {
 pub async fn get(api: &ApiClient, share_id: &str, folder_id: &str) -> Result<FolderData> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/folder/{folder_id}")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/folder/{}", share_id, folder_id)),
     )
     .await?;
     crate::mobile::field(&v, "Folder")
@@ -223,7 +223,7 @@ impl VaultClient {
         }
         let v = get_json(
             &self.api,
-            Request::post(format!("/pass/v1/share/{share_id}/folder")).json(body),
+            Request::post(crate::util::api_path!("/pass/v1/share/{}/folder", share_id)).json(body),
         )
         .await?;
         let fd: FolderData = crate::mobile::field(&v, "Folder")?;
@@ -250,7 +250,7 @@ impl VaultClient {
         };
         let v = get_json(
             &self.api,
-            Request::put(format!("/pass/v1/share/{share_id}/folder/{folder_id}")).json(json!({
+            Request::put(crate::util::api_path!("/pass/v1/share/{}/folder/{}", share_id, folder_id)).json(json!({
                 "Content": {
                     "ContentFormatVersion": limits::FOLDER_FORMAT_VERSION,
                     "Content": self.sealer().seal(&f.key, &content.encode_to_vec(), Tag::FolderContent)?,
@@ -290,7 +290,7 @@ impl VaultClient {
         };
         let v = get_json(
             &self.api,
-            Request::put(format!("/pass/v1/share/{share_id}/folder/{folder_id}/move")).json(json!({
+            Request::put(crate::util::api_path!("/pass/v1/share/{}/folder/{}/move", share_id, folder_id)).json(json!({
                 "ParentFolderID": new_parent,
                 "FolderKeys": [{"KeyRotation": rotation, "FolderKey": self.sealer().wrap(&wrapping, &f.key, Tag::FolderKey)?}],
             })),
@@ -314,7 +314,7 @@ impl VaultClient {
     pub async fn delete_folders(&self, share_id: &str, folder_ids: &[String]) -> Result<()> {
         get_json(
             &self.api,
-            Request::delete(format!("/pass/v1/share/{share_id}/folder"))
+            Request::delete(crate::util::api_path!("/pass/v1/share/{}/folder", share_id))
                 .json(json!({"FolderIDs": folder_ids})),
         )
         .await?;
@@ -353,7 +353,7 @@ impl VaultClient {
             }
             let v = get_json(
                 &self.api,
-                Request::put(format!("/pass/v1/share/{share_id}/item/folder"))
+                Request::put(crate::util::api_path!("/pass/v1/share/{}/item/folder", share_id))
                     .json(json!({"FolderID": folder, "Items": items})),
             )
             .await?;

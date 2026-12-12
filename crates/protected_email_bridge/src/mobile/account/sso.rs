@@ -109,7 +109,7 @@ pub async fn start(
     challenge_token: &str,
     final_redirect: Option<&str>,
 ) -> Result<String> {
-    let mut req = Request::get(format!("/auth/v4/sso/{challenge_token}"));
+    let mut req = Request::get(crate::util::api_path!("/auth/v4/sso/{}", challenge_token));
     if let Some(f) = final_redirect {
         req = req.query("FinalRedirectBaseUrl", f);
     }

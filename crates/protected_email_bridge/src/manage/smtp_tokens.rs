@@ -68,7 +68,7 @@ pub async fn create(
 
 /// `DELETE /mail/v4/smtptokens/{id}`.
 pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/mail/v4/smtptokens/{id}")))
+    get_json(api, Request::delete(crate::util::api_path!("/mail/v4/smtptokens/{}", id)))
         .await
         .map(|_| ())
 }

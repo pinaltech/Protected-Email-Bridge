@@ -489,7 +489,7 @@ impl UnifiedItem {
 pub async fn get_unified_event(session: &MobileSession, id: &str) -> Result<Value> {
     crate::mobile::get_json(
         &session.api,
-        crate::api::client::Request::get(format!("/core/v5/events/{id}"))
+        crate::api::client::Request::get(crate::util::api_path!("/core/v5/events/{}", id))
             .query("ConversationCounts", 1)
             .query("MessageCounts", 1)
             .query("OnlyInInboxForCategoriesCounts", 1),

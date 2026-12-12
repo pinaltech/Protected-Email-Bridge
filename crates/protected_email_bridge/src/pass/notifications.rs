@@ -111,7 +111,7 @@ pub async fn list_for_country(api: &ApiClient, country_code: Option<&str>) -> Re
 pub async fn set_state(api: &ApiClient, id: &str, state: i64) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/pass/v1/notification/{id}")).json(json!({"State": state})),
+        Request::put(crate::util::api_path!("/pass/v1/notification/{}", id)).json(json!({"State": state})),
     )
     .await
     .map(|_| ())

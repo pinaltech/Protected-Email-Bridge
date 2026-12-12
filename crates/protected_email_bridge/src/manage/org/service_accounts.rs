@@ -73,13 +73,13 @@ pub async fn create(api: &ApiClient, name: &str, local: &str, domain: &str) -> R
 }
 
 pub async fn delete(api: &ApiClient, member_id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/account/v1/service-accounts/{member_id}"))).await.map(|_| ())
+    get_json(api, Request::delete(crate::util::api_path!("/account/v1/service-accounts/{}", member_id))).await.map(|_| ())
 }
 
 pub async fn remove_manager(api: &ApiClient, member_id: &str, delegated_access_id: &str) -> Result<()> {
     get_json(
         api,
-        Request::delete(format!("/account/v1/service-accounts/{member_id}/access/{delegated_access_id}")),
+        Request::delete(crate::util::api_path!("/account/v1/service-accounts/{}/access/{}", member_id, delegated_access_id)),
     )
     .await
     .map(|_| ())
@@ -170,7 +170,7 @@ pub async fn add_manager(
     )?;
     get_json(
         api,
-        Request::post(format!("/account/v1/service-accounts/{}/access", sa.member_id)).json(json!({
+        Request::post(crate::util::api_path!("/account/v1/service-accounts/{}/access", sa.member_id)).json(json!({
             "TargetEmail": g.target_email, "SourceAddressID": g.source_address_id,
             "UserKeyToken": g.user_key_token, "UserKeys": g.user_keys,
         })),

@@ -81,7 +81,7 @@ pub async fn update_system_folder(
 ) -> Result<Value> {
     get_json(
         api,
-        Request::put(format!("/core/v4/labels/{id}"))
+        Request::put(crate::util::api_path!("/core/v4/labels/{}", id))
             .json(json!({"Name": name, "Color": color, "Display": u8::from(display)})),
     )
     .await

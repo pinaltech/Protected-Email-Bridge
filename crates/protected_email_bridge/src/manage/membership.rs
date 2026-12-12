@@ -71,7 +71,7 @@ pub async fn invitations(api: &ApiClient) -> Result<Vec<PendingInvitation>> {
 }
 
 pub async fn invitation(api: &ApiClient, id: &str) -> Result<PendingInvitation> {
-    field(&get_json(api, Request::get(format!("/core/v4/users/invitations/{id}"))).await?, "UserInvitation")
+    field(&get_json(api, Request::get(crate::util::api_path!("/core/v4/users/invitations/{}", id))).await?, "UserInvitation")
 }
 
 /// Accept an invitation; refused locally unless `Validation.Valid`. The
@@ -80,11 +80,11 @@ pub async fn accept_invitation(api: &ApiClient, inv: &PendingInvitation) -> Resu
     if !inv.validation.valid {
         return Err(Error::NotAllowed("the invitation cannot be accepted now".into()));
     }
-    get_json(api, Request::post(format!("/core/v4/users/invitations/{}/accept", inv.id))).await.map(|_| ())
+    get_json(api, Request::post(crate::util::api_path!("/core/v4/users/invitations/{}/accept", inv.id))).await.map(|_| ())
 }
 
 pub async fn reject_invitation(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::post(format!("/core/v4/users/invitations/{id}/reject"))).await.map(|_| ())
+    get_json(api, Request::post(crate::util::api_path!("/core/v4/users/invitations/{}/reject", id))).await.map(|_| ())
 }
 
 // ---------------------------------------------------------------------------

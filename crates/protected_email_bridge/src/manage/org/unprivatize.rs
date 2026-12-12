@@ -288,14 +288,14 @@ pub async fn ask(api: &ApiClient, member_id: &str, data: &str, signature: &str) 
 
 /// `DELETE /core/v4/members/{id}/unprivatize`.
 pub async fn withdraw(api: &ApiClient, member_id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/core/v4/members/{member_id}/unprivatize")))
+    get_json(api, Request::delete(crate::util::api_path!("/core/v4/members/{}/unprivatize", member_id)))
         .await
         .map(|_| ())
 }
 
 /// `POST /core/v4/members/{id}/unprivatize/resend`.
 pub async fn resend(api: &ApiClient, member_id: &str) -> Result<()> {
-    get_json(api, Request::post(format!("/core/v4/members/{member_id}/unprivatize/resend")))
+    get_json(api, Request::post(crate::util::api_path!("/core/v4/members/{}/unprivatize/resend", member_id)))
         .await
         .map(|_| ())
 }

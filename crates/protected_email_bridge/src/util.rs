@@ -133,6 +133,44 @@ pub fn path_segment(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
+// The characters Retrofit's `@Path` always encodes, so IDs keep their
+// Base64 `=`, `-` and `_` as the Service's own clients send them.
+const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
+/// Displays a value as one percent-encoded path segment (see [`api_path`]).
+pub struct Seg<'a, T: ?Sized>(pub &'a T);
+
+impl<T: std::fmt::Display + ?Sized> std::fmt::Display for Seg<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = self.0.to_string();
+        write!(f, "{}", percent_encoding::utf8_percent_encode(&s, SEGMENT))
+    }
+}
+
+/// `format!` for request paths: each argument becomes one path segment, so
+/// an ID or token can't add segments, a query or a fragment. Dot segments
+/// are rejected when the request is sent.
+macro_rules! api_path {
+    ($fmt:literal $(, $arg:expr)* $(,)?) => {
+        format!($fmt $(, $crate::util::Seg(&$arg))*)
+    };
+}
+pub(crate) use api_path;
+
 /// Current unix time in seconds.
 pub fn now_unix() -> i64 {
     Utc::now().timestamp()
@@ -184,6 +222,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_path_segments() {
+        let id = "ab+c=";
+        let token = "x/../y?z#w%";
+        assert_eq!(api_path!("/m/{}/t/{}", id, token), "/m/ab+c=/t/x%2F..%2Fy%3Fz%23w%25");
+    }
 
     #[test]
     fn canonical() {

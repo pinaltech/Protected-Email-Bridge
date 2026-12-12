@@ -141,7 +141,7 @@ pub async fn list(api: &ApiClient) -> Result<Vec<Member>> {
 
 /// `GET /core/v4/members/{id}` (`me` = the requesting user).
 pub async fn get(api: &ApiClient, member_id: &str) -> Result<Member> {
-    field(&get_json(api, Request::get(format!("/core/v4/members/{member_id}"))).await?, "Member")
+    field(&get_json(api, Request::get(crate::util::api_path!("/core/v4/members/{}", member_id))).await?, "Member")
 }
 
 /// A search result: when `more` is false, `total` may be inaccurate and
@@ -185,9 +185,9 @@ pub async fn search_summary(api: &ApiClient, q: &str, limit: Option<i64>, exclud
 /// presence-only).
 pub async fn addresses(api: &ApiClient, member_id: &str, handles: bool) -> Result<Vec<Address>> {
     let path = if handles {
-        format!("/core/v4/members/{member_id}/addresses?Handles")
+        format!("/core/v4/members/{}/addresses?Handles", crate::util::Seg(&member_id))
     } else {
-        format!("/core/v4/members/{member_id}/addresses")
+        crate::util::api_path!("/core/v4/members/{}/addresses", member_id)
     };
     crate::manage::fetch_paged(api, Request::get(path), "Addresses").await
 }
@@ -275,7 +275,7 @@ pub async fn create_address(api: &ApiClient, member_id: &str, local: &str, domai
         b["DisableE2EE"] = json!(d);
     }
     field(
-        &get_json(api, Request::post(format!("/core/v4/members/{member_id}/addresses")).json(b)).await?,
+        &get_json(api, Request::post(crate::util::api_path!("/core/v4/members/{}/addresses", member_id)).json(b)).await?,
         "Address",
     )
 }
@@ -285,7 +285,7 @@ pub async fn create_address(api: &ApiClient, member_id: &str, local: &str, domai
 // ---------------------------------------------------------------------------
 
 async fn put(api: &ApiClient, member_id: &str, what: &str, body: Value) -> Result<()> {
-    get_json(api, Request::put(format!("/core/v4/members/{member_id}/{what}")).json(body))
+    get_json(api, Request::put(crate::util::api_path!("/core/v4/members/{}/{}", member_id, what)).json(body))
         .await
         .map(|_| ())
 }
@@ -330,7 +330,7 @@ pub async fn lumo_api_access(api: &ApiClient) -> Result<Vec<LumoApiAccess>> {
 /// member, `PUT /core/v4/members/lumo-api` with `AllMembers`.
 pub async fn set_lumo_api(api: &ApiClient, member_id: Option<&str>, enabled: bool) -> Result<()> {
     let r = match member_id {
-        Some(id) => Request::put(format!("/core/v4/members/{id}/lumo-api")).json(json!({ "LumoApiEnabled": enabled })),
+        Some(id) => Request::put(crate::util::api_path!("/core/v4/members/{}/lumo-api", id)).json(json!({ "LumoApiEnabled": enabled })),
         None => Request::put("/core/v4/members/lumo-api").json(json!({ "LumoApiEnabled": enabled, "AllMembers": true })),
     };
     get_json(api, r).await.map(|_| ())
@@ -370,7 +370,7 @@ pub async fn set_enabled(api: &ApiClient, member_id: &str, enabled: bool) -> Res
 
 /// `DELETE /core/v4/members/{id}` (or cancel an invitation).
 pub async fn delete(api: &ApiClient, member_id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/core/v4/members/{member_id}"))).await.map(|_| ())
+    get_json(api, Request::delete(crate::util::api_path!("/core/v4/members/{}", member_id))).await.map(|_| ())
 }
 
 /// `PUT /core/v4/members/{id}/privatize`.
@@ -381,14 +381,14 @@ pub async fn privatize(api: &ApiClient, member_id: &str, org_key_reset: bool) ->
 
 /// `POST` / `DELETE /core/v4/members/{id}/saml`.
 pub async fn set_sso(api: &ApiClient, member_id: &str, sso: bool) -> Result<()> {
-    let path = format!("/core/v4/members/{member_id}/saml");
+    let path = crate::util::api_path!("/core/v4/members/{}/saml", member_id);
     let req = if sso { Request::post(path).json(json!({})) } else { Request::delete(path) };
     get_json(api, req).await.map(|_| ())
 }
 
 /// `DELETE /members/{id}/sessions` (unprefixed form, §17.19.1).
 pub async fn revoke_sessions(api: &ApiClient, member_id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/members/{member_id}/sessions"))).await.map(|_| ())
+    get_json(api, Request::delete(crate::util::api_path!("/members/{}/sessions", member_id))).await.map(|_| ())
 }
 
 /// `POST /core/v4/members/invitations`: invite an existing account.
@@ -408,7 +408,7 @@ pub async fn edit_invitation(api: &ApiClient, member_id: &str, max_space: i64, m
     if let Some(v) = max_vpn {
         b["MaxVPN"] = json!(v);
     }
-    get_json(api, Request::put(format!("/core/v4/members/invitations/{member_id}")).json(b))
+    get_json(api, Request::put(crate::util::api_path!("/core/v4/members/invitations/{}", member_id)).json(b))
         .await
         .map(|_| ())
 }
@@ -590,7 +590,7 @@ pub async fn setup_keys(
         body["Auth"] = serde_json::to_value(srp_auth_for(api, initial_password).await?)?;
     }
     field(
-        &get_json(api, Request::post(format!("/members/{}/keys/setup", member.id)).json(body)).await?,
+        &get_json(api, Request::post(crate::util::api_path!("/members/{}/keys/setup", member.id)).json(body)).await?,
         "Member",
     )
 }
@@ -657,7 +657,7 @@ pub async fn add_address_key(
     let skl = build_skl(&keys, notation)?;
     get_json(
         api,
-        Request::post(format!("/members/{member_id}/keys")).json(json!({
+        Request::post(crate::util::api_path!("/members/{}/keys", member_id)).json(json!({
             "AddressID": k.address_id, "PrivateKey": k.private_key, "Token": k.token, "Signature": k.signature,
             "OrgSignature": k.org_signature, "Primary": u8::from(primary || existing.is_empty()), "SignedKeyList": skl,
         })),
@@ -711,7 +711,7 @@ pub async fn migrate_keys(
     }
     get_json(
         api,
-        Request::post(format!("/members/{member_id}/keys/migrate"))
+        Request::post(crate::util::api_path!("/members/{}/keys/migrate", member_id))
             .json(json!({"AddressKeys": entries, "SignedKeyLists": lists})),
     )
     .await
@@ -729,7 +729,7 @@ pub async fn migrate_keys(
 pub async fn auth_as_member(api: &ApiClient, member_id: &str, unlock: bool) -> Result<(String, Option<i64>)> {
     let v = get_json(
         api,
-        Request::post(format!("/core/v4/members/{member_id}/auth")).json(json!({ "Unlock": unlock })),
+        Request::post(crate::util::api_path!("/core/v4/members/{}/auth", member_id)).json(json!({ "Unlock": unlock })),
     )
     .await?;
     Ok((

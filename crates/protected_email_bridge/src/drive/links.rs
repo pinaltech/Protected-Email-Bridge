@@ -46,7 +46,7 @@ pub fn parse_link_url(url: &str) -> Result<(String, String)> {
 pub fn link_url(public_url: Option<&str>, base: &str, token: &str, generated: &str) -> String {
     let u = match public_url.filter(|u| !u.is_empty()) {
         Some(u) => u.to_string(),
-        None => format!("{}/urls/{token}", base.trim_end_matches('/')),
+        None => format!("{}/urls/{}", base.trim_end_matches('/'), crate::util::Seg(&token)),
     };
     format!("{u}#{generated}")
 }

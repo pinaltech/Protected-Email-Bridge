@@ -195,7 +195,7 @@ pub fn create_request(
 
 /// The latest revisions of every item of a share (optionally aliases only).
 pub async fn list(api: &ApiClient, share_id: &str, only_alias: bool) -> Result<Vec<ItemRevision>> {
-    let mut r = Request::get(format!("/pass/v1/share/{share_id}/item"));
+    let mut r = Request::get(crate::util::api_path!("/pass/v1/share/{}/item", share_id));
     if only_alias {
         r = r.query("OnlyAlias", "true");
     }
@@ -206,7 +206,7 @@ pub async fn list(api: &ApiClient, share_id: &str, only_alias: bool) -> Result<V
 pub async fn get(api: &ApiClient, share_id: &str, item_id: &str) -> Result<ItemRevision> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/item/{item_id}")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/item/{}", share_id, item_id)),
     )
     .await?;
     crate::mobile::field(&v, "Item")
@@ -216,7 +216,7 @@ pub async fn get(api: &ApiClient, share_id: &str, item_id: &str) -> Result<ItemR
 pub async fn history(api: &ApiClient, share_id: &str, item_id: &str) -> Result<Vec<ItemRevision>> {
     paginate(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/item/{item_id}/revision"))
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/item/{}/revision", share_id, item_id))
             .query("PageSize", limits::LIST_PAGE),
         "/Revisions/RevisionsData",
         "/Revisions/LastToken",
@@ -286,9 +286,7 @@ impl VaultClient {
         }
         let v = get_json(
             &self.api,
-            Request::get(format!(
-                "/pass/v1/share/{share_id}/item/{item_id}/key/latest"
-            )),
+            Request::get(crate::util::api_path!("/pass/v1/share/{}/item/{}/key/latest", share_id, item_id)),
         )
         .await?;
         let k: WrappedKey = crate::mobile::field(&v, "Key")?;
@@ -316,7 +314,7 @@ impl VaultClient {
         });
         let v = get_json(
             &self.api,
-            Request::get(format!("/pass/v1/share/{share_id}/item/{item_id}/key")),
+            Request::get(crate::util::api_path!("/pass/v1/share/{}/item/{}/key", share_id, item_id)),
         )
         .await?;
         let keys: Vec<WrappedKey> = match v.pointer("/Keys/Keys") {
@@ -347,7 +345,7 @@ impl VaultClient {
         let (body, key) = create_request(item, &share, folder.as_ref(), &self.sealer())?;
         let v = get_json(
             &self.api,
-            Request::post(format!("/pass/v1/share/{share_id}/item")).json(body),
+            Request::post(crate::util::api_path!("/pass/v1/share/{}/item", share_id)).json(body),
         )
         .await?;
         let rev: ItemRevision = crate::mobile::field(&v, "Item")?;
@@ -397,7 +395,7 @@ impl VaultClient {
             });
             match get_json(
                 &self.api,
-                Request::put(format!("/pass/v1/share/{share_id}/item/{item_id}")).json(body),
+                Request::put(crate::util::api_path!("/pass/v1/share/{}/item/{}", share_id, item_id)).json(body),
             )
             .await
             {
@@ -470,7 +468,7 @@ impl VaultClient {
             }
             let v = get_json(
                 &self.api,
-                Request::put(format!("/pass/v1/share/{share_id}/item/share"))
+                Request::put(crate::util::api_path!("/pass/v1/share/{}/item/share", share_id))
                     .json(json!({"ShareID": dest_share_id, "Items": list})),
             )
             .await?;
@@ -508,9 +506,9 @@ impl VaultClient {
                 body["SkipTrash"] = json!(true);
             }
             let req = if delete {
-                Request::delete(format!("/pass/v1/share/{share_id}/item")).json(body)
+                Request::delete(crate::util::api_path!("/pass/v1/share/{}/item", share_id)).json(body)
             } else {
-                Request::post(format!("/pass/v1/share/{share_id}/item/{path}")).json(body)
+                Request::post(crate::util::api_path!("/pass/v1/share/{}/item/{}", share_id, path)).json(body)
             };
             let v = get_json(&self.api, req).await?;
             out.extend(crate::mobile::field_or_default::<Vec<Value>>(&v, "Items")?);
@@ -618,9 +616,7 @@ impl VaultClient {
     pub async fn delete_history(&self, share_id: &str, item_id: &str) -> Result<ItemRevision> {
         let v = get_json(
             &self.api,
-            Request::delete(format!(
-                "/pass/v1/share/{share_id}/item/{item_id}/revisions"
-            )),
+            Request::delete(crate::util::api_path!("/pass/v1/share/{}/item/{}/revisions", share_id, item_id)),
         )
         .await?;
         crate::mobile::field(&v, "Item")
@@ -633,7 +629,7 @@ impl VaultClient {
         item_id: &str,
         pinned: bool,
     ) -> Result<ItemRevision> {
-        let path = format!("/pass/v1/share/{share_id}/item/{item_id}/pin");
+        let path = crate::util::api_path!("/pass/v1/share/{}/item/{}/pin", share_id, item_id);
         let r = if pinned {
             Request::post(path)
         } else {
@@ -652,7 +648,7 @@ impl VaultClient {
     ) -> Result<ItemRevision> {
         let v = get_json(
             &self.api,
-            Request::put(format!("/pass/v1/share/{share_id}/item/{item_id}/flags"))
+            Request::put(crate::util::api_path!("/pass/v1/share/{}/item/{}/flags", share_id, item_id))
                 .json(flags.body()),
         )
         .await?;
@@ -672,7 +668,7 @@ impl VaultClient {
         }
         let v = get_json(
             &self.api,
-            Request::put(format!("/pass/v1/share/{share_id}/item/{item_id}/lastuse"))
+            Request::put(crate::util::api_path!("/pass/v1/share/{}/item/{}/lastuse", share_id, item_id))
                 .json(Value::Object(body)),
         )
         .await?;
@@ -689,7 +685,7 @@ impl VaultClient {
                 .collect();
             get_json(
                 &self.api,
-                Request::put(format!("/pass/v1/share/{share_id}/item/read"))
+                Request::put(crate::util::api_path!("/pass/v1/share/{}/item/read", share_id))
                     .json(json!({"ItemTimes": list})),
             )
             .await?;
@@ -728,7 +724,7 @@ impl VaultClient {
             }
             let v = get_json(
                 &self.api,
-                Request::post(format!("/pass/v1/share/{share_id}/item/import/batch"))
+                Request::post(crate::util::api_path!("/pass/v1/share/{}/item/import/batch", share_id))
                     .json(json!({"Items": list})),
             )
             .await?;

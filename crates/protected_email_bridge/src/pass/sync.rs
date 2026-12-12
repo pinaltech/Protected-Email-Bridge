@@ -117,7 +117,7 @@ pub async fn current_event_id(api: &ApiClient) -> Result<String> {
 pub async fn events(api: &ApiClient, event_id: &str) -> Result<UserEvents> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/user/sync_event/{event_id}")),
+        Request::get(crate::util::api_path!("/pass/v1/user/sync_event/{}", event_id)),
     )
     .await?;
     crate::mobile::field(&v, "Events")
@@ -418,7 +418,7 @@ pub struct ShareEvents {
 pub async fn share_event_id(api: &ApiClient, share_id: &str) -> Result<String> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/event")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/event", share_id)),
     )
     .await?;
     Ok(v.get("EventID")
@@ -431,7 +431,7 @@ pub async fn share_event_id(api: &ApiClient, share_id: &str) -> Result<String> {
 pub async fn share_events(api: &ApiClient, share_id: &str, event_id: &str) -> Result<ShareEvents> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/event/{event_id}")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/event/{}", share_id, event_id)),
     )
     .await?;
     crate::mobile::field(&v, "Events")

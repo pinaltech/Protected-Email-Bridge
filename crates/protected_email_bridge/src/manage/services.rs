@@ -57,7 +57,7 @@ pub async fn set_domain_breach_alerts(
     domain_id: &str,
     enabled: bool,
 ) -> Result<()> {
-    let path = format!("/account/v1/breaches/domains/{domain_id}/breach-alerts");
+    let path = crate::util::api_path!("/account/v1/breaches/domains/{}/breach-alerts", domain_id);
     let r = if enabled {
         Request::put(path)
     } else {
@@ -126,7 +126,7 @@ pub async fn update_retention_rule(
 ) -> Result<Value> {
     get_json(
         api,
-        Request::put(format!("/account/retention/v1/rule/{id}")).json(rule),
+        Request::put(crate::util::api_path!("/account/retention/v1/rule/{}", id)).json(rule),
     )
     .await
 }
@@ -135,7 +135,7 @@ pub async fn update_retention_rule(
 pub async fn delete_retention_rule(api: &ApiClient, id: &str) -> Result<()> {
     get_json(
         api,
-        Request::delete(format!("/account/retention/v1/rule/{id}")),
+        Request::delete(crate::util::api_path!("/account/retention/v1/rule/{}", id)),
     )
     .await
     .map(|_| ())
@@ -190,7 +190,7 @@ pub async fn create_org_sender_rule(
 pub async fn update_org_sender_rule(api: &ApiClient, id: &str, location: i64) -> Result<Value> {
     get_json(
         api,
-        Request::put(format!("/mail/v4/orgincomingdefaults/{id}"))
+        Request::put(crate::util::api_path!("/mail/v4/orgincomingdefaults/{}", id))
             .json(json!({"Location": location})),
     )
     .await
@@ -244,10 +244,7 @@ pub async fn byoe_set_connected(api: &ApiClient, address_id: &str, connected: bo
     let action = if connected { "reconnection" } else { "disconnection" };
     get_json(
         api,
-        Request::put(format!(
-            "/mail/v4/byoe-addresses/{}/{action}",
-            crate::util::path_segment(address_id)
-        ))
+        Request::put(format!("/mail/v4/byoe-addresses/{}/{}", crate::util::path_segment(address_id), crate::util::Seg(&action)))
         .json(json!({ "SignedKeyList": signed_key_list })),
     )
     .await

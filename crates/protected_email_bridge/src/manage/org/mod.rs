@@ -225,7 +225,7 @@ pub async fn set_name(api: &ApiClient, name: &str) -> Result<()> {
 }
 
 pub async fn logo(api: &ApiClient, logo_id: &str) -> Result<Vec<u8>> {
-    get_bytes(api, Request::get(format!("/core/v4/organizations/logo/{logo_id}"))).await
+    get_bytes(api, Request::get(crate::util::api_path!("/core/v4/organizations/logo/{}", logo_id))).await
 }
 
 pub async fn set_logo(api: &ApiClient, image: &[u8]) -> Result<()> {

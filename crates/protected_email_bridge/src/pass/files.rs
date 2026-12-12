@@ -165,7 +165,7 @@ pub async fn list(
     };
     paginate(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/item/{item_id}/{p}")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/item/{}/{}", share_id, item_id, p)),
         "/Files/Files",
         "/Files/LastID",
         "Since",
@@ -210,7 +210,7 @@ impl VaultClient {
         for (i, c) in chunks.into_iter().enumerate() {
             get_json(
                 &self.api,
-                Request::post(format!("/pass/v1/file/{file_id}/chunk")).multipart(vec![
+                Request::post(crate::util::api_path!("/pass/v1/file/{}/chunk", file_id)).multipart(vec![
                     FormPart::text("ChunkIndex", i.to_string()),
                     FormPart::file("ChunkData", "blob", "application/octet-stream", c),
                 ]),
@@ -250,9 +250,7 @@ impl VaultClient {
                 .unwrap_or_default();
             let v = get_json(
                 &self.api,
-                Request::post(format!(
-                    "/pass/v1/share/{share_id}/item/{item_id}/link_files"
-                ))
+                Request::post(crate::util::api_path!("/pass/v1/share/{}/item/{}/link_files", share_id, item_id))
                 .json(json!({
                     "ItemRevision": revision,
                     "FilesToAdd": files,
@@ -293,10 +291,7 @@ impl VaultClient {
             data.push(
                 get_bytes(
                     &self.api,
-                    Request::get(format!(
-                        "/pass/v1/share/{share_id}/item/{item_id}/file/{}/chunk/{}",
-                        file.file_id, c.chunk_id
-                    )),
+                    Request::get(crate::util::api_path!("/pass/v1/share/{}/item/{}/file/{}/chunk/{}", share_id, item_id, file.file_id, c.chunk_id)),
                 )
                 .await?,
             );
@@ -329,10 +324,7 @@ impl VaultClient {
         )?;
         get_json(
             &self.api,
-            Request::put(format!(
-                "/pass/v1/share/{share_id}/item/{item_id}/file/{}/metadata",
-                file.file_id
-            ))
+            Request::put(crate::util::api_path!("/pass/v1/share/{}/item/{}/file/{}/metadata", share_id, item_id, file.file_id))
             .json(json!({"Metadata": md})),
         )
         .await
@@ -367,9 +359,7 @@ impl VaultClient {
             }
             let v = get_json(
                 &self.api,
-                Request::post(format!(
-                    "/pass/v1/share/{share_id}/item/{item_id}/file/restore"
-                ))
+                Request::post(crate::util::api_path!("/pass/v1/share/{}/item/{}/file/restore", share_id, item_id))
                 .json(json!({"FilesToRestore": list, "ItemKeyRotation": latest_rotation})),
             )
             .await?;
@@ -387,7 +377,7 @@ pub async fn set_pending_metadata(
 ) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/pass/v1/file/{file_id}/metadata"))
+        Request::put(crate::util::api_path!("/pass/v1/file/{}/metadata", file_id))
             .json(json!({"Metadata": metadata_b64})),
     )
     .await

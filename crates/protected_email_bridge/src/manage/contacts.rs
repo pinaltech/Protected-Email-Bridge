@@ -38,7 +38,7 @@ pub async fn set_emails_in_group(
     let p = if member { "label" } else { "unlabel" };
     get_json(
         api,
-        Request::put(format!("/contacts/v4/contacts/emails/{p}"))
+        Request::put(crate::util::api_path!("/contacts/v4/contacts/emails/{}", p))
             .json(json!({"LabelID": group_id, "ContactEmailIDs": email_ids})),
     )
     .await

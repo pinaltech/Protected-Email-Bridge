@@ -96,7 +96,7 @@ impl EoSession {
     pub async fn open(api: &ApiClient, id: &str, password: &[u8]) -> Result<Self> {
         let v = get_json(
             api,
-            Request::get(format!("/mail/v4/eo/token/{id}")).unauthenticated(),
+            Request::get(crate::util::api_path!("/mail/v4/eo/token/{}", id)).unauthenticated(),
         )
         .await?;
         let enc = v
@@ -144,7 +144,7 @@ impl EoSession {
     pub async fn attachment(&self, a: &EoAttachment) -> Result<Vec<u8>> {
         let data = get_bytes(
             &self.api,
-            self.req(Request::get(format!("/mail/v4/eo/attachment/{}", a.id))),
+            self.req(Request::get(crate::util::api_path!("/mail/v4/eo/attachment/{}", a.id))),
         )
         .await?;
         let mut msg = b64_decode(&a.key_packets)?;

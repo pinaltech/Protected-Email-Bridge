@@ -76,7 +76,7 @@ pub async fn batch_mark_read(api: &ApiClient, label_ids: &[String], read: bool) 
     let p = if read { "read" } else { "unread" };
     get_json(
         api,
-        Request::post(format!("/mail/v4/messages/batch/{p}"))
+        Request::post(crate::util::api_path!("/mail/v4/messages/batch/{}", p))
             .json(json!({"SearchContext": context(label_ids)})),
     )
     .await
@@ -127,7 +127,7 @@ pub async fn set_expiration(api: &ApiClient, ids: &[String], time: Option<i64>) 
 pub async fn force_send(api: &ApiClient, id: &str) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/mail/v4/messages/{id}/force_send")),
+        Request::post(crate::util::api_path!("/mail/v4/messages/{}/force_send", id)),
     )
     .await
     .map(|_| ())
@@ -138,7 +138,7 @@ pub async fn force_send(api: &ApiClient, id: &str) -> Result<()> {
 pub async fn send_read_receipt(api: &ApiClient, id: &str) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/mail/v4/messages/{id}/receipt")),
+        Request::post(crate::util::api_path!("/mail/v4/messages/{}/receipt", id)),
     )
     .await
     .map(|_| ())
@@ -158,7 +158,7 @@ pub fn requests_receipt(parsed_headers: &Value) -> bool {
 pub async fn unsubscribe(api: &ApiClient, id: &str) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/mail/v4/messages/{id}/unsubscribe")),
+        Request::post(crate::util::api_path!("/mail/v4/messages/{}/unsubscribe", id)),
     )
     .await
     .map(|_| ())

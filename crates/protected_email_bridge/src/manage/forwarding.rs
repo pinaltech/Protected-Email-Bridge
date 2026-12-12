@@ -129,7 +129,7 @@ pub async fn incoming(
 pub async fn get_outgoing(api: &ApiClient, id: &str) -> Result<OutgoingForwarding> {
     let v = get_json(
         api,
-        Request::get(format!("/mail/v4/forwardings/outgoing/{id}")),
+        Request::get(crate::util::api_path!("/mail/v4/forwardings/outgoing/{}", id)),
     )
     .await?;
     crate::mobile::field(&v, "OutgoingAddressForwarding")
@@ -139,7 +139,7 @@ pub async fn get_outgoing(api: &ApiClient, id: &str) -> Result<OutgoingForwardin
 pub async fn get_incoming(api: &ApiClient, id: &str) -> Result<IncomingForwarding> {
     let v = get_json(
         api,
-        Request::get(format!("/mail/v4/forwardings/incoming/{id}")),
+        Request::get(crate::util::api_path!("/mail/v4/forwardings/incoming/{}", id)),
     )
     .await?;
     crate::mobile::field(&v, "IncomingAddressForwarding")
@@ -282,7 +282,7 @@ pub async fn reenable(
         .ok_or(Error::KeyUnlock)?;
     let p = proxy_parameters(primary, &forwarding.forwardee_email, &keys)?;
     km.m.send_unit(
-        Request::put(format!("/mail/v4/forwardings/{}", forwarding.id)).json(json!({
+        Request::put(crate::util::api_path!("/mail/v4/forwardings/{}", forwarding.id)).json(json!({
             "ForwardeePrivateKey": p.forwardee_private_key,
             "ActivationToken": p.activation_token,
             "ProxyInstances": p.proxy_instances,
@@ -295,7 +295,7 @@ pub async fn reenable(
 pub async fn set_filter(api: &ApiClient, id: &str, tree: &Value) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/mail/v4/forwardings/{id}/filter"))
+        Request::put(crate::util::api_path!("/mail/v4/forwardings/{}/filter", id))
             .json(json!({"Tree": tree, "Version": limits::FILTER_VERSION})),
     )
     .await
@@ -305,7 +305,7 @@ pub async fn set_filter(api: &ApiClient, id: &str, tree: &Value) -> Result<()> {
 /// `PUT /mail/v4/forwardings/{id}/pause|resume`.
 pub async fn set_paused(api: &ApiClient, id: &str, paused: bool) -> Result<()> {
     let p = if paused { "pause" } else { "resume" };
-    get_json(api, Request::put(format!("/mail/v4/forwardings/{id}/{p}")))
+    get_json(api, Request::put(crate::util::api_path!("/mail/v4/forwardings/{}/{}", id, p)))
         .await
         .map(|_| ())
 }
@@ -314,7 +314,7 @@ pub async fn set_paused(api: &ApiClient, id: &str, paused: bool) -> Result<()> {
 pub async fn reinvite(api: &ApiClient, id: &str) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/mail/v4/forwardings/{id}/reinvite")),
+        Request::put(crate::util::api_path!("/mail/v4/forwardings/{}/reinvite", id)),
     )
     .await
     .map(|_| ())
@@ -323,7 +323,7 @@ pub async fn reinvite(api: &ApiClient, id: &str) -> Result<()> {
 /// `DELETE /mail/v4/forwardings/{id}`: delete (forwarder) or reject
 /// (forwardee).
 pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/mail/v4/forwardings/{id}")))
+    get_json(api, Request::delete(crate::util::api_path!("/mail/v4/forwardings/{}", id)))
         .await
         .map(|_| ())
 }
@@ -360,14 +360,14 @@ pub fn restore_hints(
 pub async fn external_invitation(api: &ApiClient, jwt: &str) -> Result<Value> {
     get_json(
         api,
-        Request::get(format!("/mail/v4/forwardings/external/{jwt}")).unauthenticated(),
+        Request::get(crate::util::api_path!("/mail/v4/forwardings/external/{}", jwt)).unauthenticated(),
     )
     .await
 }
 
 /// Accept (`PUT`) or reject (`DELETE`) an external invitation (anonymous).
 pub async fn answer_external_invitation(api: &ApiClient, jwt: &str, accept: bool) -> Result<()> {
-    let path = format!("/mail/v4/forwardings/external/{jwt}");
+    let path = crate::util::api_path!("/mail/v4/forwardings/external/{}", jwt);
     let r = if accept {
         Request::put(path)
     } else {

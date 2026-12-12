@@ -92,14 +92,14 @@ pub async fn set_order(api: &ApiClient, ids: &[String]) -> Result<()> {
 /// address's list obsolete.
 pub async fn set_enabled(api: &ApiClient, id: &str, enabled: bool) -> Result<()> {
     let p = if enabled { "enable" } else { "disable" };
-    get_json(api, Request::put(format!("/core/v4/addresses/{id}/{p}")))
+    get_json(api, Request::put(crate::util::api_path!("/core/v4/addresses/{}/{}", id, p)))
         .await
         .map(|_| ())
 }
 
 /// `PUT /core/v4/addresses/{id}/delete` (disabled addresses only).
 pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::put(format!("/core/v4/addresses/{id}/delete")))
+    get_json(api, Request::put(crate::util::api_path!("/core/v4/addresses/{}/delete", id)))
         .await
         .map(|_| ())
 }
@@ -135,7 +135,7 @@ pub async fn rename_internal(
     let ak = renamed_keys(keys, &format!("{local}@{domain}"))?;
     get_json(
         api,
-        Request::put(format!("/core/v4/addresses/{id}/rename/internal"))
+        Request::put(crate::util::api_path!("/core/v4/addresses/{}/rename/internal", id))
             .json(json!({"Local": local, "AddressKeys": ak})),
     )
     .await
@@ -153,7 +153,7 @@ pub async fn rename_external(
     let ak = renamed_keys(keys, &format!("{local}@{domain}"))?;
     get_json(
         api,
-        Request::put(format!("/core/v4/addresses/{id}/rename/external"))
+        Request::put(crate::util::api_path!("/core/v4/addresses/{}/rename/external", id))
             .json(json!({"Local": local, "Domain": domain, "AddressKeys": ak})),
     )
     .await
@@ -169,7 +169,7 @@ pub async fn set_type(
 ) -> Result<()> {
     let skl = super::keys::build_skl(active, &km.m.cfg.sig_context_notation)?;
     km.m.send_unit(
-        Request::put(format!("/core/v4/addresses/{}/type", address.id))
+        Request::put(crate::util::api_path!("/core/v4/addresses/{}/type", address.id))
             .json(json!({"Type": kind, "SignedKeyList": skl})),
     )
     .await?;

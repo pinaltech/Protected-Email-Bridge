@@ -31,7 +31,7 @@ pub struct OwnershipChallenge {
 pub async fn challenge(api: &ApiClient, method: &str, token: &str) -> Result<OwnershipChallenge> {
     let v = get_json(
         api,
-        Request::get(format!("/core/v4/verification/{method}/{token}")),
+        Request::get(crate::util::api_path!("/core/v4/verification/{}/{}", method, token)),
     )
     .await?;
     Ok(serde_json::from_value(v)?)
@@ -41,7 +41,7 @@ pub async fn challenge(api: &ApiClient, method: &str, token: &str) -> Result<Own
 pub async fn send_code(api: &ApiClient, method: &str, token: &str) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/core/v4/verification/{method}/{token}")),
+        Request::post(crate::util::api_path!("/core/v4/verification/{}/{}", method, token)),
     )
     .await
     .map(|_| ())
@@ -59,7 +59,7 @@ pub async fn submit_code(
         percent_encoding::utf8_percent_encode(code.trim(), percent_encoding::NON_ALPHANUMERIC);
     match get_json(
         api,
-        Request::post(format!("/core/v4/verification/{method}/{token}/{code}")),
+        Request::post(format!("/core/v4/verification/{}/{}/{}", crate::util::Seg(&method), crate::util::Seg(&token), code)),
     )
     .await
     {
@@ -80,7 +80,7 @@ pub async fn submit_code(
 pub async fn submit_captcha(api: &ApiClient, token: &str, captcha_token: &str) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/core/v4/verification/captcha/{token}"))
+        Request::post(crate::util::api_path!("/core/v4/verification/captcha/{}", token))
             .json(json!({"CaptchaToken": captcha_token})),
     )
     .await

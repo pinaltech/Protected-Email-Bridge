@@ -57,7 +57,7 @@ impl ApiClient {
             address: Address,
         }
         Ok(self
-            .send_json::<R>(Request::get(format!("/core/v4/addresses/{id}")))
+            .send_json::<R>(Request::get(crate::util::api_path!("/core/v4/addresses/{}", id)))
             .await?
             .address)
     }
@@ -187,14 +187,14 @@ impl ApiClient {
             }
         }
         Ok(self
-            .send_json::<R>(Request::put(format!("/core/v4/labels/{id}")).json(body))
+            .send_json::<R>(Request::put(crate::util::api_path!("/core/v4/labels/{}", id)).json(body))
             .await?
             .label)
     }
 
     /// `DELETE /core/v4/labels/{id}`.
     pub async fn delete_label(&self, id: &str) -> Result<()> {
-        self.send(Request::delete(format!("/core/v4/labels/{id}")))
+        self.send(Request::delete(crate::util::api_path!("/core/v4/labels/{}", id)))
             .await?;
         Ok(())
     }
@@ -214,7 +214,7 @@ impl ApiClient {
 
     /// `GET /core/v4/events/{id}` — a single event.
     pub async fn get_event(&self, event_id: &str) -> Result<Event> {
-        self.send_json(Request::get(format!("/core/v4/events/{event_id}")))
+        self.send_json(Request::get(crate::util::api_path!("/core/v4/events/{}", event_id)))
             .await
     }
 
@@ -222,7 +222,7 @@ impl ApiClient {
     /// Service sent it, with the fields [`Event`] does not model.
     pub async fn get_event_raw(&self, event_id: &str) -> Result<(Event, serde_json::Value)> {
         let raw = self
-            .send(Request::get(format!("/core/v4/events/{event_id}")))
+            .send(Request::get(crate::util::api_path!("/core/v4/events/{}", event_id)))
             .await?;
         Ok((raw.json()?, raw.json()?))
     }

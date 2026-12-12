@@ -147,7 +147,7 @@ pub async fn list(api: &ApiClient) -> Result<Vec<Share>> {
 
 /// `GET /pass/v1/share/{id}[?EventToken=]`.
 pub async fn get(api: &ApiClient, id: &str, event_token: Option<&str>) -> Result<Share> {
-    let mut r = Request::get(format!("/pass/v1/share/{id}"));
+    let mut r = Request::get(crate::util::api_path!("/pass/v1/share/{}", id));
     if let Some(t) = event_token {
         r = r.query("EventToken", t);
     }
@@ -159,7 +159,7 @@ pub async fn get(api: &ApiClient, id: &str, event_token: Option<&str>) -> Result
 pub async fn keys(api: &ApiClient, id: &str) -> Result<Vec<ShareKey>> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/share/{id}/key")).query("Page", 0),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/key", id)).query("Page", 0),
     )
     .await?;
     Ok(match v.pointer("/ShareKeys/Keys") {
@@ -360,8 +360,8 @@ pub async fn members(
     item_id: Option<&str>,
 ) -> Result<Vec<Member>> {
     let path = match item_id {
-        Some(i) => format!("/pass/v1/share/{share_id}/user/item/{i}"),
-        None => format!("/pass/v1/share/{share_id}/user"),
+        Some(i) => crate::util::api_path!("/pass/v1/share/{}/user/item/{}", share_id, i),
+        None => crate::util::api_path!("/pass/v1/share/{}/user", share_id),
     };
     paginate(api, Request::get(path), "/Shares", "/LastToken", "Since").await
 }
@@ -383,7 +383,7 @@ pub async fn update_member(
     }
     get_json(
         api,
-        Request::put(format!("/pass/v1/share/{share_id}/user/{member_share_id}"))
+        Request::put(crate::util::api_path!("/pass/v1/share/{}/user/{}", share_id, member_share_id))
             .json(Value::Object(body)),
     )
     .await
@@ -394,7 +394,7 @@ pub async fn update_member(
 pub async fn remove_member(api: &ApiClient, share_id: &str, member_share_id: &str) -> Result<()> {
     get_json(
         api,
-        Request::delete(format!("/pass/v1/share/{share_id}/user/{member_share_id}")),
+        Request::delete(crate::util::api_path!("/pass/v1/share/{}/user/{}", share_id, member_share_id)),
     )
     .await
     .map(|_| ())
@@ -402,7 +402,7 @@ pub async fn remove_member(api: &ApiClient, share_id: &str, member_share_id: &st
 
 /// Leave a share.
 pub async fn leave(api: &ApiClient, share_id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/pass/v1/share/{share_id}")))
+    get_json(api, Request::delete(crate::util::api_path!("/pass/v1/share/{}", share_id)))
         .await
         .map(|_| ())
 }
@@ -436,7 +436,7 @@ pub struct PendingShareKey {
 pub async fn pending_keys(api: &ApiClient, share_id: &str) -> Result<Vec<PendingShareKey>> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/key/pending")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/key/pending", share_id)),
     )
     .await?;
     Ok(match v.pointer("/PendingShareKeys/Pending") {
@@ -565,7 +565,7 @@ impl VaultClient {
         let (rotation, key) = open.latest()?;
         let v = get_json(
             &self.api,
-            Request::put(format!("/pass/v1/vault/{share_id}")).json(json!({
+            Request::put(crate::util::api_path!("/pass/v1/vault/{}", share_id)).json(json!({
                 "ContentFormatVersion": limits::VAULT_FORMAT_VERSION,
                 "Content": self.sealer().seal(key, &content.encode_to_vec(), Tag::VaultContent)?,
                 "KeyRotation": rotation,
@@ -584,7 +584,7 @@ impl VaultClient {
     pub async fn delete_vault(&self, share_id: &str) -> Result<()> {
         get_json(
             &self.api,
-            Request::delete(format!("/pass/v1/vault/{share_id}")),
+            Request::delete(crate::util::api_path!("/pass/v1/vault/{}", share_id)),
         )
         .await?;
         self.with_state(|s| s.drop_share(share_id));
@@ -595,7 +595,7 @@ impl VaultClient {
     pub async fn transfer_ownership(&self, share_id: &str, new_owner_share_id: &str) -> Result<()> {
         get_json(
             &self.api,
-            Request::put(format!("/pass/v1/vault/{share_id}/owner"))
+            Request::put(crate::util::api_path!("/pass/v1/vault/{}/owner", share_id))
                 .json(json!({"NewOwnerShareID": new_owner_share_id})),
         )
         .await
@@ -606,7 +606,7 @@ impl VaultClient {
     pub async fn set_default_share(&self, share_id: &str) -> Result<()> {
         get_json(
             &self.api,
-            Request::put(format!("/pass/v1/user/default_share/{share_id}")),
+            Request::put(crate::util::api_path!("/pass/v1/user/default_share/{}", share_id)),
         )
         .await
         .map(|_| ())
@@ -638,7 +638,7 @@ impl VaultClient {
         }
         get_json(
             &self.api,
-            Request::post(format!("/pass/v1/share/{share_id}/key/pending"))
+            Request::post(crate::util::api_path!("/pass/v1/share/{}/key/pending", share_id))
                 .json(json!({"Keys": out})),
         )
         .await?;
@@ -674,7 +674,7 @@ impl VaultClient {
         });
         get_json(
             &self.api,
-            Request::post(format!("/pass/v1/share/{share_id}/key")).json(body),
+            Request::post(crate::util::api_path!("/pass/v1/share/{}/key", share_id)).json(body),
         )
         .await?;
         self.refresh_share_keys(share_id).await?;
@@ -686,7 +686,7 @@ impl VaultClient {
 pub async fn share_for_vault(api: &ApiClient, vault_id: &str) -> Result<Option<Share>> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/vault/share/{vault_id}")),
+        Request::get(crate::util::api_path!("/pass/v1/vault/share/{}", vault_id)),
     )
     .await?;
     Ok(v.get("Share")
@@ -699,7 +699,7 @@ pub async fn share_for_vault(api: &ApiClient, vault_id: &str) -> Result<Option<S
 pub async fn vault_usage(api: &ApiClient, share_id: &str) -> Result<Value> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/vault/usage/{share_id}")),
+        Request::get(crate::util::api_path!("/pass/v1/vault/usage/{}", share_id)),
     )
     .await?;
     Ok(v.get("VaultFileStorageInfo")

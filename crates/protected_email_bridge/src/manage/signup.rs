@@ -337,7 +337,7 @@ pub async fn complete_signup<'a>(api: &'a ApiClient, c: &SignupCompletion<'a>) -
     if let (Some(name), Some(first)) = (c.display_name, addresses.first()) {
         get_json(
             api,
-            Request::put(format!("/core/v4/addresses/{}", first.id))
+            Request::put(crate::util::api_path!("/core/v4/addresses/{}", first.id))
                 .json(json!({"DisplayName": name, "Signature": first.signature})),
         )
         .await?;

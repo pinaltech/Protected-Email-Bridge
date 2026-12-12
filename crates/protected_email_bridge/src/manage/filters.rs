@@ -541,7 +541,7 @@ pub async fn list(api: &ApiClient) -> Result<Vec<Filter>> {
 
 /// `GET /mail/v4/filters/{id}`.
 pub async fn get(api: &ApiClient, id: &str) -> Result<Filter> {
-    let v = get_json(api, Request::get(format!("/mail/v4/filters/{id}"))).await?;
+    let v = get_json(api, Request::get(crate::util::api_path!("/mail/v4/filters/{}", id))).await?;
     crate::mobile::field(&v, "Filter")
 }
 
@@ -575,7 +575,7 @@ pub async fn create(api: &ApiClient, body: &Value, source: Option<FilterSource>)
 pub async fn update(api: &ApiClient, id: &str, body: &Value) -> Result<Filter> {
     let v = get_json(
         api,
-        Request::put(format!("/mail/v4/filters/{id}")).json(body),
+        Request::put(crate::util::api_path!("/mail/v4/filters/{}", id)).json(body),
     )
     .await?;
     crate::mobile::field(&v, "Filter")
@@ -584,14 +584,14 @@ pub async fn update(api: &ApiClient, id: &str, body: &Value) -> Result<Filter> {
 /// `PUT /mail/v4/filters/{id}/enable|disable`.
 pub async fn set_enabled(api: &ApiClient, id: &str, enabled: bool) -> Result<()> {
     let p = if enabled { "enable" } else { "disable" };
-    get_json(api, Request::put(format!("/mail/v4/filters/{id}/{p}")))
+    get_json(api, Request::put(crate::util::api_path!("/mail/v4/filters/{}/{}", id, p)))
         .await
         .map(|_| ())
 }
 
 /// `DELETE /mail/v4/filters/{id}`.
 pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/mail/v4/filters/{id}")))
+    get_json(api, Request::delete(crate::util::api_path!("/mail/v4/filters/{}", id)))
         .await
         .map(|_| ())
 }

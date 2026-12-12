@@ -97,14 +97,14 @@ pub async fn setup(api: &ApiClient, domain_id: &str, how: SsoSetup<'_>) -> Resul
             )
         }
     };
-    field(&get_json(api, Request::post(format!("/core/v4/saml/setup/{path}")).json(body)).await?, "SSO")
+    field(&get_json(api, Request::post(crate::util::api_path!("/core/v4/saml/setup/{}", path)).json(body)).await?, "SSO")
 }
 
 /// `PUT /core/v4/saml/configs/{id}/fields`.
 pub async fn update_fields(api: &ApiClient, id: &str, domain_id: &str, sso_url: &str, entity_id: &str, certificate: &str) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/core/v4/saml/configs/{id}/fields"))
+        Request::put(crate::util::api_path!("/core/v4/saml/configs/{}/fields", id))
             .json(json!({"DomainID": domain_id, "SSOURL": sso_url, "SSOEntityID": entity_id, "Certificate": certificate})),
     )
     .await
@@ -113,7 +113,7 @@ pub async fn update_fields(api: &ApiClient, id: &str, domain_id: &str, sso_url: 
 
 /// `PUT /core/v4/saml/configs/{id}/delete`.
 pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::put(format!("/core/v4/saml/configs/{id}/delete"))).await.map(|_| ())
+    get_json(api, Request::put(crate::util::api_path!("/core/v4/saml/configs/{}/delete", id))).await.map(|_| ())
 }
 
 /// Directory provisioning state.

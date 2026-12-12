@@ -135,7 +135,7 @@ pub struct ForkedSession {
 pub async fn collect_fork(api: &ApiClient, selector: &str) -> Result<Option<ForkedSession>> {
     match get_json(
         api,
-        Request::get(format!("/auth/v4/sessions/forks/{selector}")),
+        Request::get(crate::util::api_path!("/auth/v4/sessions/forks/{}", selector)),
     )
     .await
     {

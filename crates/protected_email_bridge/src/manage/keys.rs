@@ -561,7 +561,7 @@ impl KeyManager {
         let skl = build_skl(&keys, self.notation())?;
         self.m
             .send_unit(
-                Request::put(format!("/core/v4/keys/{key_id}/primary"))
+                Request::put(crate::util::api_path!("/core/v4/keys/{}/primary", key_id))
                     .json(json!({"SignedKeyList": skl, "Primary": u8::from(primary)})),
             )
             .await?;
@@ -587,7 +587,7 @@ impl KeyManager {
         let skl = build_skl(&keys, self.notation())?;
         self.m
             .send_unit(
-                Request::put(format!("/core/v4/keys/{key_id}/flags"))
+                Request::put(crate::util::api_path!("/core/v4/keys/{}/flags", key_id))
                     .json(json!({"Flags": flags, "SignedKeyList": skl})),
             )
             .await?;
@@ -613,7 +613,7 @@ impl KeyManager {
         let skl = build_skl(&keys, self.notation())?;
         self.m
             .send_unit(
-                Request::post(format!("/core/v4/keys/address/{key_id}/delete"))
+                Request::post(crate::util::api_path!("/core/v4/keys/address/{}/delete", key_id))
                     .json(json!({"SignedKeyList": skl})),
             )
             .await?;
@@ -624,7 +624,7 @@ impl KeyManager {
     /// `DELETE /core/v4/keys/user/{id}`.
     pub async fn delete_user_key(&self, key_id: &str) -> Result<()> {
         self.m
-            .send_unit(Request::delete(format!("/core/v4/keys/user/{key_id}")))
+            .send_unit(Request::delete(crate::util::api_path!("/core/v4/keys/user/{}", key_id)))
             .await
     }
 
@@ -682,7 +682,7 @@ impl KeyManager {
         let skl = build_skl(&keys, self.notation())?;
         self.m
             .send_unit(
-                Request::put(format!("/core/v4/addresses/{}/encryption", address.id)).json(json!({
+                Request::put(crate::util::api_path!("/core/v4/addresses/{}/encryption", address.id)).json(json!({
                     "Encrypt": u8::from(encrypt), "Sign": u8::from(sign), "SignedKeyList": skl,
                 })),
             )
@@ -778,7 +778,7 @@ impl KeyManager {
         }
         self.m
             .send_unit(
-                Request::put(format!("/core/v4/keys/user/{}", key_obj.id)).json(json!({
+                Request::put(crate::util::api_path!("/core/v4/keys/user/{}", key_obj.id)).json(json!({
                     "PrivateKey": reprotected,
                     "AddressKeyFingerprints": fingerprints,
                     "SignedKeyLists": lists,
@@ -829,7 +829,7 @@ impl KeyManager {
             let skl = build_skl(&keys, self.notation())?;
             self.m
                 .send_unit(
-                    Request::put(format!("/core/v4/keys/{}/activate", key_obj.id))
+                    Request::put(crate::util::api_path!("/core/v4/keys/{}/activate", key_obj.id))
                         .json(json!({"PrivateKey": protected, "SignedKeyList": skl})),
                 )
                 .await?;
@@ -847,7 +847,7 @@ impl KeyManager {
         order_keys(&mut keys);
         let skl = build_skl(&keys, self.notation())?;
         self.m
-            .send_unit(Request::put(format!("/core/v4/keys/address/{}", key_obj.id)).json(json!({
+            .send_unit(Request::put(crate::util::api_path!("/core/v4/keys/address/{}", key_obj.id)).json(json!({
                 "PrivateKey": protected, "Token": enc_token, "Signature": token_signature, "SignedKeyList": skl,
             })))
             .await?;

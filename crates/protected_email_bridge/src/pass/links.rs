@@ -89,7 +89,7 @@ pub async fn list(api: &ApiClient) -> Result<Vec<PublicLink>> {
 pub async fn delete(api: &ApiClient, link_id: &str) -> Result<()> {
     get_json(
         api,
-        Request::delete(format!("/pass/v1/public_link/{link_id}")),
+        Request::delete(crate::util::api_path!("/pass/v1/public_link/{}", link_id)),
     )
     .await
     .map(|_| ())
@@ -139,9 +139,7 @@ impl VaultClient {
         }
         let v = get_json(
             &self.api,
-            Request::post(format!(
-                "/pass/v1/share/{share_id}/item/{item_id}/public_link"
-            ))
+            Request::post(crate::util::api_path!("/pass/v1/share/{}/item/{}/public_link", share_id, item_id))
             .json(body),
         )
         .await?;
@@ -196,7 +194,7 @@ pub async fn open(
     let (token, s) = parse_link(link)?;
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/public_link/content/{token}")).unauthenticated(),
+        Request::get(crate::util::api_path!("/pass/v1/public_link/content/{}", token)).unauthenticated(),
     )
     .await?;
     let c = v
@@ -231,7 +229,7 @@ pub async fn link_files(
     };
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/public_link/files/{token}")).unauthenticated(),
+        Request::get(crate::util::api_path!("/pass/v1/public_link/files/{}", token)).unauthenticated(),
     )
     .await?;
     let files: Vec<File> = match v.pointer("/Files/Files") {
@@ -268,10 +266,7 @@ pub async fn link_file_data(
         data.push(
             get_bytes(
                 api,
-                Request::get(format!(
-                    "/pass/v1/public_link/files/{token}/{}/{}",
-                    file.file_id, c.chunk_id
-                ))
+                Request::get(crate::util::api_path!("/pass/v1/public_link/files/{}/{}/{}", token, file.file_id, c.chunk_id))
                 .unauthenticated(),
             )
             .await?,

@@ -460,6 +460,7 @@ impl ApiClient {
             let s = self.inner.http.read().expect("route lock");
             (s.base_url.clone(), s.headers.clone(), s.pins.clone(), s.resolve.clone())
         };
+        check_path(path_and_query)?;
         let http_url = format!("{}{}", base.trim_end_matches('/'), path_and_query);
         let url = if let Some(rest) = http_url.strip_prefix("https://") {
             format!("wss://{rest}")
@@ -825,6 +826,7 @@ impl ApiClient {
             (s.http.clone(), s.base_url.clone(), s.headers.clone())
         };
         let base = req.base_url.clone().unwrap_or(base);
+        check_path(&req.path)?;
         let url = format!("{}{}", base.trim_end_matches('/'), req.path);
         let mut rb = http
             .request(req.method.clone(), &url)
@@ -1150,6 +1152,24 @@ fn os_name() -> &'static str {
 }
 
 /// Generic `{"Code": 1000|1001, ...}` envelope check.
+/// Rejects a request path that would leave the endpoint it names: URL
+/// parsing resolves `.` and `..` segments, including percent-encoded ones,
+/// and a fragment or backslash changes what the path means.
+fn check_path(path_and_query: &str) -> Result<()> {
+    let path = path_and_query.split('?').next().unwrap_or_default();
+    let bad = !path.starts_with('/')
+        || path.contains(['#', '\\'])
+        || path.chars().any(|c| c.is_control() || c == ' ')
+        || path.split('/').any(|seg| {
+            let seg = seg.to_ascii_lowercase().replace("%2e", ".");
+            seg == "." || seg == ".."
+        });
+    if bad {
+        return Err(Error::Invalid(format!("request path {path:?} is not a single endpoint")));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_code(v: &Value) -> Result<()> {
     match v.get("Code").and_then(Value::as_i64) {
         None | Some(1000) | Some(1001) => Ok(()),
@@ -1171,6 +1191,15 @@ mod tests {
     use super::*;
     use crate::push::test_support;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn paths_stay_on_their_endpoint() {
+        assert!(check_path("/core/v4/addresses?Handles").is_ok());
+        assert!(check_path("/mail/v4/messages/ab=-_c?x=../y").is_ok());
+        for bad in ["/pass/v1/invite/../share/S", "/a/%2E%2e/b", "/a/./b", "/a#b", "/a\\b", "/a b", "a/b"] {
+            assert!(check_path(bad).is_err(), "{bad}");
+        }
+    }
 
     /// §5.5.1: the minimal refresh body names the session in `x-pm-uid`.
     #[tokio::test]

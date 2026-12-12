@@ -137,7 +137,7 @@ pub struct MemberRoles {
 
 pub async fn member_roles(api: &ApiClient, member_id: &str) -> Result<MemberRoles> {
     let mut r: MemberRoles =
-        serde_json::from_value(get_json(api, Request::get(format!("/permissions/v1/members/{member_id}/roles"))).await?)?;
+        serde_json::from_value(get_json(api, Request::get(crate::util::api_path!("/permissions/v1/members/{}/roles", member_id))).await?)?;
     r.member_id = member_id.to_string();
     Ok(r)
 }
@@ -158,21 +158,21 @@ fn add_remove(add: &[String], remove: &[String]) -> Value {
 /// `requires_org_key_promotion`, the caller MUST share the organisation key
 /// (§D.8.3); with `requires_org_key_demotion`, it SHOULD remove the copy.
 pub async fn set_member_roles(api: &ApiClient, member_id: &str, add: &[String], remove: &[String]) -> Result<()> {
-    get_json(api, Request::put(format!("/permissions/v1/members/{member_id}/roles")).json(add_remove(add, remove)))
+    get_json(api, Request::put(crate::util::api_path!("/permissions/v1/members/{}/roles", member_id)).json(add_remove(add, remove)))
         .await
         .map(|_| ())
 }
 
 pub async fn group_roles(api: &ApiClient, group_id: &str) -> Result<Vec<Assignment>> {
     field_or_default(
-        &get_json(api, Request::get(format!("/permissions/v1/groups/{group_id}/roles"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/permissions/v1/groups/{}/roles", group_id))).await?,
         "RoleAssignments",
     )
 }
 
 /// Every group member holds the group's roles.
 pub async fn set_group_roles(api: &ApiClient, group_id: &str, add: &[String], remove: &[String]) -> Result<()> {
-    get_json(api, Request::put(format!("/permissions/v1/groups/{group_id}/roles")).json(add_remove(add, remove)))
+    get_json(api, Request::put(crate::util::api_path!("/permissions/v1/groups/{}/roles", group_id)).json(add_remove(add, remove)))
         .await
         .map(|_| ())
 }

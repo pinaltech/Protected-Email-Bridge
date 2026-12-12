@@ -95,21 +95,21 @@ async fn breach_list(api: &ApiClient, path: String) -> Result<BreachList> {
 pub async fn address_breaches(api: &ApiClient, address_id: &str) -> Result<BreachList> {
     breach_list(
         api,
-        format!("/pass/v1/breach/address/{address_id}/breaches"),
+        crate::util::api_path!("/pass/v1/breach/address/{}/breaches", address_id),
     )
     .await
 }
 
 /// Breaches of a custom email.
 pub async fn custom_email_breaches(api: &ApiClient, id: &str) -> Result<BreachList> {
-    breach_list(api, format!("/pass/v1/breach/custom_email/{id}/breaches")).await
+    breach_list(api, crate::util::api_path!("/pass/v1/breach/custom_email/{}/breaches", id)).await
 }
 
 /// Breaches of an alias.
 pub async fn alias_breaches(api: &ApiClient, share_id: &str, item_id: &str) -> Result<BreachList> {
     breach_list(
         api,
-        format!("/pass/v1/share/{share_id}/alias/{item_id}/breaches"),
+        crate::util::api_path!("/pass/v1/share/{}/alias/{}/breaches", share_id, item_id),
     )
     .await
 }
@@ -118,7 +118,7 @@ pub async fn alias_breaches(api: &ApiClient, share_id: &str, item_id: &str) -> R
 pub async fn set_address_monitored(api: &ApiClient, address_id: &str, monitor: bool) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/pass/v1/breach/address/{address_id}/monitor"))
+        Request::put(crate::util::api_path!("/pass/v1/breach/address/{}/monitor", address_id))
             .json(json!({"Monitor": monitor})),
     )
     .await
@@ -129,7 +129,7 @@ pub async fn set_address_monitored(api: &ApiClient, address_id: &str, monitor: b
 pub async fn resolve_address(api: &ApiClient, address_id: &str) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/pass/v1/breach/address/{address_id}/resolved")),
+        Request::post(crate::util::api_path!("/pass/v1/breach/address/{}/resolved", address_id)),
     )
     .await
     .map(|_| ())
@@ -159,7 +159,7 @@ pub mod custom_email {
     pub async fn verify(api: &ApiClient, id: &str, code: &str) -> Result<Value> {
         let v = get_json(
             api,
-            Request::put(format!("/pass/v1/breach/custom_email/{id}/verify"))
+            Request::put(crate::util::api_path!("/pass/v1/breach/custom_email/{}/verify", id))
                 .json(json!({"Code": code})),
         )
         .await?;
@@ -169,9 +169,7 @@ pub mod custom_email {
     pub async fn resend(api: &ApiClient, id: &str) -> Result<()> {
         get_json(
             api,
-            Request::post(format!(
-                "/pass/v1/breach/custom_email/{id}/resend_verification"
-            )),
+            Request::post(crate::util::api_path!("/pass/v1/breach/custom_email/{}/resend_verification", id)),
         )
         .await
         .map(|_| ())
@@ -180,7 +178,7 @@ pub mod custom_email {
     pub async fn set_monitored(api: &ApiClient, id: &str, monitor: bool) -> Result<Value> {
         let v = get_json(
             api,
-            Request::put(format!("/pass/v1/breach/custom_email/{id}/monitor"))
+            Request::put(crate::util::api_path!("/pass/v1/breach/custom_email/{}/monitor", id))
                 .json(json!({"Monitor": monitor})),
         )
         .await?;
@@ -190,7 +188,7 @@ pub mod custom_email {
     pub async fn resolve(api: &ApiClient, id: &str) -> Result<Value> {
         let v = get_json(
             api,
-            Request::put(format!("/pass/v1/breach/custom_email/{id}/resolved")),
+            Request::put(crate::util::api_path!("/pass/v1/breach/custom_email/{}/resolved", id)),
         )
         .await?;
         Ok(v.get("Email").cloned().unwrap_or(Value::Null))
@@ -199,9 +197,7 @@ pub mod custom_email {
     pub async fn resolve_breach(api: &ApiClient, id: &str, breach_id: &str) -> Result<()> {
         get_json(
             api,
-            Request::put(format!(
-                "/pass/v1/breach/custom_email/{id}/breaches/{breach_id}/resolve"
-            )),
+            Request::put(crate::util::api_path!("/pass/v1/breach/custom_email/{}/breaches/{}/resolve", id, breach_id)),
         )
         .await
         .map(|_| ())
@@ -210,7 +206,7 @@ pub mod custom_email {
     pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
         get_json(
             api,
-            Request::delete(format!("/pass/v1/breach/custom_email/{id}")),
+            Request::delete(crate::util::api_path!("/pass/v1/breach/custom_email/{}", id)),
         )
         .await
         .map(|_| ())
@@ -225,8 +221,8 @@ pub async fn resolve_alias(
     breach_id: Option<&str>,
 ) -> Result<()> {
     let path = match breach_id {
-        Some(b) => format!("/pass/v1/share/{share_id}/alias/{item_id}/breaches/{b}/resolve"),
-        None => format!("/pass/v1/share/{share_id}/alias/{item_id}/breaches/resolved"),
+        Some(b) => crate::util::api_path!("/pass/v1/share/{}/alias/{}/breaches/{}/resolve", share_id, item_id, b),
+        None => crate::util::api_path!("/pass/v1/share/{}/alias/{}/breaches/resolved", share_id, item_id),
     };
     get_json(api, Request::post(path)).await.map(|_| ())
 }
@@ -270,13 +266,7 @@ pub fn leak_lookup(password: &str) -> LeakLookup {
     let hash = hex::encode_upper(Sha1::digest(password.as_bytes()));
     let prefix = hash[..limits::LEAK_PREFIX_LEN].to_string();
     let suffix = hash[limits::LEAK_PREFIX_LEN..].to_string();
-    let path = format!(
-        "/split/sha1/{}/{}/{}/{}.gz",
-        &prefix[..2],
-        &prefix[2..4],
-        &prefix[4..6],
-        prefix
-    );
+    let path = crate::util::api_path!("/split/sha1/{}/{}/{}/{}.gz", &prefix[..2], &prefix[2..4], &prefix[4..6], prefix);
     LeakLookup {
         hash,
         prefix,

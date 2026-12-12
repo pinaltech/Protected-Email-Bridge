@@ -52,7 +52,7 @@ pub struct AliasOptions {
 pub async fn options(api: &ApiClient, share_id: &str) -> Result<AliasOptions> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/alias/options")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/alias/options", share_id)),
     )
     .await?;
     crate::mobile::field(&v, "Options")
@@ -91,7 +91,7 @@ impl VaultClient {
         let (body, key, item) = self.alias_request(share_id, a)?;
         let v = get_json(
             &self.api,
-            Request::post(format!("/pass/v1/share/{share_id}/alias/custom")).json(body),
+            Request::post(crate::util::api_path!("/pass/v1/share/{}/alias/custom", share_id)).json(body),
         )
         .await?;
         let rev: ItemRevision = crate::mobile::field(&v, "Item")?;
@@ -115,7 +115,7 @@ impl VaultClient {
         let (item, _) = create_request(login, &share, None, &self.sealer())?;
         let v = get_json(
             &self.api,
-            Request::post(format!("/pass/v1/share/{share_id}/item/with_alias"))
+            Request::post(crate::util::api_path!("/pass/v1/share/{}/item/with_alias", share_id))
                 .json(json!({"Alias": alias, "Item": item})),
         )
         .await?;
@@ -139,7 +139,7 @@ impl VaultClient {
         let (req, _) = create_request(&item, &share, None, &self.sealer())?;
         let v = get_json(
             &self.api,
-            Request::post(format!("/pass/v1/share/{share_id}/alias/random")).json(req),
+            Request::post(crate::util::api_path!("/pass/v1/share/{}/alias/random", share_id)).json(req),
         )
         .await?;
         let rev: ItemRevision = crate::mobile::field(&v, "Item")?;
@@ -167,7 +167,7 @@ impl VaultClient {
             }
             let v = get_json(
                 &self.api,
-                Request::post(format!("/pass/v1/alias_sync/share/{share_id}/create"))
+                Request::post(crate::util::api_path!("/pass/v1/alias_sync/share/{}/create", share_id))
                     .json(json!({"Items": list})),
             )
             .await?;
@@ -188,7 +188,7 @@ impl VaultClient {
 pub async fn details(api: &ApiClient, share_id: &str, item_id: &str) -> Result<Value> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/alias/{item_id}")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/alias/{}", share_id, item_id)),
     )
     .await?;
     Ok(v.get("Alias").cloned().unwrap_or(Value::Null))
@@ -204,7 +204,7 @@ pub async fn details_bulk(
     for chunk in item_ids.chunks(limits::ALIAS_BULK) {
         let v = get_json(
             api,
-            Request::post(format!("/pass/v1/share/{share_id}/alias/bulk/get"))
+            Request::post(crate::util::api_path!("/pass/v1/share/{}/alias/bulk/get", share_id))
                 .json(json!({"ItemIDs": chunk})),
         )
         .await?;
@@ -224,7 +224,7 @@ pub async fn set_enabled(
 ) -> Result<ItemRevision> {
     let v = get_json(
         api,
-        Request::put(format!("/pass/v1/share/{share_id}/alias/{item_id}/status"))
+        Request::put(crate::util::api_path!("/pass/v1/share/{}/alias/{}/status", share_id, item_id))
             .json(json!({"Enable": enabled})),
     )
     .await?;
@@ -240,7 +240,7 @@ pub async fn set_mailboxes(
 ) -> Result<Value> {
     get_json(
         api,
-        Request::post(format!("/pass/v1/share/{share_id}/alias/{item_id}/mailbox"))
+        Request::post(crate::util::api_path!("/pass/v1/share/{}/alias/{}/mailbox", share_id, item_id))
             .json(json!({"MailboxIDs": mailbox_ids})),
     )
     .await
@@ -250,7 +250,7 @@ pub async fn set_mailboxes(
 pub async fn set_name(api: &ApiClient, share_id: &str, item_id: &str, name: &str) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/pass/v1/share/{share_id}/alias/{item_id}/name"))
+        Request::put(crate::util::api_path!("/pass/v1/share/{}/alias/{}/name", share_id, item_id))
             .json(json!({"Name": name})),
     )
     .await
@@ -261,7 +261,7 @@ pub async fn set_name(api: &ApiClient, share_id: &str, item_id: &str, name: &str
 pub async fn set_note(api: &ApiClient, share_id: &str, item_id: &str, note: &str) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/pass/v1/share/{share_id}/alias/{item_id}/note"))
+        Request::put(crate::util::api_path!("/pass/v1/share/{}/alias/{}/note", share_id, item_id))
             .json(json!({"Note": note})),
     )
     .await
@@ -297,7 +297,7 @@ pub struct AliasContact {
 pub async fn contacts(api: &ApiClient, share_id: &str, item_id: &str) -> Result<Vec<AliasContact>> {
     paginate(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/alias/{item_id}/contact")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/alias/{}/contact", share_id, item_id)),
         "/Contacts",
         "/LastID",
         "Since",
@@ -319,7 +319,7 @@ pub async fn create_contact(
     }
     let v = get_json(
         api,
-        Request::post(format!("/pass/v1/share/{share_id}/alias/{item_id}/contact")).json(body),
+        Request::post(crate::util::api_path!("/pass/v1/share/{}/alias/{}/contact", share_id, item_id)).json(body),
     )
     .await?;
     crate::mobile::field(&v, "Contact")
@@ -329,7 +329,7 @@ pub async fn create_contact(
 pub async fn contact(api: &ApiClient, share_id: &str, item_id: &str, contact_id: i64) -> Result<AliasContact> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/alias/{item_id}/contact/{contact_id}")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/alias/{}/contact/{}", share_id, item_id, contact_id)),
     )
     .await?;
     crate::mobile::field(&v, "Contact")
@@ -344,9 +344,7 @@ pub async fn delete_contact(
 ) -> Result<()> {
     get_json(
         api,
-        Request::delete(format!(
-            "/pass/v1/share/{share_id}/alias/{item_id}/contact/{contact_id}"
-        )),
+        Request::delete(crate::util::api_path!("/pass/v1/share/{}/alias/{}/contact/{}", share_id, item_id, contact_id)),
     )
     .await
     .map(|_| ())
@@ -362,9 +360,7 @@ pub async fn set_contact_blocked(
 ) -> Result<AliasContact> {
     let v = get_json(
         api,
-        Request::put(format!(
-            "/pass/v1/share/{share_id}/alias/{item_id}/contact/{contact_id}/blocked"
-        ))
+        Request::put(crate::util::api_path!("/pass/v1/share/{}/alias/{}/contact/{}/blocked", share_id, item_id, contact_id))
         .json(json!({"Blocked": blocked})),
     )
     .await?;
@@ -410,7 +406,7 @@ pub async fn create_mailbox(api: &ApiClient, email: &str) -> Result<Mailbox> {
 pub async fn verify_mailbox(api: &ApiClient, id: i64, code: &str) -> Result<Mailbox> {
     let v = get_json(
         api,
-        Request::post(format!("/pass/v1/user/alias/mailbox/{id}/verify"))
+        Request::post(crate::util::api_path!("/pass/v1/user/alias/mailbox/{}/verify", id))
             .json(json!({"Code": code})),
     )
     .await?;
@@ -421,7 +417,7 @@ pub async fn verify_mailbox(api: &ApiClient, id: i64, code: &str) -> Result<Mail
 pub async fn resend_mailbox_code(api: &ApiClient, id: i64) -> Result<Option<Mailbox>> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/user/alias/mailbox/{id}/verify")),
+        Request::get(crate::util::api_path!("/pass/v1/user/alias/mailbox/{}/verify", id)),
     )
     .await?;
     crate::mobile::field_or_default(&v, "Mailbox")
@@ -430,7 +426,7 @@ pub async fn resend_mailbox_code(api: &ApiClient, id: i64) -> Result<Option<Mail
 /// Start (`Some`, → the mailbox with its pending email) or cancel (`None`)
 /// a mailbox email change.
 pub async fn change_mailbox_email(api: &ApiClient, id: i64, email: Option<&str>) -> Result<Option<Mailbox>> {
-    let path = format!("/pass/v1/user/alias/mailbox/{id}/email");
+    let path = crate::util::api_path!("/pass/v1/user/alias/mailbox/{}/email", id);
     let r = match email {
         Some(e) => Request::put(path).json(json!({"Email": e})),
         None => Request::delete(path),
@@ -447,7 +443,7 @@ pub async fn delete_mailbox(api: &ApiClient, id: i64, transfer_to: Option<i64>) 
     }
     get_json(
         api,
-        Request::delete(format!("/pass/v1/user/alias/mailbox/{id}")).json(body),
+        Request::delete(crate::util::api_path!("/pass/v1/user/alias/mailbox/{}", id)).json(body),
     )
     .await
     .map(|_| ())
@@ -536,7 +532,7 @@ pub mod custom_domain {
     pub async fn verify(api: &ApiClient, id: i64) -> Result<Value> {
         let v = get_json(
             api,
-            Request::post(format!("/pass/v1/user/alias/custom_domain/{id}")),
+            Request::post(crate::util::api_path!("/pass/v1/user/alias/custom_domain/{}", id)),
         )
         .await?;
         Ok(v.get("CustomDomainValidation")
@@ -547,7 +543,7 @@ pub mod custom_domain {
     pub async fn get(api: &ApiClient, id: i64) -> Result<Value> {
         get_json(
             api,
-            Request::get(format!("/pass/v1/user/alias/custom_domain/{id}")),
+            Request::get(crate::util::api_path!("/pass/v1/user/alias/custom_domain/{}", id)),
         )
         .await
     }
@@ -555,7 +551,7 @@ pub mod custom_domain {
     pub async fn delete(api: &ApiClient, id: i64) -> Result<()> {
         get_json(
             api,
-            Request::delete(format!("/pass/v1/user/alias/custom_domain/{id}")),
+            Request::delete(crate::util::api_path!("/pass/v1/user/alias/custom_domain/{}", id)),
         )
         .await
         .map(|_| ())
@@ -564,7 +560,7 @@ pub mod custom_domain {
     pub async fn settings(api: &ApiClient, id: i64) -> Result<Value> {
         let v = get_json(
             api,
-            Request::get(format!("/pass/v1/user/alias/custom_domain/{id}/settings")),
+            Request::get(crate::util::api_path!("/pass/v1/user/alias/custom_domain/{}/settings", id)),
         )
         .await?;
         Ok(v.get("Settings").cloned().unwrap_or(Value::Null))
@@ -575,9 +571,7 @@ pub mod custom_domain {
     pub async fn set(api: &ApiClient, id: i64, setting: &str, body: Value) -> Result<Value> {
         get_json(
             api,
-            Request::put(format!(
-                "/pass/v1/user/alias/custom_domain/{id}/settings/{setting}"
-            ))
+            Request::put(crate::util::api_path!("/pass/v1/user/alias/custom_domain/{}/settings/{}", id, setting))
             .json(body),
         )
         .await

@@ -115,21 +115,33 @@ pub fn bug_report_token(response: &Value) -> Option<&str> {
     response.get("Token").and_then(Value::as_str)
 }
 
-/// `POST /core/v4/reports/sentry/{projectId}`: relay a crash-report
-/// envelope. Requires the user's consent (crash reports may carry personal
-/// data).
-pub async fn sentry_relay(api: &ApiClient, project_id: &str, envelope: Vec<u8>, consented: bool) -> Result<()> {
+/// `POST /core/v4/reports/sentry/api/{projectId}/envelope/`: relay a
+/// crash-report envelope. `public_key` is the public key of the project's
+/// DSN. Requires the user's consent (crash reports may carry personal data).
+pub async fn sentry_relay(
+    api: &ApiClient,
+    project_id: &str,
+    public_key: &str,
+    envelope: Vec<u8>,
+    consented: bool,
+) -> Result<()> {
     if !consented {
         return Err(Error::NotAllowed("the user has not consented to sending crash reports".into()));
     }
-    get_json(
-        api,
-        Request::post(format!("/core/v4/reports/sentry/{}", crate::util::path_segment(project_id)))
-            .header("Content-Type", "application/x-sentry-envelope")
-            .body(envelope),
-    )
-    .await
-    .map(|_| ())
+    // §17.26: the relay forwards to a crash-report server, so the response
+    // is that server's, not a Service `Code` object.
+    api.send(sentry_envelope_request(project_id, public_key, envelope)).await.map(|_| ())
+}
+
+fn sentry_envelope_request(project_id: &str, public_key: &str, envelope: Vec<u8>) -> Request {
+    Request::post(format!(
+        "/core/v4/reports/sentry/api/{}/envelope/",
+        crate::util::path_segment(project_id)
+    ))
+    .query("sentry_key", public_key)
+    .query("sentry_version", 7)
+    .header("Content-Type", "application/x-sentry-envelope")
+    .body(envelope)
 }
 
 /// Mail onboarding survey answer (`Some`, with `Variant` `T1`–`T4` and the
@@ -193,7 +205,7 @@ pub async fn inapp_event(api: &ApiClient, campaign_key: &str, message_key: &str,
 pub async fn close_ticket(api: &ApiClient, ticket_id: &str, requester_id: &str, created_at: &str, brand_id: &str) -> Result<()> {
     get_json(
         api,
-        Request::delete(format!("/core/v4/reports/bug/{ticket_id}"))
+        Request::delete(crate::util::api_path!("/core/v4/reports/bug/{}", ticket_id))
             .query("RequesterID", requester_id)
             .query("CreatedAt", created_at)
             .query("BrandID", brand_id),
@@ -232,7 +244,7 @@ pub async fn support_chat_jwt(api: &ApiClient) -> Result<String> {
 
 /// Onboarding checklist of `kind`.
 pub async fn checklist(api: &ApiClient, kind: &str) -> Result<Value> {
-    get_json(api, Request::get(format!("/core/v4/checklist/{kind}"))).await
+    get_json(api, Request::get(crate::util::api_path!("/core/v4/checklist/{}", kind))).await
 }
 
 pub async fn checklist_check_item(api: &ApiClient, kind: &str, item: &str) -> Result<()> {
@@ -248,5 +260,17 @@ pub async fn checklist_display(api: &ApiClient, kind: &str, display: &str) -> Re
 }
 
 pub async fn checklist_seen_completed(api: &ApiClient, kind: &str) -> Result<()> {
-    get_json(api, Request::post(format!("/core/v4/checklist/seen-completed-list/{kind}"))).await.map(|_| ())
+    get_json(api, Request::post(crate::util::api_path!("/core/v4/checklist/seen-completed-list/{}", kind))).await.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentry_envelope_path() {
+        let r = sentry_envelope_request("11", "abc", b"{}".to_vec());
+        assert_eq!(r.path, "/core/v4/reports/sentry/api/11/envelope/");
+        assert!(r.query.contains(&("sentry_key".into(), "abc".into())));
+    }
 }

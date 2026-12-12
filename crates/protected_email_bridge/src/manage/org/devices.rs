@@ -25,14 +25,14 @@ pub async fn pending(api: &ApiClient) -> Result<Vec<AuthDevice>> {
 /// `GET /core/v4/members/devices/{deviceID}`.
 pub async fn get(api: &ApiClient, device_id: &str) -> Result<AuthDevice> {
     field(
-        &get_json(api, Request::get(format!("/core/v4/members/devices/{device_id}"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/core/v4/members/devices/{}", device_id))).await?,
         "MemberAuthDevice",
     )
 }
 
 pub async fn of_member(api: &ApiClient, member_id: &str) -> Result<Vec<AuthDevice>> {
     field_or_default(
-        &get_json(api, Request::get(format!("/core/v4/members/{member_id}/devices"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/core/v4/members/{}/devices", member_id))).await?,
         "AuthDevices",
     )
 }
@@ -89,9 +89,9 @@ pub async fn activate(
     let addr_ring = members::unlock_member_address_keys(&address.keys, &user_ring, org);
     let body = activation_body(device, &user_keys, &addr_ring, displayed_code)?;
     let path = if device.is_recovery {
-        format!("/core/v4/members/{}/recovery/devices/reset", member.id)
+        crate::util::api_path!("/core/v4/members/{}/recovery/devices/reset", member.id)
     } else {
-        format!("/core/v4/members/{}/devices/reset", member.id)
+        crate::util::api_path!("/core/v4/members/{}/devices/reset", member.id)
     };
     get_json(api, Request::post(path).json(body)).await.map(|_| ())
 }

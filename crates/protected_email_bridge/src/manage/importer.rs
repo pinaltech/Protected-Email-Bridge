@@ -347,7 +347,7 @@ pub async fn mail_folders(api: &ApiClient, importer_id: &str, code: Option<&str>
 pub async fn source_inventory(api: &ApiClient, product: Product, importer_id: &str) -> Result<Value> {
     get_json(
         api,
-        Request::get(format!("/importer/v1/{}/importers/{}", product.segment(), path_segment(importer_id))),
+        Request::get(format!("/importer/v1/{}/importers/{}", crate::util::Seg(&product.segment()), path_segment(importer_id))),
     )
     .await
 }
@@ -398,7 +398,7 @@ pub async fn cancel_or_resume(api: &ApiClient, importer_id: &str, features: &[St
     let p = if resume { "resume" } else { "cancel" };
     get_json(
         api,
-        Request::put(format!("/importer/v1/importers/{p}"))
+        Request::put(crate::util::api_path!("/importer/v1/importers/{}", p))
             .json(json!({"ImporterID": importer_id, "Features": features})),
     )
     .await
@@ -425,11 +425,7 @@ pub async fn undo_report(api: &ApiClient, report_id: &str, features: &[String]) 
 pub async fn delete_report(api: &ApiClient, product: Product, report_id: &str) -> Result<()> {
     get_json(
         api,
-        Request::delete(format!(
-            "/importer/v1/{}/importers/reports/{}",
-            product.segment(),
-            path_segment(report_id)
-        )),
+        Request::delete(format!("/importer/v1/{}/importers/reports/{}", crate::util::Seg(&product.segment()), path_segment(report_id))),
     )
     .await
     .map(|_| ())

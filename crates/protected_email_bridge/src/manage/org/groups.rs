@@ -153,7 +153,7 @@ pub async fn list(api: &ApiClient) -> Result<Vec<Group>> {
 }
 
 pub async fn get(api: &ApiClient, id: &str) -> Result<Group> {
-    field(&get_json(api, Request::get(format!("/core/v4/groups/{id}"))).await?, "Group")
+    field(&get_json(api, Request::get(crate::util::api_path!("/core/v4/groups/{}", id))).await?, "Group")
 }
 
 /// A new group (`ParentGroup` optional).
@@ -176,20 +176,20 @@ pub async fn create(api: &ApiClient, g: &NewGroup) -> Result<Group> {
 
 /// `PUT /core/v4/groups/{id}` with any subset of the creation body.
 pub async fn update(api: &ApiClient, id: &str, changes: &Value) -> Result<Group> {
-    field(&get_json(api, Request::put(format!("/core/v4/groups/{id}")).json(changes)).await?, "Group")
+    field(&get_json(api, Request::put(crate::util::api_path!("/core/v4/groups/{}", id)).json(changes)).await?, "Group")
 }
 
 pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/core/v4/groups/{id}"))).await.map(|_| ())
+    get_json(api, Request::delete(crate::util::api_path!("/core/v4/groups/{}", id))).await.map(|_| ())
 }
 
 pub async fn members(api: &ApiClient, group_id: &str) -> Result<Vec<GroupMember>> {
-    field_or_default(&get_json(api, Request::get(format!("/core/v4/groups/{group_id}/members"))).await?, "Members")
+    field_or_default(&get_json(api, Request::get(crate::util::api_path!("/core/v4/groups/{}/members", group_id))).await?, "Members")
 }
 
 pub async fn member(api: &ApiClient, group_member_id: &str) -> Result<GroupMember> {
     field(
-        &get_json(api, Request::get(format!("/core/v4/groups/members/{group_member_id}"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/core/v4/groups/members/{}", group_member_id))).await?,
         "GroupMember",
     )
 }
@@ -197,7 +197,7 @@ pub async fn member(api: &ApiClient, group_member_id: &str) -> Result<GroupMembe
 pub async fn set_member_permissions(api: &ApiClient, group_member_id: &str, group_id: &str, permissions: i64) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/core/v4/groups/members/{group_member_id}"))
+        Request::put(crate::util::api_path!("/core/v4/groups/members/{}", group_member_id))
             .json(json!({"GroupID": group_id, "Permissions": permissions})),
     )
     .await
@@ -206,15 +206,15 @@ pub async fn set_member_permissions(api: &ApiClient, group_member_id: &str, grou
 
 /// Remove a member, leave a group or decline a membership.
 pub async fn remove_member(api: &ApiClient, group_member_id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/core/v4/groups/members/{group_member_id}"))).await.map(|_| ())
+    get_json(api, Request::delete(crate::util::api_path!("/core/v4/groups/members/{}", group_member_id))).await.map(|_| ())
 }
 
 pub async fn resume_member(api: &ApiClient, group_member_id: &str) -> Result<()> {
-    get_json(api, Request::put(format!("/core/v4/groups/members/{group_member_id}/resume"))).await.map(|_| ())
+    get_json(api, Request::put(crate::util::api_path!("/core/v4/groups/members/{}/resume", group_member_id))).await.map(|_| ())
 }
 
 pub async fn reinvite(api: &ApiClient, group_member_id: &str) -> Result<()> {
-    get_json(api, Request::put(format!("/core/v4/groups/{group_member_id}/reinvite"))).await.map(|_| ())
+    get_json(api, Request::put(crate::util::api_path!("/core/v4/groups/{}/reinvite", group_member_id))).await.map(|_| ())
 }
 
 /// The member's own memberships.
@@ -451,7 +451,7 @@ where
 
 /// `POST /core/v4/groups/members/{id}/keys` for a member in state 5.
 pub async fn supply_member_keys(api: &ApiClient, group_member_id: &str, body: &Value) -> Result<()> {
-    get_json(api, Request::post(format!("/core/v4/groups/members/{group_member_id}/keys")).json(body))
+    get_json(api, Request::post(crate::util::api_path!("/core/v4/groups/members/{}/keys", group_member_id)).json(body))
         .await
         .map(|_| ())
 }
@@ -543,7 +543,7 @@ pub async fn add_owner(
     let c = SigContext::new(notation, CTX_ADDRESS_KEY_TOKEN, true);
     get_json(
         api,
-        Request::post(format!("/core/v4/groups/owners/add/{group_member_id}")).json(json!({
+        Request::post(crate::util::api_path!("/core/v4/groups/owners/add/{}", group_member_id)).json(json!({
             "MemberID": member_id,
             "TokenKeyPacket": b64(pkesk),
             "TokenSignaturePacket": crypto::armor_signature(&member_user_key.sign_detached_ctx(&token, false, Some(&c))?)?,
@@ -640,7 +640,7 @@ pub async fn accept_owner_invite(
 ) -> Result<()> {
     let signer = verified_public_keys(api, kt, &invite.signature_address, false).await?;
     let body = owner_acceptance_body(invite, encryption_address_ring, &signer, own_primary_user_key, notation)?;
-    get_json(api, Request::post(format!("/core/v4/groups/owners/accept/{}", invite.id)).json(body))
+    get_json(api, Request::post(crate::util::api_path!("/core/v4/groups/owners/accept/{}", invite.id)).json(body))
         .await
         .map(|_| ())
 }

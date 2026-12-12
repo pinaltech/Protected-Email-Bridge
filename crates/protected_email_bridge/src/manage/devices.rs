@@ -122,7 +122,7 @@ pub async fn create_device(api: &ApiClient, name: &str, activation_token: &str, 
 
 /// `GET /auth/v4/devices/{id}`.
 pub async fn device(api: &ApiClient, id: &str) -> Result<AuthDevice> {
-    field(&get_json(api, Request::get(format!("/auth/v4/devices/{id}"))).await?, "AuthDevice")
+    field(&get_json(api, Request::get(crate::util::api_path!("/auth/v4/devices/{}", id))).await?, "AuthDevice")
 }
 
 /// A new device waiting for activation.
@@ -324,7 +324,7 @@ pub async fn associate_recovery_device(
     let (local, secret) = load_local(api, store, user_id).await?;
     let d: AuthDevice = match get_json(
         api,
-        Request::post(format!("/auth/v4/recovery/devices/{}/associate", local.device_id))
+        Request::post(crate::util::api_path!("/auth/v4/recovery/devices/{}/associate", local.device_id))
             .json(json!({ "DeviceToken": local.device_token })),
     )
     .await

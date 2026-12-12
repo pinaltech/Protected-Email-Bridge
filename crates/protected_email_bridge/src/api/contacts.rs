@@ -46,7 +46,7 @@ impl ApiClient {
             contact: Contact,
         }
         Ok(self
-            .send_json::<R>(Request::get(format!("/contacts/v4/{id}")))
+            .send_json::<R>(Request::get(crate::util::api_path!("/contacts/v4/{}", id)))
             .await?
             .contact)
     }

@@ -247,7 +247,7 @@ impl ApiClient {
 
     /// `DELETE /auth/v4/sessions/{uid}`.
     pub async fn revoke_session(&self, uid: &str) -> Result<()> {
-        self.send(Request::delete(format!("/auth/v4/sessions/{uid}")))
+        self.send(Request::delete(crate::util::api_path!("/auth/v4/sessions/{}", uid)))
             .await?;
         Ok(())
     }

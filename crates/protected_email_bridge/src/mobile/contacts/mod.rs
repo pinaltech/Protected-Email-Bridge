@@ -312,7 +312,7 @@ pub async fn list_contact_emails(
 /// `GET /contacts/v4/contacts/{id}`.
 pub async fn get_contact(api: &ApiClient, id: &str) -> Result<ContactFull> {
     field(
-        &get_json(api, Request::get(format!("/contacts/v4/contacts/{id}"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/contacts/v4/contacts/{}", id))).await?,
         "Contact",
     )
 }
@@ -393,7 +393,7 @@ pub async fn update_group(
     field(
         &get_json(
             api,
-            Request::put(format!("/core/v4/labels/{id}"))
+            Request::put(crate::util::api_path!("/core/v4/labels/{}", id))
                 .json(json!({"Name": name, "Color": color})),
         )
         .await?,
@@ -403,7 +403,7 @@ pub async fn update_group(
 
 /// `DELETE /core/v4/labels/{id}`.
 pub async fn delete_group(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/core/v4/labels/{id}")))
+    get_json(api, Request::delete(crate::util::api_path!("/core/v4/labels/{}", id)))
         .await
         .map(|_| ())
 }

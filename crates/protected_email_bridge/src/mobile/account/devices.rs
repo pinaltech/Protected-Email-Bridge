@@ -88,7 +88,7 @@ pub async fn create(
 pub async fn activate(api: &ApiClient, id: &str, encrypted_secret: &str) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/auth/v4/devices/{id}"))
+        Request::post(crate::util::api_path!("/auth/v4/devices/{}", id))
             .json(json!({ "EncryptedSecret": encrypted_secret })),
     )
     .await
@@ -99,7 +99,7 @@ pub async fn activate(api: &ApiClient, id: &str, encrypted_secret: &str) -> Resu
 pub async fn associate(api: &ApiClient, id: &str, device_token: &str) -> Result<String> {
     let v = get_json(
         api,
-        Request::post(format!("/auth/v4/devices/{id}/associate"))
+        Request::post(crate::util::api_path!("/auth/v4/devices/{}/associate", id))
             .json(json!({ "DeviceToken": device_token })),
     )
     .await?;
@@ -110,20 +110,20 @@ pub async fn associate(api: &ApiClient, id: &str, device_token: &str) -> Result<
 }
 
 pub async fn request_admin(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::put(format!("/auth/v4/devices/{id}/admin")))
+    get_json(api, Request::put(crate::util::api_path!("/auth/v4/devices/{}/admin", id)))
         .await
         .map(|_| ())
 }
 
 pub async fn reject(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::put(format!("/auth/v4/devices/{id}/reject")))
+    get_json(api, Request::put(crate::util::api_path!("/auth/v4/devices/{}/reject", id)))
         .await
         .map(|_| ())
 }
 
 pub async fn delete(api: &ApiClient, id: Option<&str>) -> Result<()> {
     let path = match id {
-        Some(i) => format!("/auth/v4/devices/{i}"),
+        Some(i) => crate::util::api_path!("/auth/v4/devices/{}", i),
         None => "/auth/v4/devices".into(),
     };
     get_json(api, Request::delete(path)).await.map(|_| ())

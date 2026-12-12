@@ -57,7 +57,7 @@ pub async fn organization_settings(api: &ApiClient) -> Result<Value> {
 pub async fn organization_logo(api: &ApiClient, logo_id: &str) -> Result<Vec<u8>> {
     get_bytes(
         api,
-        Request::get(format!("/core/v4/organizations/logo/{logo_id}")),
+        Request::get(crate::util::api_path!("/core/v4/organizations/logo/{}", logo_id)),
     )
     .await
 }
@@ -151,9 +151,9 @@ pub async fn member_addresses(
     handles: bool,
 ) -> Result<Vec<Value>> {
     let path = if handles {
-        format!("/core/v4/members/{member_id}/addresses?Handles")
+        format!("/core/v4/members/{}/addresses?Handles", crate::util::Seg(&member_id))
     } else {
-        format!("/core/v4/members/{member_id}/addresses")
+        crate::util::api_path!("/core/v4/members/{}/addresses", member_id)
     };
     field_or_default(&get_json(api, Request::get(path)).await?, "Addresses")
 }
@@ -172,7 +172,7 @@ pub async fn invite_unprivatization(
 ) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/core/v4/members/{member_id}/unprivatize"))
+        Request::post(crate::util::api_path!("/core/v4/members/{}/unprivatize", member_id))
             .json(json!({"InvitationData": data, "InvitationSignature": signature})),
     )
     .await
@@ -187,7 +187,7 @@ pub async fn upload_unprivatized_keys(
 ) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/core/v4/members/{member_id}/keys/unprivatize")).json(body),
+        Request::post(crate::util::api_path!("/core/v4/members/{}/keys/unprivatize", member_id)).json(body),
     )
     .await
     .map(|_| ())
@@ -206,7 +206,7 @@ pub async fn member_devices(api: &ApiClient, member_id: &str) -> Result<Vec<Auth
     field_or_default(
         &get_json(
             api,
-            Request::get(format!("/core/v4/members/{member_id}/devices")),
+            Request::get(crate::util::api_path!("/core/v4/members/{}/devices", member_id)),
         )
         .await?,
         "AuthDevices",
@@ -222,7 +222,7 @@ pub async fn reset_member_device(
 ) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/core/v4/members/{member_id}/devices/reset"))
+        Request::post(crate::util::api_path!("/core/v4/members/{}/devices/reset", member_id))
             .json(json!({"AuthDeviceID": device_id, "EncryptedSecret": encrypted_secret, "UserKeys": user_keys})),
     )
     .await
@@ -232,9 +232,7 @@ pub async fn reset_member_device(
 pub async fn reject_member_device(api: &ApiClient, member_id: &str, device_id: &str) -> Result<()> {
     get_json(
         api,
-        Request::put(format!(
-            "/core/v4/members/{member_id}/devices/{device_id}/reject"
-        )),
+        Request::put(crate::util::api_path!("/core/v4/members/{}/devices/{}/reject", member_id, device_id)),
     )
     .await
     .map(|_| ())
@@ -246,8 +244,8 @@ pub async fn delete_member_devices(
     device_id: Option<&str>,
 ) -> Result<()> {
     let path = match device_id {
-        Some(d) => format!("/core/v4/members/{member_id}/devices/{d}"),
-        None => format!("/core/v4/members/{member_id}/devices"),
+        Some(d) => crate::util::api_path!("/core/v4/members/{}/devices/{}", member_id, d),
+        None => crate::util::api_path!("/core/v4/members/{}/devices", member_id),
     };
     get_json(api, Request::delete(path)).await.map(|_| ())
 }
@@ -265,7 +263,7 @@ pub async fn domain(api: &ApiClient, id: &str, refresh: bool) -> Result<Value> {
     field(
         &get_json(
             api,
-            Request::get(format!("/core/v4/domains/{id}")).query("Refresh", u8::from(refresh)),
+            Request::get(crate::util::api_path!("/core/v4/domains/{}", id)).query("Refresh", u8::from(refresh)),
         )
         .await?,
         "Domain",
@@ -307,7 +305,7 @@ pub async fn update_domain_flags(
     field(
         &get_json(
             api,
-            Request::put(format!("/core/v4/domains/{id}/flags")).json(b),
+            Request::put(crate::util::api_path!("/core/v4/domains/{}/flags", id)).json(b),
         )
         .await?,
         "Domain",
@@ -339,7 +337,7 @@ pub async fn saml_setup(
 pub async fn switch_member_to_sso(api: &ApiClient, member_id: &str) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/core/v4/members/{member_id}/saml")).json(json!({})),
+        Request::post(crate::util::api_path!("/core/v4/members/{}/saml", member_id)).json(json!({})),
     )
     .await
     .map(|_| ())

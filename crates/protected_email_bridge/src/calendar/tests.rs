@@ -215,11 +215,11 @@ fn respond(svc: &Arc<Mutex<Service>>, s: &Seen) -> (u16, Value) {
         ("PUT", "/calendar/v1/c1/settings") => {
             (200, json!({"Code": 1000, "CalendarSettings": s.body}))
         }
-        ("GET", "/settings/calendar") => (
+        ("GET", "/calendar/v1/user-settings") => (
             200,
             json!({"Code": 1000, "CalendarUserSettings": {"DefaultCalendarID": st.default_calendar}}),
         ),
-        ("PUT", "/settings/calendar") => {
+        ("PUT", "/calendar/v1/user-settings") => {
             if let Some(d) = s.body.get("DefaultCalendarID") {
                 st.default_calendar = d.as_str().map(str::to_string);
             }

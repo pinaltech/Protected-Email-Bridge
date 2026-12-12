@@ -55,25 +55,25 @@ pub async fn create_calendar(api: &ApiClient, body: &CreateCalendar) -> Result<C
 /// `GET /calendar/v1/{calID}` (without members).
 pub async fn get_calendar(api: &ApiClient, cal: &str) -> Result<Calendar> {
     field(
-        &get_json(api, Request::get(format!("/calendar/v1/{cal}"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/calendar/v1/{}", cal))).await?,
         "Calendar",
     )
 }
 
 /// `DELETE /calendar/v1/{calID}` (password-confirmed).
 pub async fn delete_calendar(api: &ApiClient, cal: &str) -> Result<()> {
-    unit(api, Request::delete(format!("/calendar/v1/{cal}"))).await
+    unit(api, Request::delete(crate::util::api_path!("/calendar/v1/{}", cal))).await
 }
 
 /// `DELETE /calendar/v1/{calID}/managed` (leave a holiday calendar).
 pub async fn leave_managed(api: &ApiClient, cal: &str) -> Result<()> {
-    unit(api, Request::delete(format!("/calendar/v1/{cal}/managed"))).await
+    unit(api, Request::delete(crate::util::api_path!("/calendar/v1/{}/managed", cal))).await
 }
 
 /// `GET /calendar/v2/{calID}/bootstrap`.
 pub async fn get_bootstrap(api: &ApiClient, cal: &str) -> Result<Bootstrap> {
     Ok(serde_json::from_value(
-        get_json(api, Request::get(format!("/calendar/v2/{cal}/bootstrap"))).await?,
+        get_json(api, Request::get(crate::util::api_path!("/calendar/v2/{}/bootstrap", cal))).await?,
     )?)
 }
 
@@ -86,7 +86,7 @@ pub async fn put_calendar_settings(
     field(
         &get_json(
             api,
-            Request::put(format!("/calendar/v1/{cal}/settings")).json(changes),
+            Request::put(crate::util::api_path!("/calendar/v1/{}/settings", cal)).json(changes),
         )
         .await?,
         "CalendarSettings",
@@ -99,7 +99,7 @@ pub async fn list_members(
     cal: &str,
     page: Option<(usize, usize)>,
 ) -> Result<Vec<Member>> {
-    let mut req = Request::get(format!("/calendar/v1/{cal}/members"));
+    let mut req = Request::get(crate::util::api_path!("/calendar/v1/{}/members", cal));
     if let Some((p, s)) = page {
         req = req.query("Page", p).query("PageSize", s);
     }
@@ -109,7 +109,7 @@ pub async fn list_members(
 /// `GET /calendar/v1/{calID}/members/all`.
 pub async fn list_all_members(api: &ApiClient, cal: &str) -> Result<Vec<Member>> {
     field_or_default(
-        &get_json(api, Request::get(format!("/calendar/v1/{cal}/members/all"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/calendar/v1/{}/members/all", cal))).await?,
         "Members",
     )
 }
@@ -125,7 +125,7 @@ pub async fn put_member(
     field(
         &get_json(
             api,
-            Request::put(format!("/calendar/v1/{cal}/members/{member}")).json(changes),
+            Request::put(crate::util::api_path!("/calendar/v1/{}/members/{}", cal, member)).json(changes),
         )
         .await?,
         "Member",
@@ -141,7 +141,7 @@ pub async fn put_member_permissions(
 ) -> Result<()> {
     unit(
         api,
-        Request::put(format!("/calendar/v1/{cal}/members/{member}/permission"))
+        Request::put(crate::util::api_path!("/calendar/v1/{}/members/{}/permission", cal, member))
             .json(json!({ "Permissions": permissions })),
     )
     .await
@@ -151,26 +151,26 @@ pub async fn put_member_permissions(
 pub async fn delete_member(api: &ApiClient, cal: &str, member: &str) -> Result<()> {
     unit(
         api,
-        Request::delete(format!("/calendar/v1/{cal}/members/{member}")),
+        Request::delete(crate::util::api_path!("/calendar/v1/{}/members/{}", cal, member)),
     )
     .await
 }
 
-/// `GET /settings/calendar`.
+/// `GET /calendar/v1/user-settings`.
 pub async fn get_user_settings(api: &ApiClient) -> Result<CalendarUserSettings> {
     field_or_default(
-        &get_json(api, Request::get("/settings/calendar")).await?,
+        &get_json(api, Request::get("/calendar/v1/user-settings")).await?,
         "CalendarUserSettings",
     )
 }
 
-/// `PUT /settings/calendar` with only the fields to change.
+/// `PUT /calendar/v1/user-settings` with only the fields to change.
 pub async fn put_user_settings(
     api: &ApiClient,
     changes: &Map<String, Value>,
 ) -> Result<CalendarUserSettings> {
     field_or_default(
-        &get_json(api, Request::put("/settings/calendar").json(changes)).await?,
+        &get_json(api, Request::put("/calendar/v1/user-settings").json(changes)).await?,
         "CalendarUserSettings",
     )
 }
@@ -187,7 +187,7 @@ pub async fn post_keys(
 ) -> Result<(CalendarKey, Passphrase)> {
     let v = get_json(
         api,
-        Request::post(format!("/calendar/v1/{cal}/keys")).json(body),
+        Request::post(crate::util::api_path!("/calendar/v1/{}/keys", cal)).json(body),
     )
     .await?;
     Ok((field(&v, "Key")?, field_or_default(&v, "Passphrase")?))
@@ -196,7 +196,7 @@ pub async fn post_keys(
 /// `GET /calendar/v1/{calID}/keys/all`.
 pub async fn all_keys(api: &ApiClient, cal: &str) -> Result<Vec<CalendarKey>> {
     field_or_default(
-        &get_json(api, Request::get(format!("/calendar/v1/{cal}/keys/all"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/calendar/v1/{}/keys/all", cal))).await?,
         "Keys",
     )
 }
@@ -204,7 +204,7 @@ pub async fn all_keys(api: &ApiClient, cal: &str) -> Result<Vec<CalendarKey>> {
 /// `GET /calendar/v1/{calID}/passphrases`.
 pub async fn passphrases(api: &ApiClient, cal: &str) -> Result<Vec<Passphrase>> {
     field_or_default(
-        &get_json(api, Request::get(format!("/calendar/v1/{cal}/passphrases"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/calendar/v1/{}/passphrases", cal))).await?,
         "Passphrases",
     )
 }
@@ -219,7 +219,7 @@ pub async fn put_key(
     field(
         &get_json(
             api,
-            Request::put(format!("/calendar/v1/{cal}/keys/{key}"))
+            Request::put(crate::util::api_path!("/calendar/v1/{}/keys/{}", cal, key))
                 .json(json!({ "PrivateKey": private_key })),
         )
         .await?,
@@ -275,7 +275,7 @@ pub struct WindowQuery {
 /// `GET /calendar/v1/{calID}/events` with a window query. Negative bounds
 /// are clamped to 0.
 pub async fn events_window(api: &ApiClient, cal: &str, q: &WindowQuery) -> Result<EventPage> {
-    let mut req = Request::get(format!("/calendar/v1/{cal}/events"))
+    let mut req = Request::get(crate::util::api_path!("/calendar/v1/{}/events", cal))
         .query("Start", q.start.max(0))
         .query("End", q.end.max(0))
         .query("Timezone", &q.timezone)
@@ -297,7 +297,7 @@ pub async fn events_by_uid_in(
     page: usize,
     page_size: usize,
 ) -> Result<EventPage> {
-    let mut req = Request::get(format!("/calendar/v1/{cal}/events"))
+    let mut req = Request::get(crate::util::api_path!("/calendar/v1/{}/events", cal))
         .query("UID", uid)
         .query("Page", page)
         .query("PageSize", page_size);
@@ -338,7 +338,7 @@ pub async fn events_page(
 ) -> Result<EventPage> {
     event_page(
         api,
-        Request::get(format!("/calendar/v1/{cal}/events"))
+        Request::get(crate::util::api_path!("/calendar/v1/{}/events", cal))
             .query("Page", page)
             .query("PageSize", size),
     )
@@ -348,7 +348,7 @@ pub async fn events_page(
 /// `GET /calendar/v1/{calID}/events/{eventID}`.
 pub async fn get_event(api: &ApiClient, cal: &str, id: &str) -> Result<Event> {
     field(
-        &get_json(api, Request::get(format!("/calendar/v1/{cal}/events/{id}"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/calendar/v1/{}/events/{}", cal, id))).await?,
         "Event",
     )
 }
@@ -360,7 +360,7 @@ pub async fn event_ids(
     limit: usize,
     after: Option<&str>,
 ) -> Result<Vec<String>> {
-    let mut req = Request::get(format!("/calendar/v1/{cal}/events/ids")).query("Limit", limit);
+    let mut req = Request::get(crate::util::api_path!("/calendar/v1/{}/events/ids", cal)).query("Limit", limit);
     if let Some(a) = after {
         req = req.query("AfterID", a);
     }
@@ -371,7 +371,7 @@ pub async fn event_ids(
 pub async fn event_count(api: &ApiClient, cal: &str) -> Result<i64> {
     let v = get_json(
         api,
-        Request::get(format!("/calendar/v1/{cal}/events/count")),
+        Request::get(crate::util::api_path!("/calendar/v1/{}/events/count", cal)),
     )
     .await?;
     Ok(v.get("Total")
@@ -389,7 +389,7 @@ pub async fn attendees_page(
     Ok(serde_json::from_value(
         get_json(
             api,
-            Request::get(format!("/calendar/v1/{cal}/events/{event}/attendees"))
+            Request::get(crate::util::api_path!("/calendar/v1/{}/events/{}/attendees", cal, event))
                 .query("Page", page),
         )
         .await?,
@@ -400,7 +400,7 @@ pub async fn attendees_page(
 pub async fn sync_events(api: &ApiClient, cal: &str, body: &Value) -> Result<Value> {
     get_json(
         api,
-        Request::put(format!("/calendar/v1/{cal}/events/sync")).json(body),
+        Request::put(crate::util::api_path!("/calendar/v1/{}/events/sync", cal)).json(body),
     )
     .await
 }
@@ -417,7 +417,7 @@ pub async fn put_personal(
     field(
         &get_json(
             api,
-            Request::put(format!("/calendar/v1/{cal}/events/{event}/personal"))
+            Request::put(crate::util::api_path!("/calendar/v1/{}/events/{}/personal", cal, event))
                 .json(json!({ "Color": color, "Notifications": notifications })),
         )
         .await?,
@@ -438,9 +438,7 @@ pub async fn put_attendee(
     field(
         &get_json(
             api,
-            Request::put(format!(
-                "/calendar/v1/{cal}/events/{event}/attendees/{attendee}"
-            ))
+            Request::put(crate::util::api_path!("/calendar/v1/{}/events/{}/attendees/{}", cal, event, attendee))
             .json(json!({ "Status": status, "UpdateTime": update_time, "Comment": comment })),
         )
         .await?,
@@ -453,7 +451,7 @@ pub async fn put_upgrade(api: &ApiClient, cal: &str, event: &str, packet: &str) 
     field(
         &get_json(
             api,
-            Request::put(format!("/calendar/v1/{cal}/events/{event}/upgrade"))
+            Request::put(crate::util::api_path!("/calendar/v1/{}/events/{}/upgrade", cal, event))
                 .json(json!({ "SharedKeyPacket": packet })),
         )
         .await?,
@@ -471,9 +469,7 @@ pub async fn attendee_delete_single_edit(
     field(
         &get_json(
             api,
-            Request::put(format!(
-                "/calendar/v1/{cal}/events/{event}/attendee_delete_single_edit"
-            ))
+            Request::put(crate::util::api_path!("/calendar/v1/{}/events/{}/attendee_delete_single_edit", cal, event))
             .json(json!({ "CalendarEventContent": [calendar_part] })),
         )
         .await?,
@@ -492,7 +488,7 @@ pub async fn alarms(
     field_or_default(
         &get_json(
             api,
-            Request::get(format!("/calendar/v1/{cal}/alarms"))
+            Request::get(crate::util::api_path!("/calendar/v1/{}/alarms", cal))
                 .query("Start", start)
                 .query("End", end)
                 .query("PageSize", page_size),
@@ -515,7 +511,7 @@ pub async fn invite_members(
     field_or_default(
         &get_json(
             api,
-            Request::post(format!("/calendar/v1/{cal}/members")).json(body),
+            Request::post(crate::util::api_path!("/calendar/v1/{}/members", cal)).json(body),
         )
         .await?,
         "Invitations",
@@ -525,7 +521,7 @@ pub async fn invite_members(
 /// `GET /calendar/v1/{calID}/invitations` (owner view).
 pub async fn calendar_invitations(api: &ApiClient, cal: &str) -> Result<Vec<ShareInvitation>> {
     field_or_default(
-        &get_json(api, Request::get(format!("/calendar/v1/{cal}/invitations"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/calendar/v1/{}/invitations", cal))).await?,
         "Invitations",
     )
 }
@@ -543,7 +539,7 @@ pub async fn get_invitation(api: &ApiClient, cal: &str, inv: &str) -> Result<Sha
     field(
         &get_json(
             api,
-            Request::get(format!("/calendar/v1/{cal}/invitations/{inv}")),
+            Request::get(crate::util::api_path!("/calendar/v1/{}/invitations/{}", cal, inv)),
         )
         .await?,
         "Invitation",
@@ -559,7 +555,7 @@ pub async fn put_invitation_permissions(
 ) -> Result<()> {
     unit(
         api,
-        Request::put(format!("/calendar/v1/{cal}/invitations/{inv}"))
+        Request::put(crate::util::api_path!("/calendar/v1/{}/invitations/{}", cal, inv))
             .json(json!({ "Permissions": permissions })),
     )
     .await
@@ -569,7 +565,7 @@ pub async fn put_invitation_permissions(
 pub async fn delete_invitation(api: &ApiClient, cal: &str, inv: &str) -> Result<()> {
     unit(
         api,
-        Request::delete(format!("/calendar/v1/{cal}/invitations/{inv}")),
+        Request::delete(crate::util::api_path!("/calendar/v1/{}/invitations/{}", cal, inv)),
     )
     .await
 }
@@ -583,9 +579,7 @@ pub async fn accept_invitation(
 ) -> Result<Value> {
     get_json(
         api,
-        Request::put(format!(
-            "/calendar/v1/{cal}/invitations/{address_id}/accept"
-        ))
+        Request::put(crate::util::api_path!("/calendar/v1/{}/invitations/{}/accept", cal, address_id))
         .json(json!({ "Signature": signature })),
     )
     .await
@@ -595,9 +589,7 @@ pub async fn accept_invitation(
 pub async fn reject_invitation(api: &ApiClient, cal: &str, address_id: &str) -> Result<()> {
     unit(
         api,
-        Request::put(format!(
-            "/calendar/v1/{cal}/invitations/{address_id}/reject"
-        )),
+        Request::put(crate::util::api_path!("/calendar/v1/{}/invitations/{}/reject", cal, address_id)),
     )
     .await
 }
@@ -611,7 +603,7 @@ pub async fn join_holidays(
 ) -> Result<(Calendar, Option<CalendarSettings>)> {
     let v = get_json(
         api,
-        Request::post(format!("/calendar/v1/{cal}/invitations/{address_id}/join")).json(body),
+        Request::post(crate::util::api_path!("/calendar/v1/{}/invitations/{}/join", cal, address_id)).json(body),
     )
     .await?;
     Ok((
@@ -625,7 +617,7 @@ pub async fn create_url(api: &ApiClient, cal: &str, body: &Value) -> Result<Cale
     field(
         &get_json(
             api,
-            Request::post(format!("/calendar/v1/{cal}/urls")).json(body),
+            Request::post(crate::util::api_path!("/calendar/v1/{}/urls", cal)).json(body),
         )
         .await?,
         "CalendarUrl",
@@ -635,7 +627,7 @@ pub async fn create_url(api: &ApiClient, cal: &str, body: &Value) -> Result<Cale
 /// `GET /calendar/v1/{calID}/urls`.
 pub async fn list_urls(api: &ApiClient, cal: &str) -> Result<Vec<CalendarUrl>> {
     field_or_default(
-        &get_json(api, Request::get(format!("/calendar/v1/{cal}/urls"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/calendar/v1/{}/urls", cal))).await?,
         "CalendarUrls",
     )
 }
@@ -649,7 +641,7 @@ pub async fn put_url_purpose(
 ) -> Result<()> {
     unit(
         api,
-        Request::put(format!("/calendar/v1/{cal}/urls/{url}"))
+        Request::put(crate::util::api_path!("/calendar/v1/{}/urls/{}", cal, url))
             .json(json!({ "EncryptedPurpose": encrypted_purpose })),
     )
     .await
@@ -659,7 +651,7 @@ pub async fn put_url_purpose(
 pub async fn delete_url(api: &ApiClient, cal: &str, url: &str) -> Result<()> {
     unit(
         api,
-        Request::delete(format!("/calendar/v1/{cal}/urls/{url}")),
+        Request::delete(crate::util::api_path!("/calendar/v1/{}/urls/{}", cal, url)),
     )
     .await
 }
@@ -672,7 +664,7 @@ pub async fn public_feed(
     cache_key: &str,
     passphrase_key: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let mut req = Request::get(format!("/calendar/v1/url/{url_id}/calendar.ics"))
+    let mut req = Request::get(crate::util::api_path!("/calendar/v1/url/{}/calendar.ics", url_id))
         .query("CacheKey", cache_key)
         .unauthenticated();
     if let Some(k) = passphrase_key {
@@ -699,7 +691,7 @@ pub async fn get_subscription(api: &ApiClient, cal: &str) -> Result<CalendarSubs
     field(
         &get_json(
             api,
-            Request::get(format!("/calendar/v1/{cal}/subscription")),
+            Request::get(crate::util::api_path!("/calendar/v1/{}/subscription", cal)),
         )
         .await?,
         "CalendarSubscription",
@@ -838,7 +830,7 @@ pub async fn public_booking(
     end: i64,
     authenticated: bool,
 ) -> Result<Value> {
-    let mut req = Request::get(format!("/calendar/v1/booking/external/{uid_b64url}"))
+    let mut req = Request::get(crate::util::api_path!("/calendar/v1/booking/external/{}", uid_b64url))
         .query("Start", start)
         .query("End", end);
     if !authenticated {
@@ -854,9 +846,7 @@ pub async fn next_slot(
     start: i64,
     authenticated: bool,
 ) -> Result<Value> {
-    let mut req = Request::get(format!(
-        "/calendar/v1/booking/external/{uid_b64url}/next-slot"
-    ))
+    let mut req = Request::get(crate::util::api_path!("/calendar/v1/booking/external/{}/next-slot", uid_b64url))
     .query("StartTime", start);
     if !authenticated {
         req = req.unauthenticated();
@@ -872,10 +862,7 @@ pub async fn confirm_slot(
     body: &Value,
     authenticated: bool,
 ) -> Result<Value> {
-    let mut req = Request::post(format!(
-        "/calendar/v1/booking/external/{uid_b64url}/slots/{}/confirm",
-        path_segment(slot_id)
-    ))
+    let mut req = Request::post(format!("/calendar/v1/booking/external/{}/slots/{}/confirm", crate::util::Seg(&uid_b64url), path_segment(slot_id)))
     .json(body);
     if !authenticated {
         req = req.unauthenticated();
@@ -891,7 +878,7 @@ pub async fn confirm_slot(
 pub async fn latest_model_event(api: &ApiClient, cal: &str) -> Result<String> {
     let v = get_json(
         api,
-        Request::get(format!("/calendar/v1/{cal}/modelevents/latest")),
+        Request::get(crate::util::api_path!("/calendar/v1/{}/modelevents/latest", cal)),
     )
     .await?;
     v.get("CalendarModelEventID")
@@ -904,7 +891,7 @@ pub async fn latest_model_event(api: &ApiClient, cal: &str) -> Result<String> {
 pub async fn model_events(api: &ApiClient, cal: &str, cursor: &str) -> Result<Value> {
     get_json(
         api,
-        Request::get(format!("/calendar/v1/{cal}/modelevents/{cursor}")),
+        Request::get(crate::util::api_path!("/calendar/v1/{}/modelevents/{}", cal, cursor)),
     )
     .await
 }

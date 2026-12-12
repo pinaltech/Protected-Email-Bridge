@@ -248,7 +248,7 @@ impl VaultClient {
         for chunk in existing.chunks(limits::INVITE_BATCH) {
             get_json(
                 &self.api,
-                Request::post(format!("/pass/v1/share/{share_id}/invite/batch"))
+                Request::post(crate::util::api_path!("/pass/v1/share/{}/invite/batch", share_id))
                     .json(json!({"Invites": chunk})),
             )
             .await?;
@@ -256,7 +256,7 @@ impl VaultClient {
         for chunk in new_users.chunks(limits::INVITE_BATCH) {
             get_json(
                 &self.api,
-                Request::post(format!("/pass/v1/share/{share_id}/invite/new_user/batch"))
+                Request::post(crate::util::api_path!("/pass/v1/share/{}/invite/new_user/batch", share_id))
                     .json(json!({"NewUserInvites": chunk})),
             )
             .await?;
@@ -281,9 +281,7 @@ impl VaultClient {
         let wrapped = self.invitation_keys(&keys, &pk, &self.inviter_key(&share.share)?)?;
         get_json(
             &self.api,
-            Request::post(format!(
-                "/pass/v1/share/{share_id}/invite/new_user/{new_user_invite_id}/keys"
-            ))
+            Request::post(crate::util::api_path!("/pass/v1/share/{}/invite/new_user/{}/keys", share_id, new_user_invite_id))
             .json(json!({"Keys": wrapped})),
         )
         .await
@@ -356,7 +354,7 @@ impl VaultClient {
             .collect::<Result<_>>()?;
         let v = get_json(
             &self.api,
-            Request::post(format!("/pass/v1/invite/{}", invite.invite_token))
+            Request::post(crate::util::api_path!("/pass/v1/invite/{}", invite.invite_token))
                 .json(json!({"Keys": wrapped})),
         )
         .await?;
@@ -410,7 +408,7 @@ impl VaultClient {
             .collect::<Result<_>>()?;
         get_json(
             &self.api,
-            Request::post(format!("/pass/v1/invite/group/{}", invite.invite_token))
+            Request::post(crate::util::api_path!("/pass/v1/invite/group/{}", invite.invite_token))
                 .json(json!({"Keys": wrapped})),
         )
         .await
@@ -458,9 +456,9 @@ pub async fn list_group(api: &ApiClient) -> Result<Vec<InviteData>> {
 /// Reject an invitation (or a group invitation).
 pub async fn reject(api: &ApiClient, token: &str, group: bool) -> Result<()> {
     let path = if group {
-        format!("/pass/v1/invite/group/{token}")
+        crate::util::api_path!("/pass/v1/invite/group/{}", token)
     } else {
-        format!("/pass/v1/invite/{token}")
+        crate::util::api_path!("/pass/v1/invite/{}", token)
     };
     get_json(api, Request::delete(path)).await.map(|_| ())
 }
@@ -470,7 +468,7 @@ pub async fn reject(api: &ApiClient, token: &str, group: bool) -> Result<()> {
 pub async fn share_invites(api: &ApiClient, share_id: &str) -> Result<(Vec<Value>, Vec<Value>)> {
     let v = get_json(
         api,
-        Request::get(format!("/pass/v1/share/{share_id}/invite")),
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/invite", share_id)),
     )
     .await?;
     Ok((
@@ -483,9 +481,7 @@ pub async fn share_invites(api: &ApiClient, share_id: &str) -> Result<(Vec<Value
 pub async fn remind(api: &ApiClient, share_id: &str, invite_id: &str) -> Result<()> {
     get_json(
         api,
-        Request::post(format!(
-            "/pass/v1/share/{share_id}/invite/{invite_id}/reminder"
-        )),
+        Request::post(crate::util::api_path!("/pass/v1/share/{}/invite/{}/reminder", share_id, invite_id)),
     )
     .await
     .map(|_| ())
@@ -499,9 +495,9 @@ pub async fn revoke(
     new_user: bool,
 ) -> Result<()> {
     let path = if new_user {
-        format!("/pass/v1/share/{share_id}/invite/new_user/{invite_id}")
+        crate::util::api_path!("/pass/v1/share/{}/invite/new_user/{}", share_id, invite_id)
     } else {
-        format!("/pass/v1/share/{share_id}/invite/{invite_id}")
+        crate::util::api_path!("/pass/v1/share/{}/invite/{}", share_id, invite_id)
     };
     get_json(api, Request::delete(path)).await.map(|_| ())
 }
@@ -517,7 +513,7 @@ pub async fn check_addresses(
     for chunk in emails.chunks(limits::INVITE_CHECK) {
         let v = get_json(
             api,
-            Request::post(format!("/pass/v1/share/{share_id}/invite/check_address"))
+            Request::post(crate::util::api_path!("/pass/v1/share/{}/invite/check_address", share_id))
                 .json(json!({"Emails": chunk})),
         )
         .await?;
@@ -547,9 +543,7 @@ pub async fn recommended_starting_with(
     plan_since: Option<&str>,
     starts_with: Option<&str>,
 ) -> Result<Value> {
-    let mut r = Request::get(format!(
-        "/pass/v1/share/{share_id}/invite/recommended_emails"
-    ));
+    let mut r = Request::get(crate::util::api_path!("/pass/v1/share/{}/invite/recommended_emails", share_id));
     if let Some(n) = plan_page_size {
         r = r.query("PlanPageSize", n);
     }
@@ -567,9 +561,7 @@ pub async fn recommended_starting_with(
 pub async fn suggested(api: &ApiClient, share_id: &str, contains: &str) -> Result<Value> {
     let v = get_json(
         api,
-        Request::get(format!(
-            "/pass/v1/share/{share_id}/invite/recommended_emails/suggested"
-        ))
+        Request::get(crate::util::api_path!("/pass/v1/share/{}/invite/recommended_emails/suggested", share_id))
         .query("Contains", contains),
     )
     .await?;
@@ -583,9 +575,7 @@ pub async fn organization_recommendations(
     contains: Option<&str>,
     plan_since: Option<&str>,
 ) -> Result<Value> {
-    let mut r = Request::get(format!(
-        "/pass/v1/share/{share_id}/invite/recommended_emails/organization"
-    ));
+    let mut r = Request::get(crate::util::api_path!("/pass/v1/share/{}/invite/recommended_emails/organization", share_id));
     if let Some(c) = contains {
         r = r.query("Contains", c);
     }

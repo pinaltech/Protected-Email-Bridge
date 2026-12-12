@@ -327,7 +327,7 @@ pub async fn security_key_options(api: &ApiClient, cross_platform: bool) -> Resu
 pub async fn rename_security_key(api: &ApiClient, credential_id: &str, name: &str) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/core/v4/settings/2fa/{credential_id}/rename"))
+        Request::put(crate::util::api_path!("/core/v4/settings/2fa/{}/rename", credential_id))
             .json(json!({"Name": name})),
     )
     .await
@@ -337,7 +337,7 @@ pub async fn rename_security_key(api: &ApiClient, credential_id: &str, name: &st
 /// (P) `POST /core/v4/settings/2fa/{CredentialID}/remove`.
 pub async fn remove_security_key(m: &Manager, credential_id: &str, persist: bool) -> Result<()> {
     m.send_unit(
-        Request::post(format!("/core/v4/settings/2fa/{credential_id}/remove"))
+        Request::post(crate::util::api_path!("/core/v4/settings/2fa/{}/remove", credential_id))
             .json(with_persist(json!({}), persist)),
     )
     .await
@@ -398,7 +398,7 @@ impl Channel {
 pub async fn verify_recovery_ownership(api: &ApiClient, channel: Channel) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/core/v4/verify/{}", channel.path())),
+        Request::post(crate::util::api_path!("/core/v4/verify/{}", channel.path())),
     )
     .await
     .map(|_| ())
@@ -409,7 +409,7 @@ pub async fn verify_recovery_ownership(api: &ApiClient, channel: Channel) -> Res
 pub async fn reauth_through_recovery(api: &ApiClient, channel: Channel) -> Result<()> {
     get_json(
         api,
-        Request::post(format!("/core/v4/verify/reauth/{}", channel.path())),
+        Request::post(crate::util::api_path!("/core/v4/verify/reauth/{}", channel.path())),
     )
     .await
     .map(|_| ())

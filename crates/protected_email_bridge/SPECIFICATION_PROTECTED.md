@@ -291,7 +291,13 @@ but MUST use them consistently. Recommended neutral names are shown.
 
 ### 4.1 General
 
-1. Every request MUST use HTTPS to `API_BASE_URL` + *path*.
+1. Every request MUST use HTTPS to `API_BASE_URL` + *path*. Each `{…}`
+   parameter of a path is one segment: a client MUST percent-encode at least
+   the controls, space, `"`, `#`, `%`, `/`, `<`, `>`, `?`, `\`, `^`, `` ` ``,
+   `{`, `|` and `}` in it (Base64 `=`, `+`, `-` and `_` MAY stay literal), and
+   MUST NOT send a path with a `.` or `..` segment, percent-encoded or not.
+   IDs and tokens can come from links and messages, and an unencoded one
+   could address a different endpoint with the session's credentials.
 2. Request and response bodies are JSON (`application/json`), except where
    §8 specifies `multipart/form-data` or raw binary.
 3. A successful JSON response carries `"Code": 1000` (single-item success) or
@@ -1067,7 +1073,7 @@ ones require the authenticated headers of §4.2.
 | PUT | `/calendar/v1/{calID}/events/{eventID}/attendees/{attID}` | Update attendee status | 15.6.14 |
 | PUT | `/calendar/v1/{calID}/events/{eventID}/personal` | Update colour and alarms | 15.5.2.1 |
 | POST | `/mail/v4/messages/send/direct` | Send a message without a draft (RSVP reply) | 15.6.15 |
-| various | `/calendar/v1…`, `/calendar/v2/{calID}/bootstrap`, `/settings/calendar` | Calendars, members, settings, keys, passphrases | 19.4.1, 19.4.2 |
+| various | `/calendar/v1…`, `/calendar/v2/{calID}/bootstrap`, `/calendar/v1/user-settings` | Calendars, members, settings, keys, passphrases | 19.4.1, 19.4.2 |
 | various | `/calendar/v1/{calID}/events…`, `/calendar/v1/events`, `/calendar/v1/{calID}/alarms` | Events, attendees, personal parts, alarms | 19.4.3 |
 | various | `/calendar/v1/{calID}/members`, `/calendar/v1/…/invitations…`, `/calendar/v1/{calID}/urls…`, `/calendar/v1/url/{id}/calendar.ics`, `/calendar/v1/subscription…`, `/calendar/v1/directory`, `/calendar/v1/{email}/busy-schedule`, `/calendar/v1/videoconferences` | Sharing, links, subscriptions, holidays, availability, conferences | 19.4.4 |
 | various | `/calendar/v1/booking…` | Booking pages | 19.4.5 |
@@ -9285,7 +9291,7 @@ and, for direct email invitations, the invitation's `ReferralID`.
 | `POST /core/v4/reports/bug` | `{"ClientType", "Client", "ClientVersion", "Title", "Description", "Email", "Username", "OS", "OSVersion", "Browser"?, "BrowserVersion"?, "BrowserExtensions"?, "DisplayMode"?, "Resolution"?, "DeviceName"?, "DeviceModel"?, "Country"?, "ISP"?, "AsyncAttachments"?: 0\|1}` | Problem report (JSON or `multipart/form-data` with attachments). Returns `{"Code": 1000, "Token"?: S}`. When `AsyncAttachments=1`, upload attachments via `POST /core/v4/reports/bug/attachments` (§16.6.13). |
 | `DELETE /core/v4/reports/bug/{ticketID}?RequesterID=&CreatedAt=&BrandID=` | — | Closes a support ticket from a link. |
 | `POST /core/v4/reports/cancel-plan` | `{"Reason", "Message", "Email", "OS", "OSVersion", "Browser"?, "BrowserVersion"?, "Client", "ClientVersion", "ClientType", "Tags"}` | Cancellation feedback. |
-| `POST /core/v4/reports/sentry/{projectId}` | Crash-report envelope | Crash-report relay endpoint. |
+| `POST /core/v4/reports/sentry/api/{projectId}/envelope/?sentry_key=<key>&sentry_version=7` | Crash-report envelope (`Content-Type: application/x-sentry-envelope`) | Crash-report relay endpoint, called with the session's headers. `<key>` is the public key of the project's DSN; a crash-report SDK is configured with the DSN `https://<key>@<API host>/core/v4/reports/sentry/{projectId}` and derives this path itself. The response is the crash-report server's, not a Service `Code` object. |
 | `POST /core/v4/nps/submit`, `POST /core/v4/nps/dismiss` | `{"Score": I, "Comment"?: S}` / — | Satisfaction survey answer or dismissal. |
 | `POST /mail/v4/onboarding-survey/submit`, `…/dismiss` | `{"Variant": "T1"\|"T2"\|"T3"\|"T4", "HeardFrom"?, "HeardFromDetail"?, "PlannedUse"?, "PlannedUseDetail"?, "JoinReasons"?: [S], "JoinReasonDetail"?, "PreviousProviders"?: [S], "PreviousProviderDetail"?}` / `{"Variant"}` | Mail onboarding survey submission or dismissal. |
 | `GET /core/v4/support/schedulecall` | — | `{"CalendlyLink": S}`: booking link for a support call (business plans). |
@@ -11273,7 +11279,7 @@ in §19.12.1.
 
 #### 19.3.6 Calendar User Settings
 
-Account-wide calendar preferences (`GET /settings/calendar`, `PUT /settings/calendar`; note that this path has no version prefix):
+Account-wide calendar preferences (`GET /calendar/v1/user-settings`, `PUT /calendar/v1/user-settings`):
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
@@ -11473,7 +11479,7 @@ per item.
 | PUT | `/calendar/v1/{calID}/members/{memberID}` | Subset of `Name`, `Description`, `Color`, `Display` | `{"Member": Member}` |
 | PUT | `/calendar/v1/{calID}/members/{memberID}/permission` | `{"Permissions": I}` | — |
 | DELETE | `/calendar/v1/{calID}/members/{memberID}` | — | Removes a member, or leaves a shared calendar when it is the user's own member. |
-| GET, PUT | `/settings/calendar` | §19.3.6 | `{"CalendarUserSettings": …}` |
+| GET, PUT | `/calendar/v1/user-settings` | §19.3.6 | `{"CalendarUserSettings": …}` |
 
 #### 19.4.2 Keys and Passphrases
 
@@ -13529,7 +13535,7 @@ Action}` markers. Processing:
   `GET /calendar/v1/{calID}/members` and rebuild the calendar.
 * `CalendarMembers`: find the calendar that holds the member and refetch it
   as above (unless the same response already lists it).
-* `CalendarUserSettings`: refetch `GET /settings/calendar`.
+* `CalendarUserSettings`: refetch `GET /calendar/v1/user-settings`.
 * A failure to fetch an entry falls back to re-reading the full calendar
   list.
 

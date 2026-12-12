@@ -522,7 +522,7 @@ pub async fn get_addresses(api: &ApiClient) -> Result<Vec<Address>> {
 /// `GET /core/v4/addresses/{id}`.
 pub async fn get_address(api: &ApiClient, id: &str) -> Result<Address> {
     field(
-        &get_json(api, Request::get(format!("/core/v4/addresses/{id}"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/core/v4/addresses/{}", id))).await?,
         "Address",
     )
 }
@@ -553,7 +553,7 @@ pub async fn update_address(
     field(
         &get_json(
             api,
-            Request::put(format!("/core/v4/addresses/{id}")).json(Value::Object(body)),
+            Request::put(crate::util::api_path!("/core/v4/addresses/{}", id)).json(Value::Object(body)),
         )
         .await?,
         "Address",

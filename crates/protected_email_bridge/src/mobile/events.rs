@@ -275,7 +275,7 @@ impl EventLoop {
         let mut n = 0usize;
         let mut more = true;
         while n < limits::DOMAIN_EVENT_CHAIN_CAP || more {
-            let raw = get_json(&self.api, Request::get(format!("{}/{c}", s.event_path))).await?;
+            let raw = get_json(&self.api, Request::get(format!("{}/{}", s.event_path, crate::util::Seg(&c)))).await?;
             let ev = Envelope::parse(raw)?;
             if ev.event_id == c {
                 return Ok(());

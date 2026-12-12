@@ -120,7 +120,7 @@ pub async fn outgoing(api: &ApiClient) -> Result<Vec<DelegatedAccess>> {
 }
 
 pub async fn outgoing_one(api: &ApiClient, id: &str) -> Result<DelegatedAccess> {
-    field(&get_json(api, Request::get(format!("/account/v1/access/outgoing/{id}"))).await?, "DelegatedAccess")
+    field(&get_json(api, Request::get(crate::util::api_path!("/account/v1/access/outgoing/{}", id))).await?, "DelegatedAccess")
 }
 
 pub async fn incoming(api: &ApiClient) -> Result<Vec<DelegatedAccess>> {
@@ -128,13 +128,13 @@ pub async fn incoming(api: &ApiClient) -> Result<Vec<DelegatedAccess>> {
 }
 
 pub async fn incoming_one(api: &ApiClient, id: &str) -> Result<DelegatedAccess> {
-    field(&get_json(api, Request::get(format!("/account/v1/access/incoming/{id}"))).await?, "DelegatedAccess")
+    field(&get_json(api, Request::get(crate::util::api_path!("/account/v1/access/incoming/{}", id))).await?, "DelegatedAccess")
 }
 
 /// `PUT /account/v1/access/{id}/delete` with `{"Types"}`: removes the
 /// types (either side); the access disappears when none is left.
 pub async fn remove_types(api: &ApiClient, id: &str, types: i64) -> Result<()> {
-    get_json(api, Request::put(format!("/account/v1/access/{id}/delete")).json(json!({ "Types": types })))
+    get_json(api, Request::put(crate::util::api_path!("/account/v1/access/{}/delete", id)).json(json!({ "Types": types })))
         .await
         .map(|_| ())
 }
@@ -143,7 +143,7 @@ pub async fn remove_types(api: &ApiClient, id: &str, types: i64) -> Result<()> {
 /// carries the access under `OutgoingDelegatedAccess` (source) or
 /// `IncomingDelegatedAccess` (target).
 pub async fn reset(api: &ApiClient, id: &str) -> Result<DelegatedAccess> {
-    let v = get_json(api, Request::put(format!("/account/v1/access/{id}/reset"))).await?;
+    let v = get_json(api, Request::put(crate::util::api_path!("/account/v1/access/{}/reset", id))).await?;
     field(&v, "OutgoingDelegatedAccess").or_else(|_| field(&v, "IncomingDelegatedAccess"))
 }
 
@@ -151,7 +151,7 @@ pub async fn reset(api: &ApiClient, id: &str) -> Result<DelegatedAccess> {
 /// starts.
 pub async fn trigger(api: &ApiClient, id: &str) -> Result<DelegatedAccess> {
     field(
-        &get_json(api, Request::put(format!("/account/v1/access/{id}/trigger"))).await?,
+        &get_json(api, Request::put(crate::util::api_path!("/account/v1/access/{}/trigger", id))).await?,
         "IncomingDelegatedAccess",
     )
 }
@@ -160,7 +160,7 @@ pub async fn trigger(api: &ApiClient, id: &str) -> Result<DelegatedAccess> {
 /// recovery help (state 3).
 pub async fn request_recovery(api: &ApiClient, id: &str) -> Result<DelegatedAccess> {
     field(
-        &get_json(api, Request::put(format!("/account/v1/access/{id}/recover"))).await?,
+        &get_json(api, Request::put(crate::util::api_path!("/account/v1/access/{}/recover", id))).await?,
         "DelegatedAccess",
     )
 }
@@ -282,7 +282,7 @@ pub async fn create(km: &KeyManager, grant: &Grant) -> Result<DelegatedAccess> {
 /// `PUT /account/v1/access/{id}` with a fresh grant (for example a new
 /// `TriggerDelay`; 0 grants emergency access immediately).
 pub async fn update(km: &KeyManager, id: &str, grant: &Grant) -> Result<DelegatedAccess> {
-    field(&km.m.send(Request::put(format!("/account/v1/access/{id}")).json(grant)).await?, "DelegatedAccess")
+    field(&km.m.send(Request::put(crate::util::api_path!("/account/v1/access/{}", id)).json(grant)).await?, "DelegatedAccess")
 }
 
 /// Refresh every outgoing access with a fresh grant (after any change of
@@ -358,7 +358,7 @@ pub async fn emergency_sign_in(
         .as_deref()
         .ok_or_else(|| Error::Invalid("incoming access without SourceEmail".into()))?;
     let r: DelegatedAuth = serde_json::from_value(
-        get_json(api, Request::post(format!("/account/v1/access/{}/auth", access.id))).await?,
+        get_json(api, Request::post(crate::util::api_path!("/account/v1/access/{}/auth", access.id))).await?,
     )?;
     let source_keys = verified_public_keys(api, kt, source_email, false).await?;
     source_api.set_tokens(r.auth.tokens()).await;
@@ -448,13 +448,13 @@ pub async fn help_recover(
         .as_deref()
         .ok_or_else(|| Error::Invalid("incoming access without SourceEmail".into()))?;
     let keys = verified_public_keys(api, kt, email, true).await?;
-    let v = get_json(api, Request::get(format!("/account/v1/access/{}/token", access.id))).await?;
+    let v = get_json(api, Request::get(crate::util::api_path!("/account/v1/access/{}/token", access.id))).await?;
     let token: String = field(&v, "UserKeyToken")?;
     let recovery = reencrypt_for_source(&token, target_ring, &keys[0])?;
     field(
         &get_json(
             api,
-            Request::put(format!("/account/v1/access/{}/token", access.id)).json(json!({ "RecoveryToken": recovery })),
+            Request::put(crate::util::api_path!("/account/v1/access/{}/token", access.id)).json(json!({ "RecoveryToken": recovery })),
         )
         .await?,
         "DelegatedAccess",
@@ -476,7 +476,7 @@ pub struct RecoveryKeys {
 }
 
 pub async fn recovery_keys(api: &ApiClient, id: &str) -> Result<RecoveryKeys> {
-    Ok(serde_json::from_value(get_json(api, Request::get(format!("/account/v1/access/{id}/keys"))).await?)?)
+    Ok(serde_json::from_value(get_json(api, Request::get(crate::util::api_path!("/account/v1/access/{}/keys", id))).await?)?)
 }
 
 /// Recovered user keys, ready for reactivation.

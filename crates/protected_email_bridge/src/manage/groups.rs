@@ -27,7 +27,7 @@ pub struct GroupAddress {
 
 /// `GET /core/v4/groups/{groupID}`: the group email and address keys.
 pub async fn group_address(api: &ApiClient, group_id: &str) -> Result<GroupAddress> {
-    let v = get_json(api, Request::get(format!("/core/v4/groups/{group_id}"))).await?;
+    let v = get_json(api, Request::get(crate::util::api_path!("/core/v4/groups/{}", group_id))).await?;
     parse_group(group_id, &v)
 }
 

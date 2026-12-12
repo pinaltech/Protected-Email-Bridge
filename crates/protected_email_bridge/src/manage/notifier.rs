@@ -166,9 +166,7 @@ pub async fn subscribe(
 ) -> Result<()> {
     get_json(
         api,
-        Request::post(format!(
-            "/event-notifier/v1/connection/{connection_id}/loops"
-        ))
+        Request::post(crate::util::api_path!("/event-notifier/v1/connection/{}/loops", connection_id))
         .json(json!({"Add": add, "Remove": remove})),
     )
     .await

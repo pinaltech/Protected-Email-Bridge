@@ -246,7 +246,7 @@ impl KtClient {
 
     /// `GET /kt/epochs/{id}`, verified as a specific epoch.
     pub async fn epoch(&self, id: i64) -> Result<Epoch> {
-        let v = get_json(&self.api, Request::get(format!("/kt/epochs/{id}"))).await?;
+        let v = get_json(&self.api, Request::get(crate::util::api_path!("/kt/epochs/{}", id))).await?;
         let e: Epoch = serde_json::from_value(v.get("Epoch").cloned().unwrap_or(v))?;
         epoch::verify_specific(&e, self.api.server_now(), &self.cfg)?;
         Ok(e)
@@ -256,7 +256,7 @@ impl KtClient {
     pub async fn proof(&self, epoch_id: i64, ident: &str, revision: i64) -> Result<Proof> {
         let v = get_json(
             &self.api,
-            Request::get(format!("/kt/v1/epochs/{epoch_id}/proof"))
+            Request::get(crate::util::api_path!("/kt/v1/epochs/{}/proof", epoch_id))
                 .query("Identifier", ident)
                 .query("Revision", revision),
         )
@@ -356,7 +356,7 @@ impl KtClient {
     pub async fn verified_epoch_raw(&self, address_id: &str) -> Result<Option<(String, String)>> {
         match get_json(
             &self.api,
-            Request::get(format!("/kt/v1/verifiedepoch/{address_id}")),
+            Request::get(crate::util::api_path!("/kt/v1/verifiedepoch/{}", address_id)),
         )
         .await
         {
@@ -383,7 +383,7 @@ impl KtClient {
     ) -> Result<()> {
         get_json(
             &self.api,
-            Request::put(format!("/kt/v1/verifiedepoch/{address_id}"))
+            Request::put(crate::util::api_path!("/kt/v1/verifiedepoch/{}", address_id))
                 .json(json!({"Data": data, "Signature": signature})),
         )
         .await

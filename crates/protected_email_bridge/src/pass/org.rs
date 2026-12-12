@@ -214,7 +214,7 @@ pub async fn create_url_pause(
 pub async fn update_url_pause(api: &ApiClient, id: &str, values: &UrlPauseValues) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/pass/v1/organization/urlpause/{id}")).json(values),
+        Request::put(crate::util::api_path!("/pass/v1/organization/urlpause/{}", id)).json(values),
     )
     .await
     .map(|_| ())
@@ -224,7 +224,7 @@ pub async fn update_url_pause(api: &ApiClient, id: &str, values: &UrlPauseValues
 pub async fn delete_url_pause(api: &ApiClient, id: &str) -> Result<()> {
     get_json(
         api,
-        Request::delete(format!("/pass/v1/organization/urlpause/{id}")),
+        Request::delete(crate::util::api_path!("/pass/v1/organization/urlpause/{}", id)),
     )
     .await
     .map(|_| ())

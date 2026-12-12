@@ -252,7 +252,7 @@ pub async fn get_conversation_around(
     id: &str,
     message_id: Option<&str>,
 ) -> Result<(Conversation, Vec<MessageMetadata>)> {
-    let mut r = Request::get(format!("/mail/v4/conversations/{id}"));
+    let mut r = Request::get(crate::util::api_path!("/mail/v4/conversations/{}", id));
     if let Some(m) = message_id {
         r = r.query("MessageID", m);
     }
@@ -268,7 +268,7 @@ pub async fn get_message(api: &ApiClient, id: &str) -> Result<Message> {
     field(
         &get_json(
             api,
-            Request::get(format!("/mail/v4/messages/{id}")).timeout(limits::LARGE_TRANSFER_BUDGET),
+            Request::get(crate::util::api_path!("/mail/v4/messages/{}", id)).timeout(limits::LARGE_TRANSFER_BUDGET),
         )
         .await?,
         "Message",
@@ -280,7 +280,7 @@ pub async fn get_attachment_metadata(api: &ApiClient, id: &str) -> Result<Attach
     field(
         &get_json(
             api,
-            Request::get(format!("/mail/v4/attachments/{id}/metadata")),
+            Request::get(crate::util::api_path!("/mail/v4/attachments/{}/metadata", id)),
         )
         .await?,
         "Attachment",
@@ -291,7 +291,7 @@ pub async fn get_attachment_metadata(api: &ApiClient, id: &str) -> Result<Attach
 pub async fn get_attachment(api: &ApiClient, id: &str) -> Result<Vec<u8>> {
     get_bytes(
         api,
-        Request::get(format!("/mail/v4/attachments/{id}")).timeout(limits::LARGE_TRANSFER_BUDGET),
+        Request::get(crate::util::api_path!("/mail/v4/attachments/{}", id)).timeout(limits::LARGE_TRANSFER_BUDGET),
     )
     .await
 }
@@ -483,7 +483,7 @@ pub mod messages {
     pub async fn mark_ham(api: &ApiClient, id: &str) -> Result<Value> {
         get_json(
             api,
-            Request::put(format!("/mail/v4/messages/{id}/mark/ham")),
+            Request::put(crate::util::api_path!("/mail/v4/messages/{}/mark/ham", id)),
         )
         .await
     }
@@ -507,7 +507,7 @@ pub mod messages {
         field(
             &get_json(
                 api,
-                Request::post(format!("/mail/v4/messages/{id}/relabel"))
+                Request::post(crate::util::api_path!("/mail/v4/messages/{}/relabel", id))
                     .json(json!({ "LabelIDs": label_ids })),
             )
             .await?,
@@ -553,7 +553,7 @@ pub mod messages {
         field(
             &get_json(
                 api,
-                Request::post(format!("/mail/v4/messages/{id}/cancel_send")),
+                Request::post(crate::util::api_path!("/mail/v4/messages/{}/cancel_send", id)),
             )
             .await?,
             "Message",
@@ -641,7 +641,7 @@ pub mod labels {
             b["Notify"] = json!(u8::from(n));
         }
         field(
-            &get_json(api, Request::put(format!("/core/v4/labels/{id}")).json(b)).await?,
+            &get_json(api, Request::put(crate::util::api_path!("/core/v4/labels/{}", id)).json(b)).await?,
             "Label",
         )
     }
@@ -660,14 +660,14 @@ pub mod labels {
         if let Some(n) = notify {
             b.insert("Notify".into(), json!(u8::from(n)));
         }
-        let req = Request::new(reqwest::Method::PATCH, format!("/core/v4/labels/{id}"))
+        let req = Request::new(reqwest::Method::PATCH, crate::util::api_path!("/core/v4/labels/{}", id))
             .json(Value::Object(b));
         field(&get_json(api, req).await?, "Label")
     }
 
     /// `DELETE /core/v4/labels/{id}`.
     pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
-        get_json(api, Request::delete(format!("/core/v4/labels/{id}")))
+        get_json(api, Request::delete(crate::util::api_path!("/core/v4/labels/{}", id)))
             .await
             .map(|_| ())
     }
@@ -676,7 +676,7 @@ pub mod labels {
     pub async fn seen(api: &ApiClient, id: &str, last_event_id: &str) -> Result<()> {
         get_json(
             api,
-            Request::post(format!("/core/v4/labels/{id}/seen"))
+            Request::post(crate::util::api_path!("/core/v4/labels/{}/seen", id))
                 .json(json!({ "LastEventID": last_event_id })),
         )
         .await
@@ -763,7 +763,7 @@ pub async fn update_draft(
     let b =
         json!({ "Message": draft, "AttachmentKeyPackets": ordered_map(attachment_key_packets) });
     field(
-        &get_json(api, Request::put(format!("/mail/v4/messages/{id}")).json(b)).await?,
+        &get_json(api, Request::put(crate::util::api_path!("/mail/v4/messages/{}", id)).json(b)).await?,
         "Message",
     )
 }
@@ -844,7 +844,7 @@ pub async fn delete_attachment(api: &ApiClient, id: &str) -> Result<()> {
 /// `DELETE /mail/v4/attachments/{id}[?MessageID=<draftID>]` (web clients
 /// name the draft).
 pub async fn delete_draft_attachment(api: &ApiClient, id: &str, draft_id: Option<&str>) -> Result<()> {
-    let mut r = Request::delete(format!("/mail/v4/attachments/{id}"));
+    let mut r = Request::delete(crate::util::api_path!("/mail/v4/attachments/{}", id));
     if let Some(d) = draft_id {
         r = r.query("MessageID", d);
     }
@@ -865,7 +865,7 @@ pub async fn set_disposition(
     };
     get_json(
         api,
-        Request::put(format!("/mail/v4/attachments/{id}/disposition")).json(b),
+        Request::put(crate::util::api_path!("/mail/v4/attachments/{}/disposition", id)).json(b),
     )
     .await
     .map(|_| ())
@@ -987,7 +987,7 @@ pub async fn send_draft(
     } else if let Some(t) = o.expires_in {
         b["ExpiresIn"] = json!(t);
     }
-    let mut r = Request::post(format!("/mail/v4/messages/{draft_id}")).json(b);
+    let mut r = Request::post(crate::util::api_path!("/mail/v4/messages/{}", draft_id)).json(b);
     if let Some(src) = &o.source {
         r = r.query("Source", src);
     }
@@ -1205,7 +1205,7 @@ pub mod incoming {
     /// Code 35023 (see [`is_gone`]) means the entry no longer exists.
     pub async fn update_rule(api: &ApiClient, id: &str, subject: &Subject, location: i64) -> Result<IncomingDefault> {
         field(
-            &get_json(api, Request::put(format!("/mail/v4/incomingdefaults/{id}")).json(subject.body(location))).await?,
+            &get_json(api, Request::put(crate::util::api_path!("/mail/v4/incomingdefaults/{}", id)).json(subject.body(location))).await?,
             "IncomingDefault",
         )
     }
@@ -1237,7 +1237,7 @@ pub mod incoming {
         field(
             &get_json(
                 api,
-                Request::put(format!("/mail/v4/incomingdefaults/{id}"))
+                Request::put(crate::util::api_path!("/mail/v4/incomingdefaults/{}", id))
                     .json(json!({"Email": email, "Location": location})),
             )
             .await?,
@@ -1493,7 +1493,7 @@ pub mod ancillary {
     pub async fn override_feature_value(api: &ApiClient, code: &str, value: &Value) -> Result<Value> {
         let v = get_json(
             api,
-            Request::put(format!("/core/v4/features/{code}/value")).json(json!({ "Value": value })),
+            Request::put(crate::util::api_path!("/core/v4/features/{}/value", code)).json(json!({ "Value": value })),
         )
         .await?;
         field(&v, "Feature")

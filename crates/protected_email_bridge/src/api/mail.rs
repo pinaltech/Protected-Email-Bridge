@@ -254,7 +254,7 @@ impl ApiClient {
             message: Message,
         }
         Ok(self
-            .send_json::<R>(Request::get(format!("/mail/v4/messages/{id}")))
+            .send_json::<R>(Request::get(crate::util::api_path!("/mail/v4/messages/{}", id)))
             .await?
             .message)
     }
@@ -309,7 +309,7 @@ impl ApiClient {
     async fn simple_action(&self, action: &str, ids: &[String]) -> Result<()> {
         for chunk in ids.chunks(limits::BULK_ACTION_CHUNK) {
             self.send(
-                Request::put(format!("/mail/v4/messages/{action}")).json(json!({ "IDs": chunk })),
+                Request::put(crate::util::api_path!("/mail/v4/messages/{}", action)).json(json!({ "IDs": chunk })),
             )
             .await?;
         }
@@ -338,7 +338,7 @@ impl ApiClient {
         for chunk in ids.chunks(limits::BULK_ACTION_CHUNK) {
             let raw = self
                 .send(
-                    Request::put(format!("/mail/v4/messages/{action}"))
+                    Request::put(crate::util::api_path!("/mail/v4/messages/{}", action))
                         .json(json!({ "IDs": chunk })),
                 )
                 .await?;
@@ -370,7 +370,7 @@ impl ApiClient {
         for chunk in ids.chunks(limits::BULK_ACTION_CHUNK) {
             let res = self
                 .send(
-                    Request::put(format!("/mail/v4/messages/{action}"))
+                    Request::put(crate::util::api_path!("/mail/v4/messages/{}", action))
                         .json(json!({ "LabelID": label_id, "IDs": chunk })),
                 )
                 .await
@@ -465,7 +465,7 @@ impl ApiClient {
         }
         Ok(self
             .send_json::<R>(
-                Request::put(format!("/mail/v4/messages/{id}"))
+                Request::put(crate::util::api_path!("/mail/v4/messages/{}", id))
                     .json(json!({ "Message": msg, "AttachmentKeyPackets": Value::Null })),
             )
             .await?
@@ -490,7 +490,7 @@ impl ApiClient {
             #[serde(rename = "Sent")]
             sent: Message,
         }
-        let mut req = Request::post(format!("/mail/v4/messages/{draft_id}"))
+        let mut req = Request::post(crate::util::api_path!("/mail/v4/messages/{}", draft_id))
             .json(json!({ "Packages": packages }));
         if let Some(s) = source {
             req = req.query("Source", s);
@@ -542,7 +542,7 @@ impl ApiClient {
     /// `GET /mail/v4/attachments/{id}` — raw data packet.
     pub async fn get_attachment(&self, id: &str) -> Result<Vec<u8>> {
         Ok(self
-            .send(Request::get(format!("/mail/v4/attachments/{id}")))
+            .send(Request::get(crate::util::api_path!("/mail/v4/attachments/{}", id)))
             .await?
             .body)
     }

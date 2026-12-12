@@ -253,7 +253,7 @@ pub async fn get_bootstrap(api: &ApiClient, calendar_id: &str) -> Result<Bootstr
     Ok(serde_json::from_value(
         get_json(
             api,
-            Request::get(format!("/calendar/v1/{calendar_id}/bootstrap")),
+            Request::get(crate::util::api_path!("/calendar/v1/{}/bootstrap", calendar_id)),
         )
         .await?,
     )?)
@@ -268,7 +268,7 @@ pub async fn get_event(
     field(
         &get_json(
             api,
-            Request::get(format!("/calendar/v1/{calendar_id}/events/{event_id}")),
+            Request::get(crate::util::api_path!("/calendar/v1/{}/events/{}", calendar_id, event_id)),
         )
         .await?,
         "Event",
@@ -319,9 +319,7 @@ pub async fn put_upgrade(
 ) -> Result<()> {
     get_json(
         api,
-        Request::put(format!(
-            "/calendar/v1/{calendar_id}/events/{event_id}/upgrade"
-        ))
+        Request::put(crate::util::api_path!("/calendar/v1/{}/events/{}/upgrade", calendar_id, event_id))
         .json(json!({ "SharedKeyPacket": shared_key_packet })),
     )
     .await
@@ -339,9 +337,7 @@ pub async fn put_attendee(
 ) -> Result<()> {
     get_json(
         api,
-        Request::put(format!(
-            "/calendar/v1/{calendar_id}/events/{event_id}/attendees/{attendee_id}"
-        ))
+        Request::put(crate::util::api_path!("/calendar/v1/{}/events/{}/attendees/{}", calendar_id, event_id, attendee_id))
         .json(json!({"Status": status, "UpdateTime": update_time, "Comment": Value::Null})),
     )
     .await
@@ -358,9 +354,7 @@ pub async fn put_personal(
 ) -> Result<()> {
     get_json(
         api,
-        Request::put(format!(
-            "/calendar/v1/{calendar_id}/events/{event_id}/personal"
-        ))
+        Request::put(crate::util::api_path!("/calendar/v1/{}/events/{}/personal", calendar_id, event_id))
         .json(personal_body(color, n)),
     )
     .await

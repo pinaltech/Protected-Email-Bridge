@@ -135,8 +135,9 @@ pub fn link_url(
     passphrase_key: Option<&[u8]>,
 ) -> String {
     let mut u = format!(
-        "{}/calendar/v1/url/{url_id}/calendar.ics?CacheKey={}",
+        "{}/calendar/v1/url/{}/calendar.ics?CacheKey={}",
         base.trim_end_matches('/'),
+        crate::util::Seg(&url_id),
         pct(cache_key)
     );
     if let Some(k) = passphrase_key {

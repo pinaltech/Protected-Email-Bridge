@@ -175,9 +175,7 @@ impl ApiClient {
             messages: Vec<MessageMetadata>,
         }
         match self
-            .send_json::<R>(Request::get(format!(
-                "/mail/v4/conversations/{conversation_id}"
-            )))
+            .send_json::<R>(Request::get(crate::util::api_path!("/mail/v4/conversations/{}", conversation_id)))
             .await
         {
             Ok(r) => Ok(Some((r.conversation, r.messages))),

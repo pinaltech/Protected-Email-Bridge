@@ -133,7 +133,7 @@ pub async fn reset_context(api: &ApiClient, username: &str, code: &str) -> Resul
     };
     match get_json(
         api,
-        Request::get(format!("/core/v4/reset/{}/{}", enc(username), enc(code))).unauthenticated(),
+        Request::get(crate::util::api_path!("/core/v4/reset/{}/{}", enc(username), enc(code))).unauthenticated(),
     )
     .await
     {

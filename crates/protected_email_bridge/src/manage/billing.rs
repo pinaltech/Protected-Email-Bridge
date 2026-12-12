@@ -208,7 +208,7 @@ pub async fn set_billing_information(api: &ApiClient, invoice_id: Option<&str>, 
 
 fn billing_path(invoice_id: Option<&str>) -> String {
     match invoice_id {
-        Some(i) => format!("/payments/v5/invoices/{i}/billing-information"),
+        Some(i) => crate::util::api_path!("/payments/v5/invoices/{}/billing-information", i),
         None => "/payments/v5/account/billing-information".into(),
     }
 }
@@ -487,7 +487,7 @@ fn looks_like_raw_card(d: &Value) -> bool {
 
 /// `GET /payments/v5/tokens/{token}` → `Status`.
 pub async fn token_status_of(api: &ApiClient, token: &str) -> Result<i64> {
-    let v = get_json(api, Request::get(format!("/payments/v5/tokens/{token}"))).await?;
+    let v = get_json(api, Request::get(crate::util::api_path!("/payments/v5/tokens/{}", token))).await?;
     Ok(v.get("Status").and_then(crate::mobile::wire::value_i64).unwrap_or(0))
 }
 
@@ -520,7 +520,7 @@ pub async fn await_chargeable_default(api: &ApiClient, token: &PaymentToken) -> 
 
 /// `GET /payments/v4/tokens/{token}` → `Status` (legacy v4 polling).
 pub async fn token_status_of_v4(api: &ApiClient, token: &str) -> Result<i64> {
-    let v = get_json(api, Request::get(format!("/payments/v4/tokens/{token}"))).await?;
+    let v = get_json(api, Request::get(crate::util::api_path!("/payments/v4/tokens/{}", token))).await?;
     Ok(v.get("Status").and_then(crate::mobile::wire::value_i64).unwrap_or(0))
 }
 
@@ -604,7 +604,7 @@ pub struct CancellationFeedback {
 /// secondary subscription.
 pub async fn set_renewal(api: &ApiClient, subscription_id: Option<&str>, disable: Option<&CancellationFeedback>) -> Result<()> {
     let path = match subscription_id {
-        Some(id) => format!("/payments/v5/subscription/{id}/renew"),
+        Some(id) => crate::util::api_path!("/payments/v5/subscription/{}/renew", id),
         None => "/payments/v5/subscription/renew".into(),
     };
     let b = match disable {
@@ -740,7 +740,7 @@ pub async fn methods(api: &ApiClient) -> Result<Vec<PaymentMethod>> {
 }
 
 pub async fn method(api: &ApiClient, id: &str) -> Result<PaymentMethod> {
-    field(&get_json(api, Request::get(format!("/payments/v5/methods/{id}"))).await?, "PaymentMethod")
+    field(&get_json(api, Request::get(crate::util::api_path!("/payments/v5/methods/{}", id))).await?, "PaymentMethod")
 }
 
 /// Save the method behind a chargeable token.
@@ -769,7 +769,7 @@ pub fn legacy_token(payment_token: &str) -> Value {
 }
 
 pub async fn set_autopay(api: &ApiClient, id: &str, autopay: bool) -> Result<()> {
-    get_json(api, Request::put(format!("/payments/v5/methods/{id}")).json(json!({ "Autopay": u8::from(autopay) })))
+    get_json(api, Request::put(crate::util::api_path!("/payments/v5/methods/{}", id)).json(json!({ "Autopay": u8::from(autopay) })))
         .await
         .map(|_| ())
 }
@@ -782,7 +782,7 @@ pub async fn order_methods(api: &ApiClient, ids: &[String]) -> Result<()> {
 }
 
 pub async fn delete_method(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/payments/v5/methods/{id}"))).await.map(|_| ())
+    get_json(api, Request::delete(crate::util::api_path!("/payments/v5/methods/{}", id))).await.map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -833,7 +833,7 @@ pub async fn invoices(api: &ApiClient, q: &InvoiceQuery) -> Result<(Vec<Value>, 
 
 /// The invoice PDF.
 pub async fn invoice_pdf(api: &ApiClient, id: &str) -> Result<Vec<u8>> {
-    get_bytes(api, Request::get(format!("/payments/v5/invoices/{id}"))).await
+    get_bytes(api, Request::get(crate::util::api_path!("/payments/v5/invoices/{}", id))).await
 }
 
 /// What paying an invoice now would cost.
@@ -842,7 +842,7 @@ pub async fn check_invoice(api: &ApiClient, id: &str, gift_code: Option<&str>) -
         Some(g) => json!({ "GiftCode": g }),
         None => json!({}),
     };
-    get_json(api, Request::put(format!("/payments/v5/invoices/{id}/check")).json(b)).await
+    get_json(api, Request::put(crate::util::api_path!("/payments/v5/invoices/{}/check", id)).json(b)).await
 }
 
 /// Pay an unpaid invoice (credits only when the token is omitted).
@@ -851,7 +851,7 @@ pub async fn pay_invoice(api: &ApiClient, id: &str, amount: i64, currency: &str,
     if let Some(t) = payment_token {
         b["PaymentToken"] = json!(t);
     }
-    get_json(api, Request::post(format!("/payments/v5/invoices/{id}")).json(b)).await.map(|_| ())
+    get_json(api, Request::post(crate::util::api_path!("/payments/v5/invoices/{}", id)).json(b)).await.map(|_| ())
 }
 
 /// Invoice endpoint versions: v5, or the equivalent v4 paths.
@@ -865,8 +865,8 @@ pub enum InvoiceApi {
 impl InvoiceApi {
     fn path(self, id: &str) -> String {
         match self {
-            InvoiceApi::V5 => format!("/payments/v5/invoices/{id}"),
-            InvoiceApi::V4 => format!("/payments/v4/invoices/{id}"),
+            InvoiceApi::V5 => crate::util::api_path!("/payments/v5/invoices/{}", id),
+            InvoiceApi::V4 => crate::util::api_path!("/payments/v4/invoices/{}", id),
         }
     }
 }
@@ -931,7 +931,7 @@ pub async fn transactions(api: &ApiClient, page: i64, page_size: i64, owner: i64
 
 /// The receipt of one transaction (PDF).
 pub async fn transaction_receipt(api: &ApiClient, transaction_id: &str) -> Result<Vec<u8>> {
-    get_bytes(api, Request::get(format!("/payments/v5/invoices/TX-{transaction_id}"))).await
+    get_bytes(api, Request::get(crate::util::api_path!("/payments/v5/invoices/TX-{}", transaction_id))).await
 }
 
 /// Buy credit with a token.

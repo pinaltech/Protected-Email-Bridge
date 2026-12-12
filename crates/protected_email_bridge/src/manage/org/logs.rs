@@ -107,13 +107,13 @@ pub async fn clear_auth_events(api: &ApiClient) -> Result<()> {
 /// Administrative or product events.
 pub async fn events(api: &ApiClient, p: &Permissions, kind: LogKind, q: &LogQuery) -> Result<Value> {
     require(p, "account.activity_log.read")?;
-    get_json(api, q.apply(Request::get(format!("/account/organization/events/{}", kind.segment())))).await
+    get_json(api, q.apply(Request::get(crate::util::api_path!("/account/organization/events/{}", kind.segment())))).await
 }
 
 /// The event type catalogue.
 pub async fn event_types(api: &ApiClient, p: &Permissions, kind: LogKind) -> Result<Value> {
     require(p, "account.activity_log.read")?;
-    get_json(api, Request::get(format!("/account/organization/events/{}/event-types", kind.segment()))).await
+    get_json(api, Request::get(crate::util::api_path!("/account/organization/events/{}/event-types", kind.segment()))).await
 }
 
 /// CSV export (`Accept: text/csv`).
@@ -127,7 +127,7 @@ pub async fn export_checked(api: &ApiClient, p: &Permissions, kind: LogKind, q: 
     require(p, "account.activity_log.export")?;
     let raw = api
         .send(
-            q.apply(Request::get(format!("/account/organization/events/export/{}", kind.segment())))
+            q.apply(Request::get(crate::util::api_path!("/account/organization/events/export/{}", kind.segment())))
                 .header("Accept", "text/csv"),
         )
         .await?;

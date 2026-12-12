@@ -109,7 +109,7 @@ pub fn unlock_subsidiary_key(k: &OrganizationKeys, msp_org: &UnlockedKey, notati
 pub async fn update(api: &ApiClient, id: &str, name: &str, max_members: i64) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/core/v4/organizations/subsidiaries/{id}")).json(json!({"Name": name, "MaxMembers": max_members})),
+        Request::put(crate::util::api_path!("/core/v4/organizations/subsidiaries/{}", id)).json(json!({"Name": name, "MaxMembers": max_members})),
     )
     .await
     .map(|_| ())
@@ -117,7 +117,7 @@ pub async fn update(api: &ApiClient, id: &str, name: &str, max_members: i64) -> 
 
 pub async fn set_enabled(api: &ApiClient, id: &str, enabled: bool) -> Result<()> {
     let action = if enabled { "enable" } else { "disable" };
-    get_json(api, Request::post(format!("/core/v4/organizations/subsidiaries/{id}/{action}")))
+    get_json(api, Request::post(crate::util::api_path!("/core/v4/organizations/subsidiaries/{}/{}", id, action)))
         .await
         .map(|_| ())
 }
@@ -125,7 +125,7 @@ pub async fn set_enabled(api: &ApiClient, id: &str, enabled: bool) -> Result<()>
 /// `GET /organizations/subsidiaries/{id}/members` → delegated managers.
 pub async fn delegated_managers(api: &ApiClient, id: &str) -> Result<Vec<Value>> {
     field_or_default(
-        &get_json(api, Request::get(format!("/organizations/subsidiaries/{id}/members"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/organizations/subsidiaries/{}/members", id))).await?,
         "DelegatedManagers",
     )
 }
@@ -147,7 +147,7 @@ pub async fn add_delegated_manager(
     let act = make_activation(parent_org_token, &ring, member_user_key, notation)?;
     get_json(
         api,
-        Request::post(format!("/organizations/subsidiaries/{id}/delegated-managers/{member_id}")).json(json!({
+        Request::post(crate::util::api_path!("/organizations/subsidiaries/{}/delegated-managers/{}", id, member_id)).json(json!({
             "OrganizationKeyActivation": {"TokenKeyPacket": act.token_key_packet, "Signature": act.signature},
         })),
     )
@@ -156,28 +156,28 @@ pub async fn add_delegated_manager(
 }
 
 pub async fn remove_delegated_manager(api: &ApiClient, id: &str, member_id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/organizations/subsidiaries/{id}/members/{member_id}")))
+    get_json(api, Request::delete(crate::util::api_path!("/organizations/subsidiaries/{}/members/{}", id, member_id)))
         .await
         .map(|_| ())
 }
 
 /// MSP billing reports.
 pub async fn billing_cost(api: &ApiClient, msp_id: &str) -> Result<Value> {
-    get_json(api, Request::get(format!("/core/v4/organizations/{msp_id}/subsidiaries/billing-summary/cost"))).await
+    get_json(api, Request::get(crate::util::api_path!("/core/v4/organizations/{}/subsidiaries/billing-summary/cost", msp_id))).await
 }
 
 /// `…/billing-periods` (paged).
 pub async fn billing_periods(api: &ApiClient, msp_id: &str) -> Result<Vec<Value>> {
     crate::manage::fetch_paged(
         api,
-        Request::get(format!("/core/v4/organizations/{msp_id}/subsidiaries/billing-periods")),
+        Request::get(crate::util::api_path!("/core/v4/organizations/{}/subsidiaries/billing-periods", msp_id)),
         "BillingPeriods",
     )
     .await
 }
 
 pub async fn daily_usage(api: &ApiClient, msp_id: &str) -> Result<Value> {
-    get_json(api, Request::get(format!("/core/v4/organizations/{msp_id}/subsidiaries/daily-usage"))).await
+    get_json(api, Request::get(crate::util::api_path!("/core/v4/organizations/{}/subsidiaries/daily-usage", msp_id))).await
 }
 
 /// CSV of `billing-summary` (`daily_usage` = false) or `daily-usage`.
@@ -185,7 +185,7 @@ pub async fn csv(api: &ApiClient, msp_id: &str, daily_usage: bool, month: u32, y
     let kind = if daily_usage { "daily-usage" } else { "billing-summary" };
     get_bytes(
         api,
-        Request::get(format!("/core/v4/organizations/{msp_id}/subsidiaries/{kind}/csv"))
+        Request::get(crate::util::api_path!("/core/v4/organizations/{}/subsidiaries/{}/csv", msp_id, kind))
             .query("Month", month)
             .query("Year", year)
             .header("Accept", "text/csv"),

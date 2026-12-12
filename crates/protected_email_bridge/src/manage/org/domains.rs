@@ -97,7 +97,7 @@ pub async fn list(api: &ApiClient) -> Result<Vec<Domain>> {
 /// `GET /core/v4/domains/{id}[?Refresh=1]`.
 pub async fn get(api: &ApiClient, id: &str, refresh: bool) -> Result<Domain> {
     field(
-        &get_json(api, Request::get(format!("/core/v4/domains/{id}")).query("Refresh", u8::from(refresh))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/core/v4/domains/{}", id)).query("Refresh", u8::from(refresh))).await?,
         "Domain",
     )
 }
@@ -127,7 +127,7 @@ pub async fn update(
     allowed_for_sso: Option<bool>,
     flags_only: bool,
 ) -> Result<Domain> {
-    let path = if flags_only { format!("/core/v4/domains/{id}/flags") } else { format!("/core/v4/domains/{id}") };
+    let path = if flags_only { crate::util::api_path!("/core/v4/domains/{}/flags", id) } else { crate::util::api_path!("/core/v4/domains/{}", id) };
     field(
         &get_json(api, Request::put(path).json(flags_body(allowed_for_mail, allowed_for_sso))).await?,
         "Domain",
@@ -135,24 +135,24 @@ pub async fn update(
 }
 
 pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
-    get_json(api, Request::delete(format!("/core/v4/domains/{id}"))).await.map(|_| ())
+    get_json(api, Request::delete(crate::util::api_path!("/core/v4/domains/{}", id))).await.map(|_| ())
 }
 
 /// `GET /core/v4/domains/{id}/addresses` (paged).
 pub async fn addresses(api: &ApiClient, id: &str) -> Result<Vec<Address>> {
-    crate::manage::fetch_paged(api, Request::get(format!("/core/v4/domains/{id}/addresses")), "Addresses").await
+    crate::manage::fetch_paged(api, Request::get(crate::util::api_path!("/core/v4/domains/{}/addresses", id)), "Addresses").await
 }
 
 /// Set (or clear with `None`) the catch-all address.
 pub async fn set_catch_all(api: &ApiClient, id: &str, address_id: Option<&str>) -> Result<()> {
-    get_json(api, Request::put(format!("/core/v4/domains/{id}/catchall")).json(json!({ "AddressID": address_id })))
+    get_json(api, Request::put(crate::util::api_path!("/core/v4/domains/{}/catchall", id)).json(json!({ "AddressID": address_id })))
         .await
         .map(|_| ())
 }
 
 /// The registrar, if known.
 pub async fn registrar(api: &ApiClient, id: &str) -> Result<Option<i64>> {
-    let v = get_json(api, Request::get(format!("/core/v4/domains/{id}/registrar"))).await?;
+    let v = get_json(api, Request::get(crate::util::api_path!("/core/v4/domains/{}/registrar", id))).await?;
     Ok(v.get("RegistrarID").and_then(crate::mobile::wire::value_i64))
 }
 

@@ -194,7 +194,7 @@ pub async fn update_user_key(
 ) -> Result<()> {
     get_json(
         api,
-        Request::put(format!("/core/v4/keys/user/{key_id}")).json(json!({
+        Request::put(crate::util::api_path!("/core/v4/keys/user/{}", key_id)).json(json!({
             "PrivateKey": armored_private_key,
             "AddressKeyFingerprints": address_key_fingerprints,
             "SignedKeyLists": signed_key_lists,

@@ -188,9 +188,7 @@ pub async fn list_all(api: &ApiClient, q: &Query) -> Result<Vec<Subscription>> {
 pub async fn unsubscribe(api: &ApiClient, id: &str) -> Result<()> {
     get_json(
         api,
-        Request::post(format!(
-            "/mail/v4/newsletter-subscriptions/{id}/unsubscribe"
-        )),
+        Request::post(crate::util::api_path!("/mail/v4/newsletter-subscriptions/{}/unsubscribe", id)),
     )
     .await
     .map(|_| ())
@@ -201,7 +199,7 @@ pub async fn unsubscribe(api: &ApiClient, id: &str) -> Result<()> {
 pub async fn mark(api: &ApiClient, id: &str, unsubscribed: bool) -> Result<Subscription> {
     let v = get_json(
         api,
-        Request::post(format!("/mail/v4/newsletter-subscriptions/{id}"))
+        Request::post(crate::util::api_path!("/mail/v4/newsletter-subscriptions/{}", id))
             .json(json!({"Unsubscribed": unsubscribed})),
     )
     .await?;
@@ -241,7 +239,7 @@ pub async fn filter(
     }
     let v = get_json(
         api,
-        Request::post(format!("/mail/v4/newsletter-subscriptions/{id}/filter"))
+        Request::post(crate::util::api_path!("/mail/v4/newsletter-subscriptions/{}/filter", id))
             .json(Value::Object(body)),
     )
     .await?;
@@ -252,7 +250,7 @@ pub async fn filter(
 pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
     get_json(
         api,
-        Request::delete(format!("/mail/v4/newsletter-subscriptions/{id}")),
+        Request::delete(crate::util::api_path!("/mail/v4/newsletter-subscriptions/{}", id)),
     )
     .await
     .map(|_| ())

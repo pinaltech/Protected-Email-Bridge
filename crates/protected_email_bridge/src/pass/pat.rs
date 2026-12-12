@@ -188,7 +188,7 @@ impl VaultClient {
             .collect::<Result<_>>()?;
         let v = get_json(
             &self.api,
-            Request::post(format!("/pass/v1/personal-access-token/{pat_id}/access")).json(json!({
+            Request::post(crate::util::api_path!("/pass/v1/personal-access-token/{}/access", pat_id)).json(json!({
                 "ShareID": share_id, "TargetType": target::VAULT, "ShareRoleID": role::READ, "Keys": keys,
             })),
         )
@@ -215,7 +215,7 @@ impl VaultClient {
             .collect::<Result<_>>()?;
         let v = get_json(
             &self.api,
-            Request::post(format!("/pass/v1/personal-access-token/{pat_id}/access")).json(json!({
+            Request::post(crate::util::api_path!("/pass/v1/personal-access-token/{}/access", pat_id)).json(json!({
                 "ShareID": share_id, "TargetType": target::ITEM, "TargetID": item_id, "ShareRoleID": role::READ, "Keys": keys,
             })),
         )
@@ -248,7 +248,7 @@ impl VaultClient {
 pub async fn grants(api: &ApiClient, pat_id: &str) -> Result<Vec<Value>> {
     paginate(
         api,
-        Request::get(format!("/pass/v1/personal-access-token/{pat_id}/access")),
+        Request::get(crate::util::api_path!("/pass/v1/personal-access-token/{}/access", pat_id)),
         "/Shares",
         "/LastToken",
         "Since",
@@ -260,9 +260,7 @@ pub async fn grants(api: &ApiClient, pat_id: &str) -> Result<Vec<Value>> {
 pub async fn revoke_grant(api: &ApiClient, pat_id: &str, share_id: &str) -> Result<()> {
     get_json(
         api,
-        Request::delete(format!(
-            "/pass/v1/personal-access-token/{pat_id}/access/{share_id}"
-        )),
+        Request::delete(crate::util::api_path!("/pass/v1/personal-access-token/{}/access/{}", pat_id, share_id)),
     )
     .await
     .map(|_| ())
@@ -290,7 +288,7 @@ pub async fn list(api: &ApiClient, pat_product: &str) -> Result<Vec<AccessToken>
 pub async fn delete(api: &ApiClient, pat_id: &str) -> Result<()> {
     get_json(
         api,
-        Request::delete(format!("/account/v4/personal-access-token/{pat_id}")),
+        Request::delete(crate::util::api_path!("/account/v4/personal-access-token/{}", pat_id)),
     )
     .await
     .map(|_| ())
@@ -312,7 +310,7 @@ pub async fn audit_log(api: &ApiClient, pat_id: &str) -> Result<Vec<AuditRecord>
     let mut out = Vec::new();
     let mut since: Option<String> = None;
     loop {
-        let mut r = Request::get(format!("/pass/v1/pat/monitor/{pat_id}"))
+        let mut r = Request::get(crate::util::api_path!("/pass/v1/pat/monitor/{}", pat_id))
             .query("PageSize", limits::PAT_AUDIT_PAGE);
         if let Some(s) = &since {
             r = r.query("Since", s);

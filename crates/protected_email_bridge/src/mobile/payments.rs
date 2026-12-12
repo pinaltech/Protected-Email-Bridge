@@ -57,7 +57,7 @@ impl PaymentStatus {
 /// `vendor`: `google` or `apple`.
 pub async fn status(api: &ApiClient, vendor: &str) -> Result<PaymentStatus> {
     Ok(serde_json::from_value(
-        get_json(api, Request::get(format!("/payments/v6/status/{vendor}"))).await?,
+        get_json(api, Request::get(crate::util::api_path!("/payments/v6/status/{}", vendor))).await?,
     )?)
 }
 
@@ -227,7 +227,7 @@ pub async fn plans(api: &ApiClient, q: &PlanQuery) -> Result<(Vec<Plan>, i64)> {
 pub async fn icon(api: &ApiClient, name: &str) -> Result<Vec<u8>> {
     get_bytes(
         api,
-        Request::get(format!("/payments/v5/resources/icons/{name}")),
+        Request::get(crate::util::api_path!("/payments/v5/resources/icons/{}", name)),
     )
     .await
 }
@@ -285,7 +285,7 @@ pub async fn subscription(api: &ApiClient) -> Result<(Vec<Subscription>, Vec<Sub
 /// `GET /payments/v5/methods/{id}`.
 pub async fn payment_method(api: &ApiClient, id: &str) -> Result<Value> {
     field(
-        &get_json(api, Request::get(format!("/payments/v5/methods/{id}"))).await?,
+        &get_json(api, Request::get(crate::util::api_path!("/payments/v5/methods/{}", id))).await?,
         "PaymentMethod",
     )
 }
