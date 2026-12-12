@@ -955,7 +955,7 @@ For mails received with a bucket key, the recipient computes an *encryption auth
 
 * Protocol 2 (hybrid): fetch the sender's public key for the sender address and the transmitted sender key version (`GET /rest/sys/publickeyservice`, identifier type *mail address*); for **confidential** mails the identifier is the sender address, otherwise the *system sender address* (deployment constant). If the X25519 public key in that record equals `S_pub` → **1 succeeded**; else → **2 failed**. A 404 also yields **2 failed**. Temporary (network) errors MUST NOT be persisted; retry later.
   The client additionally stores a *presentable key-verification state* (Appendix A.14) if the key had been manually verified (§7.9.3).
-* Protocol 0 (RSA): **0 RSA, no authentication**; if the recipient group currently has a PQ key pair and has never performed a key rotation → **5 RSA despite PQ keys available**.
+* Protocol 0 (RSA): **0 RSA, no authentication**. Exception: if the recipient group's **current** key pair (§7.8.1) is a PQ key pair → **5 RSA despite PQ keys available**, *unless this client itself rotated that group's key during the current login session*. A mail encrypted to the old RSA key just before such a rotation is legitimate. This status is computed entirely by the receiving client; the server is not involved. A client that does not track its own rotations MAY omit the exception, at the cost of a rare false warning right after a rotation.
 * Group-key encrypted bucket key: **3 AES, no authentication**.
 * For mails the user sent with protocol 2 to only internal PQ recipients, the sender writes **4 sender** (encrypted with the mail session key) in the send request (§11.9).
 
@@ -1864,7 +1864,19 @@ Messages from IMAP, provider APIs or local files (`.eml`, mbox) are parsed clien
 * import attachments: either references to already-imported deduplicated files or new attachments (blob reference tokens, file transfer aggregate, encrypted content hash for deduplication);
 * Message-ID, In-Reply-To, References, IMAP UID, target labels, and migration source ID / MODSEQ.
 
-Each record is encrypted in **instance-key mode** (AEAD) with the current mail group key (§6.2) before serialisation. `GET /rest/{M}/importmailservice` returns import status.
+Each record is encrypted in **instance-key mode** (AEAD) with the current mail group key (§6.2) before serialisation.
+
+**Import sessions.**
+
+* *File import*: `GET /rest/{M}/importmailservice` with `_body` = ({M}#1582): owner group, owner key version, owner-encrypted session key, encrypted name for a new "imported" mail set, total number of mails, target folder. Despite being a GET, this **starts** an import and returns ({M}#1591) the ID of a new *import file mail state* ({M}#1559: status Appendix A.65, successful / failed / total counts, target folder, and a list of *imported file mails* ({M}#1552)). Pass that state's ID in every subsequent `POST` [1577].
+* *Migration import*: pass the folder's migration sync state [1964] instead.
+
+**Results are asynchronous.** `POST /rest/{M}/importmailservice` returns an **empty** body ({M}#1579). The server creates the mails later, and they arrive as ordinary CREATE events (mail and mail-set entry). To map an imported message to the created mail:
+
+* *migration imports*: read the folder sync state's imported mails list ({M}#1873). Each record has the source ID (the IMAP UID or provider ID sent in the import data), MODSEQ, Message-ID, and a reference to the created **mail-set entry**, whose ID encodes the mail ID (§4.2.4);
+* *file imports*: the state's imported file mails each reference a mail-set entry, but carry no source ID.
+
+No timing guarantee is given; clients MUST be prepared for the mapping to appear seconds or minutes later, or never (failed count).
 
 ### 12.6 Exporting Messages (`.eml`)
 
@@ -2016,6 +2028,8 @@ Lines are folded at 75 octets; values escape `\`, `,`, `;`, newline.
 
 Response lists already-member, invalid and invited addresses. Invitees receive a *received group invitation* (sys#1602) with encrypted shared group key, name, inviter name, capability.
 
+**Session keys of group infos.** Group infos always have a session key: the services that create groups supply it (e.g. the owner-encrypted group-info session key in §8.11 and §13.1). Both group-info session keys in step 2 are therefore REQUIRED (cardinality 1). If either cannot be resolved, the invitation MUST fail; a client MUST NOT substitute empty bytes. The group-info *instance keys* are derived per §7.5.3 (obtaining a KDF nonce first if needed, §7.5.3.2); before inviting, the client runs the instance-key confirmation of §7.10.9 for both group infos.
+
 **Accept**: `PUT /rest/{M}/groupinvitationservice` ({M}#1011): shared group key wrapped with the invitee's user group key (+ versions), invitee group-info session key and instance key wrapped with the shared group key, and the invitation ID. **Decline**: `DELETE` with the invitation ID.
 
 Membership removal: `DELETE /rest/sys/membershipservice`.
@@ -2045,6 +2059,8 @@ Names MUST be non-empty and are length-limited by the client.
 | Move to trash / restore | `DELETE /rest/drive/drivefolderservice` (drive#101): files, folders, restore flag; ≤ 50 per call. |
 | Delete from trash | `DELETE /rest/drive/driveitemservice` (drive#79) → operation ID. |
 | Download | Read token for archive data type 4 and the file instance; download per §10.6. |
+
+**Key rule for Drive.** Drive files and folders are **always session-key instances**, regardless of the account's encryption scheme (§7.5.1). Every create, rename and copy carries an owner-encrypted session key and owner key version, and the KDF nonce is null. Under the AEAD scheme the values are cipher version 3 (session-key AEAD, KDC `drive/14` or `drive/0`); under the AES-CBC scheme they are version 1. Renames re-use the item's existing session key; copy and move encrypt new names with `v1(itemSK, name)`. The session key is mandatory because share links (§15.3) and copies need it.
 
 ### 15.3 Public Share Links
 
@@ -2098,7 +2114,22 @@ This protocol version defines **no dedicated note or task (to-do) entity types**
 
 ### 17.1 Push Identifiers
 
-Each device registers a *push identifier* (sys#625) in the user's push identifier list (`POST /rest/sys/pushidentifier/{list-id}`): service type (Appendix A.48), identifier (platform token, or for SSE a client-generated random identifier), language, app (mail/calendar), encrypted display name, disabled flag. Its **session key** (the push identifier's own instance session key) is used to encrypt alarm notification keys for that device; the device stores this key locally.
+Each device registers a *push identifier* (sys#625) in the user's push identifier list (`POST /rest/sys/pushidentifier/{list-id}`). The list ID comes from the user record's push identifier list [638]. Fields:
+
+| Field | Value |
+|---|---|
+| service type [632] | Appendix A.48 |
+| identifier [633] | platform token, or for SSE a client-generated random identifier |
+| language [634] | UI language code |
+| app [2426] | **Appendix A.48a**: `0` combined web/desktop client, `1` mail app, `2` calendar app, `3` drive app |
+| display name [1498] | encrypted; a human-readable device description |
+| disabled [1476] | `"0"` |
+| last usage time [1704] | now |
+| last notification date [1248] | null |
+| area [631] | `"0"` |
+| owner [630], owner group [1029] | the user group ID |
+
+(The app codes are *not* the codes of the `app` field in account creation, where mail = 0 and calendar = 1.) Its **session key** (the push identifier's own instance session key) is used to encrypt alarm notification keys for that device; the device stores this key locally.
 
 ### 17.2 Mobile Platform Push
 
@@ -2135,11 +2166,15 @@ Alarms are scheduled **on each device** from encrypted alarm notifications so th
 Creation (after saving an event): `POST /rest/sys/alarmservice` (sys#1576) in session-key mode, containing:
 
 * a *notification* transfer aggregate: a fresh notification session key *NSK* wrapped with the user group key, and alarm notifications (sys#1564 shape): operation CREATE, encrypted summary, event start, event end, alarm info (alarm identifier — random, trigger string, event reference), repeat rule copy, user ID, and **notification session keys**: for every non-disabled push identifier of the user, `push-identifier-SK(NSK)`;
-* *user alarm info* transfer aggregates (one per alarm): owner group, own session key wrapped with the user group key, alarm info. These become *user alarm info* records (sys#1541) referenced from the event.
+* *user alarm info* transfer aggregates (one per alarm): owner group, own session key wrapped with the user group key, alarm info. These become *user alarm info* records (sys#1541) in the user's alarm list (user record [1552]).
+
+The alarm service returns **no body**. The client never writes alarm references [946] onto the event itself. The **server** creates the user alarm info records and links them into the referenced event's alarm-info list, using the alarm info's event reference (list ID + element ID). Clients discover their alarms by reading the alarm list and grouping entries by event reference, not by reading the event. When updating an event (§13.6), the client removes its *own* references from the event (identified by list ID = its alarm list) and re-posts alarms. The server deletes the orphaned alarm infos and sends DELETE alarm notifications. This server behaviour is inferred from what the client does and does not do.
 
 **Trigger format**: `(-?\d+)(M|H|D|W)` — minutes, hours, days or weeks **before** the event start (e.g. `15M`, `1D`).
 
-The server stores the notification and delivers it to devices (§17.3). A device decrypts *NSK* with its push identifier session key, then decrypts the alarm notification **as an aggregate of a notification instance** (KDC of the notification type, path `1714/<aggregate-id>/…`). Operation DELETE removes the alarm by identifier. When a new device registers, the main client re-sends all current alarms for that device.
+The server stores the notification and delivers it to devices (§17.3). A device decrypts *NSK* with its push identifier session key, then decrypts the alarm notification **as an aggregate of a notification instance** (KDC of the notification type, path `1714/<aggregate-id>/…`). Operation DELETE removes the alarm by identifier.
+
+**New device.** When a device registers a push identifier, the server does not replay existing alarms. The client on that device schedules them **locally**: it loads its alarm list and the referenced events, builds alarm notifications, encrypts them with a fresh notification session key wrapped with its own push identifier session key, and hands them to its local scheduler. Nothing is sent to the server. Later changes arrive through §17.3.
 
 Repeating alarms expand occurrences locally from the repeat rule (time zone aware) honouring excluded dates and advanced rules.
 
@@ -2490,6 +2525,10 @@ Weekday codes in BYDAY/WKST values: `MO TU WE TH FR SA SU`.
 | 0 Android (platform push) | 1 iOS (platform push) | 2 e-mail | 3 SSE |
 |---|---|---|---|
 
+### A.48a Push Identifier App
+| 0 combined web/desktop client | 1 mail app | 2 calendar app | 3 drive app |
+|---|---|---|---|
+
 ### A.49 Counter Types
 | 0 default | 1 signup | 2 unread mails | 3 user storage (legacy) | 4 group storage (legacy) | 5 user storage | 6 group storage |
 |---|---|---|---|---|---|---|
@@ -2544,6 +2583,14 @@ State: `0` valid, `1` validating, `2` invalid. Type: `0` manual, `1` automatic (
 
 ### A.64 Subscription Providers
 `0` Google, `1` Apple, `2` the service operator.
+
+### A.65 File Import Status
+| 0 running | 1 paused | 2 cancelled | 3 finished |
+|---|---|---|---|
+
+### A.66 Account-Creation App (field "app" of {M}#648)
+| 0 mail | 1 calendar |
+|---|---|
 
 
 ---
