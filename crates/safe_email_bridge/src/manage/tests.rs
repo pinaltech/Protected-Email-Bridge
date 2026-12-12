@@ -449,3 +449,40 @@ async fn signatures() {
     client.delete_company_signature_template().await.unwrap();
     assert_eq!(deleted.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn domains_and_branding() {
+    let f = fixture(json!({}));
+    let manager = AccountManager::new(&f.entities);
+    let added = record(&f.stub, Method::Post, "/rest/sys/customdomainservice", json!({"732": "0", "733": "3", "734": [{"729": "w", "730": "MX"}]}));
+    assert_eq!(manager.add_custom_domain(" Example.ORG ").await.unwrap(), (3, vec!["MX".to_string()]));
+    assert_eq!(last(&added)["737"], "example.org");
+    let put = record(&f.stub, Method::Put, "/rest/sys/customdomainservice", Value::Null);
+    manager.set_catch_all("example.org", Some("MG")).await.unwrap();
+    assert_eq!(last(&put)["1045"], json!(["MG"]));
+    f.stub.on(Method::Get, "/rest/sys/customdomaincheckservice", |_| {
+        json_response(json!({"1590": "0", "1591": "1", "1592": [{"1582": "r", "1583": null, "1584": "1", "1585": "t-verify=ab"}], "1593": [], "1758": []}))
+    });
+    let check = manager.check_custom_domain("example.org", None).await.unwrap();
+    assert_eq!((check.result, check.missing[0].value.as_str(), check.missing[0].subdomain.clone()), (1, "t-verify=ab", None));
+
+    // White-label: the system administrator's PQ key opens the session key, which opens the certificate.
+    let system = crate::crypto::pq::PqKeyPair::generate();
+    let own = crate::crypto::pq::PqKeyPair::generate();
+    let sys_public = crate::keys::pairs::PublicKeys::from_key_pair(&crate::keys::pairs::encrypt_pq_key_pair(&system, &AesKey::generate())).unwrap();
+    let (x, kem) = (b64(sys_public.x25519.unwrap()), b64(sys_public.kem.clone().unwrap()));
+    f.stub.on(Method::Get, "/rest/sys/systemkeysservice", move |_| json_response(json!({"302": "0", "303": null, "304": "4", "305": "", "306": "", "2155": x, "2156": kem, "2278": "0", "2279": "0", "880": [], "881": []})));
+    let ug = json!({"7": "UG", "2271": "0", "13": [crate::keys::pairs::encrypt_pq_key_pair(&own, &f.ugk).into_value()]});
+    f.stub.on(Method::Get, "/rest/sys/group/UG", move |_| json_response(ug.clone()));
+    let branding = record(&f.stub, Method::Post, "/rest/sys/brandingdomainservice", Value::Null);
+    manager.set_branding_domain("Mail.Example.org", Some(("CHAIN", "KEY")), false).await.unwrap();
+    let b = last(&branding);
+    assert_eq!((b["1151"].as_str(), b["2161"].as_str(), b["2282"].as_str()), (Some("mail.example.org"), Some("2"), Some("4")));
+    let system_pair = crate::keys::pairs::AsymmetricKeyPair::decrypt(&crate::keys::pairs::encrypt_pq_key_pair(&system, &f.mk), &f.mk, 4).unwrap();
+    let (sk, sender) = system_pair.decrypt_key(crate::keys::pairs::CryptoProtocol::Hybrid, &b64_decode(b["1154"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(sender, Some(own.x25519.public), "sent by the administrator's key pair");
+    assert_eq!(decrypt_bytes(&sk, &b64_decode(b["1152"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), b"CHAIN");
+    let created = record(&f.stub, Method::Post, "/rest/sys/createcustomerserverproperties", json!({"965": "0", "966": ["CSP"]}));
+    assert_eq!(manager.create_customer_server_properties().await.unwrap(), "CSP");
+    unwrap_key(&f.ak, &b64_decode(last(&created)["963"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+}

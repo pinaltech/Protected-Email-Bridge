@@ -10,6 +10,7 @@
 //! * [`auth`]: salt, sessions, second factors, post-login checks, persistent sessions, logout, password change,
 //!   KDF migration, recovery codes, external mailboxes (§8)
 //! * [`blob`]: blob access tokens, chunk encryption, uploads with server fallback, downloads, blob elements (§10)
+//! * [`billing`]: the customer, plans, prices, payment data, invoices, gift cards and referrals
 //! * [`calendar`]: event IDs, UIDs, the event model, alarm triggers, iCalendar export and import, recurrence
 //!   expansion, birthdays, sending invitations; calendars, events, alarms and received invitations in `store`
 //!   (§13, §17.4)
@@ -55,6 +56,7 @@
 
 pub mod account;
 pub mod auth;
+pub mod billing;
 pub mod blob;
 pub mod calendar;
 pub mod clients;

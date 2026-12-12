@@ -63,6 +63,36 @@ pub enum CounterType {
     GroupStorage = 6,
 }
 
+fn normalise_domain(d: &str) -> String {
+    d.trim().to_lowercase()
+}
+
+/// The TXT record proving a domain belongs to a customer (§18.5):
+/// `t-verify=` and the hex of the first 16 bytes of `SHA256(domain + customer ID)`.
+pub fn domain_verification_record(domain: &str, customer_id: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(format!("{}{customer_id}", normalise_domain(domain)).as_bytes());
+    format!("t-verify={}", hex::encode(&digest[..16]))
+}
+
+/// A DNS record of a domain check (sys#1581).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsRecord {
+    pub subdomain: Option<String>,
+    /// Appendix A.36.
+    pub record_type: u64,
+    pub value: String,
+}
+
+/// A domain's DNS check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainCheck {
+    pub result: u64,
+    pub missing: Vec<DnsRecord>,
+    pub invalid: Vec<DnsRecord>,
+    pub required: Vec<DnsRecord>,
+}
+
 /// A user an administrator created.
 pub struct CreatedUser {
     pub user_id: String,
@@ -302,6 +332,90 @@ impl<'a> AccountManager<'a> {
         b.set_bool(715, restore).set_refs(716, &[mail_group.to_string()]);
         let ns = self.rest().mail_namespace().to_string();
         self.call(Method::Delete, &ns, "mailgroupservice", 713, None, b).await.map(|_| ())
+    }
+
+    /// Adds a custom domain (`POST customdomainservice`, §18.5): the
+    /// validation result (Appendix A.36) and DNS records still missing.
+    pub async fn add_custom_domain(&self, domain: &str) -> Result<(u64, Vec<String>)> {
+        let b = Entity::new().with(737, normalise_domain(domain));
+        let out = self.call(Method::Post, "sys", "customdomainservice", 735, Some(731), b).await?.unwrap_or_default();
+        Ok((out.unsigned(733).unwrap_or(0), out.aggregates(734).iter().map(|w| w.string(730)).collect()))
+    }
+
+    /// Sets (or with `None` clears) the domain's catch-all mailbox.
+    pub async fn set_catch_all(&self, domain: &str, mail_group: Option<&str>) -> Result<()> {
+        let mut b = Entity::new().with(737, normalise_domain(domain));
+        match mail_group {
+            Some(g) => b.set_refs(1045, &[g.to_string()]),
+            None => b.set_null(1045),
+        };
+        self.call(Method::Put, "sys", "customdomainservice", 735, None, b).await.map(|_| ())
+    }
+
+    pub async fn remove_custom_domain(&self, domain: &str) -> Result<()> {
+        let mut b = Entity::new().with(737, normalise_domain(domain));
+        b.set_null(1045);
+        self.call(Method::Delete, "sys", "customdomainservice", 735, None, b).await.map(|_| ())
+    }
+
+    /// Checks a domain's DNS (`customdomaincheckservice`): the result and the
+    /// missing, invalid and required records as `(subdomain, type, value)`.
+    pub async fn check_custom_domain(&self, domain: &str, customer: Option<&str>) -> Result<DomainCheck> {
+        let mut b = Entity::new().with(1588, normalise_domain(domain));
+        match customer {
+            Some(c) => b.set_refs(2053, &[c.to_string()]),
+            None => b.set_null(2053),
+        };
+        let out = self.call(Method::Get, "sys", "customdomaincheckservice", 1586, Some(1589), b).await?.unwrap_or_default();
+        let records = |a| out.aggregates(a).iter().map(|r| DnsRecord { subdomain: r.str(1583).filter(|s| !s.is_empty()).map(str::to_string), record_type: r.unsigned(1584).unwrap_or(0), value: r.string(1585) }).collect();
+        Ok(DomainCheck { result: out.unsigned(1591).unwrap_or(0), missing: records(1592), invalid: records(1593), required: records(1758) })
+    }
+
+    /// Whether an address on one of the customer's domains is free.
+    pub async fn domain_address_available(&self, address: &str) -> Result<bool> {
+        let out = self.call(Method::Get, "sys", "domainmailaddressavailabilityservice", 599, Some(602), Entity::new().with(601, address.trim().to_lowercase())).await?.unwrap_or_default();
+        Ok(out.bool(604))
+    }
+
+    /// Adds (or with `replace` changes) a white-label domain (§18.5): a
+    /// session key for the system administrator's key, and the certificate and
+    /// private key encrypted with it, or neither for an ACME certificate.
+    pub async fn set_branding_domain(&self, domain: &str, certificate: Option<(&str, &str)>, replace: bool) -> Result<()> {
+        let rest = self.rest();
+        let sys = crate::register::system_keys(rest).await?;
+        let public = sys.public_keys();
+        let keys = self.entities.keys();
+        let (_, own) = keys.current_key_pair(keys.user_group_id()).await?;
+        let sk = crate::crypto::AesKey::generate();
+        let (encrypted, protocol) = public.encrypt_key(&sk, own.x25519())?;
+        let mut b = Entity::new().with(1151, normalise_domain(domain));
+        b.set_bytes(1154, &encrypted).set_number(2161, protocol as i64).set_number(2282, sys.version as i64);
+        match certificate {
+            Some((chain, key)) => {
+                b.set_bytes(1152, &crate::crypto::sym::encrypt_bytes(&sk, chain.as_bytes())).set_bytes(1153, &crate::crypto::sym::encrypt_bytes(&sk, key.as_bytes()));
+            }
+            None => {
+                b.set_null(1152).set_null(1153);
+            }
+        }
+        self.call(if replace { Method::Put } else { Method::Post }, "sys", "brandingdomainservice", 1149, None, b).await.map(|_| ())
+    }
+
+    pub async fn remove_branding_domain(&self, domain: &str) -> Result<()> {
+        self.call(Method::Delete, "sys", "brandingdomainservice", 1155, None, Entity::new().with(1157, normalise_domain(domain))).await.map(|_| ())
+    }
+
+    /// Creates the customer server properties (spam rules, sender lists,
+    /// password policy): a session key wrapped with the admin key. Returns
+    /// their ID; edit them by PATCH like any instance.
+    pub async fn create_customer_server_properties(&self) -> Result<String> {
+        let keys = self.entities.keys();
+        let (admin_group, _) = self.admin_and_customer()?;
+        let admin = keys.current_group_key(&admin_group).await?;
+        let mut b = Entity::new();
+        b.set_bytes(963, &wrap_key(&admin.key, &crate::crypto::AesKey::generate())).set_number(2274, admin.version as i64);
+        let out = self.call(Method::Post, "sys", "createcustomerserverproperties", 961, Some(964), b).await?.ok_or_else(|| Error::malformed("empty server properties response"))?;
+        out.single_ref(966).ok_or_else(|| Error::malformed("server properties response without ID"))
     }
 
     /// One counter value (`GET /rest/monitor/counterservice`, §18).

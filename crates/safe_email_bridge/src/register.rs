@@ -160,17 +160,30 @@ pub async fn answer_captcha(rest: &RestClient, token: &str, answer: &str, audio:
     Ok(token.to_string())
 }
 
-/// The system administrator's RSA key from `systemkeysservice` (sys#301).
+/// The system administrator's public keys from `systemkeysservice` (sys#301).
 #[derive(Debug, Clone)]
 pub struct SystemKeys {
     pub rsa: Option<Vec<u8>>,
+    pub x25519: Option<[u8; 32]>,
+    pub kem: Option<Vec<u8>>,
     pub version: u64,
+}
+
+impl SystemKeys {
+    pub fn public_keys(&self) -> crate::keys::pairs::PublicKeys {
+        crate::keys::pairs::PublicKeys { rsa: self.rsa.clone(), x25519: self.x25519, kem: self.kem.clone() }
+    }
 }
 
 pub async fn system_keys(rest: &RestClient) -> Result<SystemKeys> {
     let req = rest.service_request(Method::Get, "sys", "systemkeysservice", None, Some(301)).unauthenticated();
     let out = rest.service(req, None).await?.ok_or_else(|| Error::malformed("empty system keys response"))?;
-    Ok(SystemKeys { rsa: out.bytes(303)?.filter(|k| !k.is_empty()), version: out.unsigned(304).unwrap_or(0) })
+    Ok(SystemKeys {
+        rsa: out.bytes(303)?.filter(|k| !k.is_empty()),
+        x25519: out.bytes(2155)?.and_then(|k| k.try_into().ok()),
+        kem: out.bytes(2156)?.filter(|k| !k.is_empty()),
+        version: out.unsigned(304).unwrap_or(0),
+    })
 }
 
 /// The app an account is created from (Appendix A.66).
