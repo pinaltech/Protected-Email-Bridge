@@ -111,7 +111,7 @@ impl MailClient<'_> {
         self.entities.update(&model, &props.wire, &e).await
     }
 
-    async fn mailbox_properties(&self, mailbox: &Mailbox) -> Result<Option<Entity>> {
+    pub(crate) async fn mailbox_properties(&self, mailbox: &Mailbox) -> Result<Option<Entity>> {
         let Some(id) = mailbox.group_root.single_ref(1203) else { return Ok(None) };
         let model = self.model(1195)?;
         Ok(Some(self.entities.rest().load(&model, None, &id).await?))

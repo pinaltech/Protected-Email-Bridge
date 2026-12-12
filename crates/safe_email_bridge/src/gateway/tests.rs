@@ -666,3 +666,34 @@ async fn imap_server_session() {
     assert!(c.run("a14", "LOGOUT").await.starts_with("* BYE"));
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn training_data_is_populated_for_recent_mail() {
+    let f = fixture().await;
+    let models = f.ctx.entities.models().clone();
+    add_mail(&f.server, &models, &f.mk, 1, "Inbox mail", &["I"], false);
+    add_mail(&f.server, &models, &f.mk, 2, "Filed mail", &["W"], false);
+    add_mail(&f.server, &models, &f.mk, 3, "Deleted mail", &["T"], false);
+    f.ctx.entities.rest().clock().observe_date_header("Wed, 15 Nov 2023 00:00:00 GMT");
+    let populated = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let p2 = populated.clone();
+    f.stub.on(Method::Post, "/rest/tutanota/populateclientspamtrainingdataservice", move |req| {
+        p2.lock().unwrap().push(body(req));
+        HttpResponse::new(200, "")
+    });
+    let sets: Vec<MailSet> = f.mbx.sets().into_values().collect();
+    assert_eq!(f.ctx.mail().populate_training_data(&f.mbx.mailbox, &sets).await.unwrap(), 2, "inbox and custom folders, not trash");
+    let b = populated.lock().unwrap()[0].clone();
+    assert_eq!(b["1780"], "MG");
+    let mut mails: Vec<String> = b["1781"].as_array().unwrap().iter().map(|d| d["1774"][0][1].as_str().unwrap().to_string()).collect();
+    mails.sort();
+    assert_eq!(mails, vec![mail_id(1), mail_id(2)]);
+    let d = &b["1781"][0];
+    assert_eq!((d["1775"].as_str(), d["1776"].as_str()), (Some("0"), Some("1")));
+    let vk = unwrap_key(&f.mk, &b64_decode(d["1772"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+    assert!(!crate::crypto::sym::decrypt_bytes(&vk, &b64_decode(d["1777"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap().is_empty());
+
+    // Long ago: nothing is recent enough.
+    f.ctx.entities.rest().clock().observe_date_header("Wed, 15 Nov 2028 00:00:00 GMT");
+    assert_eq!(f.ctx.mail().populate_training_data(&f.mbx.mailbox, &sets).await.unwrap(), 0);
+}

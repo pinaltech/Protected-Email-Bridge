@@ -56,7 +56,9 @@ impl Synchroniser {
                 }
             };
             let sets: Vec<_> = mbx.sets().into_values().collect();
-            if let Err(e) = client.process_inbox(&mbx.mailbox, &sets, &rules, system_sender).await {
+            let own = self.ctx.addresses();
+            let cx = crate::mail::inbox::InboxContext { system_sender, own_addresses: &own, ..Default::default() };
+            if let Err(e) = client.process_inbox_with(&mbx.mailbox, &sets, &rules, &cx).await {
                 warn!(mailbox = %mbx.mail_group, "inbox processing: {e}");
             }
         }

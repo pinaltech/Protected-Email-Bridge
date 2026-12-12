@@ -318,7 +318,7 @@ async fn inbox_processing_authenticates_and_applies_rules() {
     ];
     f.entities.keys().update_trust_database(|db| db.verify_manually("Boss@example.org", &[7; 32], 0));
     let out = client.process_inbox(&mailbox(json!({})), &sets, &rules, None).await.unwrap();
-    assert_eq!(out, vec![crate::mail::inbox::Processed { mail: IdTuple::new("ML", id.clone()), target: IdTuple::new("SETS", "W"), auth_status: Some(EncryptionAuthStatus::HybridAuthenticationSucceeded) }]);
+    assert_eq!(out, vec![crate::mail::inbox::Processed { mail: IdTuple::new("ML", id.clone()), target: IdTuple::new("SETS", "W"), auth_status: Some(EncryptionAuthStatus::HybridAuthenticationSucceeded), classifier_type: Some(21) }]);
     let update = last(&sessions);
     let status = b64_decode(update["2051"][0]["2159"].as_str().unwrap()).unwrap();
     assert_eq!(decrypt_bytes(&sk, &status, Legacy::Reject).unwrap(), b"1");
@@ -328,6 +328,14 @@ async fn inbox_processing_authenticates_and_applies_rules() {
     assert_eq!((datum["1760"].clone(), datum["1761"].clone()), (json!([["ML", id]]), json!([["SETS", "W"]])));
     assert_eq!(unwrap_key(&f.mk, &b64_decode(datum["1811"][0]["2042"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), sk);
     assert_eq!(last(&processed)["1766"], "MG");
+    // The feature vectors go with it, decryptable with the wrapped vector key (§11.11.1).
+    let vk = unwrap_key(&f.mk, &b64_decode(datum["1758"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+    let legacy = decrypt_bytes(&vk, &b64_decode(datum["1763"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+    let with_server = decrypt_bytes(&vk, &b64_decode(datum["1815"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+    assert!(!legacy.is_empty() && with_server[2..2 + legacy.len()] == legacy[..]);
+    let quarterly = (crate::mail::spam::fingerprint64(b"quarterly") % 2048) as usize;
+    assert_eq!(crate::mail::spam::decode_input(Some(&with_server), &legacy)[quarterly], 1, "the subject's word is counted");
+    assert_eq!((datum["1762"].as_str(), datum["1761"].clone()), (Some("21"), json!([["SETS", "W"]])));
     assert_eq!(last(&labels)["1507"], json!([["SETS", "L"]]));
 }
 

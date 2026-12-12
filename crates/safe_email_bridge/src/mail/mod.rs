@@ -13,6 +13,7 @@ pub mod phishing;
 pub mod rules;
 pub mod send;
 pub mod settings;
+pub mod spam;
 pub mod signatures;
 #[cfg(test)]
 mod tests;
@@ -130,6 +131,8 @@ pub struct Mail {
     pub list_unsubscribe: bool,
     /// Appendix A.24.
     pub phishing_status: u64,
+    /// The server's spam classification data [1814]: `isSpam,classifierId` pairs separated by `:`.
+    pub server_classification: Option<String>,
     /// Appendix A.25.
     pub auth_status: Option<u64>,
     /// Appendix A.26.
@@ -165,6 +168,7 @@ impl Mail {
             different_envelope_sender: e.str(617).filter(|s| !s.is_empty()).map(str::to_string),
             list_unsubscribe: e.bool(866),
             phishing_status: e.unsigned(1021).unwrap_or(0),
+            server_classification: e.str(1814).filter(|s| !s.is_empty()).map(str::to_string),
             auth_status: e.unsigned(1022),
             method: e.unsigned(1120).unwrap_or(0),
             encryption_auth_status: e.unsigned(1346),
