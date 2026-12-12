@@ -184,6 +184,13 @@ fn routes(stub: &StubHttp, server: &Arc<Server>, models: &Arc<crate::model::Type
         }
     });
     let s = server.clone();
+    stub.on_prefix(Method::Patch, "/rest/tutanota/mail/ML/", move |req| {
+        let mut v = s.record(req);
+        v["mail"] = json!(req.path().rsplit('/').next().unwrap());
+        s.calls.lock().unwrap().last_mut().unwrap().1 = v;
+        HttpResponse::new(200, "")
+    });
+    let s = server.clone();
     stub.on_prefix(Method::Get, "/rest/tutanota/maildetailsdraft/DDL/", move |req| json_response(s.details.lock().unwrap()[req.path().rsplit('/').next().unwrap()].clone()));
     let s = server.clone();
     stub.on(Method::Post, "/rest/tutanota/unreadmailstateservice", move |req| {
@@ -328,6 +335,13 @@ async fn sync_list_fetch_and_flags() {
     assert_eq!(f.server.calls("POST unreadmailstateservice")[0]["1477"], "0");
     assert!(imap.flags_of("I", uid).contains(&"\\Flagged".to_string()));
     assert_eq!(imap.status("INBOX").unwrap().unseen, 0);
+    imap.store("I", &[uid], FlagOp::Add, &["\\Answered".into()]).await.unwrap();
+    let patch = f.server.calls.lock().unwrap().iter().rev().find(|(k, _)| k.starts_with("PATCH")).cloned().unwrap().1;
+    let p = &patch["2616"][0];
+    assert_eq!((patch["mail"].as_str(), p["2570"].as_str(), p["2569"].as_str()), (Some(mail_id(1).as_str()), Some("466"), Some("2")));
+    let wrapped = f.server.mails.lock().unwrap()[&mail_id(1)]["102"].as_str().unwrap().to_string();
+    let sk = unwrap_key(&f.mk, &b64_decode(&wrapped).unwrap(), Legacy::Reject).unwrap();
+    assert_eq!(crate::crypto::sym::decrypt_bytes(&sk, &b64_decode(p["2571"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), b"1", "replied");
     // Local flags survive the service's update of the same mail.
     let (mail, _) = f.ctx.mail().mail(&IdTuple::new("ML", mail_id(1))).await.unwrap();
     f.ctx.apply_mail(&f.mbx, &mail, false).unwrap();

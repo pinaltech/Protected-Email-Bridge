@@ -42,12 +42,10 @@ impl MessageFlags {
         }
     }
 
-    /// Keep local-only state (`\Flagged`, keywords, `\Answered`/`$Forwarded` set locally) from `old`.
+    /// Keep local-only state (`\Flagged`, keywords) from `old`.
     pub fn merge_local(mut self, old: &MessageFlags) -> Self {
         self.flagged = old.flagged;
         self.keywords = old.keywords.clone();
-        self.answered |= old.answered;
-        self.forwarded |= old.forwarded;
         self
     }
 

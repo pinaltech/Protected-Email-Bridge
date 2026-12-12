@@ -6,7 +6,8 @@
 //! The service keeps every mail in exactly one folder and any number of
 //! labels (§11.2), so COPY and MOVE into a folder move the mail, and
 //! EXPUNGE outside Trash and Drafts moves it to Trash. `\Flagged` and
-//! keywords stay local: the service has no starred state.
+//! keywords stay local: the service has no starred state. `\Answered` and
+//! `$Forwarded` are the mail's reply type.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -226,7 +227,8 @@ impl ImapBackend {
         })
     }
 
-    /// STORE: `\Seen` goes to the service (§11.6); the other flags are local.
+    /// STORE: `\Seen` (§11.6) and `\Answered`/`$Forwarded` (the reply type, §7.6)
+    /// go to the service; `\Flagged`, `\Deleted` and keywords are local.
     pub async fn store(&self, mailbox: &str, uids: &[u32], op: FlagOp, flags: &[String]) -> ImapResult<()> {
         if op != FlagOp::Remove && flags.iter().any(|f| f.eq_ignore_ascii_case("\\Recent")) {
             return Err(ImapError::Bad("\\Recent is read-only".into()));
@@ -242,6 +244,7 @@ impl ImapBackend {
         };
         let mut read = Vec::new();
         let mut unread = Vec::new();
+        let mut replied = Vec::new();
         let mut updates: Vec<(u32, String, MessageFlags, Option<bool>)> = Vec::new();
         for (uid, id, mail) in self.msgs(mailbox, uids) {
             let Some((cur, deleted)) = self.read(|s| s.message(&id).map(|m| (m.flags.clone(), s.mailbox(mailbox).is_some_and(|mb| mb.deleted.contains(&uid))))) else { continue };
@@ -258,6 +261,11 @@ impl ImapBackend {
                 FlagOp::Replace => nf.keywords = kws,
             }
             let new_deleted = set_to(has("\\Deleted"), deleted);
+            if let Some(m) = &mail
+                && (nf.answered, nf.forwarded) != (cur.answered, cur.forwarded)
+            {
+                replied.push((m.clone(), nf.answered, nf.forwarded));
+            }
             if let Some(m) = mail.filter(|_| nf.seen != cur.seen) {
                 if nf.seen { read.push(m) } else { unread.push(m) }
             }
@@ -269,6 +277,9 @@ impl ImapBackend {
         }
         if !unread.is_empty() {
             client.set_unread(&unread, true).await?;
+        }
+        for (m, answered, forwarded) in replied {
+            client.set_reply_type(&m, answered, forwarded).await?;
         }
         self.write(|s| {
             for (uid, id, nf, del) in updates {

@@ -101,6 +101,16 @@ impl MailAddress {
     }
 }
 
+/// The reply type (Appendix A.23) for an answered and/or forwarded mail.
+pub fn reply_type(answered: bool, forwarded: bool) -> u64 {
+    match (answered, forwarded) {
+        (false, false) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (true, true) => 3,
+    }
+}
+
 /// A decrypted mail ({M}#97, §11.3).
 #[derive(Debug, Clone)]
 pub struct Mail {
@@ -407,6 +417,33 @@ impl<'a> MailClient<'a> {
         let body = rest.dto(&ns, type_id, body)?;
         let req = rest.service_request(method, &ns, service, Some(type_id), response);
         rest.service(req, Some(body)).await
+    }
+
+    /// Patches a mail's mutable encrypted values (§7.6: instance key under AEAD).
+    async fn patch_mail(&self, id: &IdTuple, change: impl FnOnce(&mut Entity)) -> Result<()> {
+        let model = self.model(97)?;
+        let wire = self.entities.rest().load(&model, Some(&id.list_id), &id.element_id).await?;
+        let mut e = self.entities.decrypt(&model, &wire).await?.entity;
+        change(&mut e);
+        self.entities.update(&model, &wire, &e).await
+    }
+
+    /// Records that a mail was answered and/or forwarded (reply type [466],
+    /// Appendix A.23), as clients do after replying or forwarding (§7.6).
+    pub async fn set_reply_type(&self, id: &IdTuple, answered: bool, forwarded: bool) -> Result<()> {
+        let reply_type = reply_type(answered, forwarded);
+        self.patch_mail(id, |e| {
+            e.set_number(466, reply_type as i64);
+        })
+        .await
+    }
+
+    /// Clears a mail's list-unsubscribe flag [866] after unsubscribing (§7.6).
+    pub async fn clear_list_unsubscribe(&self, id: &IdTuple) -> Result<()> {
+        self.patch_mail(id, |e| {
+            e.set_bool(866, false);
+        })
+        .await
     }
 
     /// Marks mails read or unread, 50 per call (§11.6).
