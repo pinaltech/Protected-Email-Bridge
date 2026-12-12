@@ -3,8 +3,11 @@
 //! with the imported mail and details transfer aggregates and the uploaded
 //! attachments (`POST importmailservice`). The gateway uses it for IMAP APPEND.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 use crate::blob::{ArchiveDataType, BlobClient, reference_token_wrappers};
 use crate::config::limits::IMPORT_REQUEST_CAP;
@@ -145,8 +148,17 @@ impl<'a> Importer<'a> {
         let blob = encrypt_instance(&models, &*self.model(2172)?, &blob, Some(&key))?;
 
         let file_model = self.model(2021)?;
+        let dedup_model = self.model(2198)?;
+        let known = if p.attachments.is_empty() { Default::default() } else { self.imported_attachments(mail_group).await? };
         let mut attachments = Vec::new();
         for a in &p.attachments {
+            let hash = attachment_hash(&a.data);
+            if let Some((file, fsk)) = known.get(&hash) {
+                let mut att = Entity::new();
+                att.set_bytes(1526, &wrap_key(&current.key, fsk)).set_number(1527, current.version as i64).set_ref_tuples(1529, std::slice::from_ref(file));
+                attachments.push(att);
+                continue;
+            }
             let fsk = AesKey::generate();
             let tokens = self.blobs.upload(mail_group, ArchiveDataType::Attachments, &fsk, &a.data).await?;
             let wrapped = wrap_key(&current.key, &fsk);
@@ -154,8 +166,13 @@ impl<'a> Importer<'a> {
             file.set_opt_str(2028, a.content_id.clone());
             file.set_bytes(2023, &wrapped).set_number(2024, current.version as i64);
             let file = encrypt_instance(&models, &file_model, &file, Some(&EncryptionKey::session(fsk, self.entities.aead())))?;
+            // The deduplication record lets later imports reference this file (§12.5).
+            let dsk = AesKey::generate();
+            let mut dedup = Entity::new().with(2203, hash);
+            dedup.set_bytes(2200, &wrap_key(&current.key, &dsk)).set_number(2201, current.version as i64);
+            let dedup = encrypt_instance(&models, &dedup_model, &dedup, Some(&EncryptionKey::session(dsk, self.entities.aead())))?;
             let mut new = Entity::new();
-            new.set_aggregates(1523, reference_token_wrappers(&tokens)).set_aggregates(2205, vec![file]);
+            new.set_aggregates(1523, reference_token_wrappers(&tokens)).set_aggregates(2205, vec![file]).set_aggregates(2204, vec![dedup]);
             let mut att = Entity::new();
             att.set_bytes(1526, &wrapped).set_number(1527, current.version as i64).set_aggregates(1528, vec![new]);
             attachments.push(att);
@@ -168,6 +185,32 @@ impl<'a> Importer<'a> {
         record.set_ref_tuples(2210, labels).set_aggregates(2212, vec![mail]).set_aggregates(2213, vec![blob]).set_aggregates(2214, attachments);
         let ns = self.entities.rest().mail_namespace().to_string();
         self.entities.rest().dto(&ns, 2206, record)
+    }
+
+    /// Attachments imported before, by content hash: the mailbox's deduplicated
+    /// imported attachments ({M}#1883) with each file's session key (§12.5).
+    pub async fn imported_attachments(&self, mail_group: &str) -> Result<HashMap<String, (IdTuple, AesKey)>> {
+        let root_model = self.model(693)?;
+        let root = self.entities.rest().load_root(mail_group, &root_model).await?;
+        let Some(mailbox) = root.single_ref(699) else { return Ok(HashMap::new()) };
+        let mailbox = self.entities.rest().load(&*self.model(125)?, None, &mailbox).await?;
+        let Some(list) = mailbox.single_ref(1963) else { return Ok(HashMap::new()) };
+        let model = self.model(1883)?;
+        let file_model = self.model(13)?;
+        let mut out = HashMap::new();
+        for wire in self.entities.rest().load_all(&model, &list).await? {
+            let d = self.entities.decrypt(&model, &wire).await?.entity;
+            let Some(file) = d.single_ref_tuple(1893) else { continue };
+            let file_wire = match self.entities.rest().load(&file_model, Some(&file.list_id), &file.element_id).await {
+                Ok(f) => f,
+                Err(e) if e.status() == Some(404) => continue,
+                Err(e) => return Err(e),
+            };
+            if let Some(sk) = self.entities.keys().resolve_keys(&file_model, &file_wire).await?.material.session_key {
+                out.insert(d.string(1892), (file, sk));
+            }
+        }
+        Ok(out)
     }
 
     /// Posts records against an import state (`POST importmailservice`, {M}#1570).
@@ -233,6 +276,12 @@ impl<'a> Importer<'a> {
     }
 }
 
+/// The deduplication hash of attachment content: Base64 of its SHA-256 (§12.5
+/// names the field but not the hash; this is the gateway's choice).
+pub fn attachment_hash(data: &[u8]) -> String {
+    crate::encoding::b64(Sha256::digest(data))
+}
+
 /// The calendar method of a message from its `text/calendar` part (Appendix A.26).
 pub(crate) fn calendar_method(p: &ParsedMessage) -> u64 {
     let method = p.root.leaves().iter().find_map(|l| {
@@ -249,5 +298,60 @@ pub(crate) fn calendar_method(p: &ParsedMessage) -> u64 {
         Some("COUNTER") => 7,
         Some("DECLINECOUNTER") => 8,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::crypto::sym::{Legacy, unwrap_key};
+    use crate::encoding::{b64, b64_decode};
+    use crate::entity::codec::{KeyMaterial, decrypt_instance};
+    use crate::ids::root_instance_id;
+    use crate::keys::KeyChain;
+    use crate::keys::tests::{membership_json, rest};
+    use crate::rest::stub::{StubHttp, json_response, transfer_to_target};
+
+    #[tokio::test]
+    async fn attachments_imported_before_are_referenced() {
+        let stub = StubHttp::new();
+        let (pk, ugk, mk) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
+        let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 2, 0, 5)]})).unwrap();
+        let rest = rest(&stub);
+        let models = rest.models().clone();
+        let entities = EntityClient::new(Arc::new(KeyChain::new(rest.clone(), &user, &pk).unwrap()));
+        let blobs = BlobClient::new(rest);
+        let rid = root_instance_id("tutanota", 693);
+        stub.on(Method::Get, &format!("/rest/sys/rootinstance/MG/{rid}"), |_| json_response(json!({"236": "GR"})));
+        stub.on(Method::Get, "/rest/tutanota/mailboxgrouproot/GR", |_| json_response(json!({"695": "GR", "699": ["MB"]})));
+        stub.on(Method::Get, "/rest/tutanota/mailbox/MB", |_| json_response(json!({"127": "MB", "1963": ["DEDUP"]})));
+        let (dsk, fsk) = (AesKey::generate(), AesKey::generate());
+        let enc = |type_id: u64, plain: Entity, sk: &AesKey| encrypt_instance(&models, models.require("tutanota", type_id).unwrap(), &plain, Some(&EncryptionKey::CbcSession(sk.clone()))).unwrap().into_value();
+        let record = enc(1883, Entity::new().with(1885, json!(["DEDUP", "D1"])).with(1888, "MG").with(1889, b64(wrap_key(&mk, &dsk))).with(1890, "2").with(1892, attachment_hash(b"seen before")).with(1893, json!([["FL", "F1"]])), &dsk);
+        stub.on(Method::Get, "/rest/tutanota/deduplicatedimportedattachment/DEDUP", move |_| json_response(json!([record.clone()])));
+        let file = enc(13, Entity::new().with(15, json!(["FL", "F1"])).with(580, "MG").with(18, b64(wrap_key(&mk, &fsk))).with(1391, "2").with(21, "a.txt").with(22, "11"), &fsk);
+        stub.on(Method::Get, "/rest/tutanota/file/FL/F1", move |_| json_response(file.clone()));
+        stub.on(Method::Post, "/rest/storage/blobaccesstokenservice", |_| {
+            json_response(json!({"82": "0", "161": [{"158": "i", "159": "BT", "192": "99999999999999", "209": "1", "160": [{"155": "s", "156": "https://blob.test"}]}]}))
+        });
+        stub.on(Method::Post, "/rest/storage/blobservice", |_| json_response(json!({"126": "0", "127": "REF"})));
+
+        let msg = b"Date: Tue, 14 Nov 2023 22:13:20 +0000\r\nFrom: c@example.net\r\nSubject: Two files\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: text/plain; name=a.txt\r\nContent-Disposition: attachment; filename=a.txt\r\n\r\nseen before\r\n--B\r\nContent-Type: text/plain; name=b.txt\r\nContent-Disposition: attachment; filename=b.txt\r\n\r\nbrand new\r\n--B--\r\n";
+        let parsed = crate::smtp::parse::parse_message(msg, true).unwrap();
+        let message = ImportMessage::new(parsed, MailState::Received, true, 0, 1_700_000_000_000);
+        let record = Importer::new(&entities, &blobs).record("MG", &message, &[]).await.unwrap();
+        let atts = record.aggregates(2214);
+        assert_eq!(atts.len(), 2);
+        let (old, new) = if atts[0].single_ref_tuple(1529).is_some() { (&atts[0], &atts[1]) } else { (&atts[1], &atts[0]) };
+        assert_eq!(old.single_ref_tuple(1529), Some(IdTuple::new("FL", "F1")));
+        assert!(old.aggregate(1528).is_none(), "nothing is uploaded again");
+        assert_eq!(unwrap_key(&mk, &b64_decode(old.str(1526).unwrap()).unwrap(), Legacy::Reject).unwrap(), fsk);
+        let dedup = new.aggregate(1528).unwrap().aggregate(2204).unwrap();
+        let target = transfer_to_target(&models, models.require("tutanota", 2198).unwrap(), &dedup);
+        let sk = unwrap_key(&mk, &target.bytes(1889).unwrap().unwrap(), Legacy::Reject).unwrap();
+        let d = decrypt_instance(&models, models.require("tutanota", 1883).unwrap(), &target, &KeyMaterial::session(sk));
+        assert_eq!(d.entity.str(1892), Some(attachment_hash(b"brand new").as_str()));
     }
 }
