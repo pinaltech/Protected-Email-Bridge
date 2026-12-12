@@ -152,5 +152,12 @@ mod tests {
         let thread = client.conversation_mails(&entries).await.unwrap();
         assert_eq!(thread.iter().map(|(m, _)| m.subject.as_str()).collect::<Vec<_>>(), ["Hello", "Re: Hello"]);
         assert_eq!(client.resolve_conversations(&["CONV".into()]).await.unwrap(), vec![IdTuple::new("ML", "M1")]);
+
+        // The Message-ID index from conversation entries (§11.16).
+        let mut index = crate::mail::message_ids::MessageIdIndex::default();
+        client.index_new_mail(&mut index, &m).await.unwrap();
+        assert_eq!((index.get("b@x"), index.len()), (Some(IdTuple::new("ML", "M2")), 1));
+        index.index_entries(&entries);
+        assert_eq!((index.get("<a@x>"), index.get("c@x")), (Some(IdTuple::new("ML", "M1")), None), "an entry without a mail is skipped");
     }
 }

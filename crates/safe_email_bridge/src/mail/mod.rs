@@ -8,6 +8,7 @@ pub mod conversations;
 pub mod export;
 pub mod external;
 pub mod inbox;
+pub mod message_ids;
 pub mod phishing;
 pub mod rules;
 pub mod send;
