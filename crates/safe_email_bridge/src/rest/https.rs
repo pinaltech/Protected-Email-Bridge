@@ -3,6 +3,7 @@
 //! verifier.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use reqwest_ring as reqwest;
@@ -10,6 +11,7 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use rustls_ring as rustls;
 
 use super::http::{HttpClient, HttpRequest, HttpResponse, Method};
+use super::transport::{ConnectionInfo, TransportOptions, Watch};
 use crate::{Error, Result};
 
 /// A rustls client configuration with the platform verifier, shared by the
@@ -44,45 +46,168 @@ pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
 #[derive(Clone)]
 pub struct HttpsClient {
     client: reqwest::Client,
+    watch: Option<Watch>,
 }
 
 impl HttpsClient {
     pub fn new() -> Result<Self> {
-        let tls = tls_config(&[b"h2", b"http/1.1"])?;
-        let client = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls)
-            .build()
-            .map_err(|e| Error::Connection(format!("HTTP client: {e}")))?;
-        Ok(HttpsClient { client })
+        Self::with_options(&TransportOptions::default())
     }
+
+    /// A client honouring the proxy, connect timeout and observer of `options`.
+    pub fn with_options(options: &TransportOptions) -> Result<Self> {
+        let tls = tls_config(&[b"h2", b"http/1.1"])?;
+        let watch = options.observer.clone().map(Watch::new);
+        let mut builder = reqwest::Client::builder().tls_backend_preconfigured(tls).connect_timeout(options.connect_timeout()).tls_info(watch.is_some());
+        if let Some(proxy) = &options.proxy {
+            builder = builder.proxy(proxy.clone());
+        }
+        let client = builder.build().map_err(|e| Error::Connection(format!("HTTP client: {e}")))?;
+        Ok(HttpsClient { client, watch })
+    }
+
+    fn request(&self, request: &HttpRequest) -> reqwest::RequestBuilder {
+        let method = match request.method {
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+            Method::Put => reqwest::Method::PUT,
+            Method::Patch => reqwest::Method::PATCH,
+            Method::Delete => reqwest::Method::DELETE,
+        };
+        let mut builder = self.client.request(method, &request.url).timeout(request.timeout);
+        for (k, v) in &request.headers {
+            builder = builder.header(k, v);
+        }
+        if let Some(body) = &request.body {
+            builder = builder.body(body.clone());
+        }
+        builder
+    }
+
+    async fn execute(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        match builder.send().await {
+            Ok(r) => {
+                if let Some(w) = self.watch.as_ref().filter(|w| w.wants()) {
+                    observe(w, &r);
+                }
+                Ok(r)
+            }
+            Err(e) => {
+                if let (Some(w), Some(url)) = (&self.watch, e.url())
+                    && let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default())
+                {
+                    w.failed(host, port, &e);
+                }
+                Err(Error::Connection(e.to_string()))
+            }
+        }
+    }
+
+    /// Sends a request whose body is read as it arrives (the SSE stream, §17.3).
+    /// Non-success statuses become [`Error::Status`].
+    pub async fn open_stream(&self, request: HttpRequest) -> Result<StreamingResponse> {
+        // The stream lives as long as the server keeps it; the request timeout would end it.
+        let builder = self.request(&request).timeout(Duration::from_secs(365 * 24 * 3600));
+        let response = self.execute(builder).await?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let headers = headers_of(&response);
+            let body = response.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+            return Err(super::status_error(&HttpResponse { status, headers, body }));
+        }
+        Ok(StreamingResponse { response })
+    }
+}
+
+/// A response read chunk by chunk.
+pub struct StreamingResponse {
+    response: reqwest::Response,
+}
+
+impl StreamingResponse {
+    /// The next part of the body; `None` at its end.
+    pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        self.response.chunk().await.map(|c| c.map(|b| b.to_vec())).map_err(|e| Error::Connection(e.to_string()))
+    }
+}
+
+fn headers_of(response: &reqwest::Response) -> Vec<(String, String)> {
+    response.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string()))).collect()
+}
+
+fn observe(watch: &Watch, response: &reqwest::Response) {
+    let url = response.url();
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else { return };
+    let Some(tls) = response.extensions().get::<reqwest::tls::TlsInfo>() else { return };
+    let version = tls.version().and_then(|v| {
+        use reqwest::tls::Version;
+        [(Version::TLS_1_3, "TLS 1.3"), (Version::TLS_1_2, "TLS 1.2")].into_iter().find(|(x, _)| *x == v).map(|(_, n)| n.to_string())
+    });
+    watch.connected(ConnectionInfo { host: host.to_string(), port, version, cipher: cipher_of(tls), peer_certificate: tls.peer_certificate().map(<[u8]>::to_vec) });
+}
+
+/// The cipher suite, where reqwest is patched to say (the `tls-cipher` feature).
+#[cfg(feature = "tls-cipher")]
+fn cipher_of(tls: &reqwest::tls::TlsInfo) -> Option<String> {
+    tls.cipher().map(str::to_string)
+}
+#[cfg(not(feature = "tls-cipher"))]
+fn cipher_of(_tls: &reqwest::tls::TlsInfo) -> Option<String> {
+    None
 }
 
 impl HttpClient for HttpsClient {
     fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse>> {
         Box::pin(async move {
-            let method = match request.method {
-                Method::Get => reqwest::Method::GET,
-                Method::Post => reqwest::Method::POST,
-                Method::Put => reqwest::Method::PUT,
-                Method::Patch => reqwest::Method::PATCH,
-                Method::Delete => reqwest::Method::DELETE,
-            };
-            let mut builder = self.client.request(method, &request.url).timeout(request.timeout);
-            for (k, v) in &request.headers {
-                builder = builder.header(k, v);
-            }
-            if let Some(body) = request.body {
-                builder = builder.body(body);
-            }
-            let response = builder.send().await.map_err(|e| Error::Connection(e.to_string()))?;
+            let response = self.execute(self.request(&request)).await?;
             let status = response.status().as_u16();
-            let headers = response
-                .headers()
-                .iter()
-                .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string())))
-                .collect();
+            let headers = headers_of(&response);
             let body = response.bytes().await.map_err(|e| Error::Connection(e.to_string()))?.to_vec();
             Ok(HttpResponse { status, headers, body })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::rest::transport::Proxy;
+
+    /// Answers each connection with `reply` after reading the request head.
+    async fn server(reply: &'static str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let mut buf = vec![0; 4096];
+                let _ = tcp.read(&mut buf).await;
+                let _ = tcp.write_all(reply.as_bytes()).await;
+            }
+        });
+        addr
+    }
+
+    fn get(url: String) -> HttpRequest {
+        HttpRequest { method: Method::Get, url, headers: vec![], body: None, timeout: Duration::from_secs(5) }
+    }
+
+    #[tokio::test]
+    async fn streams_are_read_as_they_arrive_and_go_through_the_proxy() {
+        let addr = server("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\ndata: \r\nd\r\nnotification\n\r\n0\r\n\r\n").await;
+        // The proxy is the local server; the request names a host that does not resolve.
+        let options = TransportOptions { proxy: Some(Proxy::http(format!("http://{addr}")).unwrap()), ..Default::default() };
+        let client = HttpsClient::with_options(&options).unwrap();
+        let mut stream = client.open_stream(get("http://push.invalid/sse".into())).await.unwrap();
+        let mut body = Vec::new();
+        while let Some(c) = stream.chunk().await.unwrap() {
+            body.extend(c);
+        }
+        assert_eq!(body, b"data: notification\n");
+
+        let refused = server("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+        let err = HttpsClient::new().unwrap().open_stream(get(format!("http://{refused}/sse"))).await.err().unwrap();
+        assert_eq!(err.status(), Some(403));
     }
 }

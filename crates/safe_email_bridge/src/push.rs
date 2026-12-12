@@ -131,6 +131,108 @@ pub fn sse_request(rest: &RestClient, notification_origin: &str, identifier: &st
     Ok(req)
 }
 
+/// A source of the SSE stream's bytes.
+pub trait SseSource: Send {
+    /// The next part of the stream; `None` when it ended.
+    fn chunk(&mut self) -> futures::future::BoxFuture<'_, Result<Option<Vec<u8>>>>;
+}
+
+impl SseSource for crate::rest::https::StreamingResponse {
+    fn chunk(&mut self) -> futures::future::BoxFuture<'_, Result<Option<Vec<u8>>>> {
+        Box::pin(crate::rest::https::StreamingResponse::chunk(self))
+    }
+}
+
+/// How an SSE connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseEnd {
+    /// The server closed the stream.
+    Closed,
+    /// Nothing arrived within the announced heartbeat timeout.
+    Silent,
+    /// 401/403: the user IDs are no longer valid for this identifier (§17.3); remove them.
+    Unauthorised,
+}
+
+/// Silence before a connection counts as dead until the server announces its heartbeat timeout.
+const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// A push identifier's SSE subscription (§17.3): the stream, the missed
+/// notification fetched for each `notification` line, and reconnection with
+/// back-off. Keep `last_processed_id` across runs.
+pub struct SseClient {
+    pub rest: std::sync::Arc<RestClient>,
+    pub notification_origin: String,
+    pub identifier: String,
+    pub user_ids: Vec<String>,
+    pub last_processed_id: Option<String>,
+}
+
+impl SseClient {
+    /// Opens the stream through the REST client's HTTPS transport (and so its proxy).
+    pub async fn connect(&self) -> Result<crate::rest::https::StreamingResponse> {
+        let https = self.rest.https().ok_or_else(|| Error::invalid("the SSE stream needs the bundled HTTPS transport"))?;
+        let req = self.rest.build(&sse_request(&self.rest, &self.notification_origin, &self.identifier, &self.user_ids)?)?;
+        https.open_stream(req).await
+    }
+
+    /// Reads one connection until it ends, calling `on` with each missed notification.
+    pub async fn follow(&mut self, source: &mut dyn SseSource, on: &mut (dyn FnMut(MissedNotification) + Send)) -> Result<SseEnd> {
+        let mut timeout = DEFAULT_HEARTBEAT_TIMEOUT;
+        let mut pending = Vec::new();
+        loop {
+            let chunk = match tokio::time::timeout(timeout, source.chunk()).await {
+                Err(_) => return Ok(SseEnd::Silent),
+                Ok(c) => c?,
+            };
+            let Some(chunk) = chunk else { return Ok(SseEnd::Closed) };
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                match parse_sse_line(&String::from_utf8_lossy(&line[..line.len() - 1])) {
+                    SseLine::HeartbeatTimeout(secs) => timeout = Duration::from_secs(secs.max(1)),
+                    SseLine::Notification => {
+                        match missed_notification(&self.rest, &self.identifier, &self.user_ids, self.last_processed_id.as_deref()).await {
+                            Ok(Some(n)) => {
+                                if n.last_processed_id.is_some() {
+                                    self.last_processed_id = n.last_processed_id.clone();
+                                }
+                                on(n);
+                            }
+                            Ok(None) => {}
+                            Err(e) if matches!(e.status(), Some(401 | 403)) => return Ok(SseEnd::Unauthorised),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    SseLine::Heartbeat | SseLine::Other(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Stays subscribed until the user IDs are refused (§17.3), reconnecting
+    /// after 60 s and backing off to 40 minutes while connections fail.
+    pub async fn run(&mut self, mut on: impl FnMut(MissedNotification) + Send) -> SseEnd {
+        let mut failures = 0u32;
+        loop {
+            let ended = match self.connect().await {
+                Ok(mut stream) => self.follow(&mut stream, &mut on).await,
+                Err(e) => Err(e),
+            };
+            match ended {
+                Ok(SseEnd::Unauthorised) => return SseEnd::Unauthorised,
+                Err(e) if matches!(e.status(), Some(401 | 403)) => return SseEnd::Unauthorised,
+                Ok(_) => failures = 0,
+                Err(e) => {
+                    tracing::debug!("SSE stream: {e}");
+                    failures += 1;
+                }
+            }
+            tokio::time::sleep(sse_reconnect_delay(failures)).await;
+        }
+    }
+}
+
 /// A new-mail notification info (sys#1364).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailNotificationInfo {
@@ -288,5 +390,55 @@ mod tests {
         assert!(missed_notification(&rest, "other", &[], None).await.unwrap().is_none());
         let req = sse_request(&rest, "https://push.test/", "device-1", &["U1".into()]).unwrap();
         assert_eq!(req.origin.as_deref(), Some("https://push.test"));
+    }
+
+    struct Chunks(std::collections::VecDeque<Vec<u8>>);
+
+    impl SseSource for Chunks {
+        fn chunk(&mut self) -> futures::future::BoxFuture<'_, Result<Option<Vec<u8>>>> {
+            let next = self.0.pop_front();
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_lines_fetch_missed_notifications() {
+        let stub = StubHttp::new();
+        let path = format!("/rest/sys/missednotification/{}", custom_id_from_text("device-1"));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        stub.on(Method::Get, &path, move |req| {
+            s2.lock().unwrap().push(req.header("lastProcessedNotificationId").map(str::to_string));
+            let n = s2.lock().unwrap().len();
+            HttpResponse::new(200, serde_json::to_vec(&json!({"1722": format!("N{n}"), "1702": [], "1703": []})).unwrap())
+        });
+        let rest = std::sync::Arc::new(RestClient::with_http(ClientConfig::new("https://api.test", "tutanota", "1"), stub.clone()));
+        let mut client = SseClient { rest, notification_origin: "https://push.test".into(), identifier: "device-1".into(), user_ids: vec!["U1".into()], last_processed_id: Some("N0".into()) };
+        // Lines split across chunks, a heartbeat, an unknown line.
+        let mut source = Chunks(["data: heartbeatTimeout:30\n\nda", "ta: notification\n", "data: something\ndata: notification\n"].iter().map(|c| c.as_bytes().to_vec()).collect());
+        let mut got = Vec::new();
+        let end = client.follow(&mut source, &mut |n: MissedNotification| got.push(n.last_processed_id)).await.unwrap();
+        assert_eq!(end, SseEnd::Closed);
+        assert_eq!(got, vec![Some("N1".to_string()), Some("N2".to_string())]);
+        assert_eq!(*seen.lock().unwrap(), vec![Some("N0".to_string()), Some("N1".to_string())], "each fetch echoes the last processed ID");
+        assert_eq!(client.last_processed_id.as_deref(), Some("N2"));
+
+        stub.on(Method::Get, &path, |_| HttpResponse::new(403, ""));
+        let mut source = Chunks([b"data: notification\n".to_vec()].into());
+        assert_eq!(client.follow(&mut source, &mut |_| {}).await.unwrap(), SseEnd::Unauthorised);
+        assert!(client.connect().await.is_err(), "a stub transport has no stream");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_streams_end() {
+        struct Silent;
+        impl SseSource for Silent {
+            fn chunk(&mut self) -> futures::future::BoxFuture<'_, Result<Option<Vec<u8>>>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let rest = std::sync::Arc::new(RestClient::with_http(ClientConfig::new("https://api.test", "tutanota", "1"), StubHttp::new()));
+        let mut client = SseClient { rest, notification_origin: "https://push.test".into(), identifier: "d".into(), user_ids: vec![], last_processed_id: None };
+        assert_eq!(client.follow(&mut Silent, &mut |_| {}).await.unwrap(), SseEnd::Silent);
     }
 }

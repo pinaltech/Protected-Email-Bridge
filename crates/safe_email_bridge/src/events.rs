@@ -16,6 +16,7 @@ use crate::entity::Entity;
 use crate::entity::patch::{Patch, parse_patch_list};
 use crate::ids::generated_id_from_timestamp;
 use crate::rest::ClientConfig;
+use crate::rest::transport::{TransportOptions, Watch, rustls_info};
 use crate::{Error, Result};
 
 /// Event batches are retained for 45 days; a client older than 44 days is out of sync (§9.4).
@@ -95,6 +96,137 @@ pub enum EventMessage {
     InitialSyncDone,
     /// A message type this client does not know; ignored.
     Unknown(String),
+}
+
+/// What one catch-up brought (§9.3, §9.4).
+#[derive(Debug, Clone, Default)]
+pub struct CaughtUp {
+    /// The missed batches, oldest first per group.
+    pub batches: Vec<EventBatch>,
+    /// The bookkeeping to keep for the next catch-up.
+    pub state: SyncState,
+    /// The cache is too old (§9.4): purge it and sync from scratch. Nothing was fetched.
+    pub out_of_sync: bool,
+    /// Whether the server named this client the leader (§9.5).
+    pub leader: bool,
+    /// Other messages that arrived meanwhile (counters, markers, operations).
+    pub other: Vec<EventMessage>,
+}
+
+/// Fetches the batches missed since `state` without keeping a connection:
+/// the event channel is opened with the last batch IDs, read until
+/// `initialSyncDone` (or `wait` passes), and closed (§9.3). Groups new to
+/// `state` start at server-now − 5 s. Suits clients that sync on demand
+/// rather than staying connected.
+pub async fn catch_up(rest: &crate::rest::RestClient, event_origin: Option<&str>, user_id: &str, mut state: SyncState, groups: &[String], wait: Duration) -> Result<CaughtUp> {
+    let now = rest.clock().now_ms();
+    if state.is_out_of_sync(now) {
+        return Ok(CaughtUp { state: SyncState::default(), out_of_sync: true, ..Default::default() });
+    }
+    state.initialise_groups(groups, now);
+    let origin = event_origin.map(str::to_string).unwrap_or_else(|| rest.config().api_origin.clone());
+    let token = rest.access_token().ok_or_else(|| Error::invalid("catching up needs a signed-in session"))?;
+    let url = event_url(
+        rest.config(),
+        &ConnectParams {
+            event_origin: &origin,
+            sys_version: rest.models().version("sys").unwrap_or(0),
+            mail_version: rest.models().version(rest.mail_namespace()).unwrap_or(0),
+            user_id,
+            access_token: &token,
+            last_phishing_markers_id: None,
+            sync: &state,
+        },
+    );
+    let mut conn = EventConnection::connect_with(rest.transport(), &url).await?;
+    let mut out = CaughtUp::default();
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let next = match tokio::time::timeout_at(deadline, conn.next()).await {
+            Err(_) => break,
+            Ok(n) => n?,
+        };
+        match next {
+            Some((EventMessage::EntityUpdate(batch), hash)) => {
+                if let Some(h) = hash {
+                    rest.note_schema_hash(&h);
+                }
+                state.record(&batch, rest.clock().now_ms());
+                out.batches.push(batch);
+            }
+            Some((EventMessage::InitialSyncDone, _)) => {
+                let _ = conn.close().await;
+                out.state = finished(state, rest);
+                return Ok(out);
+            }
+            Some((EventMessage::LeaderStatus(l), _)) => out.leader = l,
+            Some((other, _)) => out.other.push(other),
+            None => {
+                return Err(match conn.close_code() {
+                    Some(code) if code >= 4000 => Error::Status(crate::StatusError::new(code - 4000)),
+                    code => Error::Connection(format!("event channel closed during catch-up ({code:?})")),
+                });
+            }
+        }
+    }
+    let _ = conn.close().await;
+    out.state = finished(state, rest);
+    Ok(out)
+}
+
+fn finished(mut state: SyncState, rest: &crate::rest::RestClient) -> SyncState {
+    state.last_sync_ms = Some(rest.clock().now_ms());
+    state
+}
+
+/// The mail changes of one batch (§9.3, §11.2), for clients keeping their own copy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailChanges {
+    /// Mails created or updated (reload them).
+    pub changed: Vec<crate::ids::IdTuple>,
+    /// Updated mails; for drafts this means the content may have changed.
+    pub updated: Vec<crate::ids::IdTuple>,
+    pub deleted: Vec<crate::ids::IdTuple>,
+    /// Mail-set entries added: `(mail set entries list, entry ID, the mail when the event carried the entry)`.
+    pub entries_added: Vec<(String, String, Option<crate::ids::IdTuple>)>,
+    /// Mail-set entries removed: `(entries list, the removed mail's element ID)`; a mail left a folder or label.
+    pub entries_removed: Vec<(String, String)>,
+    /// Folders or labels changed (reload the mail sets).
+    pub sets_changed: bool,
+}
+
+impl EventBatch {
+    /// Sorts the batch's mail, mail-set and mail-set-entry updates.
+    pub fn mail_changes(&self, mail_namespace: &str) -> MailChanges {
+        use crate::ids::IdTuple;
+        let mut c = MailChanges::default();
+        for u in self.updates.iter().filter(|u| u.app == mail_namespace) {
+            let id = IdTuple::new(u.list_id.clone(), u.instance_id.clone());
+            match (u.type_id, u.operation) {
+                (97, Operation::Delete) => c.deleted.push(id),
+                (97, op) => {
+                    if op == Operation::Update {
+                        c.updated.push(id.clone());
+                    }
+                    c.changed.push(id);
+                }
+                (429, _) => c.sets_changed = true,
+                (1450, Operation::Create) => c.entries_added.push((u.list_id.clone(), u.instance_id.clone(), u.instance.as_ref().and_then(|e| e.single_ref_tuple(1456)))),
+                (1450, Operation::Delete) => {
+                    if let Ok(entry) = crate::ids::MailSetEntryId::parse(&u.instance_id) {
+                        c.entries_removed.push((u.list_id.clone(), entry.mail_element_id));
+                    }
+                }
+                _ => {}
+            }
+        }
+        c
+    }
+
+    /// The updates of one type, e.g. calendar events or contacts.
+    pub fn of_type<'a>(&'a self, app: &'a str, type_id: u64) -> impl Iterator<Item = &'a EntityUpdate> + 'a {
+        self.updates.iter().filter(move |u| u.app == app && u.type_id == type_id)
+    }
 }
 
 /// How a long-running server operation ended (Appendix A.19).
@@ -291,7 +423,9 @@ impl CloseAction {
     }
 }
 
-type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+use tokio_tungstenite::MaybeTlsStream;
+
+type WsStream = tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// An open event channel.
 pub struct EventConnection {
@@ -300,11 +434,37 @@ pub struct EventConnection {
 }
 
 impl EventConnection {
-    /// Opens the WebSocket (TLS from [`crate::rest::https::tls_config`]).
+    /// Opens the WebSocket directly (TLS from [`crate::rest::https::tls_config`]).
     pub async fn connect(url: &str) -> Result<Self> {
+        Self::connect_with(&TransportOptions::default(), url).await
+    }
+
+    /// Opens the WebSocket over the transport's connector (e.g. a proxy),
+    /// within its connect timeout, and tells its observer how it was secured.
+    pub async fn connect_with(transport: &TransportOptions, url: &str) -> Result<Self> {
+        let uri: tokio_tungstenite::tungstenite::http::Uri = url.parse().map_err(|e| Error::invalid(format!("event channel URL: {e}")))?;
+        let host = uri.host().ok_or_else(|| Error::invalid("event channel URL without host"))?.trim_matches(['[', ']']).to_string();
+        let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("ws") { 80 } else { 443 });
+        let tcp = transport.tcp(&host, port).await.map_err(|e| Error::Connection(format!("event channel: {e}")))?;
         let tls = crate::rest::https::tls_config(&[b"http/1.1"])?;
         let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls));
-        let (stream, _) = tokio_tungstenite::connect_async_tls_with_config(url, None, false, Some(connector)).await.map_err(|e| Error::Connection(format!("event channel: {e}")))?;
+        let watch = transport.observer.clone().map(Watch::new);
+        let handshake = tokio_tungstenite::client_async_tls_with_config(url, tcp, None, Some(connector));
+        let (stream, _) = match tokio::time::timeout(transport.connect_timeout(), handshake).await {
+            Err(_) => return Err(Error::Connection("event channel: handshake timed out".into())),
+            Ok(Err(e)) => {
+                if let Some(w) = &watch {
+                    w.failed(&host, port, &e);
+                }
+                return Err(Error::Connection(format!("event channel: {e}")));
+            }
+            Ok(Ok(s)) => s,
+        };
+        if let Some(w) = watch.filter(|w| w.wants())
+            && let MaybeTlsStream::Rustls(tls) = stream.get_ref()
+        {
+            w.connected(rustls_info(&host, port, tls.get_ref().1));
+        }
         Ok(EventConnection { stream, close_code: None })
     }
 
@@ -376,6 +536,79 @@ mod tests {
         assert_eq!(batch.updates[0].instance.as_ref().unwrap().str(105), Some("enc"));
         assert_eq!(batch.updates[1].patches.as_ref().unwrap()[0].attribute_path, "435");
         assert_eq!(message_schema_hash(&text).as_deref(), Some("HASH"));
+    }
+
+    /// A connector that records where it was asked to go and goes to a local server instead.
+    struct ToLocal(std::net::SocketAddr, std::sync::Mutex<Vec<String>>);
+
+    impl crate::rest::transport::TcpConnector for ToLocal {
+        fn connect<'a>(&'a self, host: &'a str, port: u16) -> futures::future::BoxFuture<'a, std::io::Result<tokio::net::TcpStream>> {
+            self.1.lock().unwrap().push(format!("{host}:{port}"));
+            Box::pin(tokio::net::TcpStream::connect(self.0))
+        }
+    }
+
+    #[tokio::test]
+    async fn catch_up_reads_missed_batches_until_the_initial_sync_is_done() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut path = String::new();
+            let callback = |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+                path = req.uri().to_string();
+                Ok(resp)
+            };
+            let mut ws = tokio_tungstenite::accept_hdr_async(tcp, callback).await.unwrap();
+            let batch = |id: &str, updates: serde_json::Value| format!("entityUpdate;{}", json!({"1484": "0", "1485": id, "1486": "MG", "1487": updates}));
+            let entry = json!({"1452": ["EL", "ENTRY"], "1456": [["ML", "M2"]]}).to_string();
+            let m3 = crate::ids::generated_id(1_700_000_000_000, 3, 0);
+            let removed = crate::ids::MailSetEntryId::encode(1_700_000_000_000, &m3).unwrap();
+            for text in [
+                "leaderStatus;{\"1767\":\"0\",\"1768\":\"1\"}".to_string(),
+                batch("B1", json!([{"463": "u", "464": "tutanota", "2556": "97", "466": "ML", "467": "M1", "624": "1", "2617": null, "2701": null, "2618": []}])),
+                batch("B2", json!([
+                    {"463": "u", "464": "tutanota", "2556": "1450", "466": "EL", "467": "ENTRY", "624": "0", "2617": entry, "2701": null, "2618": []},
+                    {"463": "v", "464": "tutanota", "2556": "1450", "466": "EL", "467": removed, "624": "2", "2617": null, "2701": null, "2618": []},
+                    {"463": "w", "464": "tutanota", "2556": "429", "466": "SETS", "467": "S", "624": "1", "2617": null, "2701": null, "2618": []},
+                    {"463": "x", "464": "tutanota", "2556": "97", "466": "ML", "467": "M4", "624": "2", "2617": null, "2701": null, "2618": []}
+                ])),
+                "initialSyncDone;".to_string(),
+            ] {
+                ws.send(WsMessage::Text(text.into())).await.unwrap();
+            }
+            while let Some(Ok(m)) = ws.next().await {
+                if m.is_close() {
+                    break;
+                }
+            }
+            (path, m3)
+        });
+        let stub = crate::rest::stub::StubHttp::new();
+        let mut rest = crate::rest::RestClient::with_http(ClientConfig::new("http://events.test", "tutanota", "1.0.0"), stub);
+        let connector = std::sync::Arc::new(ToLocal(addr, Default::default()));
+        rest.set_transport_for_tests(crate::rest::transport::TransportOptions { connector: Some(connector.clone()), ..Default::default() });
+        rest.set_access_token(Some("TOKEN".into()));
+        let mut old = SyncState::default();
+        old.last_batch_ids.insert("MG".into(), "A0".into());
+        let caught = catch_up(&rest, None, "U", old, &["MG".into(), "CG".into()], Duration::from_secs(5)).await.unwrap();
+        assert_eq!(*connector.1.lock().unwrap(), ["events.test:80"]);
+        let (path, m3) = server.await.unwrap();
+        assert!(path.starts_with("/event?") && path.contains("MG%3DA0") && path.contains("accessToken=TOKEN"), "{path}");
+        assert!(caught.leader && !caught.out_of_sync);
+        assert_eq!(caught.batches.len(), 2);
+        assert_eq!(caught.state.last_batch_ids["MG"], "B2");
+        assert!(caught.state.last_batch_ids.contains_key("CG"), "a new group starts just before now");
+        let first = caught.batches[0].mail_changes("tutanota");
+        assert_eq!((first.changed.clone(), first.updated.clone()), (vec![crate::ids::IdTuple::new("ML", "M1")], vec![crate::ids::IdTuple::new("ML", "M1")]));
+        let second = caught.batches[1].mail_changes("tutanota");
+        assert_eq!(second.entries_added, vec![("EL".to_string(), "ENTRY".to_string(), Some(crate::ids::IdTuple::new("ML", "M2")))]);
+        assert_eq!(second.entries_removed, vec![("EL".to_string(), m3)]);
+        assert!(second.sets_changed);
+        assert_eq!(second.deleted, vec![crate::ids::IdTuple::new("ML", "M4")]);
+
+        let stale = SyncState { last_sync_ms: Some(0), ..Default::default() };
+        assert!(catch_up(&rest, None, "U", stale, &[], Duration::from_secs(1)).await.unwrap().out_of_sync);
     }
 
     #[test]

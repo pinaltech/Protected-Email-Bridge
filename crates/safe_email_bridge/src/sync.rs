@@ -235,7 +235,7 @@ impl Synchroniser {
                     sync: &state,
                 },
             );
-            let mut conn = match EventConnection::connect(&url).await {
+            let mut conn = match EventConnection::connect_with(rest.transport(), &url).await {
                 Ok(c) => c,
                 Err(e) => {
                     failures += 1;

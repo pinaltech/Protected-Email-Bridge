@@ -3,6 +3,7 @@
 
 pub mod http;
 pub mod https;
+pub mod transport;
 #[cfg(test)]
 pub(crate) mod stub;
 
@@ -17,6 +18,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use self::http::{HttpClient, HttpRequest, HttpResponse, Method};
+use self::transport::TransportOptions;
 use crate::entity::Entity;
 use crate::entity::patch::{Patch, patch_list};
 use crate::model::schema::{Incompatibility, ServerSchema, incompatibilities};
@@ -225,7 +227,7 @@ fn retry_after(resp: &HttpResponse) -> Option<u64> {
     resp.header("Retry-After").or_else(|| resp.header("Suspension-Time")).and_then(|v| v.trim().parse().ok())
 }
 
-fn status_error(resp: &HttpResponse) -> Error {
+pub(crate) fn status_error(resp: &HttpResponse) -> Error {
     Error::Status(StatusError {
         status: resp.status,
         error_id: resp.header("Error-Id").map(str::to_string),
@@ -246,6 +248,8 @@ pub struct RestClient {
     extra_headers: RwLock<Vec<(String, String)>>,
     schema: Mutex<SchemaCache>,
     schema_refresh: tokio::sync::Mutex<()>,
+    transport: TransportOptions,
+    https: Option<Arc<https::HttpsClient>>,
 }
 
 /// The server's schema (§6.3) and what the compatibility checks found.
@@ -262,7 +266,32 @@ const SCHEMA_REFRESH_SPACING: Duration = Duration::from_secs(1);
 impl RestClient {
     /// A client using the bundled HTTPS transport.
     pub fn new(config: ClientConfig) -> Result<Self> {
-        Ok(Self::with_http(config, Arc::new(https::HttpsClient::new()?)))
+        Self::with_options(config, TransportOptions::default())
+    }
+
+    /// A client using the bundled HTTPS transport with a proxy, a connector
+    /// for the long-lived streams, timeouts and a connection observer.
+    pub fn with_options(config: ClientConfig, options: TransportOptions) -> Result<Self> {
+        let https = Arc::new(https::HttpsClient::with_options(&options)?);
+        let mut c = Self::with_http(config, https.clone());
+        c.https = Some(https);
+        c.transport = options;
+        Ok(c)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_transport_for_tests(&mut self, transport: TransportOptions) {
+        self.transport = transport;
+    }
+
+    /// The transport settings (used by the event channel and the SSE stream).
+    pub fn transport(&self) -> &TransportOptions {
+        &self.transport
+    }
+
+    /// The bundled HTTPS transport, when the client uses it.
+    pub fn https(&self) -> Option<&Arc<https::HttpsClient>> {
+        self.https.as_ref()
     }
 
     /// A client over a custom transport.
@@ -279,6 +308,8 @@ impl RestClient {
             extra_headers: RwLock::new(Vec::new()),
             schema: Mutex::new(SchemaCache::default()),
             schema_refresh: tokio::sync::Mutex::new(()),
+            transport: TransportOptions::default(),
+            https: None,
         }
     }
 
@@ -376,7 +407,7 @@ impl RestClient {
         self.install_server_schema(schema).map(Some)
     }
 
-    fn build(&self, req: &RestRequest) -> Result<HttpRequest> {
+    pub(crate) fn build(&self, req: &RestRequest) -> Result<HttpRequest> {
         let origin = req.origin.clone().unwrap_or_else(|| self.config.api_origin.clone());
         let mut query = req.query.clone();
         let mut headers = Vec::new();
