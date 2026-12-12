@@ -99,61 +99,92 @@ fn number_or_string<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<u64,
     }
 }
 
+fn opt_number_or_string<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum N {
+        N(u64),
+        S(String),
+    }
+    match Option::<N>::deserialize(d)? {
+        None => Ok(None),
+        Some(N::N(n)) => Ok(Some(n)),
+        Some(N::S(s)) => s.parse().map(Some).map_err(serde::de::Error::custom),
+    }
+}
+
+/// Booleans arrive as JSON booleans or as strings, where only `"true"` is true (§6.4).
+fn bool_or_string<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum B {
+        B(bool),
+        S(String),
+    }
+    Ok(match B::deserialize(d)? {
+        B::B(b) => b,
+        B::S(s) => s == "true",
+    })
+}
+
 /// A value attribute of a type.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValueModel {
+    #[serde(deserialize_with = "number_or_string")]
     pub id: u64,
     #[serde(default)]
     pub name: String,
     #[serde(rename = "type")]
     pub value_type: ValueType,
     pub cardinality: Cardinality,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool_or_string")]
     pub encrypted: bool,
-    #[serde(default, rename = "final")]
+    #[serde(default, rename = "final", deserialize_with = "bool_or_string")]
     pub is_final: bool,
     /// For transfer aggregates: the attribute ID in the target type ("Maps to", §7.6.3).
-    #[serde(default, rename = "transferredAttributeId", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "transferredAttributeId", deserialize_with = "opt_number_or_string", skip_serializing_if = "Option::is_none")]
     pub transferred_attribute_id: Option<u64>,
 }
 
 /// An association of a type.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssociationModel {
+    #[serde(deserialize_with = "number_or_string")]
     pub id: u64,
     #[serde(default)]
     pub name: String,
     #[serde(rename = "type")]
     pub association_type: AssociationType,
     pub cardinality: Cardinality,
-    #[serde(rename = "refTypeId")]
+    #[serde(rename = "refTypeId", deserialize_with = "number_or_string")]
     pub ref_type_id: u64,
     /// Namespace of the referenced type when it differs from the owning type's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependency: Option<String>,
-    #[serde(default, rename = "final")]
+    #[serde(default, rename = "final", deserialize_with = "bool_or_string")]
     pub is_final: bool,
     /// For transfer aggregates: the association ID in the target type. Appendix C
     /// gives "Maps to" for values only; the catalogue generator infers it for
     /// associations from the target types and labels.
-    #[serde(default, rename = "transferredAttributeId", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "transferredAttributeId", deserialize_with = "opt_number_or_string", skip_serializing_if = "Option::is_none")]
     pub transferred_attribute_id: Option<u64>,
 }
 
 /// A type model (§6.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypeModel {
+    #[serde(deserialize_with = "number_or_string")]
     pub id: u64,
     #[serde(default)]
     pub name: String,
     #[serde(rename = "type")]
     pub kind: TypeKind,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool_or_string")]
     pub encrypted: bool,
     #[serde(default, rename = "rootId")]
     pub root_id: String,
     /// For transfer aggregates: the persistent type the aggregate is encrypted as (§7.6.3).
-    #[serde(default, rename = "targetTypeId", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "targetTypeId", deserialize_with = "opt_number_or_string", skip_serializing_if = "Option::is_none")]
     pub target_type_id: Option<u64>,
     #[serde(default)]
     pub values: BTreeMap<u64, ValueModel>,
@@ -278,7 +309,7 @@ pub struct TypeModels {
     namespaces: HashMap<String, NamespaceModels>,
 }
 
-static CATALOGUE_JSON: &str = include_str!("catalogue.json");
+pub(crate) static CATALOGUE_JSON: &str = include_str!("catalogue.json");
 
 static CATALOGUE: LazyLock<BTreeMap<String, serde_json::Value>> =
     LazyLock::new(|| serde_json::from_str(CATALOGUE_JSON).expect("built-in catalogue is valid JSON"));

@@ -19,6 +19,7 @@ use tokio::time::Instant;
 use self::http::{HttpClient, HttpRequest, HttpResponse, Method};
 use crate::entity::Entity;
 use crate::entity::patch::{Patch, patch_list};
+use crate::model::schema::{Incompatibility, ServerSchema, incompatibilities};
 use crate::model::{TypeKind, TypeModel, TypeModels};
 use crate::{Error, Result, StatusError};
 
@@ -243,7 +244,20 @@ pub struct RestClient {
     suspended_until: Mutex<HashMap<String, Instant>>,
     announced_schema_hash: Mutex<Option<String>>,
     extra_headers: RwLock<Vec<(String, String)>>,
+    schema: Mutex<SchemaCache>,
+    schema_refresh: tokio::sync::Mutex<()>,
 }
+
+/// The server's schema (§6.3) and what the compatibility checks found.
+#[derive(Default)]
+struct SchemaCache {
+    current: Option<Arc<ServerSchema>>,
+    incompatibilities: Vec<Incompatibility>,
+    fetched_at: Option<Instant>,
+}
+
+/// Concurrent refreshes are coalesced at least this far apart (§6.3).
+const SCHEMA_REFRESH_SPACING: Duration = Duration::from_secs(1);
 
 impl RestClient {
     /// A client using the bundled HTTPS transport.
@@ -263,6 +277,8 @@ impl RestClient {
             suspended_until: Mutex::new(HashMap::new()),
             announced_schema_hash: Mutex::new(None),
             extra_headers: RwLock::new(Vec::new()),
+            schema: Mutex::new(SchemaCache::default()),
+            schema_refresh: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -304,6 +320,60 @@ impl RestClient {
     /// The `app-types-hash` of the most recent successful response (§3.11).
     pub fn announced_schema_hash(&self) -> Option<String> {
         self.announced_schema_hash.lock().unwrap().clone()
+    }
+
+    /// Records an application-types hash announced outside REST responses,
+    /// e.g. in a WebSocket message (§9.2).
+    pub fn note_schema_hash(&self, hash: &str) {
+        *self.announced_schema_hash.lock().unwrap() = Some(hash.to_string());
+    }
+
+    /// The server schema last fetched or installed.
+    pub fn server_schema(&self) -> Option<Arc<ServerSchema>> {
+        self.schema.lock().unwrap().current.clone()
+    }
+
+    /// What the §6.4 checks found wrong with the client's models against the
+    /// server schema; non-empty means the client is too old for the server.
+    pub fn schema_incompatibilities(&self) -> Vec<Incompatibility> {
+        self.schema.lock().unwrap().incompatibilities.clone()
+    }
+
+    /// Installs a schema, e.g. a locally persisted copy, after checking it
+    /// against its hash. Returns the compatibility findings.
+    pub fn install_server_schema(&self, schema: ServerSchema) -> Result<Vec<Incompatibility>> {
+        schema.verify()?;
+        let found = incompatibilities(&self.models, &schema.models(&self.config.mail_namespace)?);
+        let mut cache = self.schema.lock().unwrap();
+        cache.current = Some(Arc::new(schema));
+        cache.incompatibilities = found.clone();
+        Ok(found)
+    }
+
+    /// Whether the announced hash differs from the installed schema's.
+    pub fn schema_refresh_needed(&self) -> bool {
+        let announced = self.announced_schema_hash();
+        announced.is_some() && announced.as_deref() != self.schema.lock().unwrap().current.as_ref().map(|s| s.hash.as_str())
+    }
+
+    /// Fetches the schema (`GET /rest/base/applicationtypesservice`, §6.3) when
+    /// the announced hash changed. Concurrent callers share one fetch, and
+    /// fetches are at least a second apart. Returns the compatibility findings
+    /// when a new schema was installed.
+    pub async fn refresh_schema(&self) -> Result<Option<Vec<Incompatibility>>> {
+        let _guard = self.schema_refresh.lock().await;
+        if !self.schema_refresh_needed() {
+            return Ok(None);
+        }
+        let last = self.schema.lock().unwrap().fetched_at;
+        if let Some(at) = last {
+            tokio::time::sleep_until(at + SCHEMA_REFRESH_SPACING).await;
+        }
+        self.schema.lock().unwrap().fetched_at = Some(Instant::now());
+        let req = RestRequest::new(Method::Get, "/rest/base/applicationtypesservice").version(self.models.version("base"), None);
+        let resp = self.send(RestRequest { accept_binary: true, ..req }).await?;
+        let schema = ServerSchema::from_response(&resp.body)?;
+        self.install_server_schema(schema).map(Some)
     }
 
     fn build(&self, req: &RestRequest) -> Result<HttpRequest> {
@@ -644,6 +714,37 @@ mod tests {
         let c = RestClient::with_http(ClientConfig::new("https://api.test", "tutanota", "1.2.3"), stub.clone());
         c.set_access_token(Some("TOKEN".into()));
         c
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refreshes_the_schema_when_its_hash_changes() {
+        use crate::model::schema::application_types_hash;
+        let stub = StubHttp::new();
+        let c = client(&stub);
+        assert!(!c.schema_refresh_needed());
+        let mut catalogue: Value = serde_json::from_str(crate::model::CATALOGUE_JSON).unwrap();
+        let doc = |json: &str| crate::crypto::lz4::compress(json!({"applicationTypesHash": application_types_hash(json), "applicationTypesJson": json}).to_string().as_bytes());
+        let first = catalogue.to_string();
+        let body = doc(&first);
+        stub.on(Method::Get, "/rest/base/applicationtypesservice", move |_| HttpResponse::new(200, body.clone()));
+        c.note_schema_hash(&application_types_hash(&first));
+        assert_eq!(c.refresh_schema().await.unwrap(), Some(Vec::new()));
+        let req = stub.requests().pop().unwrap();
+        assert_eq!((req.header("v"), req.header("Accept")), (Some("2"), Some("application/octet-stream")));
+        assert_eq!(c.refresh_schema().await.unwrap(), None, "same hash, no fetch");
+
+        catalogue["{M}"]["types"]["97"]["values"]["105"]["encrypted"] = "false".into();
+        let second = catalogue.to_string();
+        let body = doc(&second);
+        stub.on(Method::Get, "/rest/base/applicationtypesservice", move |_| HttpResponse::new(200, body.clone()));
+        c.note_schema_hash(&application_types_hash(&second));
+        let before = Instant::now();
+        let found = c.refresh_schema().await.unwrap().unwrap();
+        assert!(Instant::now() - before >= SCHEMA_REFRESH_SPACING);
+        assert_eq!(found, vec![Incompatibility::NoLongerEncrypted { app: "tutanota".into(), type_id: 97, attr: 105 }]);
+        assert_eq!(c.schema_incompatibilities(), found);
+        assert_eq!(c.server_schema().unwrap().hash, application_types_hash(&second));
+        assert!(c.install_server_schema(ServerSchema { hash: "AAAAAAA=".into(), json: first }).is_err());
     }
 
     #[tokio::test]

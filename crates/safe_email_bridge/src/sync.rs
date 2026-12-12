@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::events::{CloseAction, ConnectParams, EventBatch, EventConnection, EventMessage, Operation, SyncState, close_action, event_url};
 use crate::gateway::{AccountContext, MailboxContext};
@@ -178,6 +178,16 @@ impl Synchroniser {
         Ok(())
     }
 
+    /// Refetches the server schema after its hash changed (§6.3). Decryption
+    /// keeps the client's own models; an incompatible schema is reported.
+    async fn refresh_schema(&self) {
+        match self.ctx.entities.rest().refresh_schema().await {
+            Ok(Some(found)) if !found.is_empty() => error!(?found, "the server's schema is incompatible with this client (§6.4); update the client"),
+            Ok(_) => {}
+            Err(e) => warn!("schema refresh: {e}"),
+        }
+    }
+
     fn sync_state(&self) -> SyncState {
         let p = self.ctx.persisted();
         SyncState { last_batch_ids: p.last_batch_ids, last_sync_ms: p.last_sync_ms }
@@ -236,7 +246,14 @@ impl Synchroniser {
             };
             failures = 0;
             loop {
-                match conn.next().await {
+                let next = conn.next().await;
+                if let Ok(Some((_, Some(hash)))) = &next {
+                    rest.note_schema_hash(hash);
+                }
+                if rest.schema_refresh_needed() {
+                    self.refresh_schema().await;
+                }
+                match next {
                     Ok(Some((EventMessage::EntityUpdate(batch), _))) => {
                         self.handle_batch(&batch).await?;
                         state.record(&batch, rest.clock().now_ms());
