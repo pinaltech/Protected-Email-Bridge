@@ -4,6 +4,7 @@
 
 pub mod encoding;
 pub mod fingerprint;
+pub mod html;
 
 use std::fmt;
 

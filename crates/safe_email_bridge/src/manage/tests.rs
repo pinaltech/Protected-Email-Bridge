@@ -368,6 +368,7 @@ async fn signatures() {
     s.company_values = Some(CompanySignatureValues { name: Some("Alice".into()), role: Some("CTO".into()), ..Default::default() });
     client.save_signature_settings(&s).await.unwrap();
     assert_eq!(client.signature_settings().await.unwrap(), s);
+    assert_eq!(client.signature(false, None).await.unwrap().map(|r| (r.name, r.html)), Some(("Work".into(), "<b>A.</b>".into())));
     client.delete_custom_signature(&id).await.unwrap();
     assert!(client.custom_signatures().await.unwrap().is_empty());
 
@@ -384,6 +385,7 @@ async fn signatures() {
     f.stub.on(Method::Get, "/rest/sys/customergrouproot/CGR", |_| json_response(json!({"3020": "CGR", "3024": ["T1"]})));
     f.stub.on(Method::Get, "/rest/sys/companyemailsignaturetemplate/T1", move |_| json_response(template.clone()));
     assert_eq!(client.company_signature_template().await.unwrap().as_deref(), Some("{name}, {role}"));
+    assert_eq!(client.signature(true, None).await.unwrap().map(|r| r.html), Some("Alice, CTO".into()), "replies use the company signature");
     let deleted = record(&f.stub, Method::Delete, "/rest/sys/companyemailsignaturemanagementservice", Value::Null);
     client.delete_company_signature_template().await.unwrap();
     assert_eq!(deleted.lock().unwrap().len(), 1);
