@@ -41,6 +41,7 @@
 //! * [`migration`]: server-delegated mailbox migration from another provider over IMAP
 //! * [`mime`]: a byte-preserving MIME model, encodings and the message fingerprint
 //! * [`model`]: type models, the built-in Appendix C catalogue and the server schema document (§4.1, §6.3, App. C)
+//! * [`register`]: account registration and the key material of new users
 //! * [`push`]: push identifier registration, SSE lines and back-off, missed notifications, alarm-notification
 //!   decryption (§17)
 //! * [`rest`]: the HTTP transport (headers, simple requests, `_body`, suspension, server time, size limits),
@@ -79,6 +80,7 @@ pub mod migration;
 pub mod mime;
 pub mod model;
 pub mod push;
+pub mod register;
 pub mod rest;
 pub mod rotation;
 pub mod smtp;

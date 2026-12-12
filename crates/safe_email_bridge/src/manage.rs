@@ -63,6 +63,14 @@ pub enum CounterType {
     GroupStorage = 6,
 }
 
+/// A user an administrator created.
+pub struct CreatedUser {
+    pub user_id: String,
+    pub user_group: String,
+    /// To hand to the user with their password.
+    pub recovery_code: zeroize::Zeroizing<String>,
+}
+
 /// Account management for a logged-in user.
 pub struct AccountManager<'a> {
     pub entities: &'a EntityClient,
@@ -212,34 +220,80 @@ impl<'a> AccountManager<'a> {
         self.call(Method::Post, "sys", "resetpasswordservice", 584, None, b).await.map(|_| ())
     }
 
-    /// Creates a shared mailbox (`mailgroupservice`, §11.14; administrators): a
-    /// new mail group key wrapped with the admin group key, a post-quantum key
-    /// pair under the new key, the group info session key wrapped with the admin
-    /// group key and the name encrypted with it, and a mailbox session key wrapped
-    /// with the new key. Returns the mail group; the creator joins it separately.
-    pub async fn create_shared_mailbox(&self, address: &str, name: &str) -> Result<String> {
+    fn admin_and_customer(&self) -> Result<(String, String)> {
         let keys = self.entities.keys();
         let admin = keys.membership_of_type(crate::keys::GroupType::Admin).ok_or_else(|| Error::MissingKey("admin group membership".into()))?;
-        let admin_key = keys.current_group_key(&admin.group).await?;
-        let group_key = crate::crypto::AesKey::generate();
-        let info_sk = crate::crypto::AesKey::generate();
-        let pair = crate::crypto::pq::PqKeyPair::generate();
-        let stored = crate::keys::pairs::encrypt_pq_key_pair(&pair, &group_key);
-        let mut data = Entity::new();
-        data.set_bytes(646, &wrap_key(&admin_key.key, &group_key))
-            .set_bytes(647, &wrap_key(&admin_key.key, &info_sk))
-            .set_raw(1342, stored.raw(2144).cloned().unwrap_or_default())
-            .set_raw(1343, stored.raw(2145).cloned().unwrap_or_default())
-            .set_raw(1344, stored.raw(2146).cloned().unwrap_or_default())
-            .set_raw(1345, stored.raw(2147).cloned().unwrap_or_default())
-            .set_number(1415, admin_key.version as i64)
-            .set_number(1416, admin_key.version as i64)
-            .set_refs(874, std::slice::from_ref(&admin.group));
+        let customer = keys.membership_of_type(crate::keys::GroupType::Customer).ok_or_else(|| Error::MissingKey("customer group membership".into()))?;
+        Ok((admin.group, customer.group))
+    }
+
+    /// Creates a shared mailbox (`mailgroupservice`, §8.11.6; administrators):
+    /// a new mail group key under the admin key, a post-quantum key pair, the
+    /// group-info session key under the customer key, the name under that,
+    /// a mailbox session key, and the identity key encrypted with the admin
+    /// key. Returns the mail group; the creator joins it separately.
+    pub async fn create_shared_mailbox(&self, address: &str, name: &str) -> Result<String> {
+        let keys = self.entities.keys();
+        let (admin_group, customer_group) = self.admin_and_customer()?;
+        let admin = keys.current_group_key(&admin_group).await?;
+        let customer = keys.current_group_key(&customer_group).await?;
+        let group = crate::register::NewGroup::generate(true);
+        let data = crate::register::internal_group_data(&group, (&admin.key, admin.version), (&customer.key, customer.version), Some(&admin_group));
         let mut b = Entity::new().with(709, address.trim().to_lowercase());
-        b.set_bytes(710, &crate::crypto::sym::encrypt_bytes(&info_sk, name.as_bytes())).set_bytes(711, &wrap_key(&group_key, &crate::crypto::AesKey::generate())).set_aggregates(712, vec![data]);
+        b.set_bytes(710, &crate::crypto::sym::encrypt_bytes(&group.info_sk, name.as_bytes())).set_bytes(711, &wrap_key(&group.key, &crate::crypto::AesKey::generate())).set_aggregates(712, vec![data]);
         let ns = self.rest().mail_namespace().to_string();
         let out = self.call(Method::Post, &ns, "mailgroupservice", 707, Some(1668), b).await?.ok_or_else(|| Error::malformed("empty mail group response"))?;
-        out.single_ref(1670).ok_or_else(|| Error::malformed("mail group response without group"))
+        let mail_group = out.single_ref(1670).ok_or_else(|| Error::malformed("mail group response without group"))?;
+        keys.create_identity_key(&mail_group, &admin_group).await?;
+        Ok(mail_group)
+    }
+
+    /// Creates a user in the administrator's customer (`useraccountservice`,
+    /// §8.11.6): fresh keys for the user, mail, contact and file groups, the
+    /// customer's current admin and customer keys, then the user's identity key.
+    pub async fn create_user(&self, address: &str, name: &str, password: &str) -> Result<CreatedUser> {
+        let keys = self.entities.keys();
+        let (admin_group, customer_group) = self.admin_and_customer()?;
+        let admin = keys.current_group_key(&admin_group).await?;
+        let customer = keys.current_group_key(&customer_group).await?;
+        let groups = crate::register::UserGroups::generate();
+        let secrets = crate::register::UserSecrets::new(password)?;
+        let c = (&customer.key, customer.version);
+        let mut b = Entity::new();
+        b.set_null(665)
+            .set_aggregates(666, vec![crate::register::user_data(address, name, &secrets, &groups, c)])
+            .set_aggregates(667, vec![crate::register::internal_group_data(&groups.user, (&admin.key, admin.version), c, Some(&admin_group))]);
+        let ns = self.rest().mail_namespace().to_string();
+        let out = self.call(Method::Post, &ns, "useraccountservice", 663, Some(1664), b).await?.ok_or_else(|| Error::malformed("empty user account response"))?;
+        let created = CreatedUser { user_id: out.string(1666), user_group: out.string(1667), recovery_code: secrets.recovery_code() };
+        keys.create_identity_key(&created.user_group, &created.user_group).await?;
+        Ok(created)
+    }
+
+    /// Deactivates a user, or restores one (`DELETE userservice`).
+    pub async fn set_user_deleted(&self, user_id: &str, deleted: bool) -> Result<()> {
+        let mut b = Entity::new();
+        b.set_bool(406, !deleted).set_null(879).set_refs(407, &[user_id.to_string()]);
+        self.call(Method::Delete, "sys", "userservice", 404, None, b).await.map(|_| ())
+    }
+
+    /// Adds a user to a group (`POST membershipservice`): the group key wrapped
+    /// with the user's group key, both through admin-encrypted keys. Making a
+    /// user an administrator is adding them to the admin group.
+    pub async fn add_membership(&self, user_id: &str, user_group: &str, group: &str) -> Result<()> {
+        let keys = self.entities.keys();
+        let ugk = keys.current_group_key(user_group).await?;
+        let gk = keys.current_group_key(group).await?;
+        let mut b = Entity::new();
+        b.set_bytes(507, &wrap_key(&ugk.key, &gk.key)).set_number(2276, ugk.version as i64).set_number(2277, gk.version as i64).set_refs(508, &[user_id.to_string()]).set_refs(509, &[group.to_string()]);
+        self.call(Method::Post, "sys", "membershipservice", 505, None, b).await.map(|_| ())
+    }
+
+    /// Removes a user from a group (`DELETE membershipservice`).
+    pub async fn remove_membership(&self, user_id: &str, group: &str) -> Result<()> {
+        let mut b = Entity::new();
+        b.set_refs(869, &[user_id.to_string()]).set_refs(870, &[group.to_string()]);
+        self.call(Method::Delete, "sys", "membershipservice", 867, None, b).await.map(|_| ())
     }
 
     /// Deletes a shared mailbox, or restores a deleted one (§11.14).

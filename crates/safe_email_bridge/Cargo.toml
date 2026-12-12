@@ -25,6 +25,7 @@ hmac.workspace = true
 httpdate.workspace = true
 lz4_flex.workspace = true
 ml-kem.workspace = true
+num-bigint.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
 regex.workspace = true

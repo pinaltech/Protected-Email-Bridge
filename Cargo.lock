@@ -3893,6 +3893,7 @@ dependencies = [
  "lz4_flex",
  "mail-parser",
  "ml-kem",
+ "num-bigint 0.5.1",
  "percent-encoding",
  "quoted_printable",
  "rand 0.10.4",

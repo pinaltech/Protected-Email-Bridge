@@ -27,12 +27,13 @@ struct Fixture {
     ugk: AesKey,
     mk: AesKey,
     ak: AesKey,
+    ck: AesKey,
 }
 
 fn fixture(user_extra: Value) -> Fixture {
     let stub = StubHttp::new();
-    let (pk, ugk, mk, ak) = (AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
-    let mut user = json!({"86": "U", "99": ["CUST"], "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5), membership_json("AG", &wrap_key(&ugk, &ak), 3, 0, 1)],
+    let (pk, ugk, mk, ak, ck) = (AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let mut user = json!({"86": "U", "99": ["CUST"], "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5), membership_json("AG", &wrap_key(&ugk, &ak), 3, 0, 1), membership_json("CG", &wrap_key(&ugk, &ck), 2, 0, 3)],
         "1210": [{"1207": "a", "1208": ["SESS"], "1209": ["SF"], "1416": null}], "638": [{"636": "p", "637": ["PL"]}]});
     if let (Some(u), Some(extra)) = (user.as_object_mut(), user_extra.as_object()) {
         u.extend(extra.clone());
@@ -40,7 +41,7 @@ fn fixture(user_extra: Value) -> Fixture {
     let wire = Entity::from_wire(user.clone()).unwrap();
     stub.on(Method::Get, "/rest/sys/user/U", move |_| json_response(user.clone()));
     let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &wire, &pk).unwrap()));
-    Fixture { stub, entities, ugk, mk, ak }
+    Fixture { stub, entities, ugk, mk, ak, ck }
 }
 
 #[tokio::test]
@@ -105,16 +106,18 @@ async fn shared_mailboxes_and_export_mode() {
     let f = fixture(json!({}));
     let created = record(&f.stub, Method::Post, "/rest/tutanota/mailgroupservice", json!({"1669": "0", "1670": ["SMG"]}));
     let deleted = record(&f.stub, Method::Delete, "/rest/tutanota/mailgroupservice", Value::Null);
+    let identities = record(&f.stub, Method::Post, "/rest/sys/identitykeyservice", Value::Null);
+    group_from_post(&f.stub, "SMG", created.clone(), "712");
     let manager = AccountManager::new(&f.entities);
     assert_eq!(manager.create_shared_mailbox("Team@example.org", "Team").await.unwrap(), "SMG");
     let b = last(&created);
     assert_eq!(b["709"], "team@example.org");
     let data = &b["712"][0];
     let gk = unwrap_key(&f.ak, &b64_decode(data["646"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
-    let info_sk = unwrap_key(&f.ak, &b64_decode(data["647"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+    let info_sk = unwrap_key(&f.ck, &b64_decode(data["647"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
     assert_eq!(decrypt_bytes(&info_sk, &b64_decode(b["710"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), b"Team");
     unwrap_key(&gk, &b64_decode(b["711"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
-    assert_eq!((data["1415"].as_str(), data["874"].clone()), (Some("3"), json!(["AG"])));
+    assert_eq!((data["1415"].as_str(), data["1416"].as_str(), data["874"].clone()), (Some("3"), Some("2"), json!(["AG"])));
     let pair = crate::keys::pairs::AsymmetricKeyPair::decrypt(
         &Entity::new().with(2144, data["1342"].clone()).with(2145, data["1343"].clone()).with(2146, data["1344"].clone()).with(2147, data["1345"].clone()),
         &gk,
@@ -122,6 +125,10 @@ async fn shared_mailboxes_and_export_mode() {
     )
     .unwrap();
     assert!(pair.public_keys().is_pq());
+    // The shared mailbox's identity key is encrypted with the admin key (§8.11.6).
+    let identity = &last(&identities)["2601"][0];
+    assert_eq!(identity["2578"], "3");
+    decrypt_bytes(&f.ak, &b64_decode(identity["2580"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
     manager.delete_shared_mailbox("SMG", false).await.unwrap();
     assert_eq!(last(&deleted)["716"], json!(["SMG"]));
 
@@ -322,6 +329,50 @@ async fn inbox_processing_authenticates_and_applies_rules() {
     assert_eq!(unwrap_key(&f.mk, &b64_decode(datum["1811"][0]["2042"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), sk);
     assert_eq!(last(&processed)["1766"], "MG");
     assert_eq!(last(&labels)["1507"], json!([["SETS", "L"]]));
+}
+
+/// Serves a group created by a service call from the posted internal group
+/// data (`data_attr`), as the server would after creating it.
+fn group_from_post(stub: &StubHttp, group: &str, posted: crate::rest::stub::Store, data_attr: &'static str) {
+    let id = group.to_string();
+    stub.on(Method::Get, &format!("/rest/sys/group/{group}"), move |_| {
+        let d = last(&posted)[data_attr][0].clone();
+        json_response(json!({"7": id, "2271": "0", "224": ["AG"], "11": d["646"], "2270": d["1415"],
+            "13": [{"1": "p", "2": null, "3": null, "2144": d["1342"], "2145": d["1343"], "2146": d["1344"], "2147": d["1345"], "2589": []}]}))
+    });
+}
+
+#[tokio::test]
+async fn administrators_create_users_and_memberships() {
+    let f = fixture(json!({}));
+    let created = record(&f.stub, Method::Post, "/rest/tutanota/useraccountservice", json!({"1665": "0", "1666": "NU", "1667": "NUG"}));
+    let identities = record(&f.stub, Method::Post, "/rest/sys/identitykeyservice", Value::Null);
+    group_from_post(&f.stub, "NUG", created.clone(), "667");
+    let manager = AccountManager::new(&f.entities);
+    let user = manager.create_user("Bo@example.org", "Bo", "pw").await.unwrap();
+    assert_eq!((user.user_id.as_str(), user.user_group.as_str(), user.recovery_code.len()), ("NU", "NUG", 64));
+    let b = last(&created);
+    let (u, g) = (&b["666"][0], &b["667"][0]);
+    let pk = crate::crypto::kdf::passphrase_key(crate::crypto::kdf::KdfType::Argon2id, "pw", &b64_decode(u["626"].as_str().unwrap()).unwrap()).unwrap();
+    let new_ugk = unwrap_key(&pk, &b64_decode(u["629"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+    assert_eq!(unwrap_key(&f.ak, &b64_decode(g["646"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), new_ugk, "the admin can read the new user's key");
+    assert_eq!(unwrap_key(&new_ugk, &b64_decode(u["630"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), f.ck, "the user gets the existing customer key");
+    assert_eq!((u["1426"].as_str(), g["874"].clone()), (Some("2"), json!(["AG"])));
+    let info_sk = unwrap_key(&f.ck, &b64_decode(g["647"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+    assert_eq!(decrypt_bytes(&info_sk, &b64_decode(u["625"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), b"Bo");
+    assert_eq!(last(&identities)["2601"][0]["2578"], "0", "the user's identity key is under their own key");
+
+    let added = record(&f.stub, Method::Post, "/rest/sys/membershipservice", Value::Null);
+    manager.add_membership("NU", "NUG", "AG").await.unwrap();
+    let m = last(&added);
+    assert_eq!(unwrap_key(&new_ugk, &b64_decode(m["507"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), f.ak);
+    assert_eq!((m["2276"].as_str(), m["2277"].as_str(), m["508"].clone()), (Some("0"), Some("3"), json!(["NU"])));
+    let removed = record(&f.stub, Method::Delete, "/rest/sys/membershipservice", Value::Null);
+    manager.remove_membership("NU", "AG").await.unwrap();
+    assert_eq!(last(&removed)["870"], json!(["AG"]));
+    let users = record(&f.stub, Method::Delete, "/rest/sys/userservice", Value::Null);
+    manager.set_user_deleted("NU", true).await.unwrap();
+    assert_eq!((last(&users)["406"].as_str(), last(&users)["407"].clone()), (Some("0"), json!(["NU"])));
 }
 
 /// A plain received mail that needs no processing.
