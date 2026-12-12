@@ -93,9 +93,12 @@ any type of Appendix C; the items below have no dedicated API yet.
 * The encryption-auth status needs `GatewaySettings::system_sender_address` (a
   deployment constant) for non-confidential hybrid mail; without it the status is
   left undecided.
-* Inbox processing runs no client spam classifier (§11.11 step 3); the feature
-  vector is sent empty.
-* Account registration (§8.11).
+* Inbox processing runs no client spam classifier (§11.11 step 3 leaves the
+  model implementation-defined); the feature vector is sent empty.
+* Account registration (§8.11): the section is a summary. The captcha and
+  time-lock puzzle are not specified, and several fields of {M}#648 and
+  {M}#622 (the "account group key", "code", how the name is encrypted) are not
+  described; a wrong guess would create a broken account on the service.
 * Client-side IMAP migration from other providers (§12.4): it needs an IMAP
   client (TLS, XOAUTH2, Gmail labels, QRESYNC) and progress bookkeeping; the
   server-delegated migration in `migration`, where the service connects to the
@@ -119,8 +122,9 @@ any type of Appendix C; the items below have no dedicated API yet.
   list's photos list but no service that creates the file); existing photos
   are read.
 * Notes and tasks: §16.2 defines no such types.
-* Counters, telemetry, billing and administration services (§18); client-local
-  storage (§19, informative).
+* Counters (beyond reading them), telemetry, billing and administration
+  services (§18 lists them without describing them); client-local storage (§19,
+  informative).
 * **IMAP extensions.** No UIDPLUS (see APPEND below; `APPENDUID` and `COPYUID`
   are still sent when known, and `UID EXPUNGE` works), CONDSTORE/QRESYNC,
   SPECIAL-USE in capabilities (the attributes are sent), LIST-EXTENDED,
@@ -132,8 +136,8 @@ any type of Appendix C; the items below have no dedicated API yet.
   no starred state: `\Flagged` and keywords are local, as are `\Answered` and
   `$Forwarded` set by the client (the service sets the reply type itself).
   APPEND answers without a UID when the import is not processed within
-  `GatewaySettings::import_wait`; the mail then arrives through sync. A
-  front-end must therefore not advertise UIDPLUS (RFC 4315). File imports carry
+  `GatewaySettings::import_wait`; the mail then arrives through sync, which is
+  why the IMAP server does not advertise UIDPLUS (RFC 4315). File imports carry
   no source ID, so the UID cannot be matched up later.
 * **Gateway sending.** Mail to any recipient without public keys is sent
   non-confidentially (the server renders it, §12.2), unless
