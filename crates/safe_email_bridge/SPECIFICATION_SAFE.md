@@ -987,7 +987,50 @@ Key pair versions and signature types MUST fit in one byte.
 
 #### 7.9.3 Key Verification
 
-Clients maintain a local trust database of recipients' identity keys, populated either **manually** (user compares a fingerprint text or scans a QR payload) or by **trust-on-first-use**. When loading a recipient's encryption public key, the client fetches the identity key, verifies the signature on the public key and compares against the trust database. A mismatch MUST block sending to that recipient (the send operation reports the list of mismatching addresses). Verification states: Appendix A.14.
+Clients maintain a **local trust database** that maps a mail address to (identity public key, identity key version, source of trust). The source of trust is *manual* (the user verified a fingerprint) or *trust-on-first-use* (TOFU). The database never leaves the device. Clients that cannot keep one report "not supported" (Appendix A.14) and skip the checks below.
+
+**Looking up an identity key** for a mail address:
+
+1. The system sender address has no identity key; treat it as "none" without a request.
+2. If the trust database has an entry for the address, use it.
+3. Otherwise `GET /rest/sys/identitykeyservice` with `_body` = (sys#2590): identifier type `0` (mail address), the address, and version null. 404 means none. On success, store the key with source TOFU and use it.
+
+**Verifying a recipient's public encryption key** (sys#412, possibly carrying a signature [2611]):
+
+| Situation | Result |
+|---|---|
+| Identifier is not a mail address | not supported, accept the key |
+| No identity key known, key **unsigned** | "no entry", accept |
+| No identity key known, key **signed** | **mismatch** |
+| Identity key known, key **unsigned** | **mismatch** |
+| Identity key known, signature (§7.9.2) valid | "verified manual" or "verified TOFU", per the entry's source |
+| Identity key known, signature invalid | **mismatch** |
+
+A mismatch MUST block sending to that recipient (the send fails, listing the affected addresses; §11.8) and MUST block sharing invitations to them.
+
+**Fingerprint.**
+
+```
+fingerprint = lower-case-hex( SHA256( uint8(identityKeyVersion) ‖ uint8(keyType) ‖ publicKey(32 bytes) ) )
+```
+
+`keyType` is `0` (Ed25519). The result is 64 hexadecimal characters. Clients display it in groups of 4 characters, 8 groups per line, together with the key version.
+
+**A user's own fingerprint** is computed from the identity key pair on their own group record (§7.9.1). Before use, the client verifies that key's MAC [2581] with purpose *public identity key* (§7.9.4), using the group key of the MAC's tagging key version.
+
+**QR code.** The QR code encodes the UTF-8 JSON text
+
+```json
+{"mailAddress":"<own address>","fingerprint":"<64 lower-case hex chars>"}
+```
+
+The scanning client:
+
+1. Parses the JSON. If either field is missing, or the address is not a valid address after trimming and lower-casing, the result is *malformed* (Appendix A.14, QR result 1).
+2. Looks up the identity key for that address as above. If there is none, the result is *address not found* (QR result 2).
+3. Compares the scanned fingerprint with the computed one as an exact string. If they are equal, the result is *OK* (QR result 0) and the entry is stored with source **manual**. Otherwise the result is *fingerprint mismatch* (QR result 3).
+
+**Manual text comparison.** The user compares the displayed fingerprint out of band and confirms; the client then stores the entry with source manual. Users MAY remove an entry ("untrust"). If a mismatch was reported for an address, the user MAY accept the new key, which replaces the entry.
 
 #### 7.9.4 Key MACs
 
@@ -1404,17 +1447,137 @@ External login:
 2. `POST /rest/sys/sessionservice` with user [1218] = user ID, auth verifier `B64URL(AV)`, auth token [1217] = `B64URL(SHA256(salt))`, optional access key.
 3. Continue with §8.5. On session resumption, verify that the user's *external auth info* "latest salt hash" equals `SHA256(salt)` from the link; otherwise the link is outdated → error 471.
 
-### 8.11 Account Registration *(summary)*
+### 8.11 Account Registration
 
-1. Optionally solve a registration captcha / time-lock puzzle (`GET/POST /rest/sys/registrationcaptchaservice`, `GET /rest/sys/timelockcaptchaservice`) and obtain an auth token via `/rest/sys/registrationservice`.
-2. Check address availability (`GET /rest/sys/multiplemailaddressavailabilityservice`).
-3. `GET /rest/sys/systemkeysservice` → system administrator public key(s) and version.
-4. Generate AES-256 keys (version 0) for the user, admin and customer groups, PQ key pairs for each, session keys for group infos, accounting info and server properties, a recovery code, and Argon2id passphrase key.
-5. `POST /rest/{M}/customeraccountservice` with *customer account create data* ({M}#648), which contains, among others: user data ({M}#622: mail address, encrypted name, salt, verifier `AV`, `PK(UGK)`, user-encrypted customer/mail/contact/file group keys, recovery code material, KDF version), three *internal group data* ({M}#642: public keys, group-key-encrypted private keys, admin-encrypted group key, owner-encrypted group-info session key, versions), the admin key wrapped with the user key, the accounting-info session key wrapped with the admin key **and** encrypted with the system administrator's RSA public key, and the server-properties session key wrapped with the admin key.
+#### 8.11.1 Anti-Abuse Steps
 
-Additional users and mail groups are created with `/rest/{M}/useraccountservice` and `/rest/{M}/mailgroupservice` using analogous key material.
+1. **Signup token.** Each device creates `B64(6 random bytes)` once, persists it, and sends it in every registration request.
+2. **Time-lock puzzle.** `GET /rest/sys/timelockcaptchaservice` with `_body` = (sys#2629):
+   * the signup token;
+   * device info (sys#2641: whether the browser appears to be automated);
+   * optionally, the time in milliseconds the device needed to solve a calibration puzzle.
 
----
+   The response (sys#2632) contains three decimal strings: base *b*, difficulty *d* and modulus *n*. The solution is
+
+   ```
+   x = b; repeat d times: x = x² mod n;   solution = decimal(x)
+   ```
+
+   (Informative: the reference client calibrates with *d* = 50 000 on a fixed 1024-bit modulus, and runs the puzzle in the background while the user fills in the form.)
+3. **Address availability.** `GET /rest/sys/multiplemailaddressavailabilityservice` with (sys#2030): the addresses as string wrappers, and the signup token. The response (sys#2033) has one (address, available) pair per address.
+4. **Registration captcha.** `GET /rest/sys/registrationcaptchaservice` with (sys#1479):
+
+   | Field | Value |
+   |---|---|
+   | mail address | the address being registered |
+   | signup token | from step 1 |
+   | paid subscription selected | boolean |
+   | business use selected | boolean |
+   | time-lock challenge solution | from step 2 |
+   | language | BCP 47 tag |
+   | is automated browser | boolean |
+   | campaign token | optional |
+   | ad attribution | optional (attribution ID and type; on iOS, the App Store attribution token with type `0`) |
+
+   The response (sys#678) contains a **token** and, if a human check is required, a visual and an audio challenge (sys#2619: challenge bytes and a description).
+   * Without challenges, the token is the **auth token**.
+   * With challenges, the user reads a clock from an image, or hears a time. The answer is normalised to `HH:MM`, with the hour taken modulo 12 and both parts zero-padded. The client sends `POST /rest/sys/registrationcaptchaservice` with (sys#674): the token and the answer in the field for the visual **or** the audio challenge. A 200 response makes the token the auth token.
+   * Errors: **473** wrong answer (get a new captcha); **471** the time-lock solution or token expired (redo step 2); **470** registration refused.
+5. The older `/rest/sys/registrationservice` (state, source → auth token) is not used by current clients.
+
+#### 8.11.2 Key Generation
+
+All of the following keys are fresh and at **version 0**:
+
+* AES-256 group keys for the **user** (`UGK`), **admin** (`AGK`), **customer** (`CGK`), **mail** (`MGK`), **contact** (`CoGK`) and **file** (`FGK`) groups.
+* One **PQ key pair** each for the user, admin and customer groups (§7.8.1). The mail, contact and file groups get none; the user group's key pair also serves the personal mailbox.
+* Random AES-256 session keys for:
+  * the user, admin and customer group infos;
+  * the mail, contact and file group infos;
+  * the accounting info and the customer server properties;
+  * the mail-account properties, the mailbox, the contact list and the file system.
+* A recovery code `R` (§8.9).
+* A 16-byte salt and `PK = Argon2id(password, salt)`.
+
+#### 8.11.3 Customer Account Creation
+
+`POST /rest/{M}/customeraccountservice` with (`{M}`#648):
+
+| Field | Value |
+|---|---|
+| auth token [650] | from §8.11.1 |
+| date [651] | null (test systems only) |
+| lang [652] | UI language code |
+| code [873] | registration or partner code, or `""` |
+| app [1511] | Appendix A.66 |
+| user-encrypted admin group key [654] | `UGK(AGK)` |
+| user-encrypted account group key [655], account group key version [1421] | empty bytes and `"0"` (reserved) |
+| admin-encrypted accounting-info session key [659] | `AGK(accounting-info SK)` |
+| system-admin-public-encrypted accounting-info session key [660], system admin public key version [1422], protocol version [1355] | the accounting-info SK, RSA-OAEP-encrypted (§7.8.2) to the system administrator's RSA public key from `GET /rest/sys/systemkeysservice` (sys#301), with protocol `0`. If the system has no RSA key, registration is not possible with this protocol version. |
+| admin-encrypted customer-server-properties session key [661] | `AGK(server-properties SK)` |
+| user data [653] | *user account user data*, below |
+| user group data [656], admin group data [657], customer group data [658] | *internal group data*, below, built from the respective group key, group-info SK and key pair |
+
+**Internal group data** (`{M}`#642) for group *G* with key `GK`:
+
+| Field | Value |
+|---|---|
+| public ECC key [1342], public ML-KEM key [1344] | G's PQ public keys (encoding §7.8.3) |
+| group-encrypted private ECC key [1343], group-encrypted private ML-KEM key [1345] | the private keys, encrypted (v1) with `GK` |
+| RSA fields [644], [645] | null |
+| admin-encrypted group key [646], admin key version [1415] | `AGK(GK)`. For the admin group itself this is `AGK(AGK)`. |
+| owner-encrypted group-info session key [647], owner key version [1416] | `CGK(groupInfoSK)` |
+| admin group [874] | null at registration (the server assigns the new admin group) |
+
+**User account user data** (`{M}`#622):
+
+| Field | Value |
+|---|---|
+| mail address [624] | the address being registered |
+| encrypted name [625] | `v1(userGroupInfoSK, UTF8(name))`; the name is `""` at signup |
+| salt [626], KDF version [1322] | the salt and `1` (Argon2id) |
+| verifier [627] | `AV = SHA256(PK)`, raw |
+| password-encrypted user group key [629] | `PK(UGK)` |
+| user-encrypted customer / mail / contact / file group keys [630]–[633] | `UGK(CGK)`, `UGK(MGK)`, `UGK(CoGK)`, `UGK(FGK)` |
+| user-encrypted entropy [634] | `v1(UGK, 32 random bytes)` |
+| user-encrypted mail-account properties session key [635] | wrapped with `UGK` |
+| mail-encrypted mailbox session key [636] | `MGK(mailboxSK)` |
+| contact-encrypted contact-list session key [637] | `CoGK(contactListSK)` |
+| file-encrypted file-system session key [638] | `FGK(fileSystemSK)` |
+| customer-encrypted mail / contact / file group-info session keys [639]–[641], customer key version [1426] | each wrapped with `CGK` |
+| recovery code [892]–[894] | `UGK(R)`, `R(UGK)` and `SHA256(R)` |
+
+The response has no body.
+
+#### 8.11.4 After Creation
+
+1. Log in (§8.2) with a **temporary** session (no access key).
+2. Create the user's **identity key pair** (§8.11.5) for the user group, signing the version-0 user key pair.
+3. Show the recovery code (64 hex characters) to the user.
+4. For paid plans, continue with §18.2.
+
+#### 8.11.5 Creating an Identity Key Pair
+
+For group *G*, run by a member of G or an administrator:
+
+1. If G already has an identity key pair, stop.
+2. Generate an Ed25519 key pair; the identity key version is 0.
+3. Let `GK` be G's current key (through membership or the admin-encrypted key). The *encrypting key* is `GK`, except for shared mailboxes created by an administrator, where it is the administrator's current `AGK`.
+4. `POST /rest/sys/identitykeyservice` with (sys#2599):
+   * identity key pair [2601] (sys#2575): identity key version `0`; encrypting key version; private key = `v1(encrypting key, raw Ed25519 private key bytes)`; public key; public-key MAC = MAC with purpose *public identity key* (§7.9.4), trusted key `GK`, binding (G, GK version, 0), tagging group G, tagged key version `0`, tagging key version = GK version;
+   * signatures [2602]: one public-key signature (§7.9.2) over G's **current** key pair, plus one over **each former** key pair (§7.2.4).
+
+   A group with an RSA-only key pair MUST first be given an X25519 key pair, making it an RSA+X25519 pair, before signing.
+
+Rollouts `0` and `1` (Appendix A.17) ask clients to do this for existing users and shared mailboxes. The shared-mailbox case requires an administrator.
+
+#### 8.11.6 Additional Users and Shared Mailboxes (Administrators)
+
+* **New user**: build key material as in §8.11.2 for the user, mail, contact and file groups only. The admin and customer keys are the existing current `AGK` and `CGK`, at their versions. Send `POST /rest/{M}/useraccountservice` with (`{M}`#663): date null, user data as above (with the real name), and internal group data for the user group, whose admin group [874] = the customer's admin group. The response (`{M}`#1664) returns the user ID and the user group ID. Then create the identity key pair (§8.11.5).
+* **Shared mailbox**: generate `MGK`, a PQ key pair, a group-info SK and a mailbox SK. Send `POST /rest/{M}/mailgroupservice` with (`{M}`#707): mail address, `v1(groupInfoSK, name)`, `MGK(mailboxSK)`, and internal group data (admin group = the admin group). The response (`{M}`#1668) returns the group. Then create the identity key with encrypting key = `AGK`.
+* **Deactivate or restore**: user `DELETE /rest/sys/userservice` (sys#404: user, restore flag); shared mailbox `DELETE /rest/{M}/mailgroupservice` (`{M}`#713: group, restore flag).
+* **Group membership**: add `POST /rest/sys/membershipservice` (sys#505): user, group, `UGK_user(GK)` (both keys obtained through admin-encrypted keys) and both versions. Remove with `DELETE` (sys#867). Making a user an administrator means adding them to the admin group.
+* **Reset another user's password**: §8.8.
 
 ## 9. Real-Time Event Channel (WebSocket)
 
@@ -1768,12 +1931,78 @@ On receipt the server stores the mail with a bucket key and sets "process needed
    * Condition types (Appendix A.30) with value semantics: address conditions match if any relevant address (lower-cased) equals the value, or—if the value is a bare domain name—its domain equals the value, or—if the value has the form `/pattern/flags`—the ECMAScript regular expression matches. FROM also considers the different-envelope-sender. Contains conditions (subject, headers) match on substring or regular expression. Attachment conditions test presence of attachments.
    * Action types (Appendix A.31): move to folder, apply label, mark read, exclude from spam filter.
    Legacy *inbox rules* ({M}#573) on the mail-account properties use a single (type, value, target folder).
-3. Optionally computes a client-side spam classification (feature vector over subject/body/headers; implementation-defined model) and decides a target folder.
+3. Decides whether to run the client-side spam classifier and computes the feature vectors (§11.11.1). The vectors are always computed and uploaded, even when no prediction is made.
 4. Calls `POST /rest/{M}/processinboxservice` ({M}#1764) with the mail group and up to 50 *process inbox data* per call ({M}#1756): mail ID, target folder, classifier type, the feature vectors encrypted (v1) with a fresh session key that is wrapped with the current mail group key, and the instance session keys of the mail (from step 1). Clients MAY additionally upload training data (`populateclientspamtrainingdataservice`) and classification results (`clientclassifierresultservice`).
 
 The server then moves the mail, clears "process needed" and sets the processing state.
 
 Server-side spam lists (whitelist/blacklist/discard rules on the customer server properties, Appendix A.32) are managed by administrators and evaluated by the server.
+
+#### 11.11.1 Client Spam Classification
+
+The **wire format** of the feature vectors and the **decision procedure** below are normative, because the server stores the vectors for later training. The neural model is informative: any classifier consuming the same input is acceptable.
+
+**Decision procedure.** Evaluate in order:
+
+1. If the mail's phishing status is *suspicious*, move it to SPAM.
+2. Read the server classification data [1814]: entries `isSpam,classifierId` separated by `:`. If the **first** classifier ID is `5` (customer spam rules) or `22`, keep the server's decision.
+3. If the sender address is one of the user's own addresses (primary, aliases, shared mailboxes):
+   * encryption auth status = 1 **and** mail auth status = 0 → move to INBOX;
+   * otherwise → move to SPAM (spoofed).
+4. If the sender is a known contact and the mail auth status is 0, or the mail is an authenticated confidential mail from the operator's team or system address → move to INBOX.
+5. If the mailbox's spam filter behaviour (mailbox properties [2256]) is `1` (strict) and the mail auth status ≠ 0 → move to SPAM.
+6. If the first server classifier ID is in the trusted set {2, 4, 5, 6, 8, 14, 22, 23, 26, 27, 28, 34} → keep the server's decision.
+7. Otherwise **predict**. Spam moves an INBOX mail to SPAM; ham moves a SPAM mail to INBOX.
+
+A move in step 1, 3, 4, 5 or 7 sets classifier type `20` (Appendix A.67). Inbox rules (step 2 of §11.11) are then evaluated only if the target is INBOX or a prediction was made. A rule's actions apply if any of these hold:
+
+* the rule excludes the mail from the spam filter;
+* the current target is INBOX;
+* the rule itself moves to SPAM.
+
+If the rule changes the target, the classifier type becomes `21`.
+
+**Feature extraction.**
+
+1. Text = trim(`subject + "\n" + bodyText`), or a single space if that is empty.
+2. Pre-process:
+   1. strip HTML to text;
+   2. replace dates with ` TDATE `;
+   3. replace URLs `(https?|ftp)://host/...` with ` TURL<host> `;
+   4. replace e-mail addresses with ` TEMAIL `;
+   5. replace Bitcoin addresses with ` TBITCOIN `;
+   6. replace 16-digit card numbers with ` TCREDITCARD `;
+   7. replace other digit runs with ` TNUMBER `;
+   8. replace runs of `!@#$%^&*()[]<>+\`_=\{}"':;?/,-.~` with ` TSPECIALCHAR `;
+   9. collapse whitespace before newlines.
+
+   If pre-processing fails, use `""`.
+3. Append `"\n" + sender + "\n" + to + "\n" + cc + "\n" + bcc + "\n" + authToken`. Each address list is `"<name> <address>"` joined by spaces. The auth token is `TAUTHENTICATED`, `THARDFAIL`, `TSOFTFAIL`, `TINVALIDMAILFROM`, `TMISSINGMAILFROM` or empty, for mail auth status 0–4.
+4. **Tokenise**: split on whitespace and on `. , : ; ! ? & " < > - + = ( ) [ ] { } / \ ^ _ \` ~ | @`. Strip leading and trailing apostrophes, lower-case, and drop empty tokens.
+5. **Hash**: bucket = `FarmHash-Fingerprint64(UTF8(token)) mod 2048`. This is the function behind TensorFlow's "string to hash bucket fast" operation.
+6. **Mail vector** (2048 entries): occurrence count per bucket, capped at **31**.
+7. **Server vector** (256 entries): for each server tuple `(isSpam, c)`, set entry `2c` to isSpam and entry `2c+1` to 1. Model input = mail vector ‖ server vector (2304 values).
+
+**Compressed vector encoding.** Each non-zero entry is one 16-bit little-endian word:
+
+```
+word = (index & 0x7FF) << 5 | (min(value, 31) & 0x1F)
+```
+
+The words appear in ascending index order.
+
+* *Legacy vector* = the compressed mail vector.
+* *Vector with server classifiers* = `uint16le(byte length of compressed mail vector) ‖ compressed mail vector ‖ compressed server vector`.
+
+Both are encrypted with `v1(SK, …)`, where `SK` is fresh and wrapped with the current mail group key (§11.11 step 4).
+
+**Training data.** The mailbox holds *client spam training data* records (`{M}`#1736). Each record's element ID equals the mail's element ID; it carries confidence [1744], spam decision [1745] (Appendix A.32: 1 ham, 2 spam) and the encrypted vectors. The mailbox also holds a *modified-training-data index* (`{M}`#1747), which lists the element IDs of records the server changed when the user moved mails; use it for incremental retraining.
+
+Missing records are created with `POST /rest/{M}/populateclientspamtrainingdataservice` (`{M}`#1778): mail owner group, then per mail (`{M}`#1770) the mail ID, isSpam (the mail is in SPAM), confidence (`"1"`), the encrypted vectors and the wrapped vector SK. The reference client does this for mails of the last **90 days** in folders of kind CUSTOM, INBOX, SENT, ARCHIVE and SPAM. Confidence ≥ 4 marks explicit user moves.
+
+*(Informative)* Reference model: dense 16 ReLU → 16 ReLU → 16 ReLU → 1 sigmoid, trained with Adam and binary cross-entropy, 16 epochs (8 for incremental updates) at batch size 32, on at most 1000 recent records per class. Decision threshold = `clamp(0.65 − 0.1·log10(10·ham/spam), 0.55, 0.75)`.
+
+`POST /rest/{M}/clientclassifierresultservice` (mails, prediction-made flag) is defined but not used by the reference client.
 
 ### 11.12 Phishing Markers
 
@@ -1792,7 +2021,56 @@ Each mail references a *conversation entry* ({M}#84) in a per-conversation list:
 * **Aliases**: `GET/POST/DELETE /rest/sys/mailaddressaliasservice`; primary address change: `PUT /rest/{M}/changeprimaryaddressservice`.
 * **Shared mailboxes**: `POST/DELETE /rest/{M}/mailgroupservice`.
 
-### 11.15 Mail Export Token
+### 11.15 Signature Rendering
+
+**Selecting the signature.** The mail-account properties hold one setting for new mails [472] and one for replies and forwards [2279]. If the reply setting is null, use the new-mail setting. Each setting is a type (Appendix A.34) plus, for type CUSTOM, a reference [2280]/[2281] to a *custom signature* (`{M}`#2257: encrypted name, encrypted HTML value) in the list [2282].
+
+| Type | Content |
+|---|---|
+| 0 default | the client's own localised default text (implementation-defined) |
+| 1 custom | the referenced custom signature's HTML |
+| 2 none | no signature |
+| 3 company | the company template, filled in (below) |
+
+**Company signature.**
+
+* The template is the *company e-mail signature template* (sys#2993) referenced by the customer group root (sys#3018 [3024]). Its HTML [3002] is stored **unencrypted**.
+* Placeholders `{name}`, `{role}`, `{department}`, `{address}`, `{email}`, `{phoneNumber}`, `{mobileNumber}`, `{custom1}` and `{custom2}` are replaced by the trimmed values of the user's *company signature values* (mail-account properties [2283], `{M}`#2268). Missing values become `""`.
+* The result is HTML-sanitised; external content is allowed.
+* If there is no template, or the user has no values, there is no company signature.
+* Administrators create the template with `POST /rest/sys/companyemailsignaturemanagementservice` (sys#3009: a template transfer aggregate owned by the customer group, instance-key mode), which returns its ID. They change it by PATCHing the template and delete it with `DELETE` (empty body).
+
+**Embedding.** The signature HTML is wrapped as
+
+```html
+<div data-<V>-email-signature="<signature name>"> …signature HTML… </div>
+```
+
+`<V>` is a fixed, deployment-wide marker string, and `<Q>` (below) a fixed, deployment-wide class name for quoted blocks. Line breaks are `<br>`.
+
+* *New draft*: body = `<br>` + wrapped signature + (`<br><br><br>` + quoted content, if any). External users get no signature.
+* *Changing the signature* in an existing draft:
+  1. Find the first wrapper element that is not inside a quoted block (a `blockquote` with class `<Q>`). Replace its HTML and name attribute, and remove any further wrappers.
+  2. If there is none, insert `<br>` + wrapper + `<br><br>` before the quote header line (`<div data-<V>-quote-info-line="true">`).
+  3. If that is absent too, append `<br>` + wrapper.
+
+These markers matter only between clients of the same deployment; recipients see ordinary HTML.
+
+### 11.16 Finding a Mail by Message-ID
+
+The server provides **no** lookup by Message-ID.
+
+* **Replying or forwarding** does not need one. Pass the original Message-ID in the draft (§11.7); the server threads the new mail.
+* **Thread navigation**: mail → conversation entry [117] → the entry's list. That list holds every entry of the conversation, each with its Message-ID [121] (plaintext) and mail [124]. `GET /rest/{M}/resolveconversationsservice` turns conversation list IDs into mail IDs.
+* **Arbitrary lookup** (for example an IMAP gateway resolving `In-Reply-To`): the client MUST build its own local index, Message-ID → mail ID, from:
+  * the `Message-ID` header in decrypted mail headers ([1272]) of received and imported mails;
+  * the Message-ID returned when sending (§11.8);
+  * conversation entries;
+  * for migrated mails, the imported-mail records (`{M}`#1873), which carry Message-ID and source ID.
+
+  The index is updated from CREATE events, and can be seeded by range-reading folders.
+
+### 11.17 Mail Export Token
 
 Bulk export clients obtain `POST /rest/{M}/mailexporttokenservice` → token, then pass header `mailExportToken: <token>` on export-related reads (mail, details, attachments). On 403 a new token is requested. Requests in this mode SHOULD be configured to fail rather than suspend on rate limiting.
 
@@ -1832,7 +2110,7 @@ A client importing from an external IMAP server MUST behave as follows.
 **Connection**
 
 * Implicit TLS on port **993** (default), or plain/STARTTLS on port **143** when configured; certificate validation against the system trust store plus an optional user-supplied certificate; users MAY explicitly disable certificate validation for a configuration (stored as a flag).
-* Authentication: `LOGIN`/`AUTHENTICATE PLAIN` with username/password, or **`AUTHENTICATE XOAUTH2`** with an OAuth 2.0 access token when the provider requires it. OAuth client configuration (authorisation/token endpoints, client ID, scopes, redirect URI `http://localhost/`) is obtained from `GET /rest/{M}/mailboxmigrationoauthconfigservice`.
+* Authentication: `LOGIN`/`AUTHENTICATE PLAIN` with username/password, or **`AUTHENTICATE XOAUTH2`** with an OAuth 2.0 access token when the provider requires it. The OAuth client configuration (issuer, client ID, scopes, redirect URI) is **built into the client** (§12.4.1). The server only supplies a client *secret*, for client IDs registered by the operator: `GET /rest/{M}/mailboxmigrationoauthconfigservice` with (`{M}`#1969) client ID → (`{M}`#1972) client secret.
 * Well-known provider presets map domains to host/port (e.g. port 993 with TLS).
 
 **Mailbox discovery**
@@ -1852,6 +2130,46 @@ A client importing from an external IMAP server MUST behave as follows.
 **Alternative APIs**: for providers offering REST mail APIs (Gmail API, Microsoft Graph), the same logic applies using provider message IDs instead of UIDs (batches of 25 and 20 respectively), with provider rate limits honoured.
 
 **Server-delegated migration**: `POST /rest/{M}/imapservice` ({M}#1944) registers an IMAP account for server-side migration with an encrypted configuration ({M}#1866: host, port, username, password, TLS flag, certificate data, legacy OAuth token, all encrypted with a session key wrapped by the mail group key), the root import folder and sync label; `POST /rest/{M}/imapfolderservice` registers each source folder (encrypted path, special-use, should-sync, target mail set); `PUT /rest/{M}/imapservice` changes account/folder status (Appendix A.37/A.38) or postponement; `DELETE` removes them. Progress is visible in *mailbox migration sync state* records. User-level migrations are tracked via `POST/PUT/DELETE /rest/{M}/mailboxmigrationservice` and folder states via `mailboxmigrationfolderservice`.
+
+#### 12.4.1 Providers and Client-Driven Migration Setup
+
+**Provider codes** (field "provider" [2968] of a *user migration info*, sys#2959): `0` other (IMAP), `1` Microsoft (Outlook/Microsoft 365), `2` Google (Gmail).
+
+**Domain presets** (informative):
+
+| Provider | Typical domains | Fetch method | Authentication |
+|---|---|---|---|
+| Google | gmail.com, googlemail.com | Gmail REST API | OAuth 2.0. Issuer `https://accounts.google.com`; scope `https://www.googleapis.com/auth/gmail.readonly`; extra parameter `access_type=offline`; redirect `http://localhost/`; client secret required. |
+| Microsoft | outlook.*, hotmail.*, live.*, msn.com, … | Microsoft Graph | OAuth 2.0. Issuer `https://login.microsoftonline.com/common/v2.0`; scope `offline_access Mail.Read Mail.Read.Shared` (legacy IMAP scope: `offline_access https://outlook.office.com/IMAP.AccessAsUser.All`); redirect `https://login.microsoftonline.com/common/oauth2/nativeclient`; `response_mode=query`. |
+| Other | gmx.\*, web.de, posteo.\*, any | IMAP | Password. Host from presets (e.g. `imap.gmx.de`, `imap.web.de`, `posteo.de`) or user input; port 993. |
+
+OAuth uses the authorisation-code flow with **PKCE (S256)**. Independent implementations MUST register their own OAuth clients; the operator's client IDs and secrets are only for the operator's clients.
+
+**Mailbox special-use strings** stored in folder sync states: `\Inbox`, `\Sent`, `\Drafts`, `\Draft`, `\Trash`, `\Archive`, `\Junk`, `\All`, `\FLAGGED` (sic, upper case) and `\Important`.
+
+**Setting up a client-driven migration.** Encrypted transfer aggregates are sent in instance-key mode unless stated otherwise (§6.2).
+
+1. Optionally create a root import mail set: a **label** for Google, otherwise a **folder** (§11.2). Optionally create a sync label.
+2. `POST /rest/sys/usermigrationservice` with (sys#2979) a user migration info transfer aggregate:
+   * owner-encrypted session key (wrapped with the current UGK), owner key version and KDF nonce;
+   * provider code;
+   * credential: username, password, and/or OAuth token (access token, refresh token, expires-in, token type).
+
+   The response (sys#2982) returns the record ID.
+3. `POST /rest/{M}/mailboxmigrationservice` with (`{M}`#2237): that ID, plus a sync-state transfer aggregate (`{M}`#2137):
+   * owner group = mail group; session key wrapped with the current mail group key; nonce;
+   * postponed-until = now in ms;
+   * legacy provider = null;
+   * IMAP configuration, for provider 0: host, port, shared username/password, TLS flag, certificate-ignore flag, custom certificate;
+   * root import set and sync label.
+
+   The response returns the sync state ID.
+4. For each source folder, `POST /rest/{M}/mailboxmigrationfolderservice` with (`{M}`#2225): the sync state, should-sync, and a folder transfer aggregate (`{M}`#2111: owner group, wrapped session key, nonce, source ID = folder path or provider label ID, special-use string, target mail set or null).
+5. During synchronisation:
+   * PATCH each folder sync state's UIDNEXT, UIDVALIDITY and status;
+   * import messages with §12.5;
+   * change the overall status with `PUT /rest/{M}/mailboxmigrationservice` (`{M}`#2247): new account status and folder status (Appendix A.37/A.38), and optionally a new postponed-until in a transfer aggregate that re-uses the state's session key and nonce;
+   * remove with `DELETE`.
 
 ### 12.5 Importing Messages
 
@@ -1992,7 +2310,9 @@ The contact group's root instance is a *contact list* ({M}#153) with a contacts 
 
 ### 14.2 Contact Instance
 
-*Contact* ({M}#64), all fields encrypted: first/middle/last name, name suffix, phonetic names, nickname, title, company, department, role, comment, birthday (ISO `YYYY-MM-DD` or `--MM-DD`), pre-shared password (for external secure mail §11.10), and repeated aggregates each with type (Appendix A.45), custom type name and value: mail addresses, phone numbers, postal addresses, social IDs, custom dates, websites, relationships, messenger handles, pronouns (language + pronouns). Photo reference (file).
+*Contact* ({M}#64), all fields encrypted: first/middle/last name, name suffix, phonetic names, nickname, title, company, department, role, comment, birthday (ISO `YYYY-MM-DD` or `--MM-DD`), pre-shared password (for external secure mail §11.10), and repeated aggregates each with type (Appendix A.45), custom type name and value: mail addresses, phone numbers, postal addresses, social IDs, custom dates, websites, relationships, messenger handles, pronouns (language + pronouns).
+
+**Contact photos are not supported in this protocol version.** The photo reference [852] and the contact list's photos list [856] exist in the schema, but there is no service to upload photo content, and no current client writes either field. Clients MUST write null and SHOULD ignore non-null values. vCard `PHOTO` properties are dropped on import.
 
 Mail recipients referencing a contact carry the contact ID in the mail-address aggregate.
 
@@ -2052,6 +2372,8 @@ Names MUST be non-empty and are length-limited by the client.
 | Operation | Request |
 |---|---|
 | Upload file | Encrypt & upload chunks (archive data type *drive file* (4), owner = file group); then `POST /rest/drive/driveitemservice` (drive#67): parent folder and *uploaded file* (drive#55) with reference tokens and a file transfer aggregate (drive#136 → drive#14: session key wrapped with file group key, name, MIME type). Session-key mode. Returns file ID. |
+
+**Key rule for Drive.** Drive files and folders are **always session-key instances**, regardless of the account's encryption scheme (§7.5.1). Every create, rename and copy carries an owner-encrypted session key and owner key version, and the KDF nonce is null. Under the AEAD scheme the values are cipher version 3 (session-key AEAD, KDC `drive/14` or `drive/0`); under the AES-CBC scheme they are version 1. Renames re-use the item's existing session key; copy and move encrypt new names with `v1(itemSK, name)`. The session key is mandatory because share links (§15.3) and copies need it.
 | Create folder | `POST /rest/drive/drivefolderservice` (drive#84) with folder transfer aggregate (drive#123 → drive#0: wrapped session key, name, parent). |
 | Rename | `PUT /rest/drive/driveitemservice` (drive#74) with file or folder ID and a name transfer aggregate re-using the item's existing session key/version/nonce. |
 | Move | `PUT /rest/drive/drivefolderservice` (drive#97): items (each file or folder, optional new encrypted name `v1(item-SK, name)`) and destination; ≤ 50 per call, same source list. Moving into trash or into own descendant is invalid. |
@@ -2059,8 +2381,6 @@ Names MUST be non-empty and are length-limited by the client.
 | Move to trash / restore | `DELETE /rest/drive/drivefolderservice` (drive#101): files, folders, restore flag; ≤ 50 per call. |
 | Delete from trash | `DELETE /rest/drive/driveitemservice` (drive#79) → operation ID. |
 | Download | Read token for archive data type 4 and the file instance; download per §10.6. |
-
-**Key rule for Drive.** Drive files and folders are **always session-key instances**, regardless of the account's encryption scheme (§7.5.1). Every create, rename and copy carries an owner-encrypted session key and owner key version, and the KDF nonce is null. Under the AEAD scheme the values are cipher version 3 (session-key AEAD, KDC `drive/14` or `drive/0`); under the AES-CBC scheme they are version 1. Renames re-use the item's existing session key; copy and move encrypt new names with `v1(itemSK, name)`. The session key is mandatory because share links (§15.3) and copies need it.
 
 ### 15.3 Public Share Links
 
@@ -2201,6 +2521,96 @@ Repeating alarms expand occurrences locally from the repeat rule (time zone awar
 | `/rest/sys/usermigrationservice`, `/rest/sys/affiliatepartnerkpiservice`, `/rest/sys/customeraccountterminationservice`, `/rest/sys/surveyservice`, `/rest/sys/signorderprocessingagreementservice`, `/rest/sys/createcustomerserverproperties`, `/rest/sys/debitservice`, `/rest/sys/customerpublickeyservice` | Administrative and business functions (payloads in Appendix B/C) |
 
 ---
+
+### 18.1 Customer Structure
+
+* The user record's customer [99] → *customer* (sys#31): account type, approval status, and lists of user group infos and team group infos.
+* The customer → *customer info*: included and promotion storage (GB), registration address, and the *accounting info*.
+* The **accounting info** holds invoice name, address and country, VAT ID, payment method and payment interval. It is encrypted with its own session key. Resolve that key through the **public** bucket permission (§7.7.4), which a leader client converts into a symmetric one, or through the admin-encrypted copy from registration.
+* Plan limits: `GET /rest/sys/planservice` → (sys#2115) plan configuration (sys#2104): alias count, storage (GB), and flags for sharing, event invites, white-label, multi-user, templates, auto-responder, contact lists, scheduled mails and drive; also custom-domain tier and maximum labels.
+
+### 18.2 Plans, Prices and Upgrades
+
+* **Plan catalogue**: `GET /rest/sys/upgradepriceservice` with (sys#1456): optional campaign and referral code. The response (sys#1469) has per-plan prices (sys#1460):
+  * monthly and reference price, first-year discount, additional-user price;
+  * included aliases and storage, sharing / business / white-label flags, custom-domain count;
+  * plan name and plan configuration;
+  * campaign information.
+* **Current price**: `GET /rest/sys/priceservice` with (sys#843) both fields null.
+  **Price of a change**: (sys#843) with price request (sys#836): booking feature type (Appendix A.58), count delta, reactivate flag, and optionally payment interval, account type and business flag.
+  The response (sys#859) contains the period end and the price this period / next period / future (sys#853: total, tax-included flag, interval, items per feature).
+
+  All amounts are decimal strings.
+* **Switch plan**: `POST /rest/sys/switchaccounttypeservice` with (sys#772):
+  * account type `3` (paid) or `1` (free, i.e. downgrade);
+  * target plan (Appendix A.55);
+  * customer (null when upgrading oneself);
+  * app (Appendix A.66);
+  * optional referral code and survey data;
+  * date null.
+
+  Failures are precondition errors (412) whose `Precondition` header carries a reason such as `unsubscribe.too_many_users`. The reasons are listed in Appendix A.68.
+* **Renewal and cancellation**: `POST /rest/sys/renewalpreferenceservice`, `/rest/sys/customeraccountterminationservice` (sys#2015: termination date, null = end of the current period; optional survey data; the UI offers the options of Appendix A.69), `/rest/sys/subscriptionrevocationservice`.
+* **App-store subscriptions**: `GET /rest/sys/appstoresubscriptionservice` for subscriptions bought through Apple or Google (provider Appendix A.64).
+
+### 18.3 Payment Data
+
+`PUT /rest/sys/paymentdataservice` with (sys#793):
+
+| Field | Value |
+|---|---|
+| payment interval [802] | `1` monthly or `12` yearly (plaintext) |
+| invoice name [796] | `""` |
+| invoice address [797] | address lines |
+| invoice country [798] | ISO 3166-1 alpha-2 code |
+| VAT ID [799] | string or `""` |
+| payment method [800] | Appendix A.56 |
+| payment method info [801] | null |
+| payment token [803] | null |
+| confirmed country [804] | country code confirmed by the user, or null |
+| credit card [1320] | (sys#1313) holder name, number, CVV, expiry month and year; or null |
+
+**All encrypted values in this DTO use cipher version 1 with the accounting info's session key.** This is the one exception to §6.2. The DTO carries no wrapped key; the server decrypts with its own copy of that key, obtained through the system-administrator encryption in §8.11.3.
+
+The response (sys#805) contains a result (Appendix A.63) and, for cards needing 3-D Secure, a request (sys#1828: client token, nonce, BIN). The client completes 3-D Secure with the payment processor's browser SDK and posts the outcome with `POST /rest/sys/paymentdataservice` (sys#1837: client token, nonce).
+
+**PayPal**: `GET /rest/sys/paymentdataservice` with (sys#1861): client type (Appendix A.70) and subscription app. The response (sys#790) gives a URL to open; the accounting info is updated server-side when the user returns.
+
+### 18.4 Invoices, Gift Cards and Referrals
+
+* **Invoice data**: `GET /rest/sys/invoicedataservice` with (sys#2185) the invoice number. The response (sys#2170) contains the invoice type, date, payment method, country, address, VAT ID, VAT rate, VAT amount, subtotal, total, VAT type, and items (sys#2162: amount, item type, single price, total, period). Appendix A.71 lists the enumerations. Rendering the document (PDF, or the XRechnung/UBL e-invoice) is entirely client-side and not part of the protocol.
+* **Gift cards** (administrators):
+  * *Create*: `POST /rest/sys/giftcardservice` with (sys#1803):
+    * key hash [1809] = `SHA256(raw SK)`;
+    * a gift-card transfer aggregate [2830]: SK wrapped with the current AGK, value (decimal amount), and encrypted message.
+
+    This is session-key mode (cipher version 3 under AEAD). It returns the gift card ID.
+  * *Link*: `<gift-card base URL>#<token>`, where token = `B64URL(9 ID bytes)` (12 characters) ‖ `B64URL(raw SK)`.
+  * *Preview*: `GET /rest/sys/giftcardredeemservice` with (sys#1817): gift-card info ID, key hash, country code `""`. Decrypt the response (sys#1821) with SK from the link.
+  * *Redeem*: `POST` with the same fields plus the country code. The country code is required if the account has no invoice country.
+  * *List*: `GET /rest/sys/giftcardservice`. *Delete*: `DELETE`.
+* **Referrals**: `POST /rest/sys/referralcodeservice` (empty body) creates the customer's referral code. The share link is `<referral base URL>?ref=<code>&s=<0|1>`. Validate a code with `GET` (sys#2062).
+
+### 18.5 Domains, Addresses and White-Label
+
+* **Custom domain**: `POST /rest/sys/customdomainservice` with (sys#735): domain, lower-cased and trimmed. The response (sys#731) gives a validation result (Appendix A.36) and missing DNS records.
+  * The required TXT verification record is `t-verify=` + lower-case hex of the first 16 bytes of `SHA256(UTF8(domain + customerId))`.
+  * Set the catch-all mailbox with `PUT` (catch-all mail group); remove the domain with `DELETE`.
+  * Check DNS with `GET /rest/sys/customdomaincheckservice`.
+* **Address availability on a domain**: `GET /rest/sys/domainmailaddressavailabilityservice`.
+* **Aliases**: `POST /rest/sys/mailaddressaliasservice` (sys#688: group, address) adds an alias. `DELETE` (sys#785: group, address, restore flag) deactivates or reactivates it. `GET` (sys#2095: target group) returns counts.
+* **Primary address**: `PUT /rest/{M}/changeprimaryaddressservice` (user, address).
+* **White-label (branding) domain with a TLS certificate**:
+  1. Generate a session key SK.
+  2. Encrypt SK to the **system administrator's** public key (`systemkeysservice`, §7.8.7 rules).
+  3. Send `POST /rest/sys/brandingdomainservice` (sys#1149): domain, the encrypted SK with its key version and protocol, and either `v1(SK, PEM private key)` plus `v1(SK, PEM certificate chain)` for a manual certificate, or both null for an automatic (ACME) certificate. Use `PUT` if the domain already exists, `DELETE` (domain) to remove it, and `GET` to list.
+
+### 18.6 Administration Odds and Ends
+
+* **Storage usage**: counters (Appendix A.49) through `GET /rest/monitor/counterservice` (monitor#12: counter type, row name = customer ID, column = user group ID or null for all).
+* **Audit log, approval status, features**: read from the customer and customer-info records (Appendix A.54, A.57).
+* **Customer server properties** (spam rules, whitelabel and e-mail sender lists, password policy): an encrypted element created with `POST /rest/sys/createcustomerserverproperties`. Its session key is wrapped with the admin key, so it is edited by PATCH like any instance.
+* **Delete the whole account**: §8.9.
 
 ## 19. Client-Local Storage *(informative)*
 
@@ -2590,6 +3000,28 @@ State: `0` valid, `1` validating, `2` invalid. Type: `0` manual, `1` automatic (
 
 ### A.66 Account-Creation App (field "app" of {M}#648)
 | 0 mail | 1 calendar |
+|---|---|
+
+### A.67 Client Classifier Types (field "classifier type" of {M}#1756)
+| 20 client classification | 21 customer inbox rules |
+|---|---|
+
+### A.68 Downgrade / Booking Refusal Reasons (`Precondition` header values)
+`unsubscribe.too_many_users`, `unsubscribe.custom_mail_address`, `unsubscribe.too_many_calendars`, `unsubscirbe.invalid_calendar_type` (sic), `unsubscribe.too_many_aliases`, `unsubscribe.too_much_storage`, `unsubscribe.too_many_domains`, `unsubscribe.has_template_group`, `unsubscribe.whitelabel_domain_active`, `unsubscribe.shared_group_active`, `unsubscribe.has_contact_form`, `unsubscribe.not_enough_credit`, `unsubscribe.invoice_not_paid`, `unsubscribe.has_contact_list_group`, `unsubscribe.active_appstore_subscription`, `unsubscribe.label_limit_exceeded`, `unsubscribe.has_scheduled_mails`, `unsubscribe.drive_not_empty`, `unsubscribe.no_payment_method`, `unsubscribe.has_running_migrations`, `unsubscribe.custom_signature_limit_exceeded`; for bookings: `bookingservice.too_many_domains`, `bookingservice.too_many_aliases`, `bookingservice.too_much_storage_used`, `bookingservice.shared_group_active`, `bookingservice.whitelabel_domain_active`, `bookingservice.has_template_group`.
+
+### A.69 Termination Period Options
+| 0 end of current period | 1 future date |
+|---|---|
+
+### A.70 Client Type (payment requests)
+| 0 browser | 1 desktop | 2 app |
+|---|---|---|
+
+### A.71 Invoice Enumerations
+Invoice type: `0` invoice, `1` credit, `2` referral credit. VAT type: `0` no VAT, `1` VAT added, `2` VAT included (shown), `3` VAT included (hidden), `4` no VAT charged by the operator. Invoice payment method: `0` invoice, `1` credit card, `2` SEPA (unused), `3` PayPal, `4` account balance. Item types are server-defined (e.g. `0` user, `4` storage package, `6` alias package, `8` shared mailbox, `9` white-label, `13` discount, …) and are displayed by name only.
+
+### A.72 Spam Filter Behaviour (mailbox properties [2256])
+| 0 default | 1 strict |
 |---|---|
 
 
