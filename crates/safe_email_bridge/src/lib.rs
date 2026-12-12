@@ -37,6 +37,7 @@
 //!   (§11, §12.6)
 //! * [`manage`]: sessions, second factors, aliases, the primary address, account deletion, password resets, counters
 //!   (§8, §11.14, §18)
+//! * [`migration`]: server-delegated mailbox migration from another provider over IMAP
 //! * [`mime`]: a byte-preserving MIME model, encodings and the message fingerprint
 //! * [`model`]: type models, the built-in Appendix C catalogue and the server schema document (§4.1, §6.3, App. C)
 //! * [`push`]: push identifier registration, SSE lines and back-off, missed notifications, alarm-notification
@@ -72,6 +73,7 @@ pub mod keys;
 pub mod literal;
 pub mod mail;
 pub mod manage;
+pub mod migration;
 pub mod mime;
 pub mod model;
 pub mod push;
