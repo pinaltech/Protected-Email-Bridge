@@ -27,7 +27,7 @@
 //! * [`groups`]: user-area groups (calendar, template, contact list), invitations, acceptance, membership removal
 //!   (§13.1, §14.3, §14.5)
 //! * [`ids`]: generated, custom, aggregate, mail-set-entry, key-version, root-instance and session IDs (§4.2, §5.7, §8.3)
-//! * [`imap`]: the IMAP backend: mailboxes over mail sets, local state, admission, command semantics
+//! * [`imap`]: the IMAP server: mailboxes over mail sets, local state, admission, command semantics, the IMAP4rev1 front-end
 //! * [`import`]: importing messages into a mailbox (§12.5)
 //! * [`keys`]: user group key, memberships, admin-encrypted and former group keys, key pairs,
 //!   session-key resolution, identity keys and key verification (§7.2, §7.7, §7.8, §7.9)

@@ -534,3 +534,120 @@ async fn smtp_server_session() {
     assert_eq!(f.server.calls("POST senddraftservice").len(), 1);
     assert!(b64_decode(f.server.calls("POST draftservice")[0]["515"][0]["2069"][0]["2063"].as_str().unwrap()).is_ok());
 }
+
+impl crate::imap::server::ImapAuthenticator for OneAccount {
+    fn authenticate(&self, username: &str, password: &str) -> Option<crate::imap::server::ImapLogin> {
+        self.0.authenticate(username, password).map(|(m, a)| (self.0.clone(), m, a))
+    }
+}
+
+/// A minimal IMAP client: sends a command and reads up to its tagged reply, literals included.
+struct ImapClient<R, W> {
+    rd: BufReader<R>,
+    wr: W,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> ImapClient<R, W> {
+    async fn line(&mut self) -> String {
+        let mut line = String::new();
+        self.rd.read_line(&mut line).await.unwrap();
+        line
+    }
+
+    async fn until(&mut self, tag: &str) -> String {
+        let mut all = String::new();
+        loop {
+            let line = self.line().await;
+            assert!(!line.is_empty(), "connection closed; got {all}");
+            all.push_str(&line);
+            if let Some(n) = line.trim_end().strip_suffix('}').and_then(|l| l.rsplit_once('{')).and_then(|(_, n)| n.parse::<usize>().ok()) {
+                let mut buf = vec![0; n];
+                tokio::io::AsyncReadExt::read_exact(&mut self.rd, &mut buf).await.unwrap();
+                all.push_str(&String::from_utf8_lossy(&buf));
+                continue;
+            }
+            if line.starts_with(&format!("{tag} ")) {
+                return all;
+            }
+        }
+    }
+
+    async fn run(&mut self, tag: &str, cmd: &str) -> String {
+        self.wr.write_all(format!("{tag} {cmd}\r\n").as_bytes()).await.unwrap();
+        let reply = self.until(tag).await;
+        assert!(reply.lines().last().unwrap().starts_with(&format!("{tag} OK")), "{cmd}: {reply}");
+        reply
+    }
+}
+
+#[tokio::test]
+async fn imap_server_session() {
+    let f = fixture().await;
+    let models = f.ctx.entities.models().clone();
+    add_mail(&f.server, &models, &f.mk, 1, "One", &["I"], true);
+    add_mail(&f.server, &models, &f.mk, 2, "Two", &["I"], false);
+    let sync = Synchroniser::new(f.ctx.clone());
+    sync.sync_mailbox(&f.mbx).await.unwrap();
+    let (u1, u2) = (uid_of(&f, "I", 1), uid_of(&f, "I", 2));
+    // Sequence numbers follow UIDs.
+    let (s1, s2) = if u1 < u2 { (1, 2) } else { (2, 1) };
+    let id = crate::tls::TlsIdentity::generate().unwrap();
+    let server = crate::imap::server::ImapServer::new(Arc::new(OneAccount(f.ctx.clone())), id.acceptor().unwrap(), crate::config::ListenerSecurity::StartTls);
+    let (client, conn) = tokio::io::duplex(256 * 1024);
+    let task = tokio::spawn(async move { server.handle(conn).await });
+    let (rd, wr) = tokio::io::split(client);
+    let mut c = ImapClient { rd: BufReader::new(rd), wr };
+    let greeting = c.line().await;
+    assert!(greeting.starts_with("* OK [CAPABILITY IMAP4rev1") && greeting.contains("STARTTLS") && !greeting.contains("UIDPLUS"), "{greeting}");
+
+    c.wr.write_all(b"a0 LOGIN alice@example.org wrong\r\n").await.unwrap();
+    assert!(c.until("a0").await.contains("a0 NO [AUTHENTICATIONFAILED]"));
+    c.run("a1", &format!("LOGIN alice@example.org \"{}\"", f.password)).await;
+    let list = c.run("a2", "LIST \"\" *").await;
+    assert!(list.contains("* LIST (\\Noinferiors) \"/\" \"INBOX\"") && list.contains("\"Folders/Work\"") && list.contains("(\\Noinferiors \\Trash)"), "{list}");
+    assert!(c.run("a2b", "LIST \"\" %").await.lines().all(|l| !l.contains("Folders/")));
+    let status = c.run("a3", "STATUS INBOX (MESSAGES UNSEEN UIDNEXT)").await;
+    assert!(status.contains("* STATUS \"INBOX\" (MESSAGES 2 UNSEEN 1 UIDNEXT 3)"), "{status}");
+
+    let select = c.run("a4", "SELECT INBOX").await;
+    assert!(select.contains("* 2 EXISTS") && select.contains(&format!("[UNSEEN {s1}]")) && select.contains("[READ-WRITE]"), "{select}");
+    let fetch = c.run("a5", "FETCH 1:* (UID FLAGS BODY.PEEK[HEADER.FIELDS (Subject)] BODYSTRUCTURE ENVELOPE)").await;
+    assert!(fetch.contains(&format!("* {s1} FETCH (UID {u1} FLAGS (\\Recent) BODY[HEADER.FIELDS (Subject)] {{")), "{fetch}");
+    // RFC 2047 "One" and "Two".
+    assert!(fetch.contains("Subject: =?UTF-8?B?T25l?=") && fetch.contains("Subject: =?UTF-8?B?VHdv?=") && fetch.contains("BODYSTRUCTURE (") && fetch.contains("\"bob\" \"example.org\""), "{fetch}");
+    assert!(f.server.calls("POST unreadmailstateservice").is_empty(), "PEEK leaves \\Seen alone");
+    assert_eq!(c.run("a6", "SEARCH UNSEEN").await.lines().next().unwrap(), format!("* SEARCH {s1}"));
+    assert!(c.run("a6b", "UID SEARCH SUBJECT two").await.starts_with(&format!("* SEARCH {u2}\r\n")));
+
+    let body = c.run("a7", &format!("FETCH {s1} (BODY[TEXT])")).await;
+    assert!(body.contains("PHA+T25lIGJvZHk8L3A+") && body.contains("FLAGS (\\Seen \\Recent)"), "{body}");
+    assert_eq!(f.server.calls("POST unreadmailstateservice")[0]["1477"], "0");
+    let store = c.run("a8", &format!("STORE {s1} +FLAGS (\\Flagged)")).await;
+    assert!(store.contains(&format!("* {s1} FETCH (FLAGS (\\Seen \\Flagged \\Recent))")), "{store}");
+
+    let moved = c.run("a9", &format!("UID MOVE {u2} \"Folders/Work\"")).await;
+    assert!(moved.contains("* OK [COPYUID ") && moved.contains(&format!("* {s2} EXPUNGE")), "{moved}");
+    assert_eq!(f.server.calls("POST movemailservice")[0]["447"], json!([["SETS", "W"]]));
+
+    let msg = "Date: Tue, 14 Nov 2023 22:13:20 +0000\r\nFrom: Carol <carol@example.net>\r\nTo: alice@example.org\r\nSubject: Appended\r\nReceived: from x\r\n\r\nhi\r\n";
+    c.wr.write_all(format!("a10 APPEND INBOX (\\Seen) {{{}+}}\r\n{msg}\r\n", msg.len()).as_bytes()).await.unwrap();
+    let appended = c.until("a10").await;
+    assert!(appended.contains("a10 OK [APPENDUID ") && appended.contains("* 2 EXISTS"), "{appended}");
+
+    c.wr.write_all(b"a11 IDLE\r\n").await.unwrap();
+    assert_eq!(c.line().await, "+ idling\r\n");
+    add_mail(&f.server, &models, &f.mk, 3, "Three", &["I"], true);
+    let (mail, _) = f.ctx.mail().mail(&IdTuple::new("ML", mail_id(3))).await.unwrap();
+    f.ctx.apply_mail(&f.mbx, &mail, false).unwrap();
+    assert_eq!(c.line().await, "* 3 EXISTS\r\n");
+    c.wr.write_all(b"DONE\r\n").await.unwrap();
+    let done = c.until("a11").await;
+    assert!(done.starts_with("* 3 RECENT\r\n") && done.lines().last().unwrap().starts_with("a11 OK"), "{done}");
+
+    c.run("a12", "STORE 3 +FLAGS.SILENT (\\Deleted)").await;
+    let expunged = c.run("a13", "EXPUNGE").await;
+    assert!(expunged.starts_with("* 3 EXPUNGE"), "{expunged}");
+    assert_eq!(f.server.calls("POST simplemovemailservice")[0]["1472"], "3");
+    assert!(c.run("a14", "LOGOUT").await.starts_with("* BYE"));
+    task.await.unwrap().unwrap();
+}

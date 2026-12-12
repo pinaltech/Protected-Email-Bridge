@@ -3,7 +3,7 @@
 A Rust library (edition 2024, `rust-version = "1.98"`) implementing the client
 side of the end-to-end encrypted mail, calendar, contacts and storage service
 protocol described in `SPECIFICATION_SAFE.md`, and a local gateway that
-bridges it to standard mail clients: an IMAP backend and an SMTP submission
+bridges it to standard mail clients: an IMAP server and an SMTP submission
 server on the loopback interface. The service itself offers neither (§12.1);
 the gateway maps them onto mail sets, drafts and sending, and the importer.
 
@@ -19,7 +19,7 @@ the gateway maps them onto mail sets, drafts and sending, and the importer.
 | `account` | — | Gateway password (16 random octets, B64URL display, constant-time check), persisted account state (persistent session §8.6, last event batch per group and sync time §9.3/§9.4), password archive keyed by SHA-256 of the primary address, client authentication, `EncryptedFileStore` (AES-256-GCM files, atomic writes) |
 | `config` | — | `GatewaySettings` (listener security, ALL mailbox visibility, recovery mailbox name, language for sent mail, import wait, event origin) and gateway limits |
 | `gateway` | §11.1, §8.6 | `AccountContext`: one IMAP mailbox set per mailbox (mail group) with its addresses from the group info (primary and enabled aliases), mail sets mapped to IMAP mailboxes, mails applied with their folder and labels while keeping local flags, literals built on demand; `Gateway`: signing sessions in, resuming persistent sessions, client authentication across accounts |
-| `imap` | §11.2, §11.6, §12.5 | `mailbox`: names (system sets by kind, `Folders/…` following parents, `Labels/…`), special-use attributes, flags, visibility, UIDVALIDITY, modified UTF-7; `store`: local state with UIDs, `\Deleted`/`\Recent`, membership and change notifications; `admission`: connection rate limit, per-client session caps, login throttle; `backend`: LIST, STATUS, FETCH literals, STORE (`\Seen` to the service, other flags local), COPY/MOVE (labels added or removed, folders moved), EXPUNGE (labels removed, Trash and Drafts deleted, other folders moved to Trash), APPEND (drafts, imports, re-APPEND and sent-copy recognition, a recovery mailbox for rejected messages), CREATE/RENAME/DELETE of folders and labels |
+| `imap` | §11.2, §11.6, §12.5 | `mailbox`: names (system sets by kind, `Folders/…` following parents, `Labels/…`), special-use attributes, flags, visibility, UIDVALIDITY, modified UTF-7; `store`: local state with UIDs, `\Deleted`/`\Recent`, membership and change notifications; `admission`: connection rate limit, per-client session caps, login throttle; `backend`: LIST, STATUS, FETCH literals, STORE (`\Seen` to the service, other flags local), COPY/MOVE (labels added or removed, folders moved), EXPUNGE (labels removed, Trash and Drafts deleted, other folders moved to Trash), APPEND (drafts, imports, re-APPEND and sent-copy recognition, a recovery mailbox for rejected messages), CREATE/RENAME/DELETE of folders and labels; `server`: the IMAP4rev1 front-end (RFC 3501 with IDLE, ID, MOVE, UNSELECT, NAMESPACE, LITERAL+, SASL-IR; STARTTLS or implicit TLS; LOGIN and AUTHENTICATE PLAIN with the gateway password), per-session sequence numbers with untagged EXISTS/EXPUNGE/FETCH updates from the store's notifications, `\Recent` owned by the first session, admission control applied; `wire`: command and literal reading, tokens, sequence sets, dates; `structure`: section byte ranges, ENVELOPE, BODY/BODYSTRUCTURE; `search`: SEARCH keys over flags, dates, headers, text and size |
 | `import` | §12.5 | `Importer`: import state for the target folder, import records with the imported mail and details transfer aggregates (instance-key mode under AEAD, session-key mode otherwise), uploaded attachments, labels and threading headers, string-wrapped posting with the 8 MiB limit, polling the state for the new mail |
 | `literal` | §12.6 | RFC 5322 literals for IMAP from mail, details and attachments (stored headers reused), a local-ID header, placeholders for mails that cannot be decrypted |
 | `manage` | §8.4, §8.7–§8.9, §11.14, §18 | `AccountManager`: sessions from the user's authentication data and closing them, second factors listed, TOTP added after checking a code, removed; alias quota, adding, disabling and re-enabling aliases, the primary address; shared mailboxes created (new group key under the admin key, a post-quantum key pair, encrypted name) and deleted or restored; account deletion with the auth verifier, address take-over, administrator password resets (user group key through the admin-encrypted key, Argon2id); counters read per column or row and written |
@@ -47,7 +47,7 @@ the gateway maps them onto mail sets, drafts and sending, and the importer.
 ```rust,ignore
 use std::sync::Arc;
 use safe_email_bridge::{account::EncryptedFileStore, auth, config::*, gateway::Gateway,
-    imap::backend::ImapBackend, rest::{ClientConfig, RestClient}, smtp::server::SmtpServer, sync::Synchroniser,
+    imap::server::ImapServer, rest::{ClientConfig, RestClient}, smtp::server::SmtpServer, sync::Synchroniser,
     tls::TlsIdentity};
 
 let rest = Arc::new(RestClient::new(ClientConfig::new("https://api.example.org", "tutanota", "1.0.0"))?);
@@ -68,10 +68,8 @@ Synchroniser::new(account.clone()).start();
 let tls = TlsIdentity::generate()?.acceptor()?;
 tokio::spawn(SmtpServer { auth: gw.clone(), tls: tls.clone(), security: ListenerSecurity::StartTls }.serve(1025));
 
-// An IMAP front-end authenticates and drives the backend per session.
-let (ctx, mailbox, address) = gw.authenticate("alice@example.org", &password_from_client).unwrap();
-let imap = ImapBackend::new(ctx, mailbox, address);
-let inbox = imap.status("INBOX")?;
+// IMAP on 127.0.0.1:1143, sharing the TLS identity.
+tokio::spawn(ImapServer::new(gw.clone(), tls, ListenerSecurity::StartTls).serve(1143));
 ```
 
 ## Not included
@@ -112,9 +110,11 @@ any type of Appendix C; the items below have no dedicated API yet.
 * Notes and tasks: §16.2 defines no such types.
 * Counters, telemetry, billing and administration services (§18); client-local
   storage (§19, informative).
-* **IMAP wire protocol.** As in `protected_email_bridge`, there is no IMAP
-  command parser or response renderer; `imap::backend::ImapBackend` holds the
-  mailbox model, state and command semantics for a front-end.
+* **IMAP extensions.** No UIDPLUS (see APPEND below; `APPENDUID` and `COPYUID`
+  are still sent when known, and `UID EXPUNGE` works), CONDSTORE/QRESYNC,
+  SPECIAL-USE in capabilities (the attributes are sent), LIST-EXTENDED,
+  ENABLE, COMPRESS, or IMAP4rev2. Mailbox names in commands must be quoted or
+  literals when they are not ASCII atoms.
 * **Gateway semantics the service imposes.** A mail is in exactly one folder, so
   COPY into a folder moves it (the source loses it when the service's update
   arrives), and EXPUNGE outside Trash and Drafts moves to Trash. The service has
@@ -157,7 +157,10 @@ and a share opened and downloaded anonymously), and the gateway
 (`src/gateway/tests.rs`: sync, LIST/STATUS/FETCH, STORE, COPY/MOVE/EXPUNGE,
 CREATE, APPEND through the importer with the record decrypted, drafts,
 re-APPEND, the recovery mailbox, events, SMTP submission with duplicate and
-sent-copy recognition, and an SMTP session), and account and mailbox
+sent-copy recognition, an SMTP session, and an IMAP session over the wire:
+LOGIN, LIST, STATUS, SELECT, FETCH with sections, ENVELOPE and BODYSTRUCTURE,
+SEARCH, STORE, UID MOVE, APPEND with a non-synchronising literal, IDLE and
+EXPUNGE), and account and mailbox
 management (`src/manage/tests.rs`: sessions, TOTP enrolment, aliases,
 counters, an administrator password reset, push identifiers, mailbox settings,
 inbox rules, and inbox processing with a hybrid-authenticated mail), and key
