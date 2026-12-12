@@ -1,0 +1,5 @@
+[env]
+# aws-lc-sys otherwise links a system aws-lc when it finds one. Distributions
+# ship it as libcrypto.so, which -lcrypto then resolves to OpenSSL's (pulled in
+# by native-tls), leaving the aws_lc_* symbols undefined.
+AWS_LC_SYS_USE_SYSTEM = "0"
