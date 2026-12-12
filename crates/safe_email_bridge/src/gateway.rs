@@ -132,6 +132,7 @@ impl AccountContext {
     pub fn new(entities: EntityClient, settings: Arc<GatewaySettings>, store: Arc<dyn StateStore>, persisted: PersistedAccount) -> Arc<Self> {
         let blobs = BlobClient::new(entities.rest().clone());
         entities.keys().set_trust_database(persisted.trust.clone());
+        entities.keys().set_system_sender_address(settings.system_sender_address.clone());
         Arc::new(AccountContext {
             entities,
             blobs,

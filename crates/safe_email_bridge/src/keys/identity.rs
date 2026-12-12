@@ -1,17 +1,20 @@
-//! Identity keys and key verification (§7.9): creating and uploading a
-//! group's Ed25519 identity key with its public-key MAC and a signature over
-//! the group's current key pair, looking identity keys up, and the local
-//! trust database that verifies recipients' public keys manually or on first
-//! use (§7.9.3, Appendix A.14).
+//! Identity keys and key verification (§7.9, §8.11.5): creating and
+//! uploading a group's Ed25519 identity key with its public-key MAC and
+//! signatures over the group's key pairs, looking identity keys up, the
+//! local trust database (manual or trust on first use), verifying
+//! recipients' public keys against it, fingerprints and QR codes (§7.9.3,
+//! Appendix A.14).
 
 use std::collections::BTreeMap;
+
+use sha2::{Digest, Sha256};
 
 use serde::{Deserialize, Serialize};
 
 use super::KeyChain;
 use super::pairs::{KeyIdentifier, PublicKeys, lookup_public_keys};
 use crate::crypto::identity::{IdentityKeyPair, SignedPublicKey, sign_public_key, verify_public_key_signature};
-use crate::crypto::kdf::{identity_key_mac_salt, key_mac_domain, key_mac_tag};
+use crate::crypto::kdf::{identity_key_mac_salt, key_mac_domain, key_mac_tag, verify_key_mac};
 use crate::crypto::sym::encrypt_bytes;
 use crate::encoding::{b64, b64_decode};
 use crate::entity::Entity;
@@ -30,13 +33,19 @@ fn signed_key(keys: &PublicKeys) -> Option<SignedPublicKey<'_>> {
 }
 
 impl KeyChain {
-    /// Creates `group`'s first identity key (§7.9.1, rollouts 0 and 1) and
-    /// uploads it: the private key encrypted under the current key of
-    /// `encrypting_group` (the user group itself, or a shared mailbox's admin
-    /// group), the public key MAC'd with `group`'s current key (§7.9.4), and a
-    /// signature over `group`'s current key pair (§7.9.2). Returns the public key.
+    /// Creates `group`'s identity key (§8.11.5, rollouts 0 and 1) and uploads
+    /// it: the private key encrypted under the current key of
+    /// `encrypting_group` (the group itself, or for a shared mailbox an
+    /// administrator's admin group), the public key MAC'd with `group`'s
+    /// current key (§7.9.4), and signatures over the group's current and every
+    /// former key pair (§7.9.2). A group that already has one keeps it.
+    /// Returns the public key.
     pub async fn create_identity_key(&self, group: &str, encrypting_group: &str) -> Result<[u8; 32]> {
         const VERSION: u64 = 0;
+        let record = self.load_group(group).await?;
+        if let Some(existing) = record.aggregate(super::group_attr::IDENTITY_KEY_PAIR) {
+            return existing.bytes(2579)?.unwrap_or_default().try_into().map_err(|_| Error::malformed("identity key is not 32 bytes"));
+        }
         let identity = IdentityKeyPair::generate();
         let public = identity.public_bytes();
         let encrypting = self.current_group_key(encrypting_group).await?;
@@ -50,18 +59,52 @@ impl KeyChain {
             .set_bytes(2579, &public)
             .set_bytes(2580, &encrypt_bytes(&encrypting.key, &identity.private_bytes()[..]))
             .set_aggregates(2581, vec![mac]);
-        let (key_version, key_pair) = self.current_key_pair(group).await?;
-        let public_keys = key_pair.public_keys();
-        let signed = signed_key(&public_keys).ok_or_else(|| Error::MissingKey("public keys to sign".into()))?;
-        let mut signature = Entity::new();
-        signature.set_bytes(2584, &sign_public_key(&identity, &signed, key_version)?).set_number(2585, VERSION as i64).set_number(2586, signed.signature_type() as i64).set_number(2587, key_version as i64);
+        let (current_version, current) = self.current_key_pair(group).await?;
+        if matches!(signed_key(&current.public_keys()), Some(SignedPublicKey::FormerRsa { .. })) {
+            return Err(Error::invalid("an RSA-only key pair needs an X25519 key pair before it can be signed (§8.11.5)"));
+        }
+        let mut signatures = Vec::new();
+        for version in 0..=current_version {
+            let key_pair = if version == current_version {
+                current.clone()
+            } else {
+                // Versions whose group key had no key pair have nothing to sign.
+                match self.key_pair(group, version).await {
+                    Ok(p) => p,
+                    Err(Error::MissingKey(_) | Error::Malformed(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            let public_keys = key_pair.public_keys();
+            let Some(signed) = signed_key(&public_keys) else { continue };
+            let mut signature = Entity::new();
+            signature.set_bytes(2584, &sign_public_key(&identity, &signed, version)?).set_number(2585, VERSION as i64).set_number(2586, signed.signature_type() as i64).set_number(2587, version as i64);
+            signatures.push(signature);
+        }
         let mut body = Entity::new();
-        body.set_aggregates(2601, vec![pair]).set_aggregates(2602, vec![signature]);
+        body.set_aggregates(2601, vec![pair]).set_aggregates(2602, signatures);
         let rest = self.rest();
         let body = rest.dto("sys", 2599, body)?;
         let req = rest.service_request(Method::Post, "sys", "identitykeyservice", Some(2599), None);
         rest.service(req, Some(body)).await?;
         Ok(public)
+    }
+
+    /// The fingerprint of `group`'s own identity key (§7.9.3), after its MAC
+    /// checked out with the group key of the MAC's tagging version; `None`
+    /// when the group has no identity key.
+    pub async fn own_fingerprint(&self, group: &str) -> Result<Option<Fingerprint>> {
+        let record = self.load_group(group).await?;
+        let Some(pair) = record.aggregate(super::group_attr::IDENTITY_KEY_PAIR) else { return Ok(None) };
+        let version = pair.unsigned(2577).unwrap_or(0);
+        let public: [u8; 32] = pair.bytes(2579)?.unwrap_or_default().try_into().map_err(|_| Error::malformed("identity key is not 32 bytes"))?;
+        let mac = pair.aggregate(2581).ok_or_else(|| Error::crypto("identity key without MAC"))?;
+        let tagging = mac.unsigned(2527).unwrap_or(0);
+        let key = self.group_key(group, tagging).await?;
+        if !verify_key_mac(&key, key_mac_domain::PUBLIC_IDENTITY_KEY, &identity_key_mac_salt(group, tagging, version), &public, &mac.bytes(2481)?.unwrap_or_default()) {
+            return Err(Error::crypto("the identity key's MAC does not verify"));
+        }
+        Ok(Some(Fingerprint::of(version, &public)?))
     }
 }
 
@@ -96,20 +139,31 @@ struct TrustEntry {
     state: TrustState,
 }
 
-/// The local trust database of recipients' identity keys (§7.9.3); persist it with the account.
+/// A trusted identity key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustedKey {
+    pub key: [u8; 32],
+    pub version: u64,
+    pub state: TrustState,
+}
+
+/// The local trust database of recipients' identity keys (§7.9.3); persist
+/// it with the account. It never leaves the device.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustDatabase {
     entries: BTreeMap<String, TrustEntry>,
 }
 
-/// The outcome of verifying a recipient's public keys.
+/// The outcome of verifying a recipient's public keys (§7.9.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecipientVerification {
     Verified(TrustState),
-    /// The keys are not signed by the trusted identity key: sending MUST be blocked.
-    Mismatch,
-    /// The recipient has no identity key or unsigned keys (A.14 state 3).
+    /// No identity key is known and the keys are unsigned: accepted.
+    NoEntry,
+    /// Not checked (e.g. the identifier is not a mail address): accepted.
     NotSupported,
+    /// Sending and sharing to the recipient MUST be blocked.
+    Mismatch,
 }
 
 impl TrustDatabase {
@@ -117,11 +171,22 @@ impl TrustDatabase {
         address.trim().to_lowercase()
     }
 
-    /// Trusts an identity key after the user compared its fingerprint or scanned its QR code.
-    pub fn verify_manually(&mut self, address: &str, identity_key: &[u8; 32], version: u64) {
-        self.entries.insert(Self::key(address), TrustEntry { identity_key: b64(identity_key), version, state: TrustState::Manual });
+    pub fn entry(&self, address: &str) -> Option<TrustedKey> {
+        let e = self.entries.get(&Self::key(address))?;
+        let key = b64_decode(&e.identity_key).ok()?.try_into().ok()?;
+        Some(TrustedKey { key, version: e.version, state: e.state })
     }
 
+    fn insert(&mut self, address: &str, key: &[u8; 32], version: u64, state: TrustState) {
+        self.entries.insert(Self::key(address), TrustEntry { identity_key: b64(key), version, state });
+    }
+
+    /// Trusts an identity key after the user compared its fingerprint or scanned its QR code.
+    pub fn verify_manually(&mut self, address: &str, identity_key: &[u8; 32], version: u64) {
+        self.insert(address, identity_key, version, TrustState::Manual);
+    }
+
+    /// Untrusts an address; its key is looked up afresh next time.
     pub fn remove(&mut self, address: &str) {
         self.entries.remove(&Self::key(address));
     }
@@ -132,75 +197,71 @@ impl TrustDatabase {
 
     /// The trusted identity key of an address.
     pub fn identity_key(&self, address: &str) -> Option<[u8; 32]> {
-        self.entries.get(&Self::key(address)).and_then(|e| b64_decode(&e.identity_key).ok()).and_then(|k| k.try_into().ok())
+        self.entry(address).map(|e| e.key)
     }
 
     /// The presentable verification state stored with a mail (Appendix A.14): `"1"` secure, `"0"` otherwise.
     pub fn presentable_state(&self, address: &str) -> &'static str {
         if self.state(address) == Some(TrustState::Manual) { "1" } else { "0" }
     }
-
-    /// Compares a checked signature with the trusted identity key; an unknown
-    /// recipient's key is trusted on first use.
-    pub fn record(&mut self, address: &str, check: &SignatureCheck) -> RecipientVerification {
-        let (version, identity) = match check {
-            SignatureCheck::NotSupported => return RecipientVerification::NotSupported,
-            SignatureCheck::BadSignature => return RecipientVerification::Mismatch,
-            SignatureCheck::Signed { version, identity } => (*version, identity),
-        };
-        match self.entries.get(&Self::key(address)) {
-            Some(e) if b64_decode(&e.identity_key).ok().as_deref() == Some(&identity[..]) => RecipientVerification::Verified(e.state),
-            Some(_) => RecipientVerification::Mismatch,
-            None => {
-                self.entries.insert(Self::key(address), TrustEntry { identity_key: b64(identity), version, state: TrustState::TrustOnFirstUse });
-                RecipientVerification::Verified(TrustState::TrustOnFirstUse)
-            }
-        }
-    }
-
-    /// Verifies a recipient's current public keys (§7.9.3): their signature must
-    /// verify with the recipient's identity key, which must equal the trusted
-    /// one; an unknown recipient's key is trusted on first use.
-    pub async fn verify_recipient(&mut self, rest: &RestClient, address: &str) -> Result<RecipientVerification> {
-        let Some((_, keys, out)) = lookup_public_keys(rest, address, KeyIdentifier::MailAddress, None).await? else { return Err(Error::Recipients(vec![address.to_string()])) };
-        let check = check_key_signature(rest, address, &keys, &out).await?;
-        Ok(self.record(address, &check))
-    }
-
-    /// The recipients whose keys fail verification, which a send MUST refuse (§7.9.3).
-    pub async fn blocked_recipients(&mut self, rest: &RestClient, addresses: &[String]) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        for a in addresses {
-            if self.verify_recipient(rest, a).await? == RecipientVerification::Mismatch {
-                out.push(a.clone());
-            }
-        }
-        Ok(out)
-    }
 }
 
-/// The signature on a recipient's public keys, checked against the identity key that made it.
+/// Verifies public keys (with the signature [2611] their response carries)
+/// against the identity key known for the address, per the table of §7.9.3.
+pub fn verify_with(known: Option<&TrustedKey>, keys: &PublicKeys, response: &Entity) -> RecipientVerification {
+    let signature = response.aggregate(2611);
+    let Some(known) = known else {
+        return if signature.is_some() { RecipientVerification::Mismatch } else { RecipientVerification::NoEntry };
+    };
+    let (Some(signature), Some(signed)) = (signature, signed_key(keys)) else { return RecipientVerification::Mismatch };
+    let sig = signature.bytes(2584).ok().flatten().unwrap_or_default();
+    let valid = signature.unsigned(2586) == Some(signed.signature_type() as u64) && verify_public_key_signature(&known.key, &signed, signature.unsigned(2587).unwrap_or(0), &sig).is_ok();
+    if valid { RecipientVerification::Verified(known.state) } else { RecipientVerification::Mismatch }
+}
+
+/// An identity key's fingerprint (§7.9.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SignatureCheck {
-    Signed { version: u64, identity: [u8; 32] },
-    /// The signature does not verify with the recipient's identity key.
-    BadSignature,
-    /// No signature or no identity key (A.14 state 3).
-    NotSupported,
+pub struct Fingerprint {
+    /// 64 lower-case hexadecimal characters.
+    pub hex: String,
+    pub version: u64,
 }
 
-/// Checks the signature a public key response ([2611] of sys#412) carries for
-/// `keys` against the address's identity key of the signing version (§7.9.2).
-pub async fn check_key_signature(rest: &RestClient, address: &str, keys: &PublicKeys, response: &Entity) -> Result<SignatureCheck> {
-    let Some(signature) = response.aggregate(2611) else { return Ok(SignatureCheck::NotSupported) };
-    let Some(signed) = signed_key(keys) else { return Ok(SignatureCheck::NotSupported) };
-    let signing_version = signature.unsigned(2585).unwrap_or(0);
-    let Some((version, identity)) = public_identity_key(rest, address, Some(signing_version)).await? else { return Ok(SignatureCheck::NotSupported) };
-    let sig = signature.bytes(2584)?.unwrap_or_default();
-    if signature.unsigned(2586) != Some(signed.signature_type() as u64) || verify_public_key_signature(&identity, &signed, signature.unsigned(2587).unwrap_or(0), &sig).is_err() {
-        return Ok(SignatureCheck::BadSignature);
+impl Fingerprint {
+    /// `hex(SHA256(uint8(version) ‖ uint8(0: Ed25519) ‖ public key))`.
+    pub fn of(version: u64, public_key: &[u8; 32]) -> Result<Self> {
+        let v = u8::try_from(version).map_err(|_| Error::invalid("identity key version does not fit in a byte"))?;
+        let mut h = Sha256::new();
+        h.update([v, 0]);
+        h.update(public_key);
+        Ok(Fingerprint { hex: hex::encode(h.finalize()), version })
     }
-    Ok(SignatureCheck::Signed { version, identity })
+
+    /// For display: groups of 4 characters, 8 groups per line.
+    pub fn display(&self) -> String {
+        let groups: Vec<&str> = (0..self.hex.len()).step_by(4).map(|i| &self.hex[i..(i + 4).min(self.hex.len())]).collect();
+        groups.chunks(8).map(|l| l.join(" ")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The QR code's text for one's own address.
+    pub fn qr_payload(&self, own_address: &str) -> String {
+        serde_json::json!({"mailAddress": own_address.trim().to_lowercase(), "fingerprint": self.hex}).to_string()
+    }
+}
+
+/// The result of scanning a QR code (Appendix A.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrResult {
+    Ok = 0,
+    Malformed = 1,
+    AddressNotFound = 2,
+    FingerprintMismatch = 3,
+}
+
+fn valid_address(a: &str) -> bool {
+    let mut parts = a.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+    !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && !a.contains(char::is_whitespace)
 }
 
 impl KeyChain {
@@ -219,16 +280,81 @@ impl KeyChain {
         f(&mut self.trust.lock().unwrap())
     }
 
+    /// The deployment's system sender address, which has no identity key (§7.9.3).
+    pub fn set_system_sender_address(&self, address: Option<String>) {
+        *self.system_sender.lock().unwrap() = address.map(|a| a.trim().to_lowercase());
+    }
+
+    /// The identity key of a mail address (§7.9.3): the trust database's
+    /// entry, else the current one from the server, then trusted on first
+    /// use. `None` for the system sender address and for addresses without one.
+    pub async fn identity_key_of(&self, address: &str) -> Result<Option<TrustedKey>> {
+        let normalised = address.trim().to_lowercase();
+        if self.system_sender.lock().unwrap().as_deref() == Some(normalised.as_str()) {
+            return Ok(None);
+        }
+        if let Some(e) = self.trust.lock().unwrap().entry(&normalised) {
+            return Ok(Some(e));
+        }
+        let Some((version, key)) = public_identity_key(self.rest(), &normalised, None).await? else { return Ok(None) };
+        let mut db = self.trust.lock().unwrap();
+        // Another task may have stored one meanwhile; the first stays.
+        if db.entry(&normalised).is_none() {
+            db.insert(&normalised, &key, version, TrustState::TrustOnFirstUse);
+        }
+        Ok(db.entry(&normalised))
+    }
+
+    /// Verifies a mail address's public keys and the response they came in (§7.9.3).
+    pub async fn verify_recipient_keys(&self, address: &str, keys: &PublicKeys, response: &Entity) -> Result<RecipientVerification> {
+        let known = self.identity_key_of(address).await?;
+        Ok(verify_with(known.as_ref(), keys, response))
+    }
+
     /// A recipient's current public keys, verified against the trust database
     /// (§7.9.3). `Ok(None)` when the address has no keys (404);
     /// [`Error::KeyVerification`] on a mismatch.
     pub async fn verified_public_keys(&self, address: &str) -> Result<Option<(u64, PublicKeys)>> {
         let Some((version, keys, out)) = lookup_public_keys(self.rest(), address, KeyIdentifier::MailAddress, None).await? else { return Ok(None) };
-        let check = check_key_signature(self.rest(), address, &keys, &out).await?;
-        match self.trust.lock().unwrap().record(address, &check) {
+        match self.verify_recipient_keys(address, &keys, &out).await? {
             RecipientVerification::Mismatch => Err(Error::KeyVerification(vec![address.to_string()])),
             _ => Ok(Some((version, keys))),
         }
+    }
+
+    /// The recipients whose keys fail verification, which sending and sharing MUST refuse.
+    pub async fn blocked_recipients(&self, addresses: &[String]) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for a in addresses {
+            if let Err(Error::KeyVerification(_)) = self.verified_public_keys(a).await {
+                out.push(a.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// After a mismatch, the user accepts an address's new key: the entry is
+    /// replaced by the server's current identity key (trusted on first use).
+    pub async fn accept_new_identity_key(&self, address: &str) -> Result<Option<TrustedKey>> {
+        self.trust.lock().unwrap().remove(address);
+        self.identity_key_of(address).await
+    }
+
+    /// Checks a scanned QR code (§7.9.3); a matching fingerprint makes the
+    /// address's entry manually verified.
+    pub async fn scan_qr(&self, payload: &str) -> Result<QrResult> {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else { return Ok(QrResult::Malformed) };
+        let (Some(address), Some(scanned)) = (v["mailAddress"].as_str(), v["fingerprint"].as_str()) else { return Ok(QrResult::Malformed) };
+        let address = address.trim().to_lowercase();
+        if !valid_address(&address) {
+            return Ok(QrResult::Malformed);
+        }
+        let Some(known) = self.identity_key_of(&address).await? else { return Ok(QrResult::AddressNotFound) };
+        if Fingerprint::of(known.version, &known.key)?.hex != scanned {
+            return Ok(QrResult::FingerprintMismatch);
+        }
+        self.trust.lock().unwrap().verify_manually(&address, &known.key, known.version);
+        Ok(QrResult::Ok)
     }
 }
 
@@ -255,52 +381,113 @@ mod tests {
         let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": []})).unwrap();
         let pair = PqKeyPair::generate();
         let stored = encrypt_pq_key_pair(&pair, &ugk);
-        let group = json!({"7": "UG", "2271": "0", "13": [stored.clone().into_value()]});
-        stub.on(Method::Get, "/rest/sys/group/UG", move |_| json_response(group.clone()));
-        let posted = Arc::new(Mutex::new(Value::Null));
+        let group = Arc::new(Mutex::new(json!({"7": "UG", "2271": "0", "13": [stored.clone().into_value()]})));
+        let g2 = group.clone();
+        stub.on(Method::Get, "/rest/sys/group/UG", move |_| json_response(g2.lock().unwrap().clone()));
+        let posted = Arc::new(Mutex::new(Vec::<Value>::new()));
         let p2 = posted.clone();
         stub.on(Method::Post, "/rest/sys/identitykeyservice", move |req| {
-            *p2.lock().unwrap() = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+            p2.lock().unwrap().push(serde_json::from_slice(req.body.as_ref().unwrap()).unwrap());
             HttpResponse::new(200, "")
         });
         let chain = Arc::new(KeyChain::new(rest(&stub), &user, &pk).unwrap());
         let entities = crate::entities::EntityClient::new(chain.clone());
+        assert_eq!(chain.own_fingerprint("UG").await.unwrap(), None);
         let public = chain.create_identity_key("UG", "UG").await.unwrap();
 
-        let body = posted.lock().unwrap().clone();
-        let pair_e = &body["2601"][0];
+        let body = posted.lock().unwrap()[0].clone();
+        let pair_e = body["2601"][0].clone();
         let private = decrypt_bytes(&ugk, &b64_decode(pair_e["2580"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
-        assert_eq!(IdentityKeyPair::from_private(&private).unwrap().public_bytes(), public);
+        let identity_pair = IdentityKeyPair::from_private(&private).unwrap();
+        assert_eq!(identity_pair.public_bytes(), public);
         let tag = b64_decode(pair_e["2581"][0]["2481"].as_str().unwrap()).unwrap();
         assert!(verify_key_mac(&ugk, "publicIdentityKey", &identity_key_mac_salt("UG", 0, 0), &public, &tag));
+        assert_eq!(body["2602"].as_array().unwrap().len(), 1, "one key pair version to sign");
 
-        // A sender checks this user's keys: signed by the identity key, trusted on first use.
+        // The group now has it: no second identity key, and its fingerprint is shown.
+        group.lock().unwrap()["2588"] = json!([pair_e]);
+        assert_eq!(chain.create_identity_key("UG", "UG").await.unwrap(), public);
+        assert_eq!(posted.lock().unwrap().len(), 1);
+        let own = chain.own_fingerprint("UG").await.unwrap().unwrap();
+        let mut expected = vec![0u8, 0];
+        expected.extend(public);
+        assert_eq!(own.hex, hex::encode(Sha256::digest(&expected)));
+        assert_eq!(own.display().lines().count(), 2);
+        assert_eq!(own.display().lines().next().unwrap().split(' ').count(), 8);
+        let mut tampered = pair_e.clone();
+        tampered["2579"] = json!(b64(IdentityKeyPair::generate().public_bytes()));
+        group.lock().unwrap()["2588"] = json!([tampered]);
+        assert!(chain.own_fingerprint("UG").await.is_err(), "a key whose MAC fails is not shown");
+
+        // Another user checks this user's keys.
         let signature = body["2602"][0].clone();
-        let identity = Arc::new(Mutex::new(public));
+        let identity = Arc::new(Mutex::new(Some(public)));
         let id2 = identity.clone();
-        stub.on(Method::Get, "/rest/sys/identitykeyservice", move |_| json_response(json!({"2596": "0", "2597": b64(*id2.lock().unwrap()), "2598": "0"})));
-        let keys_out = json!({"413": "0", "415": "0", "414": null, "2148": stored.str(2144), "2149": stored.str(2146), "2611": [signature]});
-        stub.on(Method::Get, "/rest/sys/publickeyservice", move |_| json_response(keys_out.clone()));
-        let mut db = TrustDatabase::default();
-        let rest = chain.rest().clone();
-        assert_eq!(db.verify_recipient(&rest, "Alice@example.org").await.unwrap(), RecipientVerification::Verified(TrustState::TrustOnFirstUse));
-        assert_eq!(db.identity_key("alice@example.org"), Some(public));
-        // The send path trusts on first use too, and encrypts to the verified keys.
+        stub.on(Method::Get, "/rest/sys/identitykeyservice", move |req| {
+            let q: Value = serde_json::from_str(&req.query("_body").unwrap()).unwrap();
+            match (*id2.lock().unwrap(), q["2594"].as_str()) {
+                (Some(k), Some("alice@example.org")) => json_response(json!({"2596": "0", "2597": b64(k), "2598": "0"})),
+                _ => HttpResponse::new(404, ""),
+            }
+        });
+        let keys_out = Arc::new(Mutex::new(json!({"413": "0", "415": "0", "414": null, "2148": stored.str(2144), "2149": stored.str(2146), "2611": [signature.clone()]})));
+        let k2 = keys_out.clone();
+        stub.on(Method::Get, "/rest/sys/publickeyservice", move |_| json_response(k2.lock().unwrap().clone()));
+        let verify = async |a: &str| {
+            let (_, keys, out) = lookup_public_keys(chain.rest(), a, KeyIdentifier::MailAddress, None).await.unwrap().unwrap();
+            chain.verify_recipient_keys(a, &keys, &out).await.unwrap()
+        };
+        assert_eq!(verify("Alice@example.org").await, RecipientVerification::Verified(TrustState::TrustOnFirstUse));
+        assert_eq!(chain.trust_database().identity_key("alice@example.org"), Some(public));
+        // The send path encrypts to the verified keys.
         let bucket = AesKey::generate();
         let (data, _) = crate::mail::send::internal_recipient_key_data(&entities, &bucket, &["alice@example.org".into()]).await.unwrap();
         assert_eq!(data.len(), 1);
-        assert_eq!(chain.trust_database().state("alice@example.org"), Some(TrustState::TrustOnFirstUse));
-        db.verify_manually("alice@example.org", &public, 0);
-        assert_eq!(db.presentable_state("alice@example.org"), "1");
-        assert_eq!(db.verify_recipient(&rest, "alice@example.org").await.unwrap(), RecipientVerification::Verified(TrustState::Manual));
-        // Another identity key now signs nothing valid and differs from the trusted one.
-        *identity.lock().unwrap() = IdentityKeyPair::generate().public_bytes();
-        assert_eq!(db.blocked_recipients(&rest, &["alice@example.org".into()]).await.unwrap(), vec!["alice@example.org".to_string()]);
-        assert!(matches!(chain.verified_public_keys("alice@example.org").await, Err(Error::KeyVerification(_))));
+
+        // A QR code with the right fingerprint makes it manual; other codes are told apart.
+        assert_eq!(chain.scan_qr("not json").await.unwrap(), QrResult::Malformed);
+        assert_eq!(chain.scan_qr(r#"{"mailAddress":"no-at-sign","fingerprint":"00"}"#).await.unwrap(), QrResult::Malformed);
+        assert_eq!(chain.scan_qr(r#"{"mailAddress":"bob@example.org","fingerprint":"00"}"#).await.unwrap(), QrResult::AddressNotFound);
+        assert_eq!(chain.scan_qr(&Fingerprint { hex: "0".repeat(64), version: 0 }.qr_payload("alice@example.org")).await.unwrap(), QrResult::FingerprintMismatch);
+        assert_eq!(chain.scan_qr(&own.qr_payload(" Alice@Example.org ")).await.unwrap(), QrResult::Ok);
+        assert_eq!(chain.trust_database().presentable_state("alice@example.org"), "1");
+        assert_eq!(verify("alice@example.org").await, RecipientVerification::Verified(TrustState::Manual));
+
+        // The trusted key decides, not the server's current one: keys signed by another identity, or unsigned, are refused.
+        let other = IdentityKeyPair::generate();
+        *identity.lock().unwrap() = Some(other.public_bytes());
+        assert_eq!(verify("alice@example.org").await, RecipientVerification::Verified(TrustState::Manual));
+        let public_keys = PublicKeys::from_key_pair(&stored).unwrap();
+        let signed = signed_key(&public_keys).unwrap();
+        let mut forged = signature.clone();
+        forged["2584"] = json!(b64(sign_public_key(&other, &signed, 0).unwrap()));
+        keys_out.lock().unwrap()["2611"] = json!([forged]);
+        assert_eq!(chain.blocked_recipients(&["alice@example.org".into()]).await.unwrap(), vec!["alice@example.org".to_string()]);
         match crate::mail::send::internal_recipient_key_data(&entities, &bucket, &["alice@example.org".into()]).await {
             Err(Error::KeyVerification(a)) => assert_eq!(a, vec!["alice@example.org".to_string()]),
             other => panic!("expected a key verification failure, got {:?}", other.map(|_| ())),
         }
+        keys_out.lock().unwrap()["2611"] = json!([]);
+        assert_eq!(verify("alice@example.org").await, RecipientVerification::Mismatch);
+        // Accepting the new key replaces the entry.
+        keys_out.lock().unwrap()["2611"] = json!([forged]);
+        assert_eq!(chain.accept_new_identity_key("alice@example.org").await.unwrap().map(|k| (k.key, k.state)), Some((other.public_bytes(), TrustState::TrustOnFirstUse)));
+        assert_eq!(verify("alice@example.org").await, RecipientVerification::Verified(TrustState::TrustOnFirstUse));
+
+        // Without an identity key: unsigned keys are accepted, signed ones are not.
+        *identity.lock().unwrap() = None;
+        chain.update_trust_database(|db| db.remove("alice@example.org"));
+        assert_eq!(verify("alice@example.org").await, RecipientVerification::Mismatch);
+        keys_out.lock().unwrap()["2611"] = json!([]);
+        assert_eq!(verify("alice@example.org").await, RecipientVerification::NoEntry);
+
+        // The system sender address has no identity key and is never looked up.
+        chain.set_system_sender_address(Some("System@example.org".into()));
+        let before = stub.requests().len();
+        assert_eq!(chain.identity_key_of("system@example.org").await.unwrap(), None);
+        assert_eq!(stub.requests().len(), before);
+
+        let db = chain.trust_database();
         let round_trip: TrustDatabase = serde_json::from_str(&serde_json::to_string(&db).unwrap()).unwrap();
         assert_eq!(round_trip, db);
     }

@@ -163,6 +163,7 @@ pub struct KeyChain {
     distribution_key: Mutex<Option<(u64, AesKey)>>,
     rotated_here: Mutex<HashSet<String>>,
     trust: Mutex<identity::TrustDatabase>,
+    system_sender: Mutex<Option<String>>,
     public_shortcuts: std::sync::atomic::AtomicBool,
 }
 
@@ -193,6 +194,7 @@ impl KeyChain {
             distribution_key: Mutex::new(None),
             rotated_here: Mutex::new(HashSet::new()),
             trust: Mutex::new(identity::TrustDatabase::default()),
+            system_sender: Mutex::new(None),
             public_shortcuts: std::sync::atomic::AtomicBool::new(false),
         };
         chain.keys.lock().unwrap().insert((chain.user_group.group.clone(), version), ugk);
