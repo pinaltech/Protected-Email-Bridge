@@ -128,12 +128,9 @@ pub struct ResetContext {
 /// Step 2: `GET /core/v4/reset/{Username}/{Code}`. HTTP 422 with code 2001
 /// (invalid code) is reported as [`Error::Auth`].
 pub async fn reset_context(api: &ApiClient, username: &str, code: &str) -> Result<ResetContext> {
-    let enc = |s: &str| {
-        percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
-    };
     match get_json(
         api,
-        Request::get(crate::util::api_path!("/core/v4/reset/{}/{}", enc(username), enc(code))).unauthenticated(),
+        Request::get(crate::util::api_path!("/core/v4/reset/{}/{}", username, code)).unauthenticated(),
     )
     .await
     {
@@ -752,6 +749,17 @@ pub async fn username_reminder(api: &ApiClient, to: &ReminderTarget) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each path parameter is encoded once.
+    #[tokio::test]
+    async fn reset_context_path() {
+        use crate::push::test_support;
+        use std::sync::Arc;
+        let stub = test_support::start(Arc::new(|_| (422, r#"{"Code":2001}"#.into()))).await;
+        let api = test_support::client(&stub.base).await;
+        assert!(matches!(reset_context(&api, "a b@x.org", "12/34").await, Err(Error::Auth(_))));
+        assert_eq!(stub.seen.lock().unwrap()[0].path, "/core/v4/reset/a%20b@x.org/12%2F34");
+    }
 
     /// Appendix E.8.
     #[test]
