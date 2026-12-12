@@ -45,6 +45,9 @@ pub fn mapped(message: &SourceMessage, special_use: Option<&str>) -> (MailState,
 
 /// Migrates one folder from `source` into the folder sync state `state` (registered with
 /// [`MigrationClient::add_client_folder`](super::MigrationClient::add_client_folder)).
+/// The service imports asynchronously (§12.5), so a message counts as
+/// imported only once it is in the imported mails list: run a folder again
+/// only after the previous run's imports were processed, or they are sent twice.
 pub async fn sync_folder(clients: &Clients, mailbox: &Mailbox, source: &mut ImapSource, folder: &SourceMailbox, state: &FolderState) -> Result<FolderReport> {
     let examined = source.examine(folder).await?;
     let restarted = state.uid_validity.is_some_and(|v| Some(v) != examined.uid_validity);

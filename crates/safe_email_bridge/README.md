@@ -105,6 +105,8 @@ any type of Appendix C; the items below have no dedicated API yet.
   local labels, QRESYNC is not used (UIDs are compared instead), providers'
   REST APIs (Gmail API, Microsoft Graph) are not supported, and the provider
   codes of `create_user_migration` are the caller's (the spec has no table).
+  Imports are processed asynchronously, so `sync_folder` must not run again on
+  a folder before its previous imports appear in the imported mails list.
 * Deduplicated imported attachments (§12.5): the spec names the "attachment
   hash" without its algorithm; `import::attachment_hash` uses Base64 of the
   content's SHA-256, so files imported by other clients may not be recognised.
