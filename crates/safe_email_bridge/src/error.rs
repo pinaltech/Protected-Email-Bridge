@@ -30,6 +30,9 @@ pub enum Error {
     /// Some recipients cannot receive the mail (§11.8); the addresses are listed.
     #[error("recipients not resolvable: {}", .0.join(", "))]
     Recipients(Vec<String>),
+    /// Recipients whose public keys fail key verification (§7.9.3); sending to them is blocked.
+    #[error("recipient keys failed verification: {}", .0.join(", "))]
+    KeyVerification(Vec<String>),
     /// A local I/O failure (listeners, the state store).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

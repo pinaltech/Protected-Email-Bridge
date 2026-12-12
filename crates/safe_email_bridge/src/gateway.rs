@@ -127,6 +127,7 @@ pub struct AccountContext {
 impl AccountContext {
     pub fn new(entities: EntityClient, settings: Arc<GatewaySettings>, store: Arc<dyn StateStore>, persisted: PersistedAccount) -> Arc<Self> {
         let blobs = BlobClient::new(entities.rest().clone());
+        entities.keys().set_trust_database(persisted.trust.clone());
         Arc::new(AccountContext {
             entities,
             blobs,
@@ -157,6 +158,15 @@ impl AccountContext {
             p.clone()
         };
         self.store.save(&snapshot)
+    }
+
+    /// Saves the key chain's trust database when it changed (trust on first use during a send).
+    pub fn save_trust(&self) -> Result<()> {
+        let db = self.entities.keys().trust_database();
+        if self.persisted.lock().unwrap().trust == db {
+            return Ok(());
+        }
+        self.update_persisted(|p| p.trust = db)
     }
 
     pub fn user_id(&self) -> String {

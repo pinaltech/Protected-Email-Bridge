@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use tracing::info;
+use tracing::{info, warn};
 
 use super::dedup::{Begin, DedupKey};
 use super::parse::{ParsedMessage, parse_message, trim_end_of_data};
@@ -24,6 +24,8 @@ use crate::{Error, Result};
 pub enum SubmitError {
     #[error("No email was sent. These addresses do not exist: {}. Correct the recipients and resend the message", .0.join(", "))]
     RecipientsDoNotExist(Vec<String>),
+    #[error("No email was sent. The encryption keys of these recipients changed and do not match the verified keys: {}. Verify them again and resend the message", .0.join(", "))]
+    RecipientKeysUnverified(Vec<String>),
     #[error("This message couldn't be sent because the email client sent a malformed message")]
     Malformed,
     #[error("message too large")]
@@ -57,6 +59,7 @@ impl From<Error> for SubmitError {
     fn from(e: Error) -> Self {
         match e {
             Error::Recipients(r) => SubmitError::RecipientsDoNotExist(r),
+            Error::KeyVerification(r) => SubmitError::RecipientKeysUnverified(r),
             Error::Invalid(m) if m.contains("1 MiB") => SubmitError::TooLarge,
             Error::Limit(_) => SubmitError::TooLarge,
             other => SubmitError::Other(other.to_string()),
@@ -185,6 +188,9 @@ async fn send(ctx: &AccountContext, mbx: &MailboxContext, login_address: &str, e
         ..Default::default()
     };
     let options = SendOptions { language: ctx.settings.language.clone(), plaintext: m.mime_type == "text/plain", send_at: None, allow_undo: false };
-    let sent = client.send_draft(&draft, &details, &options).await?;
-    Ok(sent.sent_mail.unwrap_or(draft))
+    let sent = client.send_draft(&draft, &details, &options).await;
+    if let Err(e) = ctx.save_trust() {
+        warn!("saving the key-verification trust database: {e}");
+    }
+    Ok(sent?.sent_mail.unwrap_or(draft))
 }

@@ -309,11 +309,14 @@ async fn inbox_processing_authenticates_and_applies_rules() {
             actions: vec![(ActionType::Move, Some(IdTuple::new("SETS", "W"))), (ActionType::Label, Some(IdTuple::new("SETS", "L")))],
         },
     ];
+    f.entities.keys().update_trust_database(|db| db.verify_manually("Boss@example.org", &[7; 32], 0));
     let out = client.process_inbox(&mailbox(json!({})), &sets, &rules, None).await.unwrap();
     assert_eq!(out, vec![crate::mail::inbox::Processed { mail: IdTuple::new("ML", id.clone()), target: IdTuple::new("SETS", "W"), auth_status: Some(EncryptionAuthStatus::HybridAuthenticationSucceeded) }]);
     let update = last(&sessions);
     let status = b64_decode(update["2051"][0]["2159"].as_str().unwrap()).unwrap();
     assert_eq!(decrypt_bytes(&sk, &status, Legacy::Reject).unwrap(), b"1");
+    let verification = b64_decode(update["2051"][0]["2639"].as_str().unwrap()).unwrap();
+    assert_eq!(decrypt_bytes(&sk, &verification, Legacy::Reject).unwrap(), b"1");
     let datum = &last(&processed)["1767"][0];
     assert_eq!((datum["1760"].clone(), datum["1761"].clone()), (json!([["ML", id]]), json!([["SETS", "W"]])));
     assert_eq!(unwrap_key(&f.mk, &b64_decode(datum["1811"][0]["2042"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), sk);

@@ -123,15 +123,24 @@ pub async fn all_internal(rest: &RestClient, addresses: &[String]) -> Result<boo
 /// encrypted to the recipient's public key, hybrid-authenticated with the
 /// user's key pair where the recipient has a post-quantum key (§11.9). Also
 /// returns whether every recipient got the hybrid protocol. Addresses without
-/// public keys fail with [`Error::Recipients`].
+/// public keys fail with [`Error::Recipients`], keys that fail verification
+/// against the trust database with [`Error::KeyVerification`] (§7.9.3).
 pub async fn internal_recipient_key_data(keys: &KeyChain, bucket_key: &AesKey, addresses: &[String]) -> Result<(Vec<Entity>, bool)> {
     let sender_group = keys.user_group_id().to_string();
     let (sender_version, sender_pair) = keys.current_key_pair(&sender_group).await?;
     let mut out = Vec::new();
     let mut all_hybrid = true;
     let mut unresolved = Vec::new();
+    let mut mismatched = Vec::new();
     for address in addresses {
-        match public_keys(keys.rest(), address).await? {
+        let found = match keys.verified_public_keys(address).await {
+            Err(Error::KeyVerification(a)) => {
+                mismatched.extend(a);
+                continue;
+            }
+            r => r?,
+        };
+        match found {
             None => unresolved.push(address.clone()),
             Some((version, public)) => {
                 let (ct, protocol) = public.encrypt_key(bucket_key, sender_pair.x25519())?;
@@ -144,6 +153,9 @@ pub async fn internal_recipient_key_data(keys: &KeyChain, bucket_key: &AesKey, a
                 out.push(e);
             }
         }
+    }
+    if !mismatched.is_empty() {
+        return Err(Error::KeyVerification(mismatched));
     }
     if !unresolved.is_empty() {
         return Err(Error::Recipients(unresolved));

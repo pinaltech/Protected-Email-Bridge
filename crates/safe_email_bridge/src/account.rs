@@ -83,6 +83,9 @@ pub struct PersistedAccount {
     /// Server time of the last synchronisation, for the out-of-sync check (§9.4).
     #[serde(default)]
     pub last_sync_ms: Option<i64>,
+    /// Recipients' identity keys (§7.9.3).
+    #[serde(default)]
+    pub trust: crate::keys::identity::TrustDatabase,
 }
 
 impl PersistedAccount {

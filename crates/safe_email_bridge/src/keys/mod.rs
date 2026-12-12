@@ -162,6 +162,7 @@ pub struct KeyChain {
     /// `Kdist` for the next user group key version (§7.10.10), derived at login.
     distribution_key: Mutex<Option<(u64, AesKey)>>,
     rotated_here: Mutex<HashSet<String>>,
+    trust: Mutex<identity::TrustDatabase>,
 }
 
 impl KeyChain {
@@ -190,6 +191,7 @@ impl KeyChain {
             key_pairs: Mutex::new(HashMap::new()),
             distribution_key: Mutex::new(None),
             rotated_here: Mutex::new(HashSet::new()),
+            trust: Mutex::new(identity::TrustDatabase::default()),
         };
         chain.keys.lock().unwrap().insert((chain.user_group.group.clone(), version), ugk);
         chain

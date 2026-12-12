@@ -507,8 +507,15 @@ impl<'a> KeyRotation<'a> {
             let Some(info_id) = member.single_ref_tuple(221) else { continue };
             let info = self.rest().load(&info_model, Some(&info_id.list_id), &info_id.element_id).await?;
             let address = info.string(22);
-            let keys = if info.str(24).is_some_and(|d| !d.is_empty()) { None } else { lookup_public_keys(self.rest(), &address, KeyIdentifier::MailAddress, None).await? };
-            let Some((version, keys, _)) = keys else {
+            let keys = if info.str(24).is_some_and(|d| !d.is_empty()) {
+                None
+            } else {
+                match self.keys().verified_public_keys(&address).await {
+                    Err(Error::KeyVerification(_)) => None,
+                    r => r?,
+                }
+            };
+            let Some((version, keys)) = keys else {
                 // Deleted or unresolvable members leave the group (§7.10.7 steps 2.1 and 2.4).
                 GroupClient::new(self.entities).remove_member(&user_id, group_id).await?;
                 continue;

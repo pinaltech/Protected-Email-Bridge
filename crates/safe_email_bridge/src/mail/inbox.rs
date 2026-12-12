@@ -92,7 +92,11 @@ impl MailClient<'_> {
             if let Some(bucket) = &keys.bucket {
                 status = self.encryption_auth_status(&mail, bucket, system_sender).await?;
                 let main = status.map(|s| (s as u8).to_string());
-                self.entities.keys().update_session_keys(&mailbox.mail_group, bucket, main.as_deref().map(|s| (&mail.id, s, None))).await?;
+                // Only an authenticated sender whose identity key the user compared is shown as secure (§7.8.6, A.14).
+                let manual = status == Some(EncryptionAuthStatus::HybridAuthenticationSucceeded)
+                    && self.entities.keys().trust_database().state(&mail.sender.address) == Some(crate::keys::identity::TrustState::Manual);
+                let verification = manual.then_some("1");
+                self.entities.keys().update_session_keys(&mailbox.mail_group, bucket, main.as_deref().map(|s| (&mail.id, s, verification))).await?;
             }
             let mut target = inbox.id.clone();
             if !rules.is_empty()

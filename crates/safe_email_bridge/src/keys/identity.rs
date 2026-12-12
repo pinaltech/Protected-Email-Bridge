@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::KeyChain;
-use super::pairs::PublicKeys;
+use super::pairs::{KeyIdentifier, PublicKeys, lookup_public_keys};
 use crate::crypto::identity::{IdentityKeyPair, SignedPublicKey, sign_public_key, verify_public_key_signature};
 use crate::crypto::kdf::{identity_key_mac_salt, key_mac_domain, key_mac_tag};
 use crate::crypto::sym::encrypt_bytes;
@@ -140,35 +140,31 @@ impl TrustDatabase {
         if self.state(address) == Some(TrustState::Manual) { "1" } else { "0" }
     }
 
+    /// Compares a checked signature with the trusted identity key; an unknown
+    /// recipient's key is trusted on first use.
+    pub fn record(&mut self, address: &str, check: &SignatureCheck) -> RecipientVerification {
+        let (version, identity) = match check {
+            SignatureCheck::NotSupported => return RecipientVerification::NotSupported,
+            SignatureCheck::BadSignature => return RecipientVerification::Mismatch,
+            SignatureCheck::Signed { version, identity } => (*version, identity),
+        };
+        match self.entries.get(&Self::key(address)) {
+            Some(e) if b64_decode(&e.identity_key).ok().as_deref() == Some(&identity[..]) => RecipientVerification::Verified(e.state),
+            Some(_) => RecipientVerification::Mismatch,
+            None => {
+                self.entries.insert(Self::key(address), TrustEntry { identity_key: b64(identity), version, state: TrustState::TrustOnFirstUse });
+                RecipientVerification::Verified(TrustState::TrustOnFirstUse)
+            }
+        }
+    }
+
     /// Verifies a recipient's current public keys (§7.9.3): their signature must
     /// verify with the recipient's identity key, which must equal the trusted
     /// one; an unknown recipient's key is trusted on first use.
     pub async fn verify_recipient(&mut self, rest: &RestClient, address: &str) -> Result<RecipientVerification> {
-        let body = rest.dto("sys", 409, Entity::new().with(411, Self::key(address)).with(2468, "0"))?;
-        let req = rest.service_request(Method::Get, "sys", "publickeyservice", Some(409), Some(412));
-        let out = match rest.service(req, Some(body)).await {
-            Ok(Some(out)) => out,
-            Ok(None) => return Err(Error::malformed("empty public key response")),
-            Err(e) if e.status() == Some(404) => return Err(Error::Recipients(vec![address.to_string()])),
-            Err(e) => return Err(e),
-        };
-        let Some(signature) = out.aggregate(2611) else { return Ok(RecipientVerification::NotSupported) };
-        let keys = PublicKeys::from_public_key_get_out(&out)?;
-        let Some(signed) = signed_key(&keys) else { return Ok(RecipientVerification::NotSupported) };
-        let signing_version = signature.unsigned(2585).unwrap_or(0);
-        let Some((version, identity)) = public_identity_key(rest, address, Some(signing_version)).await? else { return Ok(RecipientVerification::NotSupported) };
-        let sig = signature.bytes(2584)?.unwrap_or_default();
-        if signature.unsigned(2586) != Some(signed.signature_type() as u64) || verify_public_key_signature(&identity, &signed, signature.unsigned(2587).unwrap_or(0), &sig).is_err() {
-            return Ok(RecipientVerification::Mismatch);
-        }
-        match self.entries.get(&Self::key(address)) {
-            Some(e) if b64_decode(&e.identity_key).ok().as_deref() == Some(&identity[..]) => Ok(RecipientVerification::Verified(e.state)),
-            Some(_) => Ok(RecipientVerification::Mismatch),
-            None => {
-                self.entries.insert(Self::key(address), TrustEntry { identity_key: b64(identity), version, state: TrustState::TrustOnFirstUse });
-                Ok(RecipientVerification::Verified(TrustState::TrustOnFirstUse))
-            }
-        }
+        let Some((_, keys, out)) = lookup_public_keys(rest, address, KeyIdentifier::MailAddress, None).await? else { return Err(Error::Recipients(vec![address.to_string()])) };
+        let check = check_key_signature(rest, address, &keys, &out).await?;
+        Ok(self.record(address, &check))
     }
 
     /// The recipients whose keys fail verification, which a send MUST refuse (§7.9.3).
@@ -180,6 +176,59 @@ impl TrustDatabase {
             }
         }
         Ok(out)
+    }
+}
+
+/// The signature on a recipient's public keys, checked against the identity key that made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureCheck {
+    Signed { version: u64, identity: [u8; 32] },
+    /// The signature does not verify with the recipient's identity key.
+    BadSignature,
+    /// No signature or no identity key (A.14 state 3).
+    NotSupported,
+}
+
+/// Checks the signature a public key response ([2611] of sys#412) carries for
+/// `keys` against the address's identity key of the signing version (§7.9.2).
+pub async fn check_key_signature(rest: &RestClient, address: &str, keys: &PublicKeys, response: &Entity) -> Result<SignatureCheck> {
+    let Some(signature) = response.aggregate(2611) else { return Ok(SignatureCheck::NotSupported) };
+    let Some(signed) = signed_key(keys) else { return Ok(SignatureCheck::NotSupported) };
+    let signing_version = signature.unsigned(2585).unwrap_or(0);
+    let Some((version, identity)) = public_identity_key(rest, address, Some(signing_version)).await? else { return Ok(SignatureCheck::NotSupported) };
+    let sig = signature.bytes(2584)?.unwrap_or_default();
+    if signature.unsigned(2586) != Some(signed.signature_type() as u64) || verify_public_key_signature(&identity, &signed, signature.unsigned(2587).unwrap_or(0), &sig).is_err() {
+        return Ok(SignatureCheck::BadSignature);
+    }
+    Ok(SignatureCheck::Signed { version, identity })
+}
+
+impl KeyChain {
+    /// A copy of the trust database, for persisting with the account.
+    pub fn trust_database(&self) -> TrustDatabase {
+        self.trust.lock().unwrap().clone()
+    }
+
+    /// Installs a persisted trust database.
+    pub fn set_trust_database(&self, db: TrustDatabase) {
+        *self.trust.lock().unwrap() = db;
+    }
+
+    /// Changes the trust database (manual verification, removal).
+    pub fn update_trust_database<T>(&self, f: impl FnOnce(&mut TrustDatabase) -> T) -> T {
+        f(&mut self.trust.lock().unwrap())
+    }
+
+    /// A recipient's current public keys, verified against the trust database
+    /// (§7.9.3). `Ok(None)` when the address has no keys (404);
+    /// [`Error::KeyVerification`] on a mismatch.
+    pub async fn verified_public_keys(&self, address: &str) -> Result<Option<(u64, PublicKeys)>> {
+        let Some((version, keys, out)) = lookup_public_keys(self.rest(), address, KeyIdentifier::MailAddress, None).await? else { return Ok(None) };
+        let check = check_key_signature(self.rest(), address, &keys, &out).await?;
+        match self.trust.lock().unwrap().record(address, &check) {
+            RecipientVerification::Mismatch => Err(Error::KeyVerification(vec![address.to_string()])),
+            _ => Ok(Some((version, keys))),
+        }
     }
 }
 
@@ -235,12 +284,22 @@ mod tests {
         let rest = chain.rest().clone();
         assert_eq!(db.verify_recipient(&rest, "Alice@example.org").await.unwrap(), RecipientVerification::Verified(TrustState::TrustOnFirstUse));
         assert_eq!(db.identity_key("alice@example.org"), Some(public));
+        // The send path trusts on first use too, and encrypts to the verified keys.
+        let bucket = AesKey::generate();
+        let (data, _) = crate::mail::send::internal_recipient_key_data(&chain, &bucket, &["alice@example.org".into()]).await.unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(chain.trust_database().state("alice@example.org"), Some(TrustState::TrustOnFirstUse));
         db.verify_manually("alice@example.org", &public, 0);
         assert_eq!(db.presentable_state("alice@example.org"), "1");
         assert_eq!(db.verify_recipient(&rest, "alice@example.org").await.unwrap(), RecipientVerification::Verified(TrustState::Manual));
         // Another identity key now signs nothing valid and differs from the trusted one.
         *identity.lock().unwrap() = IdentityKeyPair::generate().public_bytes();
         assert_eq!(db.blocked_recipients(&rest, &["alice@example.org".into()]).await.unwrap(), vec!["alice@example.org".to_string()]);
+        assert!(matches!(chain.verified_public_keys("alice@example.org").await, Err(Error::KeyVerification(_))));
+        match crate::mail::send::internal_recipient_key_data(&chain, &bucket, &["alice@example.org".into()]).await {
+            Err(Error::KeyVerification(a)) => assert_eq!(a, vec!["alice@example.org".to_string()]),
+            other => panic!("expected a key verification failure, got {:?}", other.map(|_| ())),
+        }
         let round_trip: TrustDatabase = serde_json::from_str(&serde_json::to_string(&db).unwrap()).unwrap();
         assert_eq!(round_trip, db);
     }
