@@ -550,14 +550,19 @@ pub async fn update_address(
     if let Some(s) = signature {
         body.insert("Signature".into(), s.into());
     }
-    field(
-        &get_json(
-            api,
-            Request::put(crate::util::api_path!("/core/v4/addresses/{}", id)).json(Value::Object(body)),
-        )
-        .await?,
-        "Address",
+    let v = get_json(
+        api,
+        Request::put(crate::util::api_path!("/core/v4/addresses/{}", id)).json(Value::Object(body)),
     )
+    .await?;
+    // The Service answers with only `Code`; the update has applied by now.
+    match v.get("Address").filter(|a| !a.is_null()) {
+        Some(a) => Ok(serde_json::from_value(a.clone())?),
+        None => field(
+            &get_json(api, Request::get(crate::util::api_path!("/core/v4/addresses/{}", id))).await?,
+            "Address",
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------

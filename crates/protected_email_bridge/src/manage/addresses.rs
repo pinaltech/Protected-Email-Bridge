@@ -107,9 +107,10 @@ pub async fn delete(api: &ApiClient, id: &str) -> Result<()> {
 /// `GET /core/v4/addresses/allowAddressDeletion`.
 pub async fn deletion_allowed(api: &ApiClient) -> Result<bool> {
     let v = get_json(api, Request::get("/core/v4/addresses/allowAddressDeletion")).await?;
-    Ok(v.get("AllowAddressDeletion")
+    // A response without the flag doesn't grant deletion.
+    Ok(v.pointer("/AddressDeletion/Allow")
         .map(crate::mobile::wire::value_truthy)
-        .unwrap_or(true))
+        .unwrap_or(false))
 }
 
 /// Re-issue every address key with the user ID `<new email> <new email>`,

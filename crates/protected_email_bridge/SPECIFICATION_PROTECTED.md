@@ -4810,7 +4810,7 @@ Sign-up runs on an anonymous session:
   email: `{"Type": 1, "Email", "Auth", "Referrer"}` (legacy clients may send
   `"UserType": 1`) → `{"Code": 1000, "User": User}`.
 * After the first login, `POST /core/v4/addresses/setup`
-  `{"Domain", "DisplayName", "AddressList"?: [...], "Signature"?: S, "MemberID"?: S, "RequesterMemberID"?: S}` creates the address, and
+  `{"Domain", "DisplayName", "AddressList"?: [...], "Signature"?: S, "MemberID"?: S, "RequesterMemberId"?: S}` creates the address, and
   the key setup of §16.4.3 creates the keys.
 * `GET /auth/v4/password-policies` →
   `{"PasswordPolicies": [{"PolicyName", "State": 0|1|2, "RequirementMessage", "ErrorMessage", "Regex", "HideIfValid"}]}`.
@@ -7535,7 +7535,7 @@ organisation, 16 send to the organisation), `Flags` (§17.6.1). The address
 | `GET /core/v4/addresses?Page=&PageSize=[&Handles]` | — | `{"Addresses", "Total"}`; paged (§17.3.1). Optional presence-only `Handles` includes address handles. |
 | `GET /core/v4/addresses/{id}` | — | `{"Address"}`. |
 | `POST /core/v4/addresses` | `{"Local", "Domain", "DisplayName"?, "Signature"?, "MemberID"?}` | `{"Address"}`. Then create a key (§17.6.4). |
-| `PUT /core/v4/addresses/{id}` | `{"DisplayName"?, "Signature"?}` | |
+| `PUT /core/v4/addresses/{id}` | `{"DisplayName"?, "Signature"?}` | Only `Code`; read the address back with `GET /core/v4/addresses/{id}`. |
 | `PUT /core/v4/addresses/order` | `{"AddressIDs": [...]}` | The first address becomes the default sender. |
 | `PUT /core/v4/addresses/{id}/enable` | — | |
 | `PUT /core/v4/addresses/{id}/disable` | — | The Service makes the address's list obsolete. |
@@ -9602,7 +9602,7 @@ A session created through single sign-on has session source 1 (§17.19.7.8).
    `User.Name` is set (and is not an email address), it is the username and
    cannot change.
 3. `POST /core/v4/addresses/setup` with
-   `{"Domain", "DisplayName": "<username>", "Signature": "", "AddressList"?: [...], "MemberID"?: S, "RequesterMemberID"?: S}` → `{"Address"}`.
+   `{"Domain", "DisplayName": "<username>", "Signature": "", "AddressList"?: [...], "MemberID"?: S, "RequesterMemberId"?: S}` → `{"Address"}`.
 
 **Setting up keys** (§16.4.3) uses every address of the account. The setup
 request (`POST /core/v4/keys/setup[?AsyncUserInitialization=<0|1>]`) carries
@@ -17559,8 +17559,10 @@ created by provisioning carry the SCIM flag (§D.9).
 ### D.7 Address Settings
 
 `PUT /core/v4/addresses/{id}` with `{"DisplayName"?, "Signature"?}` updates
-an address's display name and HTML signature. (This endpoint is not specific
-to organisations.) Administrators create member addresses with
+an address's display name and HTML signature. The response carries only
+`Code`; a client that needs the updated address reads it with
+`GET /core/v4/addresses/{id}`. (This endpoint is not specific to
+organisations.) Administrators create member addresses with
 `POST /core/v4/members/{memberID}/addresses` (§D.2.2) and set their
 encryption flags with `PUT /core/v4/addresses/{id}/encryption` (§17.6.5).
 

@@ -168,7 +168,7 @@ pub struct AddressSetup {
     #[serde(rename = "MemberID", skip_serializing_if = "Option::is_none")]
     pub member_id: Option<String>,
     /// The member requesting the setup.
-    #[serde(rename = "RequesterMemberID", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "RequesterMemberId", skip_serializing_if = "Option::is_none")]
     pub requester_member_id: Option<String>,
 }
 
