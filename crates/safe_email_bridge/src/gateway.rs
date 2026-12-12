@@ -219,6 +219,19 @@ impl AccountContext {
                 let info = self.entities.load(&info_model, Some(&gi.list_id), &gi.element_id).await?.entity;
                 (display_name, addresses) = group_info_addresses(&info);
             }
+            // Only shared mailboxes carry their addresses: a person's own
+            // mail group (Group.user is them) has theirs on the user group info.
+            if addresses.is_empty()
+                && let Some(gi) = &keys.user_group_membership().group_info
+                && self.owns_mail_group(&m.group).await?
+            {
+                let info = self.entities.load(&info_model, Some(&gi.list_id), &gi.element_id).await?.entity;
+                let (name, own) = group_info_addresses(&info);
+                addresses = own;
+                if display_name.is_empty() {
+                    display_name = name;
+                }
+            }
             let imap = Arc::new(RwLock::new(ImapSet::new(m.group.clone(), self.uidv.clone())));
             let ctx = Arc::new(MailboxContext { mail_group: m.group.clone(), mailbox, addresses, display_name, sets: RwLock::new(HashMap::new()), imap });
             let sets = self.mail().mail_sets(&ctx.mailbox).await?;
@@ -227,6 +240,12 @@ impl AccountContext {
         }
         *self.mailboxes.write().unwrap() = out;
         Ok(())
+    }
+
+    async fn owns_mail_group(&self, group: &str) -> Result<bool> {
+        let model = self.entities.models().require("sys", 5)?.clone();
+        let wire = self.entities.rest().load(&model, None, group).await?;
+        Ok(wire.single_ref(225).as_deref() == Some(self.entities.keys().user_id()))
     }
 
     /// Installs a mailbox context directly (embedding and tests).

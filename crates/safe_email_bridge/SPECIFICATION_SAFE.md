@@ -506,10 +506,13 @@ Blob element instances (currently only *mail details blob*, `{M}`#1298) are not 
 Per-group singleton instances (e.g. a mailbox group root, a calendar group root, the mail-account properties) are located through *root instance* records (sys type 231):
 
 ```
-root-id     = B64URL( uint8(len(ns)) ‖ ASCII(ns) ‖ uint16be(type-id) )
+root-id     = B64URL( uint8(len(ns)) ‖ ASCII(ns) ‖ 0x00 ‖ int-be(type-id) )
+              ; int-be: shortest big-endian two's complement (84 → 0x54, 231 → 0x00 0xE7, 693 → 0x02 0xB5)
 GET /rest/sys/rootinstance/{group-id}/{root-id}   → root instance; its "reference" attribute is the element ID
 GET /rest/<ns>/<resource>/{reference}           → the singleton
 ```
+
+Where no root instance record exists (404), a group root is the element whose ID is the group ID: `GET /rest/<ns>/<resource>/{group-id}`.
 
 ---
 

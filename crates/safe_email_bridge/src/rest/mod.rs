@@ -723,12 +723,18 @@ impl RestClient {
 
     /// Loads the singleton root instance of `group_id` for a type (§5.7).
     pub async fn load_root(&self, group_id: &str, model: &TypeModel) -> Result<Entity> {
-        let root_model = self.models.require("sys", 231)?;
-        let root = self.load(root_model, Some(group_id), &model.root_id).await?;
-        let reference = root.str(236).ok_or_else(|| Error::malformed("root instance without reference"))?.to_string();
         if model.kind != TypeKind::Element {
             return Err(Error::invalid("root instances reference elements"));
         }
+        let root_model = self.models.require("sys", 231)?;
+        let root = match self.load(root_model, Some(group_id), &model.root_id).await {
+            Ok(root) => root,
+            // The Service keeps no root instance record for group roots
+            // (mailbox, calendar): their element ID is the group ID.
+            Err(e) if e.status() == Some(404) => return self.load(model, None, group_id).await.map_err(|_| e),
+            Err(e) => return Err(e),
+        };
+        let reference = root.str(236).ok_or_else(|| Error::malformed("root instance without reference"))?.to_string();
         self.load(model, None, &reference).await
     }
 }
@@ -914,5 +920,19 @@ mod tests {
         assert_eq!(stub.requests().len(), 2, "empty patch lists are not sent");
         let p = Patch { operation: PatchOperation::Replace, attribute_path: "435".into(), value: Some("x".into()) };
         c.update(&set, Some("L"), "E", &[p]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_roots_without_a_root_instance_load_by_group_id() {
+        let stub = StubHttp::new();
+        stub.on(Method::Get, "/rest/tutanota/mailboxgrouproot/G", |_| HttpResponse::new(200, r#"{"695":"G"}"#));
+        let c = client(&stub);
+        let root_model = c.models().require("tutanota", 693).unwrap().clone();
+        let root = c.load_root("G", &root_model).await.unwrap();
+        assert_eq!(root.str(695), Some("G"));
+        let other = c.models().require("tutanota", 125).unwrap().clone();
+        let err = c.load_root("G", &other).await.unwrap_err();
+        assert!(stub.requests().iter().any(|r| r.url.contains("/rest/sys/rootinstance/G/")));
+        assert_eq!(err.status(), Some(404));
     }
 }

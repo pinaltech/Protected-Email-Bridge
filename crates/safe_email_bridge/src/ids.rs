@@ -124,12 +124,20 @@ impl MailSetEntryId {
 }
 
 /// ID of a group's root-instance record for a type (§5.7):
-/// `B64URL(uint8(len(ns)) ‖ ASCII(ns) ‖ uint16be(type-id))`.
+/// `B64URL(uint8(len(ns)) ‖ ASCII(ns) ‖ 0x00 ‖ int-be(type-id))`.
 pub fn root_instance_id(namespace: &str, type_id: u16) -> String {
-    let mut bytes = Vec::with_capacity(3 + namespace.len());
+    let mut bytes = Vec::with_capacity(4 + namespace.len());
     bytes.push(namespace.len() as u8);
     bytes.extend_from_slice(namespace.as_bytes());
-    bytes.extend_from_slice(&type_id.to_be_bytes());
+    bytes.push(0);
+    // Shortest two's-complement form: 84 is one byte, 231 needs a leading zero.
+    let mut id = type_id.to_be_bytes().to_vec();
+    if id[0] == 0 && id[1] < 0x80 {
+        id.remove(0);
+    } else if id[0] >= 0x80 {
+        id.insert(0, 0);
+    }
+    bytes.extend_from_slice(&id);
     b64url(bytes)
 }
 
@@ -180,8 +188,12 @@ mod tests {
     #[test]
     fn key_version_and_root_ids() {
         assert_eq!(key_version_id(12), "MTI");
-        let id = root_instance_id("sys", 231);
-        assert_eq!(b64url_decode(&id).unwrap(), b"\x03sys\x00\xe7");
+        // As Tuta's schema lists them (applicationtypesservice).
+        assert_eq!(root_instance_id("sys", 84), "A3N5cwBU");
+        assert_eq!(root_instance_id("sys", 231), "A3N5cwAA5w");
+        assert_eq!(root_instance_id("tutanota", 125), "CHR1dGFub3RhAH0");
+        assert_eq!(root_instance_id("tutanota", 693), "CHR1dGFub3RhAAK1");
+        assert_eq!(root_instance_id("tutanota", 947), "CHR1dGFub3RhAAOz");
     }
 
     #[test]
