@@ -43,6 +43,8 @@
 //!   decryption (§17)
 //! * [`rest`]: the HTTP transport (headers, simple requests, `_body`, suspension, server time, size limits),
 //!   persistence operations and service invocation (§3, §5, §6.1)
+//! * [`rotation`]: key rotation of user, admin, team, customer and user-area groups, group key updates,
+//!   recovery-code re-encryption and instance-key sharing (§7.10)
 //! * [`smtp`]: the SMTP submission server, MIME normalisation, duplicate suppression and the send pipeline
 //! * [`sync`]: initial sync and the event loop driving the gateway's IMAP state (§9)
 //! * [`templates`]: template groups, e-mail templates and the knowledge base (§16.1)
@@ -74,6 +76,7 @@ pub mod mime;
 pub mod model;
 pub mod push;
 pub mod rest;
+pub mod rotation;
 pub mod smtp;
 pub mod sync;
 pub mod templates;

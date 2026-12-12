@@ -24,6 +24,7 @@ the gateway maps them onto mail sets, drafts and sending, and the importer.
 | `literal` | §12.6 | RFC 5322 literals for IMAP from mail, details and attachments (stored headers reused), a local-ID header, placeholders for mails that cannot be decrypted |
 | `manage` | §8.4, §8.7–§8.9, §11.14, §18 | `AccountManager`: sessions from the user's authentication data and closing them, second factors listed, TOTP added after checking a code, removed; alias quota, adding, disabling and re-enabling aliases, the primary address; shared mailboxes created (new group key under the admin key, a post-quantum key pair, encrypted name) and deleted or restored; account deletion with the auth verifier, address take-over, administrator password resets (user group key through the admin-encrypted key, Argon2id); counters read per column or row and written |
 | `mime` | — | An order- and byte-preserving MIME tree (headers, multipart, RFC 2231 parameters), RFC 2047 words, quoted-printable and Base64, charsets, address lists, dates, and the message fingerprint used for duplicate suppression |
+| `rotation` | §7.10 | `KeyRotation`: pending rotation records and the processing order by rollout (admin or user group first, then one batch for team, customer and user-area groups, then user reload, instance-key sharing and re-sent invitations; 401/423 abort for a later login); new keys with a PQ key pair signed by the group's identity key; the user group rotation as user (admin public key MAC checked, new key published to the admin group's public key with a key MAC) and as admin (distribution key pair, sender authentication, admin key MAC); single-admin rotations with MACs for every other user; multi-admin rotations (publish a distribution key pair, wait, or perform and distribute the new admin key); team and customer groups with member and admin copies; user-area groups with asymmetric updates for members, removal of deleted members, re-issued invitations; applying received group key updates; recovery-code re-encryption; instance-key sharing with former instance keys and symmetric or asymmetric permissions. `Session::rotate_keys` runs it from the session's rollouts; `KeyChain` applies the user group key distribution and reads user keys published to the admin group (§7.10.10, §7.10.11); `sync` applies both kinds of update as their events arrive |
 | `smtp` | §11.7–§11.9, §12.2 | `server`: EHLO, STARTTLS or implicit TLS, AUTH PLAIN/LOGIN, MAIL/RCPT, DATA and BDAT with size caps; `parse`: charset normalisation, inline image content IDs, attachments and bodies; `dedup`: suppression of repeated submissions and failure throttling; `pipeline`: sender checked against the mailbox's addresses, envelope-only recipients as Bcc, threading from `In-Reply-To`/forwarded IDs, a draft then the send, confidential when every recipient is internal and otherwise with the session key disclosed for the server's MIME rendering |
 | `sync` | §9, §11.2 | `Synchroniser`: initial sync of mail sets and every folder's mails, entity updates for mails, mail sets and mail-set entries applied to the IMAP state, batch bookkeeping persisted per group, the out-of-sync reset, reconnects by close code, inbox processing while the server names the gateway the leader |
 | `templates` | §16.1 | `TemplateClient`: template groups (user-area groups, shareable through `groups`), e-mail templates with per-language contents and knowledge-base entries with keywords, read, created, changed and deleted |
@@ -81,9 +82,13 @@ any type of Appendix C; the items below have no dedicated API yet.
 * Schema refresh (§6.3): `model::schema::ServerSchema` parses and verifies the
   document and `RestClient` tracks `app-types-hash`, but nothing refetches it
   automatically; decryption uses the built-in Appendix C models.
-* Key rotation (§7.10): the spec gives only a summary of the rotation services'
-  payloads. Identity keys of later versions (created during rotation), and the
-  fingerprint and QR formats of manual verification (Appendix A.14 names the
+* Key rotation (§7.10): new key pairs are signed with the existing identity key
+  but no new identity key version is created; the asymmetric updates of
+  user-area rotations do not consult the key-verification trust database
+  (§7.10.7 step 2.4 removes members on a mismatch); multi-admin distribution
+  MACs use the receiving admin's key version, as §7.10.5 recommends, so they
+  fail against reference receivers whose version differs.
+* Fingerprint and QR formats of manual key verification (Appendix A.14 names the
   methods only); `TrustDatabase::blocked_recipients` is not called by the send
   path itself.
 * The leader's persisted shortcut for public permissions (§7.7.4). The
@@ -155,7 +160,12 @@ re-APPEND, the recovery mailbox, events, SMTP submission with duplicate and
 sent-copy recognition, and an SMTP session), and account and mailbox
 management (`src/manage/tests.rs`: sessions, TOTP enrolment, aliases,
 counters, an administrator password reset, push identifiers, mailbox settings,
-inbox rules, and inbox processing with a hybrid-authenticated mail).
+inbox rules, and inbox processing with a hybrid-authenticated mail), and key
+rotation (`src/rotation/tests.rs`: each rotation type checked by the receiving
+side's code where there is one: an administrator reads a user's published key,
+the other admin accepts a multi-admin distribution, a member applies an
+asymmetric update; recovery codes, instance-key sharing and the user group key
+distribution).
 `tests/catalogue.rs`
 checks that `src/model/catalogue.json` is exactly what Appendix C describes;
 after a spec change regenerate it with

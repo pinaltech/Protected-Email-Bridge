@@ -203,7 +203,8 @@ impl EntityClient {
         Ok(EncryptionKey::instance(version, &self.keys.group_key(&owner, version).await?, &nonce))
     }
 
-    async fn assign_kdf_nonce(&self, model: &TypeModel, wire: &Entity) -> Result<Vec<u8>> {
+    /// Asks `updatekdfnonceservice` to give an instance a KDF nonce (§7.5.3.2).
+    pub(crate) async fn assign_kdf_nonce(&self, model: &TypeModel, wire: &Entity) -> Result<Vec<u8>> {
         let proposed = random_array::<32>();
         let mut info = Entity::new();
         info.set_str(1871, model.app.clone()).set_number(1872, model.id as i64);

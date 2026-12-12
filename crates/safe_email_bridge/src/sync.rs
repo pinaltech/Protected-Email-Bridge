@@ -106,6 +106,7 @@ impl Synchroniser {
     /// Applies one event batch (§9.3): mails are reloaded and re-placed,
     /// deleted mails removed, and mail-set changes re-read.
     pub async fn handle_batch(&self, batch: &EventBatch) -> Result<()> {
+        self.handle_key_updates(batch).await?;
         let Some(mbx) = self.ctx.mailbox(&batch.owner_group) else { return Ok(()) };
         let ns = self.ctx.entities.rest().mail_namespace().to_string();
         let mut refresh: BTreeSet<IdTuple> = BTreeSet::new();
@@ -160,6 +161,19 @@ impl Synchroniser {
         let mut imap = mbx.imap.write().unwrap();
         for id in removed.iter().chain(refresh.iter().map(|t| &t.element_id).filter(|id| !found.contains(*id))) {
             imap.remove_message(id);
+        }
+        Ok(())
+    }
+
+    /// Key changes made by other clients: a rotated user group key (user group
+    /// key distribution, §7.10.10) and asymmetric group key updates (§7.10.7).
+    async fn handle_key_updates(&self, batch: &EventBatch) -> Result<()> {
+        let sys: Vec<_> = batch.updates.iter().filter(|u| u.app == "sys").collect();
+        if sys.iter().any(|u| u.type_id == 2320 && u.operation != Operation::Delete) && self.ctx.entities.keys().apply_user_group_key_distribution().await? {
+            self.ctx.entities.keys().refresh_memberships().await?;
+        }
+        if sys.iter().any(|u| u.type_id == 2369 && u.operation == Operation::Create) {
+            crate::rotation::KeyRotation::new(&self.ctx.entities, None).apply_group_key_updates().await?;
         }
         Ok(())
     }

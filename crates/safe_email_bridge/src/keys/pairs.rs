@@ -230,3 +230,28 @@ mod tests {
         assert!(pair.decrypt_key(CryptoProtocol::Hybrid, &ct).is_err());
     }
 }
+
+/// Public key identifier types (Appendix A.15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyIdentifier {
+    MailAddress = 0,
+    GroupId = 1,
+    KeyRotationId = 2,
+}
+
+/// The public keys of an identifier at a version, or the current ones
+/// (`GET /rest/sys/publickeyservice`, §7.8.7); `None` for 404. Also returns the
+/// key version and the response, which may carry a signature [2611].
+pub async fn lookup_public_keys(rest: &crate::rest::RestClient, identifier: &str, kind: KeyIdentifier, version: Option<u64>) -> Result<Option<(u64, PublicKeys, Entity)>> {
+    let identifier = if kind == KeyIdentifier::MailAddress { identifier.trim().to_lowercase() } else { identifier.to_string() };
+    let mut get = Entity::new().with(411, identifier).with(2468, (kind as u8).to_string());
+    get.set_opt_str(2244, version.map(|v| v.to_string()));
+    let body = rest.dto("sys", 409, get)?;
+    let req = rest.service_request(crate::rest::http::Method::Get, "sys", "publickeyservice", Some(409), Some(412));
+    match rest.service(req, Some(body)).await {
+        Ok(Some(out)) => Ok(Some((out.unsigned(415).unwrap_or(0), PublicKeys::from_public_key_get_out(&out)?, out))),
+        Ok(None) => Err(Error::malformed("empty public key response")),
+        Err(e) if e.status() == Some(404) => Ok(None),
+        Err(e) => Err(e),
+    }
+}

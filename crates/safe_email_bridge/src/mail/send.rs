@@ -105,16 +105,7 @@ pub async fn public_keys(rest: &RestClient, mail_address: &str) -> Result<Option
 
 /// The public keys of a mail address at a key version, or the current ones (§7.8.7).
 pub async fn public_keys_at(rest: &RestClient, mail_address: &str, version: Option<u64>) -> Result<Option<(u64, PublicKeys)>> {
-    let mut get = Entity::new().with(411, mail_address.trim().to_lowercase()).with(2468, "0");
-    get.set_opt_str(2244, version.map(|v| v.to_string()));
-    let body = rest.dto("sys", 409, get)?;
-    let req = rest.service_request(Method::Get, "sys", "publickeyservice", Some(409), Some(412));
-    match rest.service(req, Some(body)).await {
-        Ok(Some(out)) => Ok(Some((out.unsigned(415).unwrap_or(0), PublicKeys::from_public_key_get_out(&out)?))),
-        Ok(None) => Err(Error::malformed("empty public key response")),
-        Err(e) if e.status() == Some(404) => Ok(None),
-        Err(e) => Err(e),
-    }
+    Ok(crate::keys::pairs::lookup_public_keys(rest, mail_address, crate::keys::pairs::KeyIdentifier::MailAddress, version).await?.map(|(v, k, _)| (v, k)))
 }
 
 /// Whether every address belongs to an internal user (has public keys), so a

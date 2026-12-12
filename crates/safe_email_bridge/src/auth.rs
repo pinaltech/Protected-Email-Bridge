@@ -286,6 +286,9 @@ impl Session {
             return Err(Error::Status(crate::StatusError::new(401)));
         }
         let keys = Arc::new(KeyChain::new(rest.clone(), &user, &passphrase_key)?);
+        // Other clients may rotate the user group key; keep the key that unwraps the next one (§7.10.10).
+        let next = keys.user_group_key().version + 1;
+        keys.set_distribution_key(next, crate::crypto::kdf::user_distribution_key(&passphrase_key, keys.user_group_id(), next));
         let entities = EntityClient::new(keys.clone());
         let req = rest.service_request(Method::Get, "sys", "rolloutservice", None, Some(2607));
         let rollouts: Vec<u64> = match rest.service(req, None).await? {
@@ -389,7 +392,27 @@ impl Session {
         let req = self.rest.service_request(Method::Post, "sys", "changepasswordservice", Some(534), None);
         self.rest.service(req, Some(body)).await?;
         self.passphrase_key = passphrase_key(KdfType::Argon2id, new_password, &salt)?;
+        let next = self.keys.user_group_key().version + 1;
+        self.keys.set_distribution_key(next, crate::crypto::kdf::user_distribution_key(&self.passphrase_key, self.keys.user_group_id(), next));
         Ok(())
+    }
+
+    /// Performs the key rotations the server scheduled (§7.10), as far as the
+    /// session's rollouts allow, and applies pending group key updates
+    /// (rollout 4) and instance-key sharing (rollout 7).
+    pub async fn rotate_keys(&self) -> Result<crate::rotation::RotationReport> {
+        use crate::rotation::*;
+        let rotation = KeyRotation::new(&self.entities, Some(&self.passphrase_key));
+        let report = rotation.process(&self.rollouts).await?;
+        if self.rollouts.contains(&ROLLOUT_GROUP_KEY_UPDATES) {
+            rotation.apply_group_key_updates().await?;
+        }
+        if self.rollouts.contains(&ROLLOUT_INSTANCE_KEYS) {
+            for kind in [RotationType::InstanceKeysCustomer, RotationType::InstanceKeysMailGroup] {
+                rotation.share_instance_keys(Some(kind), &[]).await?;
+            }
+        }
+        Ok(report)
     }
 
     /// Migrates a bcrypt-derived passphrase key to Argon2id (§8.8).

@@ -46,6 +46,39 @@ pub mod group_attr {
     pub const GROUP_KEY_VERSION: u64 = 2271;
     pub const FORMER_GROUP_KEYS: u64 = 2273;
     pub const IDENTITY_KEY_PAIR: u64 = 2588;
+    pub const MEMBERS: u64 = 229;
+    pub const INVITATIONS: u64 = 228;
+    pub const PUBLIC_ADMIN_ENC_GROUP_KEY: u64 = 2475;
+}
+
+/// Public encrypted key data (sys#2384).
+pub mod pub_enc {
+    pub const RECIPIENT_IDENTIFIER: u64 = 2386;
+    pub const KEY: u64 = 2387;
+    pub const RECIPIENT_KEY_VERSION: u64 = 2388;
+    pub const SENDER_KEY_VERSION: u64 = 2389;
+    pub const PROTOCOL_VERSION: u64 = 2390;
+    pub const RECIPIENT_IDENTIFIER_TYPE: u64 = 2469;
+    pub const SENDER_IDENTIFIER: u64 = 2551;
+    pub const SENDER_IDENTIFIER_TYPE: u64 = 2552;
+    pub const KEY_MAC: u64 = 2553;
+}
+
+/// Salt strings of the rotation key MACs and HKDF derivations (§7.9.4, §7.10).
+pub mod rotation_salt {
+    pub fn new_user_group_key(admin_group: &str, user_group: &str, current_user_version: u64, admin_version: u64, new_user_version: u64) -> String {
+        format!("adminGroup: {admin_group}, userGroup: {user_group}, currentUserGroupKeyVersion: {current_user_version}, newAdminGroupKeyVersion: {admin_version}, newUserGroupKeyVersion: {new_user_version}")
+    }
+
+    /// Shared by the "new admin public key" and "new admin symmetric key" purposes.
+    pub fn new_admin_key(admin_group: &str, user_group: &str, current_user_version: u64, new_admin_version: u64) -> String {
+        format!("adminGroup: {admin_group}, userGroup: {user_group}, currentUserGroupKeyVersion: {current_user_version}, newAdminGroupKeyVersion: {new_admin_version}")
+    }
+
+    /// Shared by the admin distribution key MAC and the distribution-key-pair encryption key.
+    pub fn admin_distribution(admin_group: &str, user_group: &str, current_user_version: u64, current_admin_version: u64) -> String {
+        format!("adminGroup: {admin_group}, userGroup: {user_group}, currentUserGroupKeyVersion: {current_user_version}, currentAdminGroupKeyVersion: {current_admin_version}")
+    }
 }
 
 const GROUP_KEYS_REF_LIST: u64 = 2269;
@@ -126,6 +159,8 @@ pub struct KeyChain {
     memberships: RwLock<Vec<Membership>>,
     keys: Mutex<HashMap<(String, u64), AesKey>>,
     key_pairs: Mutex<HashMap<(String, u64), Arc<AsymmetricKeyPair>>>,
+    /// `Kdist` for the next user group key version (§7.10.10), derived at login.
+    distribution_key: Mutex<Option<(u64, AesKey)>>,
 }
 
 impl KeyChain {
@@ -152,6 +187,7 @@ impl KeyChain {
             memberships: RwLock::new(others),
             keys: Mutex::new(HashMap::new()),
             key_pairs: Mutex::new(HashMap::new()),
+            distribution_key: Mutex::new(None),
         };
         chain.keys.lock().unwrap().insert((chain.user_group.group.clone(), version), ugk);
         chain
@@ -258,7 +294,12 @@ impl KeyChain {
             return Ok(VersionedKey::new(version, k));
         }
         let admin = g.single_ref(group_attr::ADMIN).ok_or_else(|| Error::MissingKey(format!("group key of {group}: not a member")))?;
-        let wrapped = g.bytes(group_attr::ADMIN_ENC_GROUP_KEY)?.ok_or_else(|| Error::MissingKey(format!("admin-encrypted key of {group}")))?;
+        let Some(wrapped) = g.bytes(group_attr::ADMIN_ENC_GROUP_KEY)?.filter(|w| !w.is_empty()) else {
+            let data = g.aggregate(group_attr::PUBLIC_ADMIN_ENC_GROUP_KEY).ok_or_else(|| Error::MissingKey(format!("admin-encrypted key of {group}")))?;
+            let key = Box::pin(self.public_admin_key(group, &admin, &data, depth)).await?;
+            self.remember(group, key.version, &key.key);
+            return Ok(key);
+        };
         let admin_version = g.unsigned(group_attr::ADMIN_GROUP_KEY_VERSION).unwrap_or(0);
         let admin_key = if self.is_member(&admin) {
             Box::pin(self.group_key(&admin, admin_version)).await?
@@ -269,6 +310,86 @@ impl KeyChain {
         let key = unwrap_key(&admin_key, &wrapped, Legacy::Reject)?;
         self.remember(group, version, &key);
         Ok(VersionedKey::new(version, key))
+    }
+
+    /// A user group key the user published to the admin group's public key after a
+    /// rotation "as user" (§7.10.11): decrypted with the admin key pair, the
+    /// sender authenticated, and the key MAC checked with the previous user group
+    /// key, which comes from that version's former-key record (symmetrically, or
+    /// recursively the same way). The chain must end in a symmetric copy.
+    async fn public_admin_key(&self, group: &str, admin: &str, data: &Entity, depth: usize) -> Result<VersionedKey> {
+        let recipient_version = data.unsigned(pub_enc::RECIPIENT_KEY_VERSION).unwrap_or(0);
+        let protocol = pairs::CryptoProtocol::from_number(data.unsigned(pub_enc::PROTOCOL_VERSION).unwrap_or(0))?;
+        let pair = Box::pin(self.key_pair(admin, recipient_version)).await?;
+        let (key, sender_x25519) = pair.decrypt_key(protocol, &data.bytes(pub_enc::KEY)?.unwrap_or_default())?;
+        if let Some(sender) = sender_x25519 {
+            let sender_version = data.unsigned(pub_enc::SENDER_KEY_VERSION);
+            let found = pairs::lookup_public_keys(&self.rest, group, pairs::KeyIdentifier::GroupId, sender_version).await?;
+            if found.as_ref().and_then(|(_, k, _)| k.x25519) != Some(sender) {
+                return Err(Error::crypto(format!("sender of the published key of {group} is not authentic")));
+            }
+        }
+        let mac = data.aggregate(pub_enc::KEY_MAC).ok_or_else(|| Error::crypto("published user group key without key MAC"))?;
+        let new_version = mac.unsigned(2480).unwrap_or(0);
+        let previous_version = mac.unsigned(2527).unwrap_or(0);
+        if new_version == 0 || previous_version >= new_version {
+            return Err(Error::crypto("published user group key with an invalid version chain"));
+        }
+        let records = self.former_key_records(group, new_version, previous_version).await?;
+        let record = records.get(&previous_version).ok_or_else(|| Error::MissingKey(format!("former key {previous_version} of {group}")))?;
+        let previous = match record.bytes(2263)?.filter(|b| !b.is_empty()) {
+            Some(wrapped) => {
+                let admin_key = Box::pin(self.group_key(admin, record.unsigned(2265).unwrap_or(0))).await?;
+                unwrap_key(&admin_key, &wrapped, Legacy::Reject)?
+            }
+            None if depth < 8 => {
+                let older = record.aggregate(2476).ok_or_else(|| Error::MissingKey(format!("admin copy of key {previous_version} of {group}")))?;
+                Box::pin(self.public_admin_key(group, admin, &older, depth + 1)).await?.key
+            }
+            None => return Err(Error::crypto("published user group key chain too long")),
+        };
+        let salt = rotation_salt::new_user_group_key(admin, group, previous_version, recipient_version, new_version);
+        if !crate::crypto::kdf::verify_key_mac(&previous, crate::crypto::kdf::key_mac_domain::NEW_USER_GROUP_KEY_AS_NON_ADMIN, &salt, key.as_bytes(), &mac.bytes(2481)?.unwrap_or_default()) {
+            return Err(Error::crypto(format!("key MAC of the published key of {group} does not verify")));
+        }
+        self.remember(group, previous_version, &previous);
+        Ok(VersionedKey::new(new_version, key))
+    }
+
+    /// Makes a new user group key current, after this client rotated it or
+    /// received it through the user group key distribution (§7.10.10).
+    pub fn set_user_group_key(&self, key: VersionedKey) {
+        self.remember(&self.user_group.group, key.version, &key.key);
+        *self.user_group_key.write().unwrap() = key;
+        *self.distribution_key.lock().unwrap() = None;
+    }
+
+    /// Keeps `Kdist` for the next user group key version (§7.10.10); the session derives it at login.
+    pub fn set_distribution_key(&self, version: u64, key: AesKey) {
+        *self.distribution_key.lock().unwrap() = Some((version, key));
+    }
+
+    /// Applies the user group key distribution element (sys#2320) after another
+    /// client rotated the user group key (§7.10.10). Returns whether the key
+    /// changed; a key that does not unwrap is ignored until the next login.
+    pub async fn apply_user_group_key_distribution(&self) -> Result<bool> {
+        let Some((version, kdist)) = self.distribution_key.lock().unwrap().clone() else { return Ok(false) };
+        let model = self.rest.models().require("sys", 2320)?.clone();
+        let element = match self.rest.load(&model, None, &self.user_group.group).await {
+            Ok(e) => e,
+            Err(e) if e.status() == Some(404) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if element.unsigned(2327) != Some(version) {
+            return Ok(false);
+        }
+        match unwrap_key(&kdist, &element.bytes(2326)?.unwrap_or_default(), Legacy::Reject) {
+            Ok(key) => {
+                self.set_user_group_key(VersionedKey::new(version, key));
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
     }
 
     /// The key of `group` at `version`, walking former keys for older versions (§7.2.4).

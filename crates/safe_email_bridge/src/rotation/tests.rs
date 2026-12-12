@@ -1,0 +1,382 @@
+//! Key rotation against stub services. Where possible one side's output is
+//! checked by the other side's code: a user rotation "as user" is read back
+//! by an administrator (§7.10.11), and a multi-admin rotation's distribution
+//! element is accepted by the receiving admin rotating "as admin".
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::crypto::kdf::{KdfType, passphrase_key};
+use crate::encoding::{b64, b64_decode};
+use crate::entity::codec::{EncryptionKey, encrypt_instance};
+use crate::ids::root_instance_id;
+use crate::keys::tests::{membership_json, rest};
+use crate::rest::http::HttpResponse;
+use crate::rest::stub::{Store, StubHttp, crud, json_response, last, record};
+
+fn bytes(v: &Value) -> Vec<u8> {
+    b64_decode(v.as_str().unwrap()).unwrap()
+}
+
+fn pk() -> AesKey {
+    passphrase_key(KdfType::Argon2id, "pw", &[1u8; 16]).unwrap()
+}
+
+/// Public keys served by the stub, by `identifier` or `identifier@version`.
+fn public_keys(stub: &StubHttp, entries: Vec<(&str, u64, [u8; 32], Vec<u8>)>) {
+    let entries: Vec<(String, u64, Value)> = entries.into_iter().map(|(id, v, x, kem)| (id.to_string(), v, json!({"413": "0", "414": null, "415": v.to_string(), "2148": b64(x), "2149": b64(kem)}))).collect();
+    stub.on(Method::Get, "/rest/sys/publickeyservice", move |req| {
+        let q: Value = serde_json::from_str(&req.query("_body").unwrap()).unwrap();
+        let version = q["2244"].as_str().and_then(|v| v.parse::<u64>().ok());
+        let found = entries.iter().filter(|(id, _, _)| id == q["411"].as_str().unwrap()).find(|(_, v, _)| version.is_none_or(|w| w == *v)).or_else(|| entries.iter().filter(|(id, _, _)| id == q["411"].as_str().unwrap()).max_by_key(|(_, v, _)| *v));
+        found.map_or_else(|| HttpResponse::new(404, ""), |(_, _, out)| json_response(out.clone()))
+    });
+}
+
+struct Party {
+    stub: Arc<StubHttp>,
+    entities: EntityClient,
+    groups: Store,
+    rotations: Store,
+}
+
+/// A user with its user group (admin `admin`), its memberships and empty rotation lists.
+fn party(user: &str, user_group: &str, pk: &AesKey, ugk: &AesKey, pair: &PqKeyPair, admin: &str, memberships: Vec<Value>) -> Party {
+    let stub = StubHttp::new();
+    let rest = rest(&stub);
+    let models = rest.models().clone();
+    let groups = crud(&stub, &models, "sys", 5, None);
+    let rotations = crud(&stub, &models, "sys", 2283, Some("KR"));
+    groups.lock().unwrap().insert(user_group.into(), json!({"7": user_group, "10": "0", "2271": "0", "224": [admin], "13": [encrypt_pq_key_pair(pair, ugk).into_value()], "2273": [{"2268": "f", "2269": [format!("FK{user_group}")]}]}));
+    let user_json = json!({"86": user, "99": ["CUST"], "95": [membership_json(user_group, &wrap_key(pk, ugk), 0, 0, 0)], "96": memberships, "1210": [{"1207": "a", "1208": ["S"], "1209": ["F"], "1416": null}]});
+    let user_entity = Entity::from_wire(user_json.clone()).unwrap();
+    let users = crud(&stub, &models, "sys", 84, None);
+    users.lock().unwrap().insert(user.into(), user_json);
+    let rid = root_instance_id("sys", 1618);
+    let ug = user_group.to_string();
+    stub.on(Method::Get, &format!("/rest/sys/rootinstance/{ug}/{rid}"), |_| json_response(json!({"236": "UGR"})));
+    stub.on(Method::Get, "/rest/sys/usergrouproot/UGR", |_| json_response(json!({"1620": "UGR", "1624": ["INV"], "2294": [{"2292": "k", "2293": ["KR"]}], "2383": [{"2381": "u", "2382": ["GKU"]}]})));
+    let entities = EntityClient::new(Arc::new(KeyChain::new(rest, &user_entity, pk).unwrap()));
+    Party { stub, entities, groups, rotations }
+}
+
+#[tokio::test]
+async fn user_rotation_as_user_is_readable_by_the_admin() {
+    let (pk, ugk, agk) = (pk(), AesKey::generate(), AesKey::generate());
+    let (user_pair, admin_pair) = (PqKeyPair::generate(), PqKeyPair::generate());
+    let p = party("U", "UG", &pk, &ugk, &user_pair, "AG", vec![]);
+    let admin_public = admin_pair.public_keys();
+    let admin_kem = admin_public.kem.encode();
+    let tag = key_mac_tag(&ugk, key_mac_domain::NEW_ADMIN_PUB_KEY, &rotation_salt::new_admin_key("AG", "UG", 0, 0), &mac_key_data(&admin_public.x25519, &admin_kem).unwrap());
+    p.rotations.lock().unwrap().insert("UG".into(), json!({"2285": ["KR", "UG"], "2289": "1", "2290": "0", "2482": [key_mac("UG", &tag, 0, 0).into_value()]}));
+    public_keys(&p.stub, vec![("AG", 0, admin_public.x25519, admin_kem.clone())]);
+    let posted = record(&p.stub, Method::Post, "/rest/sys/usergroupkeyrotationservice", Value::Null);
+
+    // Rollout 3 alone does not cover the user group.
+    let skipped = KeyRotation::new(&p.entities, Some(&pk)).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap();
+    assert!(skipped.rotated.is_empty());
+    assert!(KeyRotation::new(&p.entities, None).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap().skipped[0].1.contains("password"));
+
+    let report = KeyRotation::new(&p.entities, Some(&pk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap();
+    assert_eq!(report.rotated, vec!["UG".to_string()]);
+    let data = last(&posted)["2473"][0].clone();
+    let new_ugk = unwrap_key(&pk, &bytes(&data["2354"]), Legacy::Reject).unwrap();
+    assert_eq!(p.entities.keys().user_group_key(), VersionedKey::new(1, new_ugk.clone()));
+    assert_eq!(unwrap_key(&new_ugk, &bytes(&data["2357"]), Legacy::Reject).unwrap(), ugk);
+    assert_eq!(unwrap_key(&user_distribution_key(&pk, "UG", 1), &bytes(&data["2355"]), Legacy::Reject).unwrap(), new_ugk);
+    assert_eq!(bytes(&data["2362"]), auth_verifier(&pk));
+    assert_eq!(data["2360"], "0");
+    assert!(data["2359"].is_null());
+    let new_pair = AsymmetricKeyPair::decrypt(&Entity::from_wire(data["2358"][0].clone()).unwrap(), &new_ugk, 1).unwrap();
+
+    // The administrator reads the published key (§7.10.11) through its own key chain.
+    let admin_stub = StubHttp::new();
+    let admin_rest = rest(&admin_stub);
+    let models = admin_rest.models().clone();
+    let admin_groups = crud(&admin_stub, &models, "sys", 5, None);
+    admin_groups.lock().unwrap().insert("AG".into(), json!({"7": "AG", "2271": "0", "13": [encrypt_pq_key_pair(&admin_pair, &agk).into_value()]}));
+    admin_groups.lock().unwrap().insert("UG".into(), json!({"7": "UG", "2271": "1", "224": ["AG"], "11": null, "2475": [data["2470"][0].clone()], "2273": [{"2268": "f", "2269": ["FKUG"]}]}));
+    let former = json!([{"2257": crate::ids::key_version_id(0), "2261": b64(wrap_key(&new_ugk, &ugk)), "2262": "1", "2263": b64(wrap_key(&agk, &ugk)), "2265": "0"}]);
+    admin_stub.on(Method::Get, "/rest/sys/groupkey/FKUG", move |_| json_response(former.clone()));
+    let new_public = new_pair.public_keys();
+    public_keys(&admin_stub, vec![("UG", 1, new_public.x25519.unwrap(), new_public.kem.clone().unwrap())]);
+    let (apk, augk) = (AesKey::generate(), AesKey::generate());
+    let admin_user = Entity::from_wire(json!({"86": "A", "95": [membership_json("AUG", &wrap_key(&apk, &augk), 0, 0, 0)], "96": [membership_json("AG", &wrap_key(&augk, &agk), 0, 0, 1)]})).unwrap();
+    let admin_chain = KeyChain::new(admin_rest, &admin_user, &apk).unwrap();
+    assert_eq!(admin_chain.current_group_key("UG").await.unwrap(), VersionedKey::new(1, new_ugk.clone()));
+
+    // A forged key (MAC made with another previous key) is rejected.
+    let mut forged = data["2470"][0].clone();
+    let bad_tag = key_mac_tag(&AesKey::generate(), key_mac_domain::NEW_USER_GROUP_KEY_AS_NON_ADMIN, &rotation_salt::new_user_group_key("AG", "UG", 0, 0, 1), new_ugk.as_bytes());
+    forged["2553"][0]["2481"] = json!(b64(bad_tag));
+    admin_groups.lock().unwrap().get_mut("UG").unwrap()["2475"] = json!([forged]);
+    admin_groups.lock().unwrap().get_mut("UG").unwrap()["2271"] = json!("2");
+    let fresh_chain = KeyChain::new(rest(&admin_stub), &admin_user, &apk).unwrap();
+    assert!(fresh_chain.current_group_key("UG").await.is_err());
+}
+
+#[tokio::test]
+async fn user_rotation_rejects_a_bad_admin_key_mac_and_reencrypts_the_recovery_code() {
+    let (pk, ugk) = (pk(), AesKey::generate());
+    let (user_pair, admin_pair) = (PqKeyPair::generate(), PqKeyPair::generate());
+    let p = party("U", "UG", &pk, &ugk, &user_pair, "AG", vec![]);
+    let admin_public = admin_pair.public_keys();
+    let tag = key_mac_tag(&AesKey::generate(), key_mac_domain::NEW_ADMIN_PUB_KEY, &rotation_salt::new_admin_key("AG", "UG", 0, 0), &[0u8; 4]);
+    let record = json!({"2285": ["KR", "UG"], "2289": "1", "2290": "0", "2482": [key_mac("UG", &tag, 0, 0).into_value()]});
+    public_keys(&p.stub, vec![("AG", 0, admin_public.x25519, admin_public.kem.encode())]);
+    let rotation = KeyRotation::new(&p.entities, Some(&pk));
+    assert!(rotation.rotate_user_group(&Entity::from_wire(record).unwrap()).await.is_err());
+    assert_eq!(p.entities.keys().user_group_key().version, 0);
+
+    // With a recovery code, the same code is wrapped under the new key (§7.10.8).
+    let r = AesKey::generate();
+    let users_model = p.entities.models().require("sys", 84).unwrap().clone();
+    let mut user = p.entities.rest().load(&users_model, None, "U").await.unwrap();
+    user.set_raw(1210, json!([{"1207": "a", "1208": ["S"], "1209": ["F"], "1416": ["RC"]}]));
+    let u2 = user.clone().into_value();
+    p.stub.on(Method::Get, "/rest/sys/user/U", move |_| json_response(u2.clone()));
+    let r_wrapped = b64(wrap_key(&ugk, &r));
+    let av = b64url(auth_verifier(&pk));
+    p.stub.on(Method::Get, "/rest/sys/recovercode/RC", move |req| {
+        assert_eq!(req.header("authVerifier"), Some(av.as_str()));
+        json_response(json!({"1409": "RC", "1413": r_wrapped, "2281": "0"}))
+    });
+    let material = Material { key: AesKey::generate(), version: 1, pair: None, pair_entity: None };
+    let data = rotation.recovery_code_data(&material).await.unwrap().unwrap();
+    assert_eq!(unwrap_key(&r, &data.bytes(2349).unwrap().unwrap(), Legacy::Reject).unwrap(), material.key);
+    assert_eq!(unwrap_key(&material.key, &data.bytes(2350).unwrap().unwrap(), Legacy::Reject).unwrap(), r);
+    assert_eq!(data.bytes(2351).unwrap().unwrap(), Sha256::digest(r.as_bytes()).to_vec());
+}
+
+#[tokio::test]
+async fn single_admin_rotation_and_macs_for_other_users() {
+    let (pk, ugk, agk, other_ugk) = (pk(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let (user_pair, admin_pair) = (PqKeyPair::generate(), PqKeyPair::generate());
+    let p = party("U", "UG", &pk, &ugk, &user_pair, "AG", vec![membership_json("AG", &wrap_key(&ugk, &agk), 0, 0, 1)]);
+    p.groups.lock().unwrap().insert("AG".into(), json!({"7": "AG", "2271": "0", "13": [encrypt_pq_key_pair(&admin_pair, &agk).into_value()]}));
+    p.groups.lock().unwrap().insert("OUG".into(), json!({"7": "OUG", "2271": "2", "224": ["AG"], "11": b64(wrap_key(&agk, &other_ugk)), "2270": "0"}));
+    p.stub.on(Method::Get, "/rest/sys/customer/CUST", |_| json_response(json!({"33": "CUST", "41": ["UGI"]})));
+    p.stub.on(Method::Get, "/rest/sys/groupinfo/UGI", |_| json_response(json!([{"16": ["UGI", "1"], "20": ["UG"]}, {"16": ["UGI", "2"], "20": ["OUG"]}])));
+    p.rotations.lock().unwrap().insert("AG".into(), json!({"2285": ["KR", "AG"], "2289": "1", "2290": "1"}));
+    let posted = record(&p.stub, Method::Post, "/rest/sys/admingroupkeyrotationservice", Value::Null);
+
+    let report = KeyRotation::new(&p.entities, Some(&pk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap();
+    assert_eq!(report.rotated, vec!["AG".to_string(), "UG".to_string()]);
+    let body = last(&posted);
+    let user_data = &body["2367"][0];
+    let new_ugk = unwrap_key(&pk, &bytes(&user_data["2354"]), Legacy::Reject).unwrap();
+    let admin_data = &body["2366"][0];
+    let membership = &admin_data["2432"][0];
+    assert_eq!((membership["2429"].clone(), membership["2431"].as_str()), (json!(["U"]), Some("1")));
+    let new_agk = unwrap_key(&new_ugk, &bytes(&membership["2430"]), Legacy::Reject).unwrap();
+    assert_eq!(unwrap_key(&new_agk, &bytes(&admin_data["2333"]), Legacy::Reject).unwrap(), agk);
+    assert_eq!(unwrap_key(&new_agk, &bytes(&admin_data["2334"]), Legacy::Reject).unwrap(), new_agk);
+    assert_eq!(unwrap_key(&new_agk, &bytes(&user_data["2359"]), Legacy::Reject).unwrap(), new_ugk);
+    assert_eq!((admin_data["2332"].as_str(), admin_data["2335"].as_str(), user_data["2360"].as_str()), (Some("1"), Some("1"), Some("1")));
+    let macs = body["2483"].as_array().unwrap();
+    assert_eq!(macs.len(), 1, "only other users get a MAC");
+    assert_eq!((macs[0]["2479"].clone(), macs[0]["2480"].as_str(), macs[0]["2527"].as_str()), (json!(["OUG"]), Some("1"), Some("2")));
+    let new_admin = AsymmetricKeyPair::decrypt(&Entity::from_wire(admin_data["2337"][0].clone()).unwrap(), &new_agk, 1).unwrap().public_keys();
+    assert!(verify_key_mac(&other_ugk, key_mac_domain::NEW_ADMIN_PUB_KEY, &rotation_salt::new_admin_key("AG", "OUG", 2, 1), &pq_mac_data(&new_admin).unwrap(), &bytes(&macs[0]["2481"])));
+    assert_eq!(p.entities.keys().user_group_key().version, 1);
+}
+
+#[tokio::test]
+async fn multi_admin_rotation_reaches_the_other_admin() {
+    let (pk, ugk, agk) = (pk(), AesKey::generate(), AesKey::generate());
+    let (user_pair, admin_pair) = (PqKeyPair::generate(), PqKeyPair::generate());
+    let p = party("U", "UG", &pk, &ugk, &user_pair, "AG", vec![membership_json("AG", &wrap_key(&ugk, &agk), 0, 0, 1)]);
+    p.groups.lock().unwrap().insert("AG".into(), json!({"7": "AG", "2271": "0", "13": [encrypt_pq_key_pair(&admin_pair, &agk).into_value()]}));
+    p.stub.on(Method::Get, "/rest/sys/customer/CUST", |_| json_response(json!({"33": "CUST", "41": ["UGI"]})));
+    p.stub.on(Method::Get, "/rest/sys/groupinfo/UGI", |_| json_response(json!([])));
+    p.rotations.lock().unwrap().insert("AG".into(), json!({"2285": ["KR", "AG"], "2289": "1", "2290": "6"}));
+
+    // Both admins lack a distribution key: this one publishes its own.
+    let state = Arc::new(std::sync::Mutex::new(json!({"2547": "0", "2548": ["UG", "OUG"], "2549": []})));
+    let s2 = state.clone();
+    p.stub.on(Method::Get, "/rest/sys/admingroupkeyrotationservice", move |_| json_response(s2.lock().unwrap().clone()));
+    let put = record(&p.stub, Method::Put, "/rest/sys/admingroupkeyrotationservice", Value::Null);
+    let report = KeyRotation::new(&p.entities, Some(&pk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap();
+    assert!(report.published_distribution_key && report.rotated.is_empty());
+    let dist = last(&put);
+    let own_dist = AsymmetricKeyPair::decrypt(&Entity::from_wire(dist["2539"][0].clone()).unwrap(), &distribution_pair_key(&pk, "AG", "UG", 0, 0), 0).unwrap();
+    assert!(verify_key_mac(&agk, key_mac_domain::ADMIN_DIST_KEY_PAIR, &rotation_salt::admin_distribution("AG", "UG", 0, 0), &pq_mac_data(&own_dist.public_keys()).unwrap(), &bytes(&dist["2538"][0]["2481"])));
+
+    // Only the other admin is missing now, and this one has published: wait.
+    *state.lock().unwrap() = json!({"2547": "0", "2548": ["OUG"], "2549": []});
+    assert!(KeyRotation::new(&p.entities, Some(&pk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap().waiting_for_admins);
+
+    // The other admin (user group OUG, key version 3) publishes its distribution key; then this admin performs.
+    let (opk, ougk) = (passphrase_key(KdfType::Argon2id, "other", &[2u8; 16]).unwrap(), AesKey::generate());
+    let other_dist = PqKeyPair::generate();
+    let other_dist_entity = encrypt_pq_key_pair(&other_dist, &distribution_pair_key(&opk, "AG", "OUG", 3, 0));
+    let odp = other_dist.public_keys();
+    let otag = key_mac_tag(&agk, key_mac_domain::ADMIN_DIST_KEY_PAIR, &rotation_salt::admin_distribution("AG", "OUG", 3, 0), &mac_key_data(&odp.x25519, &odp.kem.encode()).unwrap());
+    p.groups.lock().unwrap().insert("OUG".into(), json!({"7": "OUG", "2271": "3", "224": ["AG"], "11": b64(wrap_key(&agk, &ougk)), "2270": "0"}));
+    *state.lock().unwrap() = json!({"2547": "0", "2548": [], "2549": [{"2541": "d", "2542": ["OUG"], "2544": b64(odp.x25519), "2545": b64(odp.kem.encode()), "2543": [key_mac("AG", &otag, 0, 0).into_value()]}]});
+    let posted = record(&p.stub, Method::Post, "/rest/sys/admingroupkeyrotationservice", Value::Null);
+    let report = KeyRotation::new(&p.entities, Some(&pk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap();
+    assert_eq!(report.rotated, vec!["AG".to_string(), "UG".to_string()]);
+    let body = last(&posted);
+    let element = &body["2535"][0];
+    assert_eq!(element["2533"], json!(["OUG"]));
+    let new_ugk = unwrap_key(&pk, &bytes(&body["2367"][0]["2354"]), Legacy::Reject).unwrap();
+    let new_agk = unwrap_key(&new_ugk, &bytes(&body["2366"][0]["2432"][0]["2430"]), Legacy::Reject).unwrap();
+    let rotating_new_pair = AsymmetricKeyPair::decrypt(&Entity::from_wire(body["2367"][0]["2358"][0].clone()).unwrap(), &new_ugk, 1).unwrap().public_keys();
+
+    // The other admin processes its type-0 rotation "as admin" with that element.
+    let other_pair = PqKeyPair::generate();
+    let o = party("O", "OUG", &opk, &ougk, &other_pair, "AG", vec![membership_json("AG", &wrap_key(&ougk, &agk), 0, 3, 1)]);
+    public_keys(&o.stub, vec![("UG", 1, rotating_new_pair.x25519.unwrap(), rotating_new_pair.kem.clone().unwrap())]);
+    o.rotations.lock().unwrap().insert("OUG".into(), json!({"2285": ["KR", "OUG"], "2289": "4", "2290": "0", "2528": [element["2534"][0].clone()], "2530": [other_dist_entity.into_value()]}));
+    o.groups.lock().unwrap().get_mut("OUG").unwrap()["2271"] = json!("3");
+    let o_posted = record(&o.stub, Method::Post, "/rest/sys/usergroupkeyrotationservice", Value::Null);
+    // The other admin's chain holds its user group key at version 3.
+    o.entities.keys().set_user_group_key(VersionedKey::new(3, ougk.clone()));
+    let o_report = KeyRotation::new(&o.entities, Some(&opk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap();
+    assert_eq!(o_report.rotated, vec!["OUG".to_string()]);
+    let o_data = last(&o_posted)["2473"][0].clone();
+    let o_new_ugk = unwrap_key(&opk, &bytes(&o_data["2354"]), Legacy::Reject).unwrap();
+    assert_eq!(unwrap_key(&new_agk, &bytes(&o_data["2359"]), Legacy::Reject).unwrap(), o_new_ugk);
+    assert_eq!(unwrap_key(&o_new_ugk, &bytes(&o_data["2550"]), Legacy::Reject).unwrap(), new_agk);
+    assert_eq!((o_data["2360"].as_str(), o_data["2356"].as_str()), (Some("1"), Some("4")));
+}
+
+#[tokio::test]
+async fn team_and_user_area_rotations_with_member_updates() {
+    let (pk, ugk, agk, tk, ck, bob_ugk) = (pk(), AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let user_pair = PqKeyPair::generate();
+    let p = party(
+        "U",
+        "UG",
+        &pk,
+        &ugk,
+        &user_pair,
+        "AG",
+        vec![membership_json("AG", &wrap_key(&ugk, &agk), 0, 0, 1), membership_json("TEAM", &wrap_key(&ugk, &tk), 0, 0, 5), membership_json("CAL", &wrap_key(&ugk, &ck), 0, 0, 9)],
+    );
+    let models = p.entities.models().clone();
+    p.groups.lock().unwrap().insert("TEAM".into(), json!({"7": "TEAM", "2271": "0", "224": ["AG"], "11": b64(wrap_key(&agk, &tk)), "2270": "0", "229": ["TM"]}));
+    p.groups.lock().unwrap().insert("CAL".into(), json!({"7": "CAL", "2271": "0", "229": ["CM"], "228": ["CI"], "227": [["GI", "CALI"]]}));
+    p.groups.lock().unwrap().insert("BUG".into(), json!({"7": "BUG", "2271": "1", "224": ["AG"], "11": b64(wrap_key(&agk, &bob_ugk)), "2270": "0"}));
+    let me = p.entities.rest().load(&models.require("sys", 84).unwrap().clone(), None, "U").await.unwrap();
+    let users = crud(&p.stub, &models, "sys", 84, None);
+    users.lock().unwrap().insert("U".into(), me.into_value());
+    users.lock().unwrap().insert("BOB".into(), json!({"86": "BOB", "95": [membership_json("BUG", &[0u8; 32], 1, 0, 0)], "96": []}));
+    p.stub.on(Method::Get, "/rest/sys/groupmember/TM", |_| json_response(json!([{"218": ["TM", "1"], "223": ["U"], "221": [["GI", "U"]], "222": ["TEAM"]}, {"218": ["TM", "2"], "223": ["BOB"], "221": [["GI", "B"]], "222": ["TEAM"]}])));
+    p.stub.on(Method::Get, "/rest/sys/groupmember/CM", |_| json_response(json!([{"218": ["CM", "1"], "223": ["U"], "221": [["GI", "U"]]}, {"218": ["CM", "2"], "223": ["BOB"], "221": [["GI", "B"]]}, {"218": ["CM", "3"], "223": ["GONE"], "221": [["GI", "G"]]}])));
+    p.stub.on(Method::Get, "/rest/sys/groupinfo/GI/B", |_| json_response(json!({"16": ["GI", "B"], "22": "bob@example.org", "24": null})));
+    p.stub.on(Method::Get, "/rest/sys/groupinfo/GI/G", |_| json_response(json!({"16": ["GI", "G"], "22": "gone@example.org", "24": "1700000000000"})));
+    p.stub.on(Method::Get, "/rest/sys/sentgroupinvitation/CI", |_| json_response(json!([{"197": ["CI", "1"], "1600": "carol@example.org", "1601": "1", "203": ["CAL"]}])));
+    p.groups.lock().unwrap().get_mut("UG").unwrap()["13"] = json!([encrypt_pq_key_pair(&user_pair, &ugk).into_value()]);
+    let bob_pair = PqKeyPair::generate();
+    let bp = bob_pair.public_keys();
+    public_keys(&p.stub, vec![("bob@example.org", 4, bp.x25519, bp.kem.encode())]);
+    let removed = record(&p.stub, Method::Delete, "/rest/sys/membershipservice", Value::Null);
+    let posted = record(&p.stub, Method::Post, "/rest/sys/groupkeyrotationservice", Value::Null);
+    p.rotations.lock().unwrap().insert("TEAM".into(), json!({"2285": ["KR", "TEAM"], "2289": "1", "2290": "2"}));
+    p.rotations.lock().unwrap().insert("CAL".into(), json!({"2285": ["KR", "CAL"], "2289": "1", "2290": "3"}));
+
+    // TEAM is the user's mail group (type 5 membership), so instance-key sharing follows (§7.10.1 step 3).
+    let shared = record(&p.stub, Method::Get, "/rest/sys/instancekeypermissionservice", json!({"2876": "0", "2877": []}));
+    let report = KeyRotation::new(&p.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap();
+    assert_eq!(last(&shared)["2873"], "8");
+    assert_eq!(report.rotated, vec!["CAL".to_string(), "TEAM".to_string()]);
+    let items = last(&posted)["2340"].as_array().unwrap().clone();
+    let by_group = |g: &str| items.iter().find(|i| i["2336"] == json!([g])).unwrap().clone();
+
+    let team = by_group("TEAM");
+    let members = team["2432"].as_array().unwrap();
+    let mine = members.iter().find(|m| m["2429"] == json!(["U"])).unwrap();
+    let new_tk = unwrap_key(&ugk, &bytes(&mine["2430"]), Legacy::Reject).unwrap();
+    let bobs = members.iter().find(|m| m["2429"] == json!(["BOB"])).unwrap();
+    assert_eq!((unwrap_key(&bob_ugk, &bytes(&bobs["2430"]), Legacy::Reject).unwrap(), bobs["2431"].as_str()), (new_tk.clone(), Some("1")));
+    assert_eq!(unwrap_key(&agk, &bytes(&team["2334"]), Legacy::Reject).unwrap(), new_tk);
+    assert_eq!(unwrap_key(&new_tk, &bytes(&team["2333"]), Legacy::Reject).unwrap(), tk);
+
+    let cal = by_group("CAL");
+    assert!(cal["2334"].is_null(), "user-area groups get no admin copy");
+    let new_ck = unwrap_key(&ugk, &bytes(&cal["2432"][0]["2430"]), Legacy::Reject).unwrap();
+    let update = &cal["2397"][0];
+    assert_eq!(cal["2397"].as_array().unwrap().len(), 1, "the deleted member gets no update");
+    assert_eq!(last(&removed)["869"], json!(["GONE"]));
+    let pubdata = &update["2396"][0];
+    assert_eq!((pubdata["2386"].as_str(), pubdata["2469"].as_str(), pubdata["2551"].as_str(), pubdata["2552"].as_str()), (Some("bob@example.org"), Some("0"), Some("UG"), Some("1")));
+    let bob_decrypt = AsymmetricKeyPair::decrypt(&encrypt_pq_key_pair(&bob_pair, &bob_ugk), &bob_ugk, 4).unwrap();
+    let (bk, sender) = bob_decrypt.decrypt_key(CryptoProtocol::Hybrid, &bytes(&pubdata["2387"])).unwrap();
+    assert_eq!(sender, Some(user_pair.x25519.public));
+    let sk = unwrap_key(&bk, &bytes(&update["2395"]), Legacy::Reject).unwrap();
+    assert_eq!(decrypt_bytes(&sk, &bytes(&update["2394"]), Legacy::Reject).unwrap(), new_ck.as_bytes());
+
+    // Bob applies the update (§7.10.7 "Receiving") as a member of CAL.
+    let bp_party = party("BOB", "BUG", &pk, &bob_ugk, &bob_pair, "AG", vec![]);
+    let gku_model = bp_party.entities.models().require("sys", 2369).unwrap().clone();
+    let record_sk = AesKey::generate();
+    let wire = encrypt_instance(
+        &bp_party.entities.models().clone(),
+        &gku_model,
+        &Entity::new().with(2371, json!(["GKU", "CAL"])).with(2374, "BUG").with(2375, b64(wrap_key(&bob_ugk, &record_sk))).with(2377, b64(new_ck.as_bytes())).with(2378, "1"),
+        Some(&EncryptionKey::CbcSession(record_sk)),
+    )
+    .unwrap()
+    .into_value();
+    bp_party.stub.on(Method::Get, "/rest/sys/groupkeyupdate/GKU", move |_| json_response(json!([wire.clone()])));
+    let put = record(&bp_party.stub, Method::Put, "/rest/sys/membershipservice", Value::Null);
+    assert_eq!(KeyRotation::new(&bp_party.entities, None).apply_group_key_updates().await.unwrap(), 1);
+    let item = &last(&put)["2406"][0];
+    assert_eq!((item["2400"].clone(), item["2401"].as_str(), item["2402"].as_str()), (json!(["CAL"]), Some("1"), Some("0")));
+    assert_eq!(unwrap_key(&bob_ugk, &bytes(&item["2403"]), Legacy::Reject).unwrap(), new_ck);
+}
+
+#[tokio::test]
+async fn instance_keys_and_distribution() {
+    let (pk, ugk, mk, ok) = (pk(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let user_pair = PqKeyPair::generate();
+    let p = party("U", "UG", &pk, &ugk, &user_pair, "AG", vec![membership_json("MG", &wrap_key(&ugk, &mk), 2, 0, 5), membership_json("OTHER", &wrap_key(&ugk, &ok), 0, 0, 3)]);
+    let models = p.entities.models().clone();
+    // MG rotated from 0 to 2; a former instance key for version 0 already exists.
+    p.groups.lock().unwrap().insert("MG".into(), json!({"7": "MG", "2271": "2", "2273": [{"2268": "f", "2269": ["FKMG"]}], "13": [encrypt_pq_key_pair(&PqKeyPair::generate(), &mk).into_value()]}));
+    let (mk0, mk1) = (AesKey::generate(), AesKey::generate());
+    let former = json!([{"2257": crate::ids::key_version_id(1), "2261": b64(wrap_key(&mk, &mk1)), "2262": "2"}, {"2257": crate::ids::key_version_id(0), "2261": b64(wrap_key(&mk1, &mk0)), "2262": "1"}]);
+    p.stub.on(Method::Get, "/rest/sys/groupkey/FKMG", move |_| json_response(former.clone()));
+    let nonce = [7u8; 32];
+    let info_sk = AesKey::generate();
+    let info_wrapped = b64(wrap_key(&mk, &info_sk));
+    p.stub.on(Method::Get, "/rest/sys/groupinfo/GIL/I1", move |_| json_response(json!({"16": ["GIL", "I1"], "17": "PERMS", "983": "MG", "2225": "2", "2703": b64(nonce), "984": info_wrapped, "2882": [{"2842": "x", "2843": ["IKL"]}]})));
+    p.stub.on(Method::Get, "/rest/sys/instancekey/IKL", |_| json_response(json!([{"2835": ["IKL", "k"], "2839": "", "2840": "1"}])));
+    p.stub.on(Method::Get, "/rest/sys/permission/PERMS", |req| {
+        assert_eq!(req.query("permissionParentInstanceReference").as_deref(), Some("sys/14/GIL/I1"));
+        json_response(json!([{"134": ["PERMS", "P1"], "1002": "OTHER", "2880": "1"}, {"134": ["PERMS", "P2"], "1002": "OTHER", "2880": "2"}]))
+    });
+    p.stub.on(Method::Get, "/rest/sys/instancekeypermissionservice", |req| {
+        let q: Value = serde_json::from_str(&req.query("_body").unwrap()).unwrap();
+        assert_eq!(q["2873"], "8");
+        json_response(json!({"2876": "0", "2877": [{"2858": "r", "2860": "GIL", "2861": "I1", "2859": [{"1870": "t", "1871": "sys", "1872": "14"}]}]}))
+    });
+    let posted = record(&p.stub, Method::Post, "/rest/sys/instancekeypermissionservice", Value::Null);
+    let rotation = KeyRotation::new(&p.entities, None);
+    assert_eq!(rotation.share_instance_keys(Some(RotationType::InstanceKeysMailGroup), &[]).await.unwrap(), 1);
+    let data = &last(&posted)["2870"][0];
+    let ik2 = instance_key(&mk, &nonce);
+    let ik1 = instance_key(&mk1, &nonce);
+    let former = data["2865"].as_array().unwrap();
+    assert_eq!(former.len(), 1, "versions below the newest existing record are not repeated");
+    assert_eq!((former[0]["2856"].as_str(), former[0]["2855"].as_str()), (Some("1"), Some("2")));
+    assert_eq!(unwrap_key(&ik2, &bytes(&former[0]["2854"]), Legacy::Reject).unwrap(), ik1);
+    let perms = data["2866"].as_array().unwrap();
+    assert_eq!(perms.len(), 1, "permissions already at version 2 are skipped");
+    assert_eq!((perms[0]["2846"].clone(), perms[0]["2850"].as_str(), perms[0]["2847"].as_str()), (json!([["PERMS", "P1"]]), Some("2"), Some("0")));
+    assert_eq!(unwrap_key(&ok, &bytes(&perms[0]["2849"]), Legacy::Reject).unwrap(), ik2);
+    assert_eq!(unwrap_key(&ok, &bytes(&perms[0]["2848"]), Legacy::Reject).unwrap(), info_sk);
+    let _ = models;
+
+    // Another client rotated the user group key: the distribution element hands it over (§7.10.10).
+    let new_ugk = AesKey::generate();
+    let kdist = user_distribution_key(&pk, "UG", 1);
+    p.entities.keys().set_distribution_key(1, kdist.clone());
+    let wrapped = b64(wrap_key(&kdist, &new_ugk));
+    p.stub.on(Method::Get, "/rest/sys/usergroupkeydistribution/UG", move |_| json_response(json!({"2322": "UG", "2326": wrapped, "2327": "1"})));
+    assert!(p.entities.keys().apply_user_group_key_distribution().await.unwrap());
+    assert_eq!(p.entities.keys().user_group_key(), VersionedKey::new(1, new_ugk));
+    assert!(!p.entities.keys().apply_user_group_key_distribution().await.unwrap(), "the key is used once");
+}
