@@ -6,7 +6,6 @@ pub mod book;
 pub mod lists;
 
 use crate::entity::Entity;
-use crate::ids::IdTuple;
 
 /// Address / mail address / website types (Appendix A.45).
 pub mod kind {
@@ -61,8 +60,6 @@ pub struct Contact {
     pub messenger_handles: Vec<Field>,
     /// `(language, pronouns)`.
     pub pronouns: Vec<(String, String)>,
-    /// The photo file ({M}#13); read with [`book::ContactClient::photo`]. Kept on update.
-    pub photo: Option<IdTuple>,
 }
 
 fn fields(e: &Entity, attr: u64, (kind, value, custom): (u64, u64, u64)) -> Vec<Field> {
@@ -109,7 +106,6 @@ impl Contact {
             relationships: fields(e, 1388, RELATIONSHIP),
             messenger_handles: fields(e, 1389, MESSENGER),
             pronouns: e.aggregates(1390).iter().map(|p| (p.string(1378), p.string(1379))).collect(),
-            photo: e.single_ref_tuple(852),
         }
     }
 
@@ -138,9 +134,8 @@ impl Contact {
         e.set_aggregates(1388, field_entities(&self.relationships, RELATIONSHIP));
         e.set_aggregates(1389, field_entities(&self.messenger_handles, MESSENGER));
         e.set_aggregates(1390, self.pronouns.iter().map(|(l, p)| Entity::new().with(1378, l.clone()).with(1379, p.clone())).collect());
-        if let Some(photo) = &self.photo {
-            e.set_ref_tuples(852, std::slice::from_ref(photo));
-        }
+        // Photos are not supported (§14.2): the reference is always written empty.
+        e.set_null(852);
         e
     }
 
@@ -398,7 +393,6 @@ mod tests {
             relationships: vec![Field { kind: 1, custom_type_name: String::new(), value: "Bo".into() }],
             messenger_handles: vec![Field { kind: 2, custom_type_name: String::new(), value: "xmpp:ann@example.org".into() }],
             pronouns: vec![("en".into(), "she/her".into())],
-            photo: Some(IdTuple::new("PH", "P1")),
             ..sample()
         };
         assert_eq!(Contact::from_entity(&full.to_entity()), full);
