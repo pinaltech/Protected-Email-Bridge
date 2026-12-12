@@ -617,6 +617,7 @@ async fn imap_server_session() {
     c.wr.write_all(b"a0 LOGIN alice@example.org wrong\r\n").await.unwrap();
     assert!(c.until("a0").await.contains("a0 NO [AUTHENTICATIONFAILED]"));
     c.run("a1", &format!("LOGIN alice@example.org \"{}\"", f.password)).await;
+    assert_eq!(c.run("a1b", "ENABLE CONDSTORE").await, "* ENABLED\r\na1b OK ENABLE completed\r\n");
     let list = c.run("a2", "LIST \"\" *").await;
     assert!(list.contains("* LIST (\\Noinferiors) \"/\" \"INBOX\"") && list.contains("\"Folders/Work\"") && list.contains("(\\Noinferiors \\Trash)"), "{list}");
     assert!(c.run("a2b", "LIST \"\" %").await.lines().all(|l| !l.contains("Folders/")));

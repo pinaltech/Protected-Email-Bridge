@@ -147,7 +147,8 @@ pub async fn read_response<R: AsyncBufRead + Unpin>(r: &mut R, max_literal: usiz
 
 /// Atom characters, plus the list wildcards and `\` that LIST patterns and flags use.
 fn is_atom_char(b: u8) -> bool {
-    b > b' ' && b < 0x7f && !matches!(b, b'(' | b')' | b'{' | b'"' | b']')
+    // Bytes above ASCII are accepted so that clients sending UTF-8 mailbox names unquoted are understood.
+    b > b' ' && b != 0x7f && !matches!(b, b'(' | b')' | b'{' | b'"' | b']')
 }
 
 struct Lexer<'a> {
@@ -263,7 +264,7 @@ impl Lexer<'_> {
         if self.pos == start {
             return Err(Error::invalid("expected an atom"));
         }
-        String::from_utf8(self.data[start..self.pos].to_vec()).map_err(|_| Error::invalid("non-ASCII atom"))
+        String::from_utf8(self.data[start..self.pos].to_vec()).map_err(|_| Error::invalid("atom is not UTF-8"))
     }
 }
 
@@ -377,6 +378,7 @@ mod tests {
         assert_eq!(t[6], Token::Atom("NIL".into()));
         assert_eq!(tokenize(b"a LIST \"\" *\r\n").unwrap()[3], Token::Atom("*".into()));
         assert!(tokenize(b"a (unterminated\r\n").is_err());
+        assert_eq!(tokenize("a SELECT Entwürfe\r\n".as_bytes()).unwrap()[2], Token::Atom("Entwürfe".into()));
     }
 
     #[tokio::test]

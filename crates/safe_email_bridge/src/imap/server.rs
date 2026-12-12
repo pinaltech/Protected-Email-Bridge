@@ -1,6 +1,7 @@
 //! IMAP4rev1 server for mail clients (RFC 3501) over [`ImapBackend`], with
 //! IDLE (RFC 2177), ID (RFC 2971), MOVE (RFC 6851), UNSELECT (RFC 3691),
-//! NAMESPACE (RFC 2342), LITERAL+ (RFC 7888) and SASL-IR (RFC 4959).
+//! NAMESPACE (RFC 2342), LITERAL+ (RFC 7888), SASL-IR (RFC 4959),
+//! SPECIAL-USE (RFC 6154) and ENABLE (RFC 5161).
 //!
 //! UIDPLUS is not advertised: an APPEND is answered without a UID when the
 //! service has not processed the import in time, which UIDPLUS forbids.
@@ -333,7 +334,7 @@ impl Session {
     }
 
     fn capabilities(&self) -> String {
-        let mut c = vec!["IMAP4rev1", "LITERAL+", "SASL-IR", "IDLE", "ID", "MOVE", "UNSELECT", "NAMESPACE"];
+        let mut c = vec!["IMAP4rev1", "LITERAL+", "SASL-IR", "IDLE", "ID", "MOVE", "UNSELECT", "NAMESPACE", "SPECIAL-USE", "ENABLE"];
         if !self.tls && self.shared.security == ListenerSecurity::StartTls && self.backend.is_none() {
             c.push("STARTTLS");
         }
@@ -598,6 +599,11 @@ impl Session {
                     }
                 }
                 ok(&format!("{name} completed"))
+            }
+            // RFC 5161: none of the extensions this server has need enabling.
+            "ENABLE" => {
+                out.extend_from_slice(b"* ENABLED\r\n");
+                ok("ENABLE completed")
             }
             "NAMESPACE" => {
                 out.extend_from_slice(format!("* NAMESPACE ((\"\" \"{DELIMITER}\")) NIL NIL\r\n").as_bytes());
