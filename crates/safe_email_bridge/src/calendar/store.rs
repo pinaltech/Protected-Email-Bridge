@@ -19,6 +19,7 @@ use crate::entity::codec::encrypt_instance;
 use crate::groups::{GroupClient, UserAreaGroup};
 use crate::ids::{IdTuple, custom_id_text, new_aggregate_id};
 use crate::model::TypeModel;
+use crate::push::{AlarmNotification, AlarmOperation};
 use crate::rest::MAX_RANGE_COUNT;
 use crate::rest::http::Method;
 use crate::{Error, Result};
@@ -291,6 +292,43 @@ impl<'a> CalendarClient<'a> {
                 id: d.entity.id_tuple(&model).ok_or_else(|| Error::malformed("alarm info without ID"))?,
                 identifier: info.string(1539),
                 trigger: info.str(1538).filter(|s| !s.is_empty()).and_then(|t| Trigger::parse(t).ok()),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every alarm of the user as a CREATE notification, for a device that
+    /// registered after the alarms were set (§17.4 "New device"): the server
+    /// does not replay them, so the device schedules these locally. Alarms of
+    /// events that no longer exist are skipped.
+    pub async fn local_alarms(&self) -> Result<Vec<AlarmNotification>> {
+        let (user, list) = self.user_alarm_list().await?;
+        let model = self.model("sys", 1541)?;
+        let mut out = Vec::new();
+        let mut events: std::collections::HashMap<IdTuple, Option<CalendarEvent>> = std::collections::HashMap::new();
+        for d in self.entities.load_all(&model, &list).await? {
+            let info = d.entity.aggregate(1548).unwrap_or_default();
+            let Some(r) = info.aggregate(1540) else { continue };
+            let event_id = IdTuple::new(r.string(1535), r.string(1534));
+            if !events.contains_key(&event_id) {
+                let loaded = match self.event(&event_id).await {
+                    Ok(e) => Some(e.event),
+                    Err(e) if e.status() == Some(404) => None,
+                    Err(e) => return Err(e),
+                };
+                events.insert(event_id.clone(), loaded);
+            }
+            let Some(Some(event)) = events.get(&event_id) else { continue };
+            out.push(AlarmNotification {
+                operation: AlarmOperation::Create,
+                alarm_identifier: info.string(1539),
+                summary: event.summary.clone(),
+                event_start_ms: event.start_ms,
+                event_end_ms: event.end_ms,
+                trigger: info.str(1538).filter(|s| !s.is_empty()).and_then(|t| Trigger::parse(t).ok()),
+                event: event_id,
+                repeat_rule: event.repeat_rule.as_ref().map(repeat_rule_ta),
+                user: Some(user.string(crate::keys::user_attr::ID)),
             });
         }
         Ok(out)

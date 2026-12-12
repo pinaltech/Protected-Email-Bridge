@@ -154,6 +154,11 @@ fn fixture() -> Fixture {
     let s = server.clone();
     stub.on(Method::Get, "/rest/sys/useralarminfo/AL", move |req| {
         let alarms = s.alarms.lock().unwrap();
+        if req.query("ids").is_none() {
+            // A range read: everything after the start ID.
+            let start = req.query("start").unwrap_or_default();
+            return json_response(json!(alarms.iter().filter(|(id, _)| **id > start).map(|(_, a)| a).collect::<Vec<_>>()));
+        }
         json_response(json!(ids_query(req).iter().filter_map(|id| alarms.get(id)).collect::<Vec<_>>()))
     });
     let s = server.clone();
@@ -199,6 +204,10 @@ async fn events_alarms_and_updates() {
     assert_eq!(alarms.len(), 1);
     assert_eq!(alarms[0].trigger, Some(Trigger::parse("15M").unwrap()));
     assert_eq!(alarms[0].identifier, device[0].alarm_identifier);
+    // A device that registers later builds the same notification locally.
+    let local = client.local_alarms().await.unwrap();
+    assert_eq!(local.len(), 1);
+    assert_eq!((local[0].alarm_identifier.as_str(), local[0].summary.as_str(), local[0].event.clone(), local[0].trigger), (device[0].alarm_identifier.as_str(), "Dentist", id.clone(), device[0].trigger));
 
     let found = client.events(&root, START - HOUR, START + 2 * HOUR).await.unwrap();
     assert_eq!(found.len(), 1);
