@@ -6,6 +6,7 @@ pub mod book;
 pub mod lists;
 
 use crate::entity::Entity;
+use crate::ids::IdTuple;
 
 /// Address / mail address / website types (Appendix A.45).
 pub mod kind {
@@ -47,6 +48,21 @@ pub struct Contact {
     pub phone_numbers: Vec<Field>,
     pub addresses: Vec<Field>,
     pub websites: Vec<Field>,
+    pub phonetic_first: String,
+    pub phonetic_middle: String,
+    pub phonetic_last: String,
+    /// The password shared out of band for secure mail to an external recipient (§11.10).
+    pub pre_shared_password: Option<String>,
+    pub social_ids: Vec<Field>,
+    /// Custom dates; the value is an ISO date.
+    pub custom_dates: Vec<Field>,
+    /// Related people; the value is the person.
+    pub relationships: Vec<Field>,
+    pub messenger_handles: Vec<Field>,
+    /// `(language, pronouns)`.
+    pub pronouns: Vec<(String, String)>,
+    /// The photo file ({M}#13); read with [`book::ContactClient::photo`]. Kept on update.
+    pub photo: Option<IdTuple>,
 }
 
 fn fields(e: &Entity, attr: u64, (kind, value, custom): (u64, u64, u64)) -> Vec<Field> {
@@ -61,6 +77,10 @@ const MAIL: (u64, u64, u64) = (46, 47, 48);
 const PHONE: (u64, u64, u64) = (51, 52, 53);
 const ADDRESS: (u64, u64, u64) = (56, 57, 58);
 const WEBSITE: (u64, u64, u64) = (1363, 1365, 1364);
+const SOCIAL: (u64, u64, u64) = (61, 62, 63);
+const CUSTOM_DATE: (u64, u64, u64) = (1358, 1360, 1359);
+const RELATIONSHIP: (u64, u64, u64) = (1368, 1370, 1369);
+const MESSENGER: (u64, u64, u64) = (1373, 1375, 1374);
 
 impl Contact {
     pub fn from_entity(e: &Entity) -> Self {
@@ -80,6 +100,16 @@ impl Contact {
             phone_numbers: fields(e, 81, PHONE),
             addresses: fields(e, 82, ADDRESS),
             websites: fields(e, 1387, WEBSITE),
+            phonetic_first: e.string(1382),
+            phonetic_middle: e.string(1383),
+            phonetic_last: e.string(1384),
+            pre_shared_password: e.str(79).filter(|s| !s.is_empty()).map(str::to_string),
+            social_ids: fields(e, 83, SOCIAL),
+            custom_dates: fields(e, 1386, CUSTOM_DATE),
+            relationships: fields(e, 1388, RELATIONSHIP),
+            messenger_handles: fields(e, 1389, MESSENGER),
+            pronouns: e.aggregates(1390).iter().map(|p| (p.string(1378), p.string(1379))).collect(),
+            photo: e.single_ref_tuple(852),
         }
     }
 
@@ -102,6 +132,15 @@ impl Contact {
         e.set_aggregates(81, field_entities(&self.phone_numbers, PHONE));
         e.set_aggregates(82, field_entities(&self.addresses, ADDRESS));
         e.set_aggregates(1387, field_entities(&self.websites, WEBSITE));
+        e.set_opt_str(1382, opt(&self.phonetic_first)).set_opt_str(1383, opt(&self.phonetic_middle)).set_opt_str(1384, opt(&self.phonetic_last)).set_opt_str(79, self.pre_shared_password.clone());
+        e.set_aggregates(83, field_entities(&self.social_ids, SOCIAL));
+        e.set_aggregates(1386, field_entities(&self.custom_dates, CUSTOM_DATE));
+        e.set_aggregates(1388, field_entities(&self.relationships, RELATIONSHIP));
+        e.set_aggregates(1389, field_entities(&self.messenger_handles, MESSENGER));
+        e.set_aggregates(1390, self.pronouns.iter().map(|(l, p)| Entity::new().with(1378, l.clone()).with(1379, p.clone())).collect());
+        if let Some(photo) = &self.photo {
+            e.set_ref_tuples(852, std::slice::from_ref(photo));
+        }
         e
     }
 
@@ -291,6 +330,12 @@ pub fn parse_vcards(text: &str) -> Vec<Contact> {
             "ORG" => c.company = split_components(value).join(" ").trim().to_string(),
             "TITLE" | "ROLE" if c.role.is_empty() => c.role = unescape(value),
             "NOTE" => c.comment = unescape(value),
+            "IMPP" => c.messenger_handles.push(Field { kind: kind::OTHER, custom_type_name: String::new(), value: unescape(value) }),
+            "RELATED" => c.relationships.push(Field { kind: kind::OTHER, custom_type_name: String::new(), value: unescape(value) }),
+            "PRONOUNS" => {
+                let lang = params.iter().find_map(|p| p.strip_prefix("LANGUAGE=").or_else(|| p.strip_prefix("language="))).unwrap_or_default();
+                c.pronouns.push((lang.to_string(), unescape(value)));
+            }
             _ => {}
         }
     }
@@ -345,5 +390,20 @@ mod tests {
     #[test]
     fn entity_round_trip() {
         assert_eq!(Contact::from_entity(&sample().to_entity()), sample());
+        let full = Contact {
+            phonetic_last: "Rii".into(),
+            pre_shared_password: Some("s3cret".into()),
+            social_ids: vec![Field { kind: 0, custom_type_name: String::new(), value: "@ann".into() }],
+            custom_dates: vec![Field { kind: 3, custom_type_name: "Joined".into(), value: "2020-01-02".into() }],
+            relationships: vec![Field { kind: 1, custom_type_name: String::new(), value: "Bo".into() }],
+            messenger_handles: vec![Field { kind: 2, custom_type_name: String::new(), value: "xmpp:ann@example.org".into() }],
+            pronouns: vec![("en".into(), "she/her".into())],
+            photo: Some(IdTuple::new("PH", "P1")),
+            ..sample()
+        };
+        assert_eq!(Contact::from_entity(&full.to_entity()), full);
+        let v = parse_vcards("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:A B\r\nIMPP:xmpp:a@example.org\r\nRELATED;TYPE=friend:C\r\nPRONOUNS;LANGUAGE=en:they/them\r\nEND:VCARD\r\n");
+        assert_eq!((v[0].messenger_handles[0].value.as_str(), v[0].relationships[0].value.as_str()), ("xmpp:a@example.org", "C"));
+        assert_eq!(v[0].pronouns, vec![("en".to_string(), "they/them".to_string())]);
     }
 }

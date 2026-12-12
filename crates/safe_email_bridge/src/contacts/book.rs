@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use super::{Contact, parse_vcards};
+use crate::blob::{ArchiveDataType, BlobClient, BlobRef};
 use crate::calendar::{CalendarEvent, birthday_event};
+use crate::entity::codec::decrypt_instance;
 use crate::entities::EntityClient;
 use crate::entity::Entity;
 use crate::ids::IdTuple;
@@ -95,6 +97,19 @@ impl<'a> ContactClient<'a> {
         Ok(())
     }
 
+    /// A contact's photo (§14.2): the referenced file's MIME type and content.
+    pub async fn photo(&self, stored: &StoredContact, blobs: &BlobClient) -> Result<Option<(Option<String>, Vec<u8>)>> {
+        let Some(photo) = &stored.contact.photo else { return Ok(None) };
+        let model = self.model(13)?;
+        let wire = self.entities.rest().load(&model, Some(&photo.list_id), &photo.element_id).await?;
+        let keys = self.entities.keys().resolve_keys(&model, &wire).await?;
+        let sk = keys.material.session_key.clone().ok_or_else(|| Error::MissingKey("photo session key".into()))?;
+        let d = decrypt_instance(self.entities.models(), &model, &wire, &keys.material).entity;
+        let refs: Vec<BlobRef> = d.aggregates(1225).iter().map(BlobRef::from_entity).collect();
+        let data = blobs.download(ArchiveDataType::Attachments, Some(&photo.list_id), &photo.element_id, &refs, &sk).await?;
+        Ok(Some((d.str(23).map(str::to_string), data)))
+    }
+
     /// Virtual birthday events of the contacts that have a birthday (§13.9).
     pub fn birthday_events(contacts: &[StoredContact]) -> Vec<CalendarEvent> {
         contacts.iter().filter_map(|c| birthday_event(&c.id.element_id, &c.contact.display_name(), c.contact.birthday.as_deref()?)).collect()
@@ -104,6 +119,8 @@ impl<'a> ContactClient<'a> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    use sha2::Digest;
 
     use super::*;
     use crate::crypto::AesKey;
@@ -138,6 +155,43 @@ mod tests {
         assert_eq!((birthdays.len(), birthdays[0].summary.as_str()), (1, "Ann Lee"));
         client.update(ann, &Contact { company: "Acme".into(), ..ann.contact.clone() }).await.unwrap();
         assert!(client.contacts().await.unwrap().iter().any(|c| c.contact.company == "Acme"));
+        // A photo file in the contact group, read back through the blob store.
+        let photo_sk = AesKey::generate();
+        let encrypted = crate::crypto::sym::encrypt_bytes(&photo_sk, b"PNGDATA");
+        let blob_id = crate::encoding::b64ext([0u8, 0, 0, 0, 0, 0, 0, 0, 7]);
+        let file = crate::entity::codec::encrypt_instance(
+            &models,
+            models.require("tutanota", 13).unwrap(),
+            &Entity::new()
+                .with(15, json!(["PH", "P1"]))
+                .with(580, "CG")
+                .with(18, crate::encoding::b64(wrap_key(&ck, &photo_sk)))
+                .with(21, "me.png")
+                .with(22, "7")
+                .with(23, "image/png")
+                .with(1225, json!([{"1883": "b", "1884": "ARCH", "1906": blob_id.clone(), "1898": "7"}])),
+            Some(&crate::entity::codec::EncryptionKey::CbcSession(photo_sk.clone())),
+        )
+        .unwrap()
+        .into_value();
+        stub.on(Method::Get, "/rest/tutanota/file/PH/P1", move |_| json_response(file.clone()));
+        stub.on(Method::Post, "/rest/storage/blobaccesstokenservice", |_| {
+            json_response(json!({"82": "0", "161": [{"158": "i", "159": "BT", "192": "99999999999999", "209": "0", "160": [{"155": "s", "156": "https://blob.test"}]}]}))
+        });
+        stub.on(Method::Get, "/rest/storage/blobservice", move |_| {
+            let mut out = 1i32.to_be_bytes().to_vec();
+            out.extend(crate::encoding::b64ext_decode(&blob_id).unwrap());
+            out.extend(&sha2::Sha256::digest(&encrypted)[..6]);
+            out.extend((encrypted.len() as i32).to_be_bytes());
+            out.extend(&encrypted);
+            crate::rest::http::HttpResponse::new(200, out)
+        });
+        let bo = client.contacts().await.unwrap().into_iter().find(|c| c.contact.last_name == "Kim").unwrap();
+        client.update(&bo, &Contact { photo: Some(IdTuple::new("PH", "P1")), ..bo.contact.clone() }).await.unwrap();
+        let bo = client.contacts().await.unwrap().into_iter().find(|c| c.contact.last_name == "Kim").unwrap();
+        let blobs = BlobClient::new(entities.rest().clone());
+        assert_eq!(client.photo(&bo, &blobs).await.unwrap(), Some((Some("image/png".to_string()), b"PNGDATA".to_vec())));
+
         client.delete(&ids).await.unwrap();
         assert!(client.contacts().await.unwrap().is_empty());
     }
