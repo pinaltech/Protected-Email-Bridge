@@ -271,6 +271,12 @@ async fn folders_files_and_shares() {
     assert_eq!(decrypt_bytes(file.session_key.as_ref().unwrap(), &name, Legacy::Reject).unwrap(), b"d.txt");
     assert!(drive.move_and_rename(&[file.named("x").unwrap()], &root.trash).await.is_err());
 
+    let replaced = drive.replace_content(&drive.file(&file_id).await.unwrap(), "text/plain", b"new text").await.unwrap();
+    assert_ne!(replaced, file_id);
+    let fresh = drive.file(&replaced).await.unwrap();
+    assert_eq!((fresh.name.as_str(), drive.download(&fresh).await.unwrap()), ("b.txt", b"new text".to_vec()), "the stub keeps names on moves");
+    assert_eq!(server.call("DELETE /rest/drive/drivefolderservice")["103"], json!([["FILES", file_id.element_id.clone()]]));
+    assert_eq!(server.call("DELETE /rest/drive/driveitemservice")["81"], json!([["FILES", file_id.element_id.clone()]]));
     assert_eq!(drive.copy(&[file.named("c.txt").unwrap()], &root.root).await.unwrap(), "OP1");
     let copy = server.call("POST /rest/drive/drivecopyservice");
     let name = crate::encoding::b64_decode(copy["109"][0]["94"].as_str().unwrap()).unwrap();

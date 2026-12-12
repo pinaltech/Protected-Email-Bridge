@@ -312,6 +312,22 @@ impl<'a> DriveClient<'a> {
         out.single_ref_tuple(73).ok_or_else(|| Error::malformed("upload response without file"))
     }
 
+    /// Replaces a file's content. §15.2 has no content update, so a new file
+    /// with the same name goes into the same folder first and the old one is
+    /// then trashed and deleted; a failed upload leaves the old file alone.
+    /// The file's ID changes and a share of the old file ends. Returns the new ID.
+    pub async fn replace_content(&self, file: &DriveFile, mime_type: &str, data: &[u8]) -> Result<IdTuple> {
+        let parent = file.folder.clone().ok_or_else(|| Error::invalid("the file has no folder"))?;
+        let new = self.upload(&parent, &file.name, mime_type, data).await?;
+        let old = file.item();
+        self.trash(std::slice::from_ref(&old)).await?;
+        if let Err(e) = self.delete(&[old]).await {
+            // It stays in the trash, which the user can empty.
+            tracing::warn!("deleting a replaced drive file: {e}");
+        }
+        Ok(new)
+    }
+
     /// Creates a folder in `parent` (§15.2); returns its ID.
     pub async fn create_folder(&self, parent: &IdTuple, name: &str) -> Result<IdTuple> {
         check_name(name)?;

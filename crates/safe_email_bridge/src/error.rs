@@ -71,6 +71,34 @@ impl Error {
         }
     }
 
+    /// What to do about the error.
+    pub fn action(&self) -> ErrorAction {
+        match self {
+            Error::Connection(_) | Error::Io(_) => ErrorAction::Offline,
+            Error::Recipients(_) | Error::KeyVerification(_) => ErrorAction::CheckRecipients,
+            Error::Status(s) => match s.kind() {
+                k if k.requires_login() => ErrorAction::SignInAgain,
+                k if k.is_retryable() => ErrorAction::RetryLater,
+                StatusKind::AccessDeactivated | StatusKind::AccessExpired | StatusKind::AccessBlocked => ErrorAction::AccountUnusable,
+                StatusKind::InvalidSoftwareVersion => ErrorAction::UpdateClient,
+                StatusKind::NotFound | StatusKind::AccessGone => ErrorAction::Gone,
+                StatusKind::LimitReached | StatusKind::InsufficientStorage => ErrorAction::LimitReached,
+                _ => ErrorAction::Fail,
+            },
+            Error::NotFound(_) => ErrorAction::Gone,
+            Error::Limit(_) | Error::PayloadTooLarge { .. } => ErrorAction::LimitReached,
+            _ => ErrorAction::Fail,
+        }
+    }
+
+    /// Seconds the server asked to wait, when it said (§3.7).
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            Error::Status(s) => s.retry_after,
+            _ => None,
+        }
+    }
+
     /// The §3.6 classification of a server error status.
     pub fn status_kind(&self) -> Option<StatusKind> {
         match self {
@@ -78,6 +106,29 @@ impl Error {
             _ => None,
         }
     }
+}
+
+/// What an application should do about an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorAction {
+    /// No server was reached: keep the work and try when online.
+    Offline,
+    /// The server asks to wait (408, 423, 429, 503, 504); [`Error::retry_after`] may say how long.
+    RetryLater,
+    /// The session ended (401, 440): sign in again.
+    SignInAgain,
+    /// The account cannot be used (470–472: deactivated, expired, blocked).
+    AccountUnusable,
+    /// This client version is refused (474): update it.
+    UpdateClient,
+    /// The instance or resource no longer exists (404, 410).
+    Gone,
+    /// The server's storage or a limit is full (475, 507).
+    LimitReached,
+    /// Recipients cannot be reached or their keys fail verification: tell the user who.
+    CheckRecipients,
+    /// Something else: report it.
+    Fail,
 }
 
 /// A non-success HTTP response (§3.6).
@@ -189,5 +240,27 @@ impl StatusKind {
     /// Whether the session is no longer usable and the user must log in again.
     pub fn requires_login(self) -> bool {
         matches!(self, StatusKind::NotAuthenticated | StatusKind::SessionExpired)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actions() {
+        let status = |n| Error::Status(StatusError::new(n));
+        assert_eq!(Error::Connection("x".into()).action(), ErrorAction::Offline);
+        assert_eq!(status(440).action(), ErrorAction::SignInAgain);
+        assert_eq!(status(429).action(), ErrorAction::RetryLater);
+        assert_eq!(status(472).action(), ErrorAction::AccountUnusable);
+        assert_eq!(status(474).action(), ErrorAction::UpdateClient);
+        assert_eq!(status(404).action(), ErrorAction::Gone);
+        assert_eq!(status(507).action(), ErrorAction::LimitReached);
+        assert_eq!(Error::KeyVerification(vec![]).action(), ErrorAction::CheckRecipients);
+        assert_eq!(status(400).action(), ErrorAction::Fail);
+        let mut s = StatusError::new(503);
+        s.retry_after = Some(30);
+        assert_eq!(Error::Status(s).retry_after(), Some(30));
     }
 }

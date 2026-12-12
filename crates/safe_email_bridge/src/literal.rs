@@ -1,6 +1,7 @@
-//! RFC 5322 literals served to IMAP clients: the mail rendered as in §12.6
-//! from its details and attachments, with a local-ID header for recognising
-//! a re-APPEND, or a placeholder when the mail cannot be decrypted.
+//! RFC 5322 literals of mails: the mail rendered as in §12.6 from its
+//! details and attachments, or a placeholder when it cannot be decrypted.
+//! The gateway adds a local-ID header to recognise a re-APPEND; other
+//! clients pass `None`.
 
 use crate::mail::export::{Address, ExportAttachment, ExportMail, encoded_word, export_eml, format_date};
 use crate::mail::{Mail, MailAddress, MailClient, MailDetails};
@@ -22,19 +23,21 @@ pub fn looks_like_html(body: &str) -> bool {
 
 /// Normalises an exported message for IMAP: a single MIME-Version, no root
 /// transfer encoding (the root is multipart) and the local-ID header.
-fn finish(eml: &[u8], local_id: &str) -> Vec<u8> {
+fn finish(eml: &[u8], local_id: Option<&str>) -> Vec<u8> {
     let Some(mut root) = Part::parse(eml) else { return eml.to_vec() };
     root.header.remove("Content-Transfer-Encoding");
     root.header.remove(LOCAL_ID_HEADER);
     if !root.header.contains("MIME-Version") {
         root.header.add("MIME-Version", "1.0");
     }
-    root.header.add(LOCAL_ID_HEADER, local_id);
+    if let Some(id) = local_id {
+        root.header.add(LOCAL_ID_HEADER, id);
+    }
     root.to_bytes()
 }
 
 /// Builds the literal of a decrypted mail.
-pub fn build_literal(mail: &Mail, details: &MailDetails, attachments: Vec<ExportAttachment>, local_id: &str) -> Vec<u8> {
+pub fn build_literal(mail: &Mail, details: &MailDetails, attachments: Vec<ExportAttachment>, local_id: Option<&str>) -> Vec<u8> {
     let export = ExportMail {
         headers: details.headers.clone(),
         from: address(&mail.sender),
@@ -51,7 +54,7 @@ pub fn build_literal(mail: &Mail, details: &MailDetails, attachments: Vec<Export
 }
 
 /// A placeholder for a mail whose content could not be decrypted or loaded.
-pub fn placeholder_literal(mail: &Mail, reason: &str, local_id: &str) -> Vec<u8> {
+pub fn placeholder_literal(mail: &Mail, reason: &str, local_id: Option<&str>) -> Vec<u8> {
     let from = if mail.sender.name.is_empty() { format!("<{}>", mail.sender.address) } else { format!("{} <{}>", encoded_word(&mail.sender.name), mail.sender.address) };
     let text = format!("This message could not be loaded by the gateway.\r\n\r\nReason: {reason}\r\n");
     let eml = format!(
@@ -59,14 +62,15 @@ pub fn placeholder_literal(mail: &Mail, reason: &str, local_id: &str) -> Vec<u8>
         encoded_word(&mail.subject),
         format_date(mail.received_ms)
     );
+    let Some(id) = local_id else { return eml.into_bytes() };
     let Some(mut root) = Part::parse(eml.as_bytes()) else { return eml.into_bytes() };
-    root.header.add(LOCAL_ID_HEADER, local_id);
+    root.header.add(LOCAL_ID_HEADER, id);
     root.to_bytes()
 }
 
 /// Loads the details and attachments of a mail and builds its literal. Returns
 /// the literal and whether it is a placeholder.
-pub async fn fetch_literal(client: &MailClient<'_>, mail: &Mail, keys: &crate::keys::resolve::ResolvedKeys, local_id: &str) -> Result<(Vec<u8>, bool)> {
+pub async fn fetch_literal(client: &MailClient<'_>, mail: &Mail, keys: &crate::keys::resolve::ResolvedKeys, local_id: Option<&str>) -> Result<(Vec<u8>, bool)> {
     if mail.decryption_errors {
         return Ok((placeholder_literal(mail, "the mail could not be decrypted", local_id), true));
     }
@@ -104,7 +108,7 @@ mod tests {
     #[test]
     fn literal_has_local_id_and_parses() {
         let details = MailDetails { headers: Some("From: ann@example.org\r\nContent-Transfer-Encoding: 7bit\r\nSubject: Hello\r\n".into()), body: "<p>Hi</p>".into(), ..Default::default() };
-        let lit = build_literal(&mail(), &details, vec![ExportAttachment { name: "a.txt".into(), mime_type: "text/plain".into(), content_id: None, data: b"x".to_vec() }], "LID");
+        let lit = build_literal(&mail(), &details, vec![ExportAttachment { name: "a.txt".into(), mime_type: "text/plain".into(), content_id: None, data: b"x".to_vec() }], Some("LID"));
         let root = Part::parse(&lit).unwrap();
         assert_eq!(root.header.get(LOCAL_ID_HEADER).as_deref(), Some("LID"));
         assert!(root.header.get("Content-Transfer-Encoding").is_none());
@@ -116,9 +120,13 @@ mod tests {
 
     #[test]
     fn placeholder() {
-        let lit = placeholder_literal(&mail(), "bad key", "LID");
+        let lit = placeholder_literal(&mail(), "bad key", Some("LID"));
         let root = Part::parse(&lit).unwrap();
         assert!(root.text().contains("bad key"));
         assert_eq!(root.header.get(LOCAL_ID_HEADER).as_deref(), Some("LID"));
+        let plain = Part::parse(&placeholder_literal(&mail(), "bad key", None)).unwrap();
+        assert!(!plain.header.contains(LOCAL_ID_HEADER));
+        let details = MailDetails { body: "hi".into(), ..Default::default() };
+        assert!(!Part::parse(&build_literal(&mail(), &details, vec![], None)).unwrap().header.contains(LOCAL_ID_HEADER));
     }
 }

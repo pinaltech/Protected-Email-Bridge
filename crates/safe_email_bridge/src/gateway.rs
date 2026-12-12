@@ -298,7 +298,7 @@ impl AccountContext {
             Err(e) if e.status() == Some(404) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let (literal, failed) = crate::literal::fetch_literal(&client, &mail, &keys, local_id).await?;
+        let (literal, failed) = crate::literal::fetch_literal(&client, &mail, &keys, Some(local_id)).await?;
         Ok(Some((mail, literal, failed)))
     }
 }
