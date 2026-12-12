@@ -131,6 +131,20 @@ impl EntityClient {
         Ok(EncryptionKey::CbcSession(sk))
     }
 
+    /// Instance-key mode that also carries a fresh owner-encrypted session key
+    /// (§6.2, as import records and migration transfer aggregates need): under
+    /// the AEAD scheme the values use the instance key of a fresh KDF nonce,
+    /// otherwise the session key (AES-CBC).
+    pub async fn instance_mode_with_session_key(&self, model: &TypeModel, plain: &mut Entity, owner_group: &str) -> Result<EncryptionKey> {
+        let sk = AesKey::generate();
+        let key = self.session_key_mode(model, plain, owner_group, &sk).await?;
+        let Some(nonce_attr) = model.system().kdf_nonce.filter(|_| self.aead()) else { return Ok(key) };
+        let current = self.keys.current_group_key(owner_group).await?;
+        let nonce = random_array::<32>();
+        plain.set_bytes(nonce_attr, &nonce);
+        Ok(EncryptionKey::instance(current.version, &current.key, &nonce))
+    }
+
     /// Session-key mode (§6.1): wraps `session_key` with the current key of
     /// `owner_group` into the DTO or transfer aggregate and returns the key its
     /// values are encrypted with.

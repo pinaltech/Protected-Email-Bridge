@@ -3,6 +3,7 @@
 //! the service imports from it, and the client follows and steers the
 //! progress through the migration sync states.
 
+pub mod oauth;
 pub mod run;
 pub mod source;
 
@@ -11,7 +12,6 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use crate::crypto::AesKey;
 use crate::entities::EntityClient;
 use crate::entity::Entity;
 use crate::entity::codec::encrypt_instance;
@@ -20,6 +20,24 @@ use crate::mail::Mailbox;
 use crate::model::TypeModel;
 use crate::rest::http::Method;
 use crate::{Error, Result};
+
+/// Provider codes of a user migration info (§12.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    /// Any IMAP server.
+    Other = 0,
+    /// Outlook and Microsoft 365, through Microsoft Graph.
+    Microsoft = 1,
+    /// Gmail, through the Gmail API.
+    Google = 2,
+}
+
+/// The special-use strings folder sync states store (§12.4.1), from an
+/// IMAP attribute or Gmail label; `None` for other attributes.
+pub fn stored_special_use(attribute: &str) -> Option<&'static str> {
+    const STORED: [&str; 10] = ["\\Inbox", "\\Sent", "\\Drafts", "\\Draft", "\\Trash", "\\Archive", "\\Junk", "\\All", "\\FLAGGED", "\\Important"];
+    STORED.iter().find(|s| s.eq_ignore_ascii_case(attribute)).copied()
+}
 
 /// Account status (Appendix A.37).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,24 +188,39 @@ impl<'a> MigrationClient<'a> {
         rest.service(rest.service_request(method, &ns, service, Some(type_id), response), Some(body)).await
     }
 
-    /// A transfer aggregate encrypted with a fresh session key wrapped by the mail group's current key.
+    /// A transfer aggregate in instance-key mode with a fresh session key wrapped by the mail group's current key (§12.4.1).
     async fn transfer_aggregate(&self, type_id: u64, mut plain: Entity, mail_group: &str) -> Result<Entity> {
         let model = self.model(type_id)?;
-        let key = self.entities.session_key_mode(&model, &mut plain, mail_group, &AesKey::generate()).await?;
+        let key = self.entities.instance_mode_with_session_key(&model, &mut plain, mail_group).await?;
         encrypt_instance(self.entities.models(), &model, &plain, Some(&key))
+    }
+
+    /// The postponed-until transfer aggregate ({M}#2217), re-using the sync state's own key and nonce.
+    async fn postponement(&self, state: &IdTuple, until: i64) -> Result<Entity> {
+        let state_model = self.model(1911)?;
+        let wire = self.entities.rest().load(&state_model, Some(&state.list_id), &state.element_id).await?;
+        let existing = self.entities.existing_key(&state_model, &wire).await?;
+        let model = self.model(2217)?;
+        let mut plain = Entity::new().with(2222, until.to_string());
+        existing.apply(&model, &mut plain);
+        encrypt_instance(self.entities.models(), &model, &plain, Some(&existing.key))
+    }
+
+    fn imap_configuration(account: &ImapAccount) -> Entity {
+        let mut config = Entity::new().with(2129, account.host.clone()).with(2130, account.port.to_string()).with(2131, account.username.clone()).with(2132, account.password.as_str());
+        config.set_bool(2133, account.ignore_certificate_errors).set_bool(2135, account.use_tls);
+        if let Some(c) = &account.custom_certificate {
+            config.set_bytes(2134, c);
+        }
+        config
     }
 
     /// Registers an account for migration (`POST imapservice`, {M}#1944);
     /// returns its sync state. Register its folders next.
     pub async fn register_account(&self, mailbox: &Mailbox, account: &ImapAccount, root_import_set: Option<&IdTuple>, sync_label: Option<&IdTuple>) -> Result<IdTuple> {
         let (root_import_set, sync_label) = (root_import_set.cloned(), sync_label.cloned());
-        let mut config = Entity::new().with(2129, account.host.clone()).with(2130, account.port.to_string()).with(2131, account.username.clone()).with(2132, account.password.as_str());
-        config.set_bool(2133, account.ignore_certificate_errors).set_bool(2135, account.use_tls);
-        if let Some(c) = &account.custom_certificate {
-            config.set_bytes(2134, c);
-        }
         let mut state = Entity::new().with(2144, "0");
-        state.set_aggregates(2146, vec![config]).set_ref_tuples(2147, root_import_set.as_slice()).set_ref_tuples(2148, sync_label.as_slice());
+        state.set_aggregates(2146, vec![Self::imap_configuration(account)]).set_ref_tuples(2147, root_import_set.as_slice()).set_ref_tuples(2148, sync_label.as_slice());
         let state = self.transfer_aggregate(2137, state, &mailbox.mail_group).await?;
         let mut body = Entity::new();
         body.set_aggregates(2149, vec![state]).set_ref_tuples(1954, root_import_set.as_slice()).set_ref_tuples(1967, sync_label.as_slice());
@@ -208,12 +241,11 @@ impl<'a> MigrationClient<'a> {
 
     /// Changes an account's and its folders' status (`PUT imapservice`, {M}#1979),
     /// optionally postponing it until a time (ms).
-    pub async fn set_status(&self, mailbox: &Mailbox, account: &IdTuple, status: MigrationStatus, folders: FolderSyncStatus, postponed_until: Option<i64>) -> Result<()> {
+    pub async fn set_status(&self, account: &IdTuple, status: MigrationStatus, folders: FolderSyncStatus, postponed_until: Option<i64>) -> Result<()> {
         let mut body = Entity::new().with(1982, (status as u8).to_string()).with(1983, (folders as u8).to_string());
         body.set_ref_tuples(1981, std::slice::from_ref(account));
         if let Some(t) = postponed_until {
-            let state = self.transfer_aggregate(2217, Entity::new().with(2222, t.to_string()), &mailbox.mail_group).await?;
-            body.set_aggregates(2223, vec![state]);
+            body.set_aggregates(2223, vec![self.postponement(account, t).await?]);
         }
         self.call(Method::Put, "imapservice", 1979, None, body).await.map(|_| ())
     }
@@ -233,10 +265,9 @@ impl<'a> MigrationClient<'a> {
     }
 
     /// Stores the credentials of a migration this client drives (`POST
-    /// /rest/sys/usermigrationservice`, sys#2979), encrypted for the user;
-    /// `provider` is the service's provider code (the spec gives no table).
+    /// /rest/sys/usermigrationservice`, sys#2979), encrypted for the user.
     /// Returns the user migration info, for [`start_client_migration`](Self::start_client_migration).
-    pub async fn create_user_migration(&self, provider: u64, credential: &MigrationCredential) -> Result<IdTuple> {
+    pub async fn create_user_migration(&self, provider: Provider, credential: &MigrationCredential) -> Result<IdTuple> {
         let mut cred = Entity::new().with(2956, credential.username.clone());
         cred.set_opt_str(2957, credential.password.as_ref().map(|p| p.to_string()));
         if let Some(t) = &credential.oauth {
@@ -244,11 +275,11 @@ impl<'a> MigrationClient<'a> {
             token.set_opt_str(2946, t.refresh_token.as_ref().map(|r| r.to_string())).set_opt_str(2947, t.expires_in.map(|e| e.to_string()));
             cred.set_aggregates(2958, vec![token]);
         }
-        let mut info = Entity::new().with(2976, provider.to_string());
+        let mut info = Entity::new().with(2976, (provider as u8).to_string());
         info.set_aggregates(2977, vec![cred]);
         let user_group = self.entities.keys().user_group_id().to_string();
         let model = self.entities.models().require("sys", 2971)?.clone();
-        let key = self.entities.session_key_mode(&model, &mut info, &user_group, &AesKey::generate()).await?;
+        let key = self.entities.instance_mode_with_session_key(&model, &mut info, &user_group).await?;
         let info = encrypt_instance(self.entities.models(), &model, &info, Some(&key))?;
         let mut body = Entity::new();
         body.set_aggregates(2981, vec![info]);
@@ -259,12 +290,16 @@ impl<'a> MigrationClient<'a> {
     }
 
     /// Starts a migration this client drives into `mailbox` (`POST
-    /// mailboxmigrationservice`, {M}#2237); returns its sync state. Register
+    /// mailboxmigrationservice`, {M}#2237), postponed until now; returns its
+    /// sync state. Give the IMAP account for [`Provider::Other`]. A root import
+    /// set is a label for Google and a folder otherwise (§12.4.1). Register
     /// folders with [`add_client_folder`](Self::add_client_folder) and import
     /// into them with [`Importer::post_migrated`](crate::import::Importer::post_migrated).
-    pub async fn start_client_migration(&self, mailbox: &Mailbox, user_migration: &IdTuple, root_import_set: Option<&IdTuple>, sync_label: Option<&IdTuple>) -> Result<IdTuple> {
+    pub async fn start_client_migration(&self, mailbox: &Mailbox, user_migration: &IdTuple, imap: Option<&ImapAccount>, root_import_set: Option<&IdTuple>, sync_label: Option<&IdTuple>) -> Result<IdTuple> {
         let (root_import_set, sync_label) = (root_import_set.cloned(), sync_label.cloned());
-        let mut state = Entity::new().with(2144, "0");
+        let now = self.entities.rest().clock().now_ms();
+        let mut state = Entity::new().with(2144, now.to_string());
+        state.set_null(2145).set_aggregates(2146, imap.map(Self::imap_configuration).into_iter().collect());
         state.set_ref_tuples(2147, root_import_set.as_slice()).set_ref_tuples(2148, sync_label.as_slice());
         let state = self.transfer_aggregate(2137, state, &mailbox.mail_group).await?;
         let mut body = Entity::new();
@@ -285,14 +320,22 @@ impl<'a> MigrationClient<'a> {
     }
 
     /// Changes a client-driven migration's status (`PUT mailboxmigrationservice`).
-    pub async fn set_client_status(&self, mailbox: &Mailbox, migration: &IdTuple, status: MigrationStatus, folders: FolderSyncStatus, postponed_until: Option<i64>) -> Result<()> {
+    pub async fn set_client_status(&self, migration: &IdTuple, status: MigrationStatus, folders: FolderSyncStatus, postponed_until: Option<i64>) -> Result<()> {
         let mut body = Entity::new().with(2250, (status as u8).to_string()).with(2251, (folders as u8).to_string());
         body.set_ref_tuples(2249, std::slice::from_ref(migration));
         if let Some(t) = postponed_until {
-            let state = self.transfer_aggregate(2217, Entity::new().with(2222, t.to_string()), &mailbox.mail_group).await?;
-            body.set_aggregates(2252, vec![state]);
+            body.set_aggregates(2252, vec![self.postponement(migration, t).await?]);
         }
         self.call(Method::Put, "mailboxmigrationservice", 2247, None, body).await.map(|_| ())
+    }
+
+    /// Sets a folder sync state's status (PATCH, §12.4.1 step 5).
+    pub async fn set_folder_status(&self, folder: &IdTuple, status: FolderSyncStatus) -> Result<()> {
+        let model = self.model(1895)?;
+        let wire = self.entities.rest().load(&model, Some(&folder.list_id), &folder.element_id).await?;
+        let mut plain = self.entities.decrypt(&model, &wire).await?.entity;
+        plain.set_number(1908, status as i64);
+        self.entities.update(&model, &wire, &plain).await
     }
 
     /// Removes a client-driven migration (`DELETE mailboxmigrationservice`).
@@ -367,6 +410,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::crypto::AesKey;
     use crate::crypto::sym::{Legacy, unwrap_key, wrap_key};
     use crate::encoding::b64;
     use crate::entity::codec::{EncryptionKey, KeyMaterial, decrypt_instance};
@@ -402,10 +446,6 @@ mod tests {
         assert_eq!(client.register_folder(&mailbox, &id, &f).await.unwrap(), IdTuple::new("FS", "F1"));
         assert_eq!((last(&folder)["1991"].as_str(), last(&folder)["1935"].clone()), (Some("1"), json!([["SYNC", "A1"]])));
 
-        let put = record(&stub, Method::Put, "/rest/tutanota/imapservice", Value::Null);
-        client.set_status(&mailbox, &id, MigrationStatus::Postponed, FolderSyncStatus::Paused, Some(1_800_000_000_000)).await.unwrap();
-        assert_eq!((last(&put)["1982"].as_str(), last(&put)["1983"].as_str(), last(&put)["2223"].as_array().map(Vec::len)), (Some("2"), Some("1"), Some(1)));
-
         let states = crud(&stub, &models, "tutanota", 1911, Some("SYNC"));
         let stored = crate::entity::codec::encrypt_instance(
             &models,
@@ -415,6 +455,16 @@ mod tests {
         )
         .unwrap();
         states.lock().unwrap().insert("A1".into(), stored.into_value());
+        let put = record(&stub, Method::Put, "/rest/tutanota/imapservice", Value::Null);
+        client.set_status(&id, MigrationStatus::Postponed, FolderSyncStatus::Paused, Some(1_800_000_000_000)).await.unwrap();
+        assert_eq!((last(&put)["1982"].as_str(), last(&put)["1983"].as_str(), last(&put)["2223"].as_array().map(Vec::len)), (Some("2"), Some("1"), Some(1)));
+        assert_eq!(last(&put)["2223"][0]["2219"], states.lock().unwrap()["A1"]["1917"], "the postponement re-uses the state's session key");
+        entities.set_aead(true);
+        client.register_folder(&mailbox, &id, &f).await.unwrap();
+        let ta = &last(&folder)["2120"][0];
+        assert!(ta["2113"].is_string() && ta["2115"].is_string(), "instance-key mode with a wrapped session key: {ta}");
+        entities.set_aead(false);
+
         let accounts = client.accounts(&mailbox).await.unwrap();
         assert_eq!((accounts[0].status, accounts[0].imported_mails, accounts[0].host.as_deref()), (Some(MigrationStatus::Running), Some(42), Some("imap.example.net")));
 
@@ -429,7 +479,7 @@ mod tests {
         let user_post = record(&stub, Method::Post, "/rest/sys/usermigrationservice", json!({"2983": "0", "2984": [["UMI", "I1"]]}));
         let credential = MigrationCredential { username: "carol@gmail.test".into(), password: None, oauth: Some(OAuthToken { access_token: Zeroizing::new("at".into()), refresh_token: Some(Zeroizing::new("rt".into())), expires_in: Some(3600), token_type: "Bearer".into() }) };
         assert!(!format!("{credential:?}").contains("at\""));
-        let info = client.create_user_migration(2, &credential).await.unwrap();
+        let info = client.create_user_migration(Provider::Google, &credential).await.unwrap();
         assert_eq!(info, IdTuple::new("UMI", "I1"));
         let ta = transfer_to_target(&models, models.require("sys", 2971).unwrap(), &Entity::from_wire(last(&user_post)["2981"][0].clone()).unwrap());
         let isk = unwrap_key(&ugk, &ta.bytes(2965).unwrap().unwrap(), Legacy::Reject).unwrap();
@@ -437,13 +487,13 @@ mod tests {
         let cred = d.aggregate(2969).unwrap();
         assert_eq!((d.str(2968), cred.str(2951), cred.aggregate(2953).unwrap().str(2939)), (Some("2"), Some("carol@gmail.test"), Some("at")));
         let started = record(&stub, Method::Post, "/rest/tutanota/mailboxmigrationservice", json!({"2242": "0", "2243": [["SYNC", "C1"]]}));
-        let migration = client.start_client_migration(&mailbox, &info, Some(&IdTuple::new("SETS", "ROOT")), None).await.unwrap();
+        let migration = client.start_client_migration(&mailbox, &info, None, Some(&IdTuple::new("SETS", "ROOT")), None).await.unwrap();
         assert_eq!((migration.clone(), last(&started)["2239"].clone()), (IdTuple::new("SYNC", "C1"), json!([["UMI", "I1"]])));
         let added = record(&stub, Method::Post, "/rest/tutanota/mailboxmigrationfolderservice", json!({"2231": "0", "2232": [["FS", "C2"]]}));
         assert_eq!(client.add_client_folder(&mailbox, &migration, &f).await.unwrap(), IdTuple::new("FS", "C2"));
         assert_eq!(last(&added)["2228"], json!([["SYNC", "C1"]]));
         let put = record(&stub, Method::Put, "/rest/tutanota/mailboxmigrationservice", Value::Null);
-        client.set_client_status(&mailbox, &migration, MigrationStatus::Finished, FolderSyncStatus::Finished, None).await.unwrap();
+        client.set_client_status(&migration, MigrationStatus::Finished, FolderSyncStatus::Finished, None).await.unwrap();
         assert_eq!(last(&put)["2250"], "3");
 
         let deleted = record(&stub, Method::Delete, "/rest/tutanota/imapservice", Value::Null);

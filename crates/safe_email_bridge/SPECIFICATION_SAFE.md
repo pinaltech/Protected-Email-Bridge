@@ -1913,9 +1913,14 @@ For an external recipient with a pre-shared password (stored encrypted in the se
 
 1. Derive `PK_ext = Argon2id(password, salt)` with a fresh 16-byte salt; `AV_ext = SHA256(PK_ext)`.
 2. Ensure an **external user** exists for the address:
-   * Look up `GET /rest/sys/externaluserreference/{external-user-references-list-id}/{B64URL(UTF8(lowercased address))}` (list from the sender's *group root*).
+   * Locate the **group root** (sys#110) of the sender's **own user group**. It is a root instance (§5.7) with group ID = the sender's user group ID and root ID `A3N5cwBu` (= `B64URL(0x03 "sys" 0x00 0x6E)`): `GET /rest/sys/rootinstance/{user-group-id}/A3N5cwBu`, then `GET /rest/sys/grouproot/{reference}`. Its "external user references" [117] is the list ID. Every internal user therefore has their own set of external users; two senders writing to the same external address create two separate external mailboxes.
+   * Look up `GET /rest/sys/externaluserreference/{list-id}/{B64URL(UTF8(trim(lowercase(address))))}`. The reference (sys#103) gives the external user [108] and the external user group [109]. 404 means none exists.
    * If absent, create it via `POST /rest/{M}/externaluserservice` ({M}#145) with fresh AES-256 keys for an external user group and external mail group and the following material: verifier `AV_ext`; KDF version; external-user group data (address, `PK_ext(ext-user-GK)`, `internal-user-GK(ext-user-GK)` + version); `ext-user-GK(ext-mail-GK)`; `ext-user-GK(random entropy)`; session keys for the external user's group info, mailbox, mail-account properties and mail group info, wrapped respectively; copies of the group-info session keys wrapped with the sender's mail group key; instance keys and KDF nonces for the two group infos (derived from the sender's mail group key).
-   * If present, obtain the current external user group key via the internal user group key (admin-encrypted) and the external mail group key via the external user group key (admin-encrypted).
+   * If present:
+     1. Load the external **user** (`GET /rest/sys/user/{user}`). The external mail group is the group of its membership with group type 5.
+     2. Load the external user group. Its admin [224] is the sender's user group. Unwrap its admin-encrypted key [11] with the sender's user group key of version [2270]; the result is the current external user group key, of version [2271].
+     3. Load the external mail group. Its admin is the external user group. Unwrap its admin-encrypted key with the external user group key of version [2270] (resolving former versions per §7.2.4 if needed); the result is the current external mail group key.
+   * The created external user group is administered by the sender's user group. Sending to an external recipient from a **shared mailbox** is therefore not possible (§11.8).
 3. Emit *secure external recipient key data* ({M}#532): mail address, password verifier `AV_ext`, salt, `SHA256(salt)`, `PK_ext(ext-user-GK)` [540] + user group key version [1445], `ext-mail-GK(BK)` [599] + owner key version [1417], KDF version.
 
 The server sends an unencrypted notification mail containing the mailbox link (§8.10).
@@ -2179,10 +2184,32 @@ Messages from IMAP, provider APIs or local files (`.eml`, mbox) are parsed clien
 
 * an *imported mail* transfer aggregate ({M}#2178 → target {M}#97) with session key wrapped by the current mail group key, KDF nonce, owner key version, subject, received date, state, unread, confidential (false), reply type, envelope sender, phishing status (UNKNOWN), method, sender, first recipient;
 * an *imported mail details blob* transfer aggregate (same session key and nonce) with compressed body, compressed headers, recipients, reply-tos and sent date;
-* import attachments: either references to already-imported deduplicated files or new attachments (blob reference tokens, file transfer aggregate, encrypted content hash for deduplication);
+* import attachments (`{M}`#1524). Each is either
+  * an **existing file** [1529], with the file's session key re-wrapped with the current mail group key [1526] and its version [1527]; or
+  * a **new attachment** [1528] (`{M}`#1516): blob reference tokens (archive data type 1, uploaded with §10.5 multi-blob upload); a file transfer aggregate [2205] (session key wrapped with the mail group key, own KDF nonce, name, MIME type, content ID); and optionally a *deduplication record* [2204] (below). The legacy fields [1518]–[1522] and [1894] MUST be null;
 * Message-ID, In-Reply-To, References, IMAP UID, target labels, and migration source ID / MODSEQ.
 
 Each record is encrypted in **instance-key mode** (AEAD) with the current mail group key (§6.2) before serialisation.
+
+**Attachment deduplication** (migration imports). The mailbox keeps a list of *deduplicated imported attachments* (`{M}`#1883, list from mailbox [1963]). Each record holds an encrypted attachment hash [1892] and a reference [1893] to the stored file. Before uploading an attachment, the importer:
+
+1. Computes the hash **exactly as follows**:
+
+   ```
+   hash = UTF-8-decode( SHA256(attachment content bytes) )
+   ```
+
+   The decode uses WHATWG `TextDecoder("utf-8")` semantics: non-fatal, so every invalid byte sequence becomes U+FFFD, and a leading byte-order mark (`EF BB BF`) is stripped. The result is a JavaScript string that is **not** reversible to the digest. Because many digests decode to the same string, this "hash" is lossy. Implementations that want to interoperate with existing records MUST reproduce it byte for byte, including the replacement behaviour. Implementations that only need their own deduplication MAY use any scheme, but then won't match records created by other clients.
+2. Loads all deduplication records of the mailbox and decrypts their hashes. If one is equal, it sends an *existing file* import attachment pointing at that record's file. Otherwise it re-reads the list once, to catch concurrent imports, before uploading.
+3. When uploading a new attachment, it adds a deduplication record (`{M}`#2198):
+   * a fresh session key wrapped with the current mail group key, with its version;
+   * a fresh KDF nonce;
+   * the hash string as encrypted value [2203].
+
+   The server creates the persistent record and links it to the new file.
+4. When a referenced file is deleted (a DELETE event for the file), the importer drops that hash from its local map.
+
+File imports (`.eml`/mbox) do not use deduplication.
 
 **Import sessions.**
 

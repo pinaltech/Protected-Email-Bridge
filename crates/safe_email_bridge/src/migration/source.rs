@@ -74,8 +74,6 @@ pub struct ImapSource {
     capabilities: Vec<String>,
 }
 
-const SPECIAL_USES: [&str; 8] = ["\\All", "\\Archive", "\\Drafts", "\\Flagged", "\\Junk", "\\Sent", "\\Trash", "\\Important"];
-
 impl ImapSource {
     /// Connects through the transport's connector, verifying the certificate
     /// against the platform (and the account's own certificate, if given)
@@ -194,7 +192,7 @@ impl ImapSource {
             let delimiter = t.get(3).and_then(Token::as_astring).filter(|d| !d.eq_ignore_ascii_case("NIL")).and_then(|d| d.chars().next());
             let Some(wire_name) = t.get(4).and_then(Token::as_astring) else { continue };
             let name = utf7_decode(&wire_name).unwrap_or_else(|_| wire_name.clone());
-            let special_use = attrs.iter().find_map(|a| SPECIAL_USES.iter().find(|s| s.eq_ignore_ascii_case(a)).map(|s| s.to_string())).or_else(|| name.eq_ignore_ascii_case("INBOX").then(|| "\\Inbox".to_string()));
+            let special_use = attrs.iter().find_map(|a| super::stored_special_use(a)).map(str::to_string).or_else(|| name.eq_ignore_ascii_case("INBOX").then(|| "\\Inbox".to_string()));
             let selectable = !attrs.iter().any(|a| a.eq_ignore_ascii_case("\\Noselect") || a.eq_ignore_ascii_case("\\NonExistent"));
             out.push(SourceMailbox { name, wire_name, delimiter, special_use, selectable });
         }
