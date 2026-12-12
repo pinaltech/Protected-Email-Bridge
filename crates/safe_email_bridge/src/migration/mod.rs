@@ -3,6 +3,9 @@
 //! the service imports from it, and the client follows and steers the
 //! progress through the migration sync states.
 
+pub mod run;
+pub mod source;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -86,6 +89,35 @@ pub struct SourceFolder {
     pub should_sync: bool,
     /// The mail set to import into; the service chooses when absent.
     pub target: Option<IdTuple>,
+}
+
+/// An OAuth token for a provider that needs XOAUTH2 (sys#2937).
+#[derive(Clone)]
+pub struct OAuthToken {
+    pub access_token: Zeroizing<String>,
+    pub refresh_token: Option<Zeroizing<String>>,
+    pub expires_in: Option<u64>,
+    pub token_type: String,
+}
+
+impl fmt::Debug for OAuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthToken").field("token_type", &self.token_type).finish_non_exhaustive()
+    }
+}
+
+/// The credentials of a client-driven migration (sys#2949).
+#[derive(Clone)]
+pub struct MigrationCredential {
+    pub username: String,
+    pub password: Option<Zeroizing<String>>,
+    pub oauth: Option<OAuthToken>,
+}
+
+impl fmt::Debug for MigrationCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MigrationCredential").field("username", &self.username).finish_non_exhaustive()
+    }
 }
 
 /// A migration account's progress ({M}#1911).
@@ -200,6 +232,90 @@ impl<'a> MigrationClient<'a> {
         self.call(Method::Delete, "imapfolderservice", 1940, None, body).await.map(|_| ())
     }
 
+    /// Stores the credentials of a migration this client drives (`POST
+    /// /rest/sys/usermigrationservice`, sys#2979), encrypted for the user;
+    /// `provider` is the service's provider code (the spec gives no table).
+    /// Returns the user migration info, for [`start_client_migration`](Self::start_client_migration).
+    pub async fn create_user_migration(&self, provider: u64, credential: &MigrationCredential) -> Result<IdTuple> {
+        let mut cred = Entity::new().with(2956, credential.username.clone());
+        cred.set_opt_str(2957, credential.password.as_ref().map(|p| p.to_string()));
+        if let Some(t) = &credential.oauth {
+            let mut token = Entity::new().with(2945, t.access_token.as_str()).with(2948, t.token_type.clone());
+            token.set_opt_str(2946, t.refresh_token.as_ref().map(|r| r.to_string())).set_opt_str(2947, t.expires_in.map(|e| e.to_string()));
+            cred.set_aggregates(2958, vec![token]);
+        }
+        let mut info = Entity::new().with(2976, provider.to_string());
+        info.set_aggregates(2977, vec![cred]);
+        let user_group = self.entities.keys().user_group_id().to_string();
+        let model = self.entities.models().require("sys", 2971)?.clone();
+        let key = self.entities.session_key_mode(&model, &mut info, &user_group, &AesKey::generate()).await?;
+        let info = encrypt_instance(self.entities.models(), &model, &info, Some(&key))?;
+        let mut body = Entity::new();
+        body.set_aggregates(2981, vec![info]);
+        let rest = self.entities.rest();
+        let body = rest.dto("sys", 2979, body)?;
+        let out = rest.service(rest.service_request(Method::Post, "sys", "usermigrationservice", Some(2979), Some(2982)), Some(body)).await?.ok_or_else(|| Error::malformed("empty user migration response"))?;
+        out.single_ref_tuple(2984).ok_or_else(|| Error::malformed("user migration response without info"))
+    }
+
+    /// Starts a migration this client drives into `mailbox` (`POST
+    /// mailboxmigrationservice`, {M}#2237); returns its sync state. Register
+    /// folders with [`add_client_folder`](Self::add_client_folder) and import
+    /// into them with [`Importer::post_migrated`](crate::import::Importer::post_migrated).
+    pub async fn start_client_migration(&self, mailbox: &Mailbox, user_migration: &IdTuple, root_import_set: Option<&IdTuple>, sync_label: Option<&IdTuple>) -> Result<IdTuple> {
+        let (root_import_set, sync_label) = (root_import_set.cloned(), sync_label.cloned());
+        let mut state = Entity::new().with(2144, "0");
+        state.set_ref_tuples(2147, root_import_set.as_slice()).set_ref_tuples(2148, sync_label.as_slice());
+        let state = self.transfer_aggregate(2137, state, &mailbox.mail_group).await?;
+        let mut body = Entity::new();
+        body.set_ref_tuples(2239, std::slice::from_ref(user_migration)).set_aggregates(2240, vec![state]);
+        let out = self.call(Method::Post, "mailboxmigrationservice", 2237, Some(2241), body).await?.ok_or_else(|| Error::malformed("empty migration response"))?;
+        out.single_ref_tuple(2243).ok_or_else(|| Error::malformed("migration response without sync state"))
+    }
+
+    /// Adds a source folder to a client-driven migration (`POST mailboxmigrationfolderservice`); returns its folder sync state.
+    pub async fn add_client_folder(&self, mailbox: &Mailbox, migration: &IdTuple, folder: &SourceFolder) -> Result<IdTuple> {
+        let mut state = Entity::new().with(2117, folder.path.clone());
+        state.set_opt_str(2118, folder.special_use.clone()).set_ref_tuples(2119, folder.target.as_slice());
+        let state = self.transfer_aggregate(2111, state, &mailbox.mail_group).await?;
+        let mut body = Entity::new();
+        body.set_bool(2227, folder.should_sync).set_ref_tuples(2228, std::slice::from_ref(migration)).set_aggregates(2229, vec![state]);
+        let out = self.call(Method::Post, "mailboxmigrationfolderservice", 2225, Some(2230), body).await?.ok_or_else(|| Error::malformed("empty folder response"))?;
+        out.single_ref_tuple(2232).ok_or_else(|| Error::malformed("folder response without sync state"))
+    }
+
+    /// Changes a client-driven migration's status (`PUT mailboxmigrationservice`).
+    pub async fn set_client_status(&self, mailbox: &Mailbox, migration: &IdTuple, status: MigrationStatus, folders: FolderSyncStatus, postponed_until: Option<i64>) -> Result<()> {
+        let mut body = Entity::new().with(2250, (status as u8).to_string()).with(2251, (folders as u8).to_string());
+        body.set_ref_tuples(2249, std::slice::from_ref(migration));
+        if let Some(t) = postponed_until {
+            let state = self.transfer_aggregate(2217, Entity::new().with(2222, t.to_string()), &mailbox.mail_group).await?;
+            body.set_aggregates(2252, vec![state]);
+        }
+        self.call(Method::Put, "mailboxmigrationservice", 2247, None, body).await.map(|_| ())
+    }
+
+    /// Removes a client-driven migration (`DELETE mailboxmigrationservice`).
+    pub async fn delete_client_migration(&self, migration: &IdTuple) -> Result<()> {
+        let mut body = Entity::new();
+        body.set_ref_tuples(2246, std::slice::from_ref(migration));
+        self.call(Method::Delete, "mailboxmigrationservice", 2244, None, body).await.map(|_| ())
+    }
+
+    /// Removes a folder of a client-driven migration (`DELETE mailboxmigrationfolderservice`).
+    pub async fn delete_client_folder(&self, folder: &IdTuple) -> Result<()> {
+        let mut body = Entity::new();
+        body.set_ref_tuples(2235, std::slice::from_ref(folder));
+        self.call(Method::Delete, "mailboxmigrationfolderservice", 2233, None, body).await.map(|_| ())
+    }
+
+    /// The client secret of an OAuth client ID for providers that need
+    /// XOAUTH2 (`GET mailboxmigrationoauthconfigservice`, §12.4).
+    pub async fn oauth_client_secret(&self, client_id: &str) -> Result<String> {
+        let out = self.call(Method::Get, "mailboxmigrationoauthconfigservice", 1969, Some(1972), Entity::new().with(1971, client_id)).await?.ok_or_else(|| Error::malformed("empty OAuth configuration"))?;
+        Ok(out.string(1974))
+    }
+
     /// The mailbox's migration accounts and their progress.
     pub async fn accounts(&self, mailbox: &Mailbox) -> Result<Vec<MigrationState>> {
         let Some(list) = mailbox.mailbox.single_ref(1962) else { return Ok(Vec::new()) };
@@ -301,6 +417,34 @@ mod tests {
         states.lock().unwrap().insert("A1".into(), stored.into_value());
         let accounts = client.accounts(&mailbox).await.unwrap();
         assert_eq!((accounts[0].status, accounts[0].imported_mails, accounts[0].host.as_deref()), (Some(MigrationStatus::Running), Some(42), Some("imap.example.net")));
+
+        stub.on(Method::Get, "/rest/tutanota/mailboxmigrationoauthconfigservice", |req| {
+            let q: Value = serde_json::from_str(&req.query("_body").unwrap()).unwrap();
+            assert_eq!(q["1971"], "client-1");
+            crate::rest::stub::json_response(json!({"1973": "0", "1974": "secret"}))
+        });
+        assert_eq!(client.oauth_client_secret("client-1").await.unwrap(), "secret");
+
+        // A migration this client drives: credentials for the user, then a sync state and a folder.
+        let user_post = record(&stub, Method::Post, "/rest/sys/usermigrationservice", json!({"2983": "0", "2984": [["UMI", "I1"]]}));
+        let credential = MigrationCredential { username: "carol@gmail.test".into(), password: None, oauth: Some(OAuthToken { access_token: Zeroizing::new("at".into()), refresh_token: Some(Zeroizing::new("rt".into())), expires_in: Some(3600), token_type: "Bearer".into() }) };
+        assert!(!format!("{credential:?}").contains("at\""));
+        let info = client.create_user_migration(2, &credential).await.unwrap();
+        assert_eq!(info, IdTuple::new("UMI", "I1"));
+        let ta = transfer_to_target(&models, models.require("sys", 2971).unwrap(), &Entity::from_wire(last(&user_post)["2981"][0].clone()).unwrap());
+        let isk = unwrap_key(&ugk, &ta.bytes(2965).unwrap().unwrap(), Legacy::Reject).unwrap();
+        let d = decrypt_instance(&models, models.require("sys", 2959).unwrap(), &ta, &KeyMaterial::session(isk)).entity;
+        let cred = d.aggregate(2969).unwrap();
+        assert_eq!((d.str(2968), cred.str(2951), cred.aggregate(2953).unwrap().str(2939)), (Some("2"), Some("carol@gmail.test"), Some("at")));
+        let started = record(&stub, Method::Post, "/rest/tutanota/mailboxmigrationservice", json!({"2242": "0", "2243": [["SYNC", "C1"]]}));
+        let migration = client.start_client_migration(&mailbox, &info, Some(&IdTuple::new("SETS", "ROOT")), None).await.unwrap();
+        assert_eq!((migration.clone(), last(&started)["2239"].clone()), (IdTuple::new("SYNC", "C1"), json!([["UMI", "I1"]])));
+        let added = record(&stub, Method::Post, "/rest/tutanota/mailboxmigrationfolderservice", json!({"2231": "0", "2232": [["FS", "C2"]]}));
+        assert_eq!(client.add_client_folder(&mailbox, &migration, &f).await.unwrap(), IdTuple::new("FS", "C2"));
+        assert_eq!(last(&added)["2228"], json!([["SYNC", "C1"]]));
+        let put = record(&stub, Method::Put, "/rest/tutanota/mailboxmigrationservice", Value::Null);
+        client.set_client_status(&mailbox, &migration, MigrationStatus::Finished, FolderSyncStatus::Finished, None).await.unwrap();
+        assert_eq!(last(&put)["2250"], "3");
 
         let deleted = record(&stub, Method::Delete, "/rest/tutanota/imapservice", Value::Null);
         client.delete_account(&id).await.unwrap();

@@ -127,6 +127,24 @@ where
     }
 }
 
+/// Reads one server response line with every literal it carries (no
+/// continuation requests: server literals are sent at once).
+pub async fn read_response<R: AsyncBufRead + Unpin>(r: &mut R, max_literal: usize) -> std::result::Result<Option<Vec<u8>>, ReadError> {
+    let mut out = Vec::new();
+    loop {
+        let Some(line) = read_line(r, MAX_LINE).await? else { return Ok((!out.is_empty()).then_some(out)) };
+        let literal = trailing_literal(&line);
+        out.extend_from_slice(&line);
+        let Some((n, _)) = literal else { return Ok(Some(out)) };
+        if n > max_literal {
+            return Err(ReadError::TooLong);
+        }
+        let start = out.len();
+        out.resize(start + n, 0);
+        tokio::io::AsyncReadExt::read_exact(r, &mut out[start..]).await?;
+    }
+}
+
 /// Atom characters, plus the list wildcards and `\` that LIST patterns and flags use.
 fn is_atom_char(b: u8) -> bool {
     b > b' ' && b < 0x7f && !matches!(b, b'(' | b')' | b'{' | b'"' | b']')

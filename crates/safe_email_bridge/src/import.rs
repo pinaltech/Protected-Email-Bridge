@@ -36,6 +36,28 @@ pub struct ImportMessage {
     pub reply_type: u64,
     pub received_ms: i64,
     pub sent_ms: i64,
+    /// Where a migrated message came from; set for imports into a migration folder (§12.4).
+    pub migration: Option<MigrationSource>,
+}
+
+/// A migrated message's origin: its ID at the provider (the IMAP UID or a
+/// provider message ID), and for IMAP the UID and MODSEQ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationSource {
+    pub source_id: String,
+    pub imap_uid: Option<u32>,
+    pub mod_seq: Option<u64>,
+}
+
+/// A migrated message the service created ({M}#1873).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedMigrationMail {
+    pub source_id: String,
+    pub mod_seq: Option<u64>,
+    pub message_id: String,
+    /// The mail-set entry; its ID encodes the mail's element ID (§4.2.4).
+    pub entry: IdTuple,
+    pub mail_element_id: Option<String>,
 }
 
 impl ImportMessage {
@@ -43,7 +65,7 @@ impl ImportMessage {
     pub fn new(parsed: ParsedMessage, state: MailState, unread: bool, reply_type: u64, received_ms: i64) -> Self {
         let headers = String::from_utf8_lossy(&parsed.root.header.to_bytes()).to_string();
         let sent_ms = parsed.root.header.get("Date").and_then(|d| crate::mime::parse_date(&d)).map(|d| d.timestamp_millis()).unwrap_or(received_ms);
-        ImportMessage { parsed, headers, state, unread, reply_type, received_ms, sent_ms }
+        ImportMessage { parsed, headers, state, unread, reply_type, received_ms, sent_ms, migration: None }
     }
 }
 
@@ -183,6 +205,12 @@ impl<'a> Importer<'a> {
         record.set_opt_str(2209, p.in_reply_to.as_ref().map(|r| format!("<{r}>")));
         record.set_aggregates(2211, p.references.iter().map(|r| Entity::new().with(1515, format!("<{r}>"))).collect());
         record.set_ref_tuples(2210, labels).set_aggregates(2212, vec![mail]).set_aggregates(2213, vec![blob]).set_aggregates(2214, attachments);
+        if let Some(m) = &message.migration {
+            record.set_opt_str(2255, m.imap_uid.map(|u| u.to_string()));
+            let mut source = Entity::new().with(2196, m.source_id.clone());
+            source.set_opt_str(2197, m.mod_seq.map(|v| v.to_string()));
+            record.set_aggregates(2215, vec![source]);
+        }
         let ns = self.entities.rest().mail_namespace().to_string();
         self.entities.rest().dto(&ns, 2206, record)
     }
@@ -215,6 +243,30 @@ impl<'a> Importer<'a> {
 
     /// Posts records against an import state (`POST importmailservice`, {M}#1570).
     pub async fn post(&self, state: &IdTuple, records: Vec<Entity>) -> Result<()> {
+        self.post_to(1577, state, records).await
+    }
+
+    /// Posts migrated messages against a migration folder's sync state
+    /// ({M}#1570 [1964], §12.4); give each message its [`MigrationSource`].
+    /// The created mails appear in the folder state's imported mails list.
+    pub async fn post_migrated(&self, folder_state: &IdTuple, records: Vec<Entity>) -> Result<()> {
+        self.post_to(1964, folder_state, records).await
+    }
+
+    /// The migrated mails the service created, from a folder sync state's
+    /// imported mails list ([`crate::migration::FolderState::imported_mails`]).
+    pub async fn imported_migration_mails(&self, list: &str) -> Result<Vec<ImportedMigrationMail>> {
+        let model = self.model(1873)?;
+        let mut out = Vec::new();
+        for e in self.entities.rest().load_all(&model, list).await? {
+            let Some(entry) = e.single_ref_tuple(1882) else { continue };
+            let mail_element_id = crate::ids::MailSetEntryId::parse(&entry.element_id).ok().map(|m| m.mail_element_id);
+            out.push(ImportedMigrationMail { source_id: e.string(1879), mod_seq: e.unsigned(1880), message_id: e.string(1881), entry, mail_element_id });
+        }
+        Ok(out)
+    }
+
+    async fn post_to(&self, state_attr: u64, state: &IdTuple, records: Vec<Entity>) -> Result<()> {
         let rest = self.entities.rest();
         let ns = rest.mail_namespace().to_string();
         let mut wrappers = Vec::new();
@@ -228,7 +280,7 @@ impl<'a> Importer<'a> {
             return Err(Error::Limit("message exceeds the import size limit".into()));
         }
         let mut body = Entity::new();
-        body.set_ref_tuples(1577, std::slice::from_ref(state)).set_aggregates(2216, wrappers);
+        body.set_ref_tuples(state_attr, std::slice::from_ref(state)).set_aggregates(2216, wrappers);
         let body = rest.dto(&ns, 1570, body)?;
         let req = rest.service_request(Method::Post, &ns, "importmailservice", Some(1570), Some(1579));
         rest.service(req, Some(body)).await.map(|_| ())
@@ -353,5 +405,33 @@ mod tests {
         let sk = unwrap_key(&mk, &target.bytes(1889).unwrap().unwrap(), Legacy::Reject).unwrap();
         let d = decrypt_instance(&models, models.require("tutanota", 1883).unwrap(), &target, &KeyMaterial::session(sk));
         assert_eq!(d.entity.str(1892), Some(attachment_hash(b"brand new").as_str()));
+    }
+
+    #[tokio::test]
+    async fn migrated_messages_carry_their_source() {
+        let stub = StubHttp::new();
+        let (pk, ugk, mk) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
+        let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5)]})).unwrap();
+        let rest = rest(&stub);
+        let entities = EntityClient::new(Arc::new(KeyChain::new(rest.clone(), &user, &pk).unwrap()));
+        let blobs = BlobClient::new(rest);
+        let posted = crate::rest::stub::record(&stub, Method::Post, "/rest/tutanota/importmailservice", serde_json::Value::Null);
+        let parsed = crate::smtp::parse::parse_message(b"Date: Tue, 14 Nov 2023 22:13:20 +0000\r\nFrom: c@example.net\r\nMessage-ID: <m@x>\r\nSubject: Old\r\n\r\nhi\r\n", true).unwrap();
+        let mut message = ImportMessage::new(parsed, MailState::Received, false, 0, 1_700_000_000_000);
+        message.migration = Some(MigrationSource { source_id: "42".into(), imap_uid: Some(42), mod_seq: Some(9) });
+        let importer = Importer::new(&entities, &blobs);
+        let record = importer.record("MG", &message, &[]).await.unwrap();
+        importer.post_migrated(&IdTuple::new("FS", "F1"), vec![record]).await.unwrap();
+        let body = crate::rest::stub::last(&posted);
+        assert_eq!((body["1964"].clone(), body["1577"].clone()), (json!([["FS", "F1"]]), json!([])));
+        let record: serde_json::Value = serde_json::from_str(body["2216"][0]["730"].as_str().unwrap()).unwrap();
+        assert_eq!((record["2255"].as_str(), record["2215"][0]["2196"].as_str(), record["2215"][0]["2197"].as_str()), (Some("42"), Some("42"), Some("9")));
+
+        let mail = crate::ids::generated_id(1_700_000_000_000, 7, 0);
+        let entry = crate::ids::MailSetEntryId::encode(1_700_000_000_000, &mail).unwrap();
+        let listed = json!([{"1875": ["IM", "x"], "1879": "42", "1880": "9", "1881": "<m@x>", "1882": [["EI", entry]]}]);
+        stub.on(Method::Get, "/rest/tutanota/importedmigrationmail/IM", move |_| json_response(listed.clone()));
+        let imported = importer.imported_migration_mails("IM").await.unwrap();
+        assert_eq!((imported[0].source_id.as_str(), imported[0].mod_seq, imported[0].mail_element_id.as_deref()), ("42", Some(9), Some(mail.as_str())));
     }
 }
