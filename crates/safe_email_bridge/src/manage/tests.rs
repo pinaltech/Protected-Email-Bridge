@@ -332,3 +332,59 @@ fn enc_simple(models: &crate::model::TypeModels, mk: &AesKey, id: String) -> (Va
         .into_value();
     (wire, id)
 }
+
+#[tokio::test]
+async fn signatures() {
+    use crate::mail::signatures::{CompanySignatureValues, SignatureType};
+    let ck = AesKey::generate();
+    let f = fixture(json!({}));
+    let user = json!({"86": "U", "95": [membership_json("UG", &wrap_key(&AesKey::generate(), &f.ugk), 0, 0, 0)], "96": [membership_json("CG", &wrap_key(&f.ugk, &ck), 0, 0, 3)]});
+    let chain = KeyChain::from_user_group_key(f.entities.rest().clone(), &Entity::from_wire(user).unwrap(), f.ugk.clone()).unwrap();
+    let entities = EntityClient::new(Arc::new(chain));
+    let models = entities.models().clone();
+    let blobs = crate::blob::BlobClient::new(entities.rest().clone());
+    let client = MailClient::new(&entities, &blobs);
+
+    let rid = root_instance_id("tutanota", 216);
+    f.stub.on(Method::Get, &format!("/rest/sys/rootinstance/UG/{rid}"), |_| json_response(json!({"236": "N0"})));
+    let props = crud(&f.stub, &models, "tutanota", 216, None);
+    let sk = AesKey::generate();
+    let plain = Entity::new().with(218, "N0").with(597, "UG").with(598, b64(wrap_key(&f.ugk, &sk))).with(471, "Old sig").with(472, "0").with(2282, json!(["SIGS"]));
+    props.lock().unwrap().insert("N0".into(), encrypt_instance(&models, models.require("tutanota", 216).unwrap(), &plain, Some(&EncryptionKey::CbcSession(sk))).unwrap().into_value());
+    let sigs = crud(&f.stub, &models, "tutanota", 2257, Some("SIGS"));
+
+    let id = client.create_custom_signature("Work", "<b>Alice</b>").await.unwrap();
+    assert_ne!(sigs.lock().unwrap()[&id.element_id]["2267"], "<b>Alice</b>", "signatures are encrypted");
+    let stored = client.custom_signatures().await.unwrap();
+    assert_eq!((stored[0].name.as_str(), stored[0].value.as_str()), ("Work", "<b>Alice</b>"));
+    client.update_custom_signature(&stored[0], "Work", "<b>A.</b>").await.unwrap();
+    assert_eq!(client.custom_signatures().await.unwrap()[0].value, "<b>A.</b>");
+
+    let mut s = client.signature_settings().await.unwrap();
+    assert_eq!((s.for_new, s.legacy_custom.as_str(), s.company_values.clone()), (SignatureType::Default, "Old sig", None));
+    s.for_new = SignatureType::Custom;
+    s.for_replies = Some(SignatureType::Company);
+    s.default_custom_for_new = Some(id.clone());
+    s.company_values = Some(CompanySignatureValues { name: Some("Alice".into()), role: Some("CTO".into()), ..Default::default() });
+    client.save_signature_settings(&s).await.unwrap();
+    assert_eq!(client.signature_settings().await.unwrap(), s);
+    client.delete_custom_signature(&id).await.unwrap();
+    assert!(client.custom_signatures().await.unwrap().is_empty());
+
+    let rid = root_instance_id("sys", 3018);
+    f.stub.on(Method::Get, &format!("/rest/sys/rootinstance/CG/{rid}"), |_| json_response(json!({"236": "CGR"})));
+    f.stub.on(Method::Get, "/rest/sys/customergrouproot/CGR", |_| json_response(json!({"3020": "CGR", "3024": null})));
+    assert_eq!(client.company_signature_template().await.unwrap(), None);
+    let posted = record(&f.stub, Method::Post, "/rest/sys/companyemailsignaturemanagementservice", json!({"3013": "0", "3014": ["T1"]}));
+    client.set_company_signature_template("{name}, {role}").await.unwrap();
+    let ta = &last(&posted)["3011"][0];
+    assert_eq!(ta["3008"], "{name}, {role}");
+    let tsk = unwrap_key(&ck, &b64_decode(ta["3005"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
+    let template = encrypt_instance(&models, models.require("sys", 2993).unwrap(), &Entity::new().with(2995, "T1").with(2998, "CG").with(2999, ta["3005"].clone()).with(3002, "{name}, {role}"), Some(&EncryptionKey::CbcSession(tsk))).unwrap().into_value();
+    f.stub.on(Method::Get, "/rest/sys/customergrouproot/CGR", |_| json_response(json!({"3020": "CGR", "3024": ["T1"]})));
+    f.stub.on(Method::Get, "/rest/sys/companyemailsignaturetemplate/T1", move |_| json_response(template.clone()));
+    assert_eq!(client.company_signature_template().await.unwrap().as_deref(), Some("{name}, {role}"));
+    let deleted = record(&f.stub, Method::Delete, "/rest/sys/companyemailsignaturemanagementservice", Value::Null);
+    client.delete_company_signature_template().await.unwrap();
+    assert_eq!(deleted.lock().unwrap().len(), 1);
+}

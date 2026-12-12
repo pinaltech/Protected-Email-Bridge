@@ -12,6 +12,7 @@ pub mod phishing;
 pub mod rules;
 pub mod send;
 pub mod settings;
+pub mod signatures;
 #[cfg(test)]
 mod tests;
 
