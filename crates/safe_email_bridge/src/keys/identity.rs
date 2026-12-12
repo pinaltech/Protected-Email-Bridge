@@ -263,7 +263,8 @@ mod tests {
             *p2.lock().unwrap() = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
             HttpResponse::new(200, "")
         });
-        let chain = KeyChain::new(rest(&stub), &user, &pk).unwrap();
+        let chain = Arc::new(KeyChain::new(rest(&stub), &user, &pk).unwrap());
+        let entities = crate::entities::EntityClient::new(chain.clone());
         let public = chain.create_identity_key("UG", "UG").await.unwrap();
 
         let body = posted.lock().unwrap().clone();
@@ -286,7 +287,7 @@ mod tests {
         assert_eq!(db.identity_key("alice@example.org"), Some(public));
         // The send path trusts on first use too, and encrypts to the verified keys.
         let bucket = AesKey::generate();
-        let (data, _) = crate::mail::send::internal_recipient_key_data(&chain, &bucket, &["alice@example.org".into()]).await.unwrap();
+        let (data, _) = crate::mail::send::internal_recipient_key_data(&entities, &bucket, &["alice@example.org".into()]).await.unwrap();
         assert_eq!(data.len(), 1);
         assert_eq!(chain.trust_database().state("alice@example.org"), Some(TrustState::TrustOnFirstUse));
         db.verify_manually("alice@example.org", &public, 0);
@@ -296,7 +297,7 @@ mod tests {
         *identity.lock().unwrap() = IdentityKeyPair::generate().public_bytes();
         assert_eq!(db.blocked_recipients(&rest, &["alice@example.org".into()]).await.unwrap(), vec!["alice@example.org".to_string()]);
         assert!(matches!(chain.verified_public_keys("alice@example.org").await, Err(Error::KeyVerification(_))));
-        match crate::mail::send::internal_recipient_key_data(&chain, &bucket, &["alice@example.org".into()]).await {
+        match crate::mail::send::internal_recipient_key_data(&entities, &bucket, &["alice@example.org".into()]).await {
             Err(Error::KeyVerification(a)) => assert_eq!(a, vec!["alice@example.org".to_string()]),
             other => panic!("expected a key verification failure, got {:?}", other.map(|_| ())),
         }

@@ -10,7 +10,8 @@ use crate::crypto::sym::{encrypt_bytes, wrap_key};
 use crate::entity::Entity;
 use crate::entity::codec::{EncryptionKey, encrypt_instance};
 use crate::ids::IdTuple;
-use crate::keys::KeyChain;
+use super::external::{ExternalRecipient, is_external_user, secure_external_key_data, symmetric_internal_key_data};
+use crate::entities::EntityClient;
 use crate::keys::pairs::{CryptoProtocol, PublicKeys};
 use crate::rest::RestClient;
 use crate::rest::http::Method;
@@ -87,6 +88,8 @@ pub struct SendOptions {
     /// Scheduled time; the mail goes to the SCHEDULED folder.
     pub send_at: Option<i64>,
     pub allow_undo: bool,
+    /// Passwords for confidential mail to recipients without public keys (§11.10).
+    pub external_recipients: Vec<ExternalRecipient>,
 }
 
 /// What the server returned for a send (§11.8).
@@ -119,17 +122,37 @@ pub async fn all_internal(rest: &RestClient, addresses: &[String]) -> Result<boo
     Ok(true)
 }
 
-/// Internal recipient key data ({M}#527) for each address: the bucket key
-/// encrypted to the recipient's public key, hybrid-authenticated with the
-/// user's key pair where the recipient has a post-quantum key (§11.9). Also
-/// returns whether every recipient got the hybrid protocol. Addresses without
-/// public keys fail with [`Error::Recipients`], keys that fail verification
-/// against the trust database with [`Error::KeyVerification`] (§7.9.3).
-pub async fn internal_recipient_key_data(keys: &KeyChain, bucket_key: &AesKey, addresses: &[String]) -> Result<(Vec<Entity>, bool)> {
+/// Key data for the recipients of a confidential mail (§11.9, §11.10).
+#[derive(Debug, Default)]
+pub struct RecipientKeyData {
+    /// Internal recipient key data ({M}#527).
+    pub internal: Vec<Entity>,
+    /// Secure external recipient key data ({M}#532).
+    pub external: Vec<Entity>,
+    /// Symmetric internal recipient key data ({M}#1347), from an external sender.
+    pub symmetric: Vec<Entity>,
+    /// Whether every recipient is internal and got the hybrid protocol.
+    pub all_hybrid: bool,
+}
+
+/// Recipient key data for each address. Recipients with public keys get the
+/// bucket key encrypted to them, hybrid-authenticated with the user's key pair
+/// where they have a post-quantum key (§11.9); an external user's replies to
+/// post-quantum recipients use the external mail group key instead (§11.10).
+/// Recipients without public keys need an entry in `externals` (§11.10). Fails
+/// with [`Error::KeyVerification`] for keys that fail verification against the
+/// trust database (§7.9.3), then with [`Error::Recipients`] for addresses that
+/// cannot be reached.
+pub async fn recipient_key_data(entities: &EntityClient, mail_group: &str, bucket_key: &AesKey, addresses: &[String], externals: &[ExternalRecipient]) -> Result<RecipientKeyData> {
+    let keys = entities.keys();
+    let external_sender = is_external_user(entities);
     let sender_group = keys.user_group_id().to_string();
-    let (sender_version, sender_pair) = keys.current_key_pair(&sender_group).await?;
-    let mut out = Vec::new();
-    let mut all_hybrid = true;
+    let (sender_version, sender_pair) = match keys.current_key_pair(&sender_group).await {
+        Ok((v, p)) => (v, Some(p)),
+        Err(_) if external_sender => (0, None),
+        Err(e) => return Err(e),
+    };
+    let mut out = RecipientKeyData { all_hybrid: true, ..Default::default() };
     let mut unresolved = Vec::new();
     let mut mismatched = Vec::new();
     for address in addresses {
@@ -141,17 +164,27 @@ pub async fn internal_recipient_key_data(keys: &KeyChain, bucket_key: &AesKey, a
             r => r?,
         };
         match found {
-            None => unresolved.push(address.clone()),
+            Some((_, public)) if external_sender && public.kem.is_some() => {
+                out.symmetric.push(symmetric_internal_key_data(entities, mail_group, bucket_key, address).await?);
+                out.all_hybrid = false;
+            }
             Some((version, public)) => {
-                let (ct, protocol) = public.encrypt_key(bucket_key, sender_pair.x25519())?;
-                all_hybrid &= protocol == CryptoProtocol::Hybrid;
+                let (ct, protocol) = public.encrypt_key(bucket_key, sender_pair.as_ref().and_then(|p| p.x25519()))?;
+                out.all_hybrid &= protocol == CryptoProtocol::Hybrid;
                 let mut e = Entity::new().with(529, address.clone()).with(531, version.to_string()).with(1352, (protocol as u8).to_string());
                 e.set_bytes(530, &ct);
                 if protocol == CryptoProtocol::Hybrid {
                     e.set_number(1431, sender_version as i64);
                 }
-                out.push(e);
+                out.internal.push(e);
             }
+            None => match externals.iter().find(|e| e.address.trim().eq_ignore_ascii_case(address.trim())) {
+                Some(r) => {
+                    out.external.push(secure_external_key_data(entities, mail_group, bucket_key, r).await?);
+                    out.all_hybrid = false;
+                }
+                None => unresolved.push(address.clone()),
+            },
         }
     }
     if !mismatched.is_empty() {
@@ -160,7 +193,15 @@ pub async fn internal_recipient_key_data(keys: &KeyChain, bucket_key: &AesKey, a
     if !unresolved.is_empty() {
         return Err(Error::Recipients(unresolved));
     }
-    Ok((out, all_hybrid))
+    Ok(out)
+}
+
+/// Internal recipient key data ({M}#527) for each address (§11.9) and whether
+/// every recipient got the hybrid protocol; see [`recipient_key_data`].
+pub async fn internal_recipient_key_data(entities: &EntityClient, bucket_key: &AesKey, addresses: &[String]) -> Result<(Vec<Entity>, bool)> {
+    let mail_group = entities.keys().user_group_id().to_string();
+    let data = recipient_key_data(entities, &mail_group, bucket_key, addresses, &[]).await?;
+    Ok((data.internal, data.all_hybrid))
 }
 
 fn mail_address_ta(r: &Recipient) -> Entity {
@@ -259,7 +300,9 @@ impl MailClient<'_> {
     }
 
     /// Sends a draft (§11.8). Confidential drafts are encrypted to every
-    /// recipient's public key (§11.9); unknown recipients fail the whole send.
+    /// recipient's public key (§11.9) or, for recipients listed in
+    /// `options.external_recipients`, to a password-protected external mailbox
+    /// (§11.10); other unknown recipients fail the whole send.
     pub async fn send_draft(&self, draft: &IdTuple, details: &MailDetails, options: &SendOptions) -> Result<SentMail> {
         let model = self.model(97)?;
         let wire = self.entities.rest().load(&model, Some(&draft.list_id), &draft.element_id).await?;
@@ -280,13 +323,15 @@ impl MailClient<'_> {
             attachment_data.push(e);
         }
 
-        let (recipient_data, all_hybrid) = match &bucket_key {
+        let keys_data = match &bucket_key {
             Some(bk) => {
                 let addresses: Vec<String> = details.to.iter().chain(&details.cc).chain(&details.bcc).map(|r| r.address.clone()).collect();
-                internal_recipient_key_data(self.entities.keys(), bk, &addresses).await?
+                let mail_group = mail.owner_group.clone().ok_or_else(|| Error::malformed("draft without owner group"))?;
+                recipient_key_data(self.entities, &mail_group, bk, &addresses, &options.external_recipients).await?
             }
-            None => (Vec::new(), true),
+            None => RecipientKeyData { all_hybrid: true, ..Default::default() },
         };
+        let all_hybrid = keys_data.all_hybrid;
 
         let calendar = mail.method != 0;
         let mut params = Entity::new().with(1791, options.language.clone());
@@ -312,8 +357,8 @@ impl MailClient<'_> {
                 params.set_bytes(1792, sk.as_bytes());
             }
         }
-        b.set_aggregates(553, recipient_data.clone()).set_aggregates(555, attachment_data.clone());
-        params.set_aggregates(1797, recipient_data).set_aggregates(1800, attachment_data);
+        b.set_aggregates(553, keys_data.internal.clone()).set_aggregates(554, keys_data.external.clone()).set_aggregates(1353, keys_data.symmetric.clone()).set_aggregates(555, attachment_data.clone());
+        params.set_aggregates(1797, keys_data.internal).set_aggregates(1798, keys_data.external).set_aggregates(1799, keys_data.symmetric).set_aggregates(1800, attachment_data);
         b.set_aggregates(1810, vec![params]);
         let out = self.post_service(Method::Post, "senddraftservice", 547, Some(557), b).await?.ok_or_else(|| Error::malformed("empty send response"))?;
         Ok(SentMail { message_id: out.string(559), sent_ms: out.number(560).unwrap_or(0), sent_mail: out.single_ref_tuple(562), send_job: out.single_ref_tuple(1823) })
@@ -439,5 +484,17 @@ mod tests {
 
         let unknown = MailDetails { to: vec![super::super::MailAddress { address: "nobody@example.org".into(), ..Default::default() }], ..Default::default() };
         assert!(matches!(client.send_draft(&id, &unknown, &SendOptions::default()).await, Err(Error::Recipients(r)) if r == vec!["nobody@example.org".to_string()]));
+
+        // With a password the same recipient gets a password-protected external mailbox (§11.10).
+        stub.on(Method::Get, "/rest/sys/grouproot/UG", |_| HttpResponse::new(200, r#"{"112":"UG","116":["EGI"],"117":["EUR"]}"#));
+        stub.on_prefix(Method::Get, "/rest/sys/externaluserreference/EUR/", |_| HttpResponse::new(404, ""));
+        stub.on(Method::Post, "/rest/tutanota/externaluserservice", |_| HttpResponse::new(200, ""));
+        let mixed = MailDetails { to: vec![details.to[0].clone(), super::super::MailAddress { address: "nobody@example.org".into(), ..Default::default() }], ..Default::default() };
+        let options = SendOptions { external_recipients: vec![ExternalRecipient::new("Nobody@example.org", "pw")], ..Default::default() };
+        client.send_draft(&id, &mixed, &options).await.unwrap();
+        let body = sent.lock().unwrap().clone();
+        assert_eq!((body["553"].as_array().unwrap().len(), body["554"][0]["534"].as_str()), (1, Some("nobody@example.org")));
+        assert!(body["1444"].is_null(), "an external recipient is not authenticated as internal sender");
+        assert_eq!(body["1810"][0]["1798"][0]["599"], body["554"][0]["599"]);
     }
 }

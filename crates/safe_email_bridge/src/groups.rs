@@ -211,7 +211,7 @@ impl<'a> GroupClient<'a> {
         if let Some((k, v)) = shared_ik {
             data.set_bytes(2101, &k).set_number(2102, v as i64);
         }
-        let (key_data, _) = internal_recipient_key_data(keys, &bucket_key, invitees).await?;
+        let (key_data, _) = internal_recipient_key_data(self.entities, &bucket_key, invitees).await?;
         let mut post = Entity::new();
         post.set_aggregates(1004, vec![data]).set_aggregates(1005, key_data);
         let ns = self.ns();

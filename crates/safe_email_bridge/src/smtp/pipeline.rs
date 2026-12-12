@@ -13,7 +13,8 @@ use super::parse::{ParsedMessage, parse_message, trim_end_of_data};
 use crate::gateway::{AccountContext, MailboxContext};
 use crate::ids::IdTuple;
 use crate::imap::backend::sent_mail_ref;
-use crate::mail::send::{ConversationType, DraftContent, NewAttachment, Recipient, SendOptions, all_internal};
+use crate::mail::external::ExternalRecipient;
+use crate::mail::send::{ConversationType, DraftContent, NewAttachment, Recipient, SendOptions, public_keys};
 use crate::mail::{MailAddress, MailDetails};
 use crate::mime::canonical_email;
 use crate::mime::fingerprint::fingerprint_part;
@@ -77,6 +78,22 @@ pub struct Submission {
 
 fn mail_address(r: &Recipient) -> MailAddress {
     MailAddress { name: r.name.clone(), address: r.address.clone(), contact: None }
+}
+
+/// Pre-shared passwords from the user's contacts for every address, or `None`
+/// when one of them has none (§11.10, §14.2).
+async fn contact_passwords(ctx: &AccountContext, addresses: &[String]) -> Result<Option<Vec<ExternalRecipient>>> {
+    let contacts = crate::contacts::book::ContactClient::new(&ctx.entities).contacts().await?;
+    let mut out = Vec::new();
+    for a in addresses {
+        let c = canonical_email(a);
+        let password = contacts.iter().find_map(|s| s.contact.pre_shared_password.as_ref().filter(|p| !p.is_empty() && s.contact.mail_addresses.iter().any(|m| canonical_email(&m.value) == c)));
+        match password {
+            Some(p) => out.push(ExternalRecipient::new(a.clone(), p.clone())),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(out))
 }
 
 /// The owned address equal to `email` (canonically), in its stored spelling.
@@ -178,7 +195,21 @@ async fn send(ctx: &AccountContext, mbx: &MailboxContext, login_address: &str, e
         }
     }
     let addresses: Vec<String> = content.to.iter().chain(&content.cc).chain(&content.bcc).map(|r| r.address.clone()).collect();
-    content.confidential = all_internal(ctx.entities.rest(), &addresses).await?;
+    let mut external_recipients = Vec::new();
+    let mut without_keys = Vec::new();
+    for a in &addresses {
+        if public_keys(ctx.entities.rest(), a).await?.is_none() {
+            without_keys.push(a.clone());
+        }
+    }
+    content.confidential = without_keys.is_empty();
+    if !content.confidential
+        && ctx.settings.external_passwords_from_contacts
+        && let Some(found) = contact_passwords(ctx, &without_keys).await?
+    {
+        external_recipients = found;
+        content.confidential = true;
+    }
     let client = ctx.mail();
     let draft = client.create_draft(&mbx.mail_group, &content, conversation, previous.as_deref()).await?;
     let details = MailDetails {
@@ -187,7 +218,7 @@ async fn send(ctx: &AccountContext, mbx: &MailboxContext, login_address: &str, e
         bcc: content.bcc.iter().map(mail_address).collect(),
         ..Default::default()
     };
-    let options = SendOptions { language: ctx.settings.language.clone(), plaintext: m.mime_type == "text/plain", send_at: None, allow_undo: false };
+    let options = SendOptions { language: ctx.settings.language.clone(), plaintext: m.mime_type == "text/plain", send_at: None, allow_undo: false, external_recipients };
     let sent = client.send_draft(&draft, &details, &options).await;
     if let Err(e) = ctx.save_trust() {
         warn!("saving the key-verification trust database: {e}");

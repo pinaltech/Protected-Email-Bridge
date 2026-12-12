@@ -36,6 +36,10 @@ pub struct GatewaySettings {
     /// The deployment's system sender address, which authenticates non-confidential
     /// mail (§7.8.6); without it their auth status is left undecided.
     pub system_sender_address: Option<String>,
+    /// Send confidentially to recipients without public keys when every one of
+    /// them has a contact with a pre-shared password (§11.10, §14.2); otherwise
+    /// such mail goes out non-confidentially.
+    pub external_passwords_from_contacts: bool,
 }
 
 impl Default for GatewaySettings {
@@ -51,6 +55,7 @@ impl Default for GatewaySettings {
             event_origin: None,
             process_inbox: true,
             system_sender_address: None,
+            external_passwords_from_contacts: false,
         }
     }
 }
