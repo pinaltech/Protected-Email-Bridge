@@ -357,6 +357,14 @@ pub struct DriveConfig {
     pub external_client: Option<ExternalClient>,
     /// The `Language` header (§20.3.1); `None` sends `en`.
     pub language: Option<String>,
+    /// SPKI pins (Base64 SHA-256, as `API_TLS_PINS`) required of storage
+    /// hosts in `storage_pinned_domains` (§4.10 applied to §20.3.5). Empty:
+    /// storage connections are validated by the platform alone.
+    pub storage_tls_pins: Vec<String>,
+    /// The domains whose hosts (the domain itself and every name below it)
+    /// must present one of `storage_tls_pins`. Storage hosts elsewhere are
+    /// validated by the platform alone.
+    pub storage_pinned_domains: Vec<String>,
 }
 
 /// The honest identification of a third-party file-storage client
@@ -374,6 +382,16 @@ pub struct ExternalClient {
 }
 
 impl DriveConfig {
+    /// Whether storage host `host` must present one of `storage_tls_pins`.
+    pub fn storage_pinned(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        !self.storage_tls_pins.is_empty()
+            && self.storage_pinned_domains.iter().any(|d| {
+                let d = d.trim().trim_matches('.').to_ascii_lowercase();
+                !d.is_empty()
+                    && (host == d || host.strip_suffix(&d).is_some_and(|rest| rest.ends_with('.')))
+            })
+    }
     /// The file-storage base URL: `FILE_API_BASE_URL`, else `api_base_url`.
     pub fn base_url<'a>(&'a self, api_base_url: &'a str) -> &'a str {
         self.file_api_base_url
@@ -825,6 +843,26 @@ pub mod limits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_hosts_are_pinned_by_domain() {
+        let cfg = DriveConfig {
+            storage_tls_pins: vec!["pin".into()],
+            storage_pinned_domains: vec![" .Proton.ME. ".into(), String::new()],
+            ..Default::default()
+        };
+        assert!(cfg.storage_pinned("proton.me"));
+        assert!(cfg.storage_pinned("fra-storage.proton.me."));
+        assert!(cfg.storage_pinned("A.B.PROTON.ME"));
+        assert!(!cfg.storage_pinned("evilproton.me"));
+        assert!(!cfg.storage_pinned("proton.me.example"));
+        assert!(!cfg.storage_pinned(""), "an empty domain matches nothing");
+        let unpinned = DriveConfig {
+            storage_pinned_domains: vec!["proton.me".into()],
+            ..Default::default()
+        };
+        assert!(!unpinned.storage_pinned("proton.me"), "no pins, nothing pinned");
+    }
 
     fn config(app_platform: Option<&str>) -> DeploymentConfig {
         DeploymentConfig {

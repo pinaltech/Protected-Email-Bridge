@@ -430,6 +430,13 @@ impl ApiClient {
         self.inner.opts.proxy.clone()
     }
 
+    /// The hook this client's pin mismatches are reported to, if one was
+    /// given ([`ClientOptions::pin_failure`]), for other clients serving
+    /// the same session.
+    pub fn pin_failure(&self) -> Option<super::pinning::PinFailureHook> {
+        self.inner.opts.pin_failure.clone()
+    }
+
     /// The observer this client's connections are reported to, if one was
     /// given ([`ClientOptions::connection_observer`]), for other clients
     /// serving the same session.

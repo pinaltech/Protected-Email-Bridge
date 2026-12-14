@@ -152,14 +152,47 @@ pub fn check_drive_code(v: &Value) -> Result<()> {
 pub struct Transport {
     pub api: ApiClient,
     pub cfg: Arc<DriveConfig>,
-    storage: reqwest::Client,
-    /// Reports the storage connections to the session's observer.
-    watch: Option<crate::api::observe::Watch>,
+    storage: StorageClient,
+    /// Storage hosts the deployment pins (`DriveConfig::storage_pinned`).
+    pinned: Option<StorageClient>,
     metadata: Semaphore,
     breaker: std::sync::Mutex<Breaker>,
     offline: AtomicBool,
     app_version: Option<String>,
     pub timings: RetryTimings,
+}
+
+/// A client for storage URLs, with the watch reporting its connections to
+/// the session's observer.
+struct StorageClient {
+    http: reqwest::Client,
+    watch: Option<crate::api::observe::Watch>,
+}
+
+impl StorageClient {
+    /// No session headers, cookies or credentials (§20.3.5); the same way to
+    /// the network as the session's API requests; `pins` enforced where
+    /// given, mismatches reported to the session's pin-failure hook.
+    fn new(api: &ApiClient, pins: Option<&[String]>) -> Result<Self> {
+        let mut builder = reqwest::Client::builder().timeout(limits::STORAGE_TIMEOUT);
+        if let Some(proxy) = api.proxy() {
+            builder = builder.proxy(proxy);
+        }
+        let watch = api
+            .connection_observer()
+            .map(|observer| crate::api::observe::Watch::new(observer, pins.is_some()));
+        if watch.is_some() {
+            builder = builder.tls_info(true);
+        }
+        if let Some(pins) = pins {
+            let tls = crate::api::pinning::pinned_client_config(pins, api.pin_failure())?;
+            builder = builder.tls_backend_preconfigured(tls);
+        }
+        let http = builder
+            .build()
+            .map_err(|e| Error::Network(e.to_string()))?;
+        Ok(Self { http, watch })
+    }
 }
 
 enum Verdict {
@@ -181,28 +214,17 @@ impl Transport {
             Some(c) => Some(external_app_version(&cfg.file_product_token, c)?),
             None => None,
         };
-        // Storage requests carry no session headers, cookies or
-        // credentials (§20.3.5).
-        let mut storage = reqwest::Client::builder().timeout(limits::STORAGE_TIMEOUT);
-        // The same way to the network as the session's API requests.
-        if let Some(proxy) = api.proxy() {
-            storage = storage.proxy(proxy);
-        }
-        // Its connections reported where the session's are.
-        let watch = api
-            .connection_observer()
-            .map(|observer| crate::api::observe::Watch::new(observer, false));
-        if watch.is_some() {
-            storage = storage.tls_info(true);
-        }
-        let storage = storage
-            .build()
-            .map_err(|e| Error::Network(e.to_string()))?;
+        let storage = StorageClient::new(&api, None)?;
+        let pinned = if cfg.storage_tls_pins.is_empty() {
+            None
+        } else {
+            Some(StorageClient::new(&api, Some(&cfg.storage_tls_pins))?)
+        };
         Ok(Self {
             api,
             cfg,
             storage,
-            watch,
+            pinned,
             metadata: Semaphore::new(limits::METADATA_REQUESTS),
             breaker: std::sync::Mutex::new(Breaker::default()),
             offline: AtomicBool::new(false),
@@ -402,14 +424,36 @@ impl Transport {
 
     // ---- storage requests (§20.3.5) ------------------------------------
 
-    async fn storage_once(&self, rb: reqwest::RequestBuilder) -> Result<Vec<u8>> {
+    /// The client for storage URL `url`: the pinned one where its host is
+    /// one the deployment pins. A URL that isn't HTTPS, or has no host, is
+    /// refused.
+    fn storage_for(&self, url: &str) -> Result<&StorageClient> {
+        let parsed =
+            reqwest::Url::parse(url).map_err(|_| Error::Invalid("storage URL".into()))?;
+        let host = match (parsed.scheme(), parsed.host_str()) {
+            ("https", Some(h)) if !h.is_empty() => h,
+            // Test servers are plain HTTP on loopback.
+            ("http", Some(h)) if cfg!(test) => h,
+            _ => return Err(Error::Invalid("storage URLs must be HTTPS".into())),
+        };
+        Ok(match &self.pinned {
+            Some(p) if self.cfg.storage_pinned(host) => p,
+            _ => &self.storage,
+        })
+    }
+
+    async fn storage_once(
+        &self,
+        client: &StorageClient,
+        rb: reqwest::RequestBuilder,
+    ) -> Result<Vec<u8>> {
         let resp = rb.send().await.map_err(|e| {
-            if let Some(w) = &self.watch {
+            if let Some(w) = &client.watch {
                 w.error(&e);
             }
             Error::Network(e.to_string())
         })?;
-        if let Some(w) = &self.watch {
+        if let Some(w) = &client.watch {
             w.response(&resp);
         }
         let status = resp.status();
@@ -429,11 +473,16 @@ impl Transport {
         Ok(body)
     }
 
-    async fn storage(&self, build: impl Fn() -> reqwest::RequestBuilder) -> Result<Vec<u8>> {
+    async fn storage(
+        &self,
+        url: &str,
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<Vec<u8>> {
+        let client = self.storage_for(url)?;
         let mut attempt = 1;
         loop {
             self.check_breaker()?;
-            match self.storage_once(build()).await {
+            match self.storage_once(client, build(&client.http)).await {
                 Ok(b) => {
                     self.note_success();
                     return Ok(b);
@@ -454,18 +503,19 @@ impl Transport {
 
     /// `GET <BareURL>` with `pm-storage-token`: the raw encrypted block.
     pub async fn storage_get(&self, bare_url: &str, token: &str) -> Result<Vec<u8>> {
-        self.storage(|| self.storage.get(bare_url).header("pm-storage-token", token))
-            .await
+        self.storage(bare_url, |http| {
+            http.get(bare_url).header("pm-storage-token", token)
+        })
+        .await
     }
 
     /// `POST <BareURL>` with `pm-storage-token` and one multipart part
     /// `Block` (file name `blob`).
     pub async fn storage_post(&self, bare_url: &str, token: &str, data: &[u8]) -> Result<()> {
-        self.storage(|| {
+        self.storage(bare_url, |http| {
             let part = reqwest::multipart::Part::bytes(data.to_vec()).file_name("blob");
             let form = reqwest::multipart::Form::new().part("Block", part);
-            self.storage
-                .post(bare_url)
+            http.post(bare_url)
                 .header("pm-storage-token", token)
                 .multipart(form)
         })
@@ -477,6 +527,69 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A well-formed pin (any 32 octets in Base64).
+    const PIN: &str = "CT56BhOTmj5ZIPgb/xD5mH8rY3BLo/MlhP7oPyJUEDo=";
+
+    fn pinned_transport(api: ApiClient) -> Transport {
+        let cfg = Arc::new(DriveConfig {
+            storage_tls_pins: vec![PIN.into()],
+            storage_pinned_domains: vec!["proton.me".into()],
+            ..Default::default()
+        });
+        Transport::new(api, cfg).unwrap()
+    }
+
+    /// Storage hosts under a pinned domain go through the pinned client;
+    /// others, and every host without pins, through the platform's alone;
+    /// what isn't HTTPS is refused.
+    #[tokio::test]
+    async fn storage_hosts_are_pinned_where_the_deployment_says() {
+        let api = crate::push::test_support::client("https://api.example/").await;
+        let t = pinned_transport(api.clone());
+        let pinned = t.pinned.as_ref().unwrap();
+        let chosen = |url: &str| t.storage_for(url).map(|c| std::ptr::eq(c, pinned));
+        assert!(chosen("https://fra-storage.proton.me/blocks/1").unwrap());
+        assert!(chosen("https://proton.me/x").unwrap());
+        assert!(!chosen("https://storage.example/blocks/1").unwrap());
+        assert!(!chosen("https://evilproton.me/x").unwrap(), "a suffix isn't a domain");
+        assert!(chosen("ftp://fra-storage.proton.me/x").is_err());
+        assert!(chosen("data:,block").is_err());
+        assert!(chosen("not a url").is_err());
+        let unpinned = Transport::new(api, Arc::new(DriveConfig::default())).unwrap();
+        assert!(unpinned.pinned.is_none());
+        assert!(unpinned.storage_for("https://fra-storage.proton.me/x").is_ok());
+    }
+
+    /// Mismatches on storage connections reach the hook the session's API
+    /// client reports its own to.
+    #[test]
+    fn storage_mismatches_go_to_the_sessions_hook() {
+        let hook: crate::api::pinning::PinFailureHook = Arc::new(|_| {});
+        let api = ApiClient::with_options(
+            crate::push::test_support::config("https://api.example/"),
+            crate::api::ClientOptions {
+                pin_failure: Some(hook.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&api.pin_failure().unwrap(), &hook));
+        assert!(ApiClient::new(crate::push::test_support::config("https://a/")).unwrap().pin_failure().is_none());
+    }
+
+    /// A pin that doesn't parse stops the transport being made, rather than
+    /// leaving storage unpinned.
+    #[tokio::test]
+    async fn bad_storage_pins_are_refused() {
+        let api = crate::push::test_support::client("https://api.example/").await;
+        let cfg = Arc::new(DriveConfig {
+            storage_tls_pins: vec!["not base64!".into()],
+            storage_pinned_domains: vec!["proton.me".into()],
+            ..Default::default()
+        });
+        assert!(Transport::new(api, cfg).is_err());
+    }
 
     #[test]
     fn rewrite() {
