@@ -334,6 +334,13 @@ pub struct ClientOptions {
     /// serve the same session (file storage) report to it too, see
     /// [`ApiClient::connection_observer`].
     pub connection_observer: Option<Arc<dyn super::observe::ConnectionObserver>>,
+    /// The `User-Agent` of every request, fixed: the application's own
+    /// name (`Picacho/Linux/1.0`), in place of the mail client's identity
+    /// (§4.2, [`ApiClient::set_client_identity`]). Clients that serve the
+    /// same session (file storage, the notifier) send it too, see
+    /// [`ApiClient::app_user_agent`]. Visible ASCII, at most
+    /// [`crate::util::MAX_USER_AGENT`] bytes.
+    pub user_agent: Option<String>,
 }
 
 /// Where requests go: the base URL, extra headers, DNS overrides and pins
@@ -405,6 +412,13 @@ impl ApiClient {
 
     /// Create a client with extra options (e.g. a pin-failure hook).
     pub fn with_options(cfg: Arc<DeploymentConfig>, opts: ClientOptions) -> Result<Self> {
+        if let Some(agent) = &opts.user_agent {
+            crate::util::check_user_agent(agent)?;
+        }
+        let user_agent = opts
+            .user_agent
+            .clone()
+            .unwrap_or_else(|| format!("{DEFAULT_USER_AGENT} ({})", os_name()));
         let jar = Arc::new(reqwest::cookie::Jar::default());
         let http = build_http(&cfg, &opts, &jar, &Route::default())?;
         let (tx, _rx) = watch::channel(true);
@@ -416,7 +430,7 @@ impl ApiClient {
                 cfg,
                 tokens: RwLock::new(SessionTokens::default()),
                 refresh_lock: Mutex::new(()),
-                user_agent: RwLock::new(format!("{DEFAULT_USER_AGENT} ({})", os_name())),
+                user_agent: RwLock::new(user_agent),
                 hv: RwLock::new(None),
                 connectivity: tx,
                 clock_offset: AtomicI64::new(0),
@@ -560,9 +574,10 @@ impl ApiClient {
 
     /// Record the identity of the most recent mail client (§4.2).
     /// Identification strings from note-taking agents are ignored.
+    /// A fixed agent ([`ClientOptions::user_agent`]) stays.
     pub async fn set_client_identity(&self, name: &str, version: &str) {
         let lname = name.to_lowercase();
-        if lname.contains("notes") {
+        if lname.contains("notes") || self.inner.opts.user_agent.is_some() {
             return;
         }
         let version = fold_version(version);
@@ -572,10 +587,19 @@ impl ApiClient {
     /// Called when an SMTP session authenticates: substitutes
     /// `UnknownClient/0.0.1` while the agent is still the default.
     pub async fn note_smtp_auth(&self) {
+        if self.inner.opts.user_agent.is_some() {
+            return;
+        }
         let mut ua = self.inner.user_agent.write().await;
         if ua.starts_with(DEFAULT_USER_AGENT) {
             *ua = format!("{UNKNOWN_SMTP_AGENT} ({})", os_name());
         }
+    }
+
+    /// The fixed agent ([`ClientOptions::user_agent`]), if one was set:
+    /// what clients serving this session send.
+    pub fn app_user_agent(&self) -> Option<&str> {
+        self.inner.opts.user_agent.as_deref()
     }
 
     pub async fn user_agent(&self) -> String {
@@ -1215,6 +1239,35 @@ mod tests {
         for bad in ["/pass/v1/invite/../share/S", "/a/%2E%2e/b", "/a/./b", "/a#b", "/a\\b", "/a b", "a/b"] {
             assert!(check_path(bad).is_err(), "{bad}");
         }
+    }
+
+    /// An application's fixed agent goes on every request, and the mail
+    /// client's identity (§4.2) doesn't replace it; without one, the
+    /// identity does. Agents that would add a header are refused.
+    #[tokio::test]
+    async fn fixed_user_agents_stay() {
+        let stub = test_support::start(Arc::new(|_| (200, r#"{"Code":1000}"#.into()))).await;
+        let opts = ClientOptions { user_agent: Some("Picacho/Linux/1.0".into()), ..Default::default() };
+        let api = ApiClient::with_options(test_support::config(&stub.base), opts).unwrap();
+        api.set_client_identity("Thunderbird", "128.0").await;
+        api.note_smtp_auth().await;
+        assert!(api.ping().await);
+        assert_eq!(api.app_user_agent(), Some("Picacho/Linux/1.0"));
+        assert_eq!(api.user_agent().await, "Picacho/Linux/1.0");
+        assert_eq!(stub.seen.lock().unwrap()[0].header("user-agent"), Some("Picacho/Linux/1.0"));
+
+        let plain = ApiClient::new(test_support::config(&stub.base)).unwrap();
+        plain.set_client_identity("Thunderbird", "128.0").await;
+        assert!(plain.user_agent().await.starts_with("Thunderbird/128.0 ("));
+        assert_eq!(plain.app_user_agent(), None);
+
+        for bad in ["", "Picacho/1.0\r\nX-Evil: 1", "Picacho/\u{e9}"] {
+            let opts = ClientOptions { user_agent: Some(bad.into()), ..Default::default() };
+            assert!(ApiClient::with_options(test_support::config(&stub.base), opts).is_err(), "{bad:?}");
+        }
+        let long = "a".repeat(crate::util::MAX_USER_AGENT + 1);
+        assert!(crate::mobile::transport::DohResolver::with_user_agent(&[], Some(&long)).is_err());
+        assert!(crate::mobile::transport::DohResolver::with_user_agent(&[], Some("Picacho/Linux/1.0")).is_ok());
     }
 
     /// §5.5.1: the minimal refresh body names the session in `x-pm-uid`.

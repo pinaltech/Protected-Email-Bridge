@@ -987,7 +987,13 @@ async fn execute(session: &MobileSession, entry: &PendingEntry) -> Result<Outcom
             decrypted_body,
         } => mapi::messages::report_phishing(api, id, mime_type, decrypted_body).await?,
         Action::Unsubscribe { id, url } => {
-            let resp = reqwest::Client::new()
+            let mut http = reqwest::Client::builder();
+            if let Some(agent) = api.app_user_agent() {
+                http = http.user_agent(agent);
+            }
+            let resp = http
+                .build()
+                .map_err(|e| Error::Network(e.to_string()))?
                 .get(url)
                 .send()
                 .await

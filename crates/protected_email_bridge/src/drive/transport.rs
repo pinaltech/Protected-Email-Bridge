@@ -175,6 +175,9 @@ impl StorageClient {
     /// given, mismatches reported to the session's pin-failure hook.
     fn new(api: &ApiClient, pins: Option<&[String]>) -> Result<Self> {
         let mut builder = reqwest::Client::builder().timeout(limits::STORAGE_TIMEOUT);
+        if let Some(agent) = api.app_user_agent() {
+            builder = builder.user_agent(agent);
+        }
         if let Some(proxy) = api.proxy() {
             builder = builder.proxy(proxy);
         }

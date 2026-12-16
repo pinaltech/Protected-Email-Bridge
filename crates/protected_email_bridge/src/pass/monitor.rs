@@ -305,9 +305,19 @@ pub struct LeakChecker {
 
 impl LeakChecker {
     pub fn new(base_url: &str) -> Result<Self> {
+        Self::with_user_agent(base_url, None)
+    }
+
+    /// [`LeakChecker::new`], its requests sending `user_agent` (see
+    /// [`crate::api::ClientOptions::user_agent`]).
+    pub fn with_user_agent(base_url: &str, user_agent: Option<&str>) -> Result<Self> {
+        let mut http = reqwest::Client::builder().https_only(base_url.starts_with("https://"));
+        if let Some(agent) = user_agent {
+            crate::util::check_user_agent(agent)?;
+            http = http.user_agent(agent);
+        }
         Ok(Self {
-            http: reqwest::Client::builder()
-                .https_only(base_url.starts_with("https://"))
+            http: http
                 .build()
                 .map_err(|e| Error::Network(e.to_string()))?,
             base: base_url.trim_end_matches('/').to_string(),

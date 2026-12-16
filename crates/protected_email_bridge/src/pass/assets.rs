@@ -63,12 +63,22 @@ pub struct StaticAssets {
 impl StaticAssets {
     /// A client for `base_url` (MUST be HTTPS).
     pub fn new(base_url: &str) -> Result<Self> {
+        Self::with_user_agent(base_url, None)
+    }
+
+    /// [`StaticAssets::new`], its requests sending `user_agent` (see
+    /// [`crate::api::ClientOptions::user_agent`]).
+    pub fn with_user_agent(base_url: &str, user_agent: Option<&str>) -> Result<Self> {
         if !base_url.starts_with("https://") {
             return Err(Error::Invalid("PASS_STATIC_BASE_URL must be an HTTPS URL".into()));
         }
+        let mut http = reqwest::Client::builder().https_only(true);
+        if let Some(agent) = user_agent {
+            crate::util::check_user_agent(agent)?;
+            http = http.user_agent(agent);
+        }
         Ok(Self {
-            http: reqwest::Client::builder()
-                .https_only(true)
+            http: http
                 .build()
                 .map_err(|e| Error::Network(e.to_string()))?,
             base: base_url.trim_end_matches('/').to_string(),

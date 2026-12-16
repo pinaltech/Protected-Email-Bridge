@@ -359,8 +359,18 @@ pub struct DohResolver {
 
 impl DohResolver {
     pub fn new(resolvers: &[&str]) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(limits::DOH_TIMEOUT)
+        Self::with_user_agent(resolvers, None)
+    }
+
+    /// [`DohResolver::new`], its queries sending `user_agent` (see
+    /// [`crate::api::ClientOptions::user_agent`]).
+    pub fn with_user_agent(resolvers: &[&str], user_agent: Option<&str>) -> Result<Self> {
+        let mut http = reqwest::Client::builder().timeout(limits::DOH_TIMEOUT);
+        if let Some(agent) = user_agent {
+            crate::util::check_user_agent(agent)?;
+            http = http.user_agent(agent);
+        }
+        let http = http
             .build()
             .map_err(|e| Error::Network(e.to_string()))?;
         Ok(Self {

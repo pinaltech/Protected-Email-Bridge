@@ -7,6 +7,22 @@ use chrono::{DateTime, TimeZone, Utc};
 use rand::{Rng, RngExt};
 use std::time::Duration;
 
+/// The longest `User-Agent` an application may set.
+pub const MAX_USER_AGENT: usize = 256;
+
+/// Whether `agent` may be sent as a `User-Agent`: visible ASCII and spaces,
+/// not empty, at most [`MAX_USER_AGENT`] bytes, so it can't add a header of
+/// its own.
+pub fn check_user_agent(agent: &str) -> crate::Result<()> {
+    if agent.is_empty()
+        || agent.len() > MAX_USER_AGENT
+        || !agent.bytes().all(|b| (0x20..0x7f).contains(&b))
+    {
+        return Err(crate::Error::Invalid("user agent: visible ASCII, 1 to 256 bytes".into()));
+    }
+    Ok(())
+}
+
 /// Standard Base64 with padding (B64).
 pub fn b64(data: impl AsRef<[u8]>) -> String {
     STANDARD.encode(data)
