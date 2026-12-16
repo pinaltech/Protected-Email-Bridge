@@ -56,7 +56,14 @@ pub struct TransportOptions {
     pub observer: Option<Arc<dyn ConnectionObserver>>,
     /// TCP and TLS connect timeout (default 30 s).
     pub connect_timeout: Option<Duration>,
+    /// The `User-Agent` of every HTTPS request, the SSE stream and the event
+    /// channel's handshake: the application's own name (`Picacho/Linux/1.0`).
+    /// Visible ASCII, at most [`MAX_USER_AGENT`] bytes. `None`: none sent.
+    pub user_agent: Option<String>,
 }
+
+/// The longest [`TransportOptions::user_agent`].
+pub const MAX_USER_AGENT: usize = 256;
 
 impl std::fmt::Debug for TransportOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -65,6 +72,7 @@ impl std::fmt::Debug for TransportOptions {
             .field("connector", &self.connector.is_some())
             .field("observer", &self.observer.is_some())
             .field("connect_timeout", &self.connect_timeout)
+            .field("user_agent", &self.user_agent)
             .finish()
     }
 }
@@ -78,6 +86,17 @@ const MOST_ERROR: usize = 500;
 impl TransportOptions {
     pub(crate) fn connect_timeout(&self) -> Duration {
         self.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT)
+    }
+
+    /// [`TransportOptions::user_agent`], refused where it isn't visible ASCII
+    /// of 1 to [`MAX_USER_AGENT`] bytes (it would add a header of its own).
+    pub(crate) fn checked_user_agent(&self) -> crate::Result<Option<&str>> {
+        match self.user_agent.as_deref() {
+            Some(agent) if agent.is_empty() || agent.len() > MAX_USER_AGENT || !agent.bytes().all(|b| (0x20..0x7f).contains(&b)) => {
+                Err(crate::Error::invalid("user agent: visible ASCII, 1 to 256 bytes"))
+            }
+            agent => Ok(agent),
+        }
     }
 
     /// A TCP connection to `host`:`port`, through the connector when there is one.

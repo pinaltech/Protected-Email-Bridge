@@ -62,6 +62,9 @@ impl HttpsClient {
         if let Some(proxy) = &options.proxy {
             builder = builder.proxy(proxy.clone());
         }
+        if let Some(agent) = options.checked_user_agent()? {
+            builder = builder.user_agent(agent);
+        }
         let client = builder.build().map_err(|e| Error::Connection(format!("HTTP client: {e}")))?;
         Ok(HttpsClient { client, watch })
     }
@@ -209,5 +212,29 @@ mod tests {
         let refused = server("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
         let err = HttpsClient::new().unwrap().open_stream(get(format!("http://{refused}/sse"))).await.err().unwrap();
         assert_eq!(err.status(), Some(403));
+    }
+
+    /// The application's agent goes on every request; one that would add a
+    /// header is refused before any is sent.
+    #[tokio::test]
+    async fn requests_name_the_application() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let head = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0; 4096];
+            let n = tcp.read(&mut buf).await.unwrap();
+            let _ = tcp.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+            String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+        });
+        let options = TransportOptions { user_agent: Some("Picacho/Linux/1.0".into()), ..Default::default() };
+        let client = HttpsClient::with_options(&options).unwrap();
+        client.send(get(format!("http://{addr}/rest"))).await.unwrap();
+        let head = head.await.unwrap();
+        assert!(head.contains("\r\nuser-agent: picacho/linux/1.0\r\n"), "{head}");
+        for bad in ["", "Picacho/1.0\r\nX-Evil: 1"] {
+            let options = TransportOptions { user_agent: Some(bad.into()), ..Default::default() };
+            assert!(HttpsClient::with_options(&options).is_err(), "{bad:?}");
+        }
     }
 }

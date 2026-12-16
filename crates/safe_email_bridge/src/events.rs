@@ -449,7 +449,12 @@ impl EventConnection {
         let tls = crate::rest::https::tls_config(&[b"http/1.1"])?;
         let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls));
         let watch = transport.observer.clone().map(Watch::new);
-        let handshake = tokio_tungstenite::client_async_tls_with_config(url, tcp, None, Some(connector));
+        let mut request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url).map_err(|e| Error::invalid(format!("event channel URL: {e}")))?;
+        if let Some(agent) = transport.checked_user_agent()? {
+            let agent = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(agent).map_err(|e| Error::invalid(format!("user agent: {e}")))?;
+            request.headers_mut().insert(tokio_tungstenite::tungstenite::http::header::USER_AGENT, agent);
+        }
+        let handshake = tokio_tungstenite::client_async_tls_with_config(request, tcp, None, Some(connector));
         let (stream, _) = match tokio::time::timeout(transport.connect_timeout(), handshake).await {
             Err(_) => return Err(Error::Connection("event channel: handshake timed out".into())),
             Ok(Err(e)) => {
@@ -555,8 +560,10 @@ mod tests {
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut path = String::new();
+            let mut agent = None;
             let callback = |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
                 path = req.uri().to_string();
+                agent = req.headers().get("user-agent").and_then(|v| v.to_str().ok()).map(str::to_owned);
                 Ok(resp)
             };
             let mut ws = tokio_tungstenite::accept_hdr_async(tcp, callback).await.unwrap();
@@ -582,18 +589,19 @@ mod tests {
                     break;
                 }
             }
-            (path, m3)
+            (path, m3, agent)
         });
         let stub = crate::rest::stub::StubHttp::new();
         let mut rest = crate::rest::RestClient::with_http(ClientConfig::new("http://events.test", "tutanota", "1.0.0"), stub);
         let connector = std::sync::Arc::new(ToLocal(addr, Default::default()));
-        rest.set_transport_for_tests(crate::rest::transport::TransportOptions { connector: Some(connector.clone()), ..Default::default() });
+        rest.set_transport_for_tests(crate::rest::transport::TransportOptions { connector: Some(connector.clone()), user_agent: Some("Picacho/Linux/1.0".into()), ..Default::default() });
         rest.set_access_token(Some("TOKEN".into()));
         let mut old = SyncState::default();
         old.last_batch_ids.insert("MG".into(), "A0".into());
         let caught = catch_up(&rest, None, "U", old, &["MG".into(), "CG".into()], Duration::from_secs(5)).await.unwrap();
         assert_eq!(*connector.1.lock().unwrap(), ["events.test:80"]);
-        let (path, m3) = server.await.unwrap();
+        let (path, m3, agent) = server.await.unwrap();
+        assert_eq!(agent.as_deref(), Some("Picacho/Linux/1.0"));
         assert!(path.starts_with("/event?") && path.contains("MG%3DA0") && path.contains("accessToken=TOKEN"), "{path}");
         assert!(caught.leader && !caught.out_of_sync);
         assert_eq!(caught.batches.len(), 2);
