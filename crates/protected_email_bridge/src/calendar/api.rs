@@ -785,7 +785,7 @@ pub async fn create_video_conference(api: &ApiClient, provider: i64) -> Result<V
 // Booking pages (§19.4.5)
 // ---------------------------------------------------------------------------
 
-/// `GET /calendar/v1/booking`.
+/// `GET /calendar/v1/booking` → `{"BookingPages": [...]}`.
 pub async fn list_bookings(api: &ApiClient) -> Result<Value> {
     get_json(api, Request::get("/calendar/v1/booking")).await
 }
@@ -795,29 +795,30 @@ pub async fn create_booking(api: &ApiClient, body: &Value) -> Result<Value> {
     get_json(api, Request::post("/calendar/v1/booking").json(body)).await
 }
 
-/// `GET /calendar/v1/booking/{bookingUID}`.
-pub async fn get_booking(api: &ApiClient, uid: &str) -> Result<Value> {
+/// `GET /calendar/v1/booking/{bookingID}` (the server `ID`, not the
+/// `BookingUID`) → `{"BookingPage"}`.
+pub async fn get_booking(api: &ApiClient, booking_id: &str) -> Result<Value> {
     get_json(
         api,
-        Request::get(format!("/calendar/v1/booking/{}", path_segment(uid))),
+        Request::get(format!("/calendar/v1/booking/{}", path_segment(booking_id))),
     )
     .await
 }
 
-/// `PUT /calendar/v1/booking/{bookingUID}`.
-pub async fn update_booking(api: &ApiClient, uid: &str, body: &Value) -> Result<Value> {
+/// `PUT /calendar/v1/booking/{bookingID}` → `{"BookingPage"}`.
+pub async fn update_booking(api: &ApiClient, booking_id: &str, body: &Value) -> Result<Value> {
     get_json(
         api,
-        Request::put(format!("/calendar/v1/booking/{}", path_segment(uid))).json(body),
+        Request::put(format!("/calendar/v1/booking/{}", path_segment(booking_id))).json(body),
     )
     .await
 }
 
-/// `DELETE /calendar/v1/booking/{bookingUID}`.
-pub async fn delete_booking(api: &ApiClient, uid: &str) -> Result<()> {
+/// `DELETE /calendar/v1/booking/{bookingID}`.
+pub async fn delete_booking(api: &ApiClient, booking_id: &str) -> Result<()> {
     unit(
         api,
-        Request::delete(format!("/calendar/v1/booking/{}", path_segment(uid))),
+        Request::delete(format!("/calendar/v1/booking/{}", path_segment(booking_id))),
     )
     .await
 }

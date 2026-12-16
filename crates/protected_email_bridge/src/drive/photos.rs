@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncRead;
 
 use super::api::{
-    AlbumChildrenQuery, AlbumListing, AlbumPhoto, MoveEntry, MoveMultiple, PhotoQuery,
+    AlbumChildrenQuery, AlbumListing, AlbumPhoto, DuplicateHash, MoveEntry, MoveMultiple, PhotoQuery,
     TimelinePhoto,
 };
 use super::crypt;
@@ -85,30 +85,37 @@ impl DriveClient {
     }
 
     /// Whether a photo named `name` with plaintext SHA-1 `sha1_hex` is
-    /// already in the timeline (§20.18.4). The content hash is computed
-    /// only when a name match remains.
+    /// already in the timeline (§20.18.4).
     pub async fn photo_is_duplicate(&self, name: &str, sha1_hex: &str) -> Result<bool> {
+        let r = self.photo_duplicates(&[name.to_string()], |_| Some(sha1_hex.to_string())).await?;
+        Ok(r.iter().any(|(_, m)| matches!(m, DuplicateMatch::Active { .. })))
+    }
+
+    /// Check photos named `names` for duplicates (§20.18.4), 150 name
+    /// hashes per request. `sha1_of` gives a photo's plaintext SHA-1 (lower
+    /// hex) and is called only for photos with a non-draft entry under
+    /// their name hash. Returns (name, match) pairs.
+    pub async fn photo_duplicates(
+        &self,
+        names: &[String],
+        sha1_of: impl Fn(&str) -> Option<String>,
+    ) -> Result<Vec<(String, DuplicateMatch)>> {
         let root = self.photo_root().await?;
         let h = root.node.hash_key()?.to_vec();
-        let name_hash = crypt::lookup_hash(&h, name);
-        let candidates: Vec<_> = self
-            .api
-            .photo_duplicates(&root.volume_id, std::slice::from_ref(&name_hash))
-            .await?
-            .into_iter()
-            .filter(|d| {
-                d.link_state == Some(link_state::ACTIVE)
-                    && d.link_id.is_some()
-                    && d.content_hash.is_some()
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Ok(false);
+        let hashes: Vec<String> = names.iter().map(|n| crypt::lookup_hash(&h, n)).collect();
+        let entries = self.api.photo_duplicates(&root.volume_id, &hashes).await?;
+        let mut out = Vec::new();
+        for (name, nh) in names.iter().zip(&hashes) {
+            let mine: Vec<&DuplicateHash> = entries.iter().filter(|d| d.hash == *nh).collect();
+            let needs_content = mine.iter().any(|d| d.link_state != Some(link_state::DRAFT));
+            let ch = if needs_content {
+                sha1_of(name).map(|s| crypt::content_hash_from_sha1(&h, &s))
+            } else {
+                None
+            };
+            out.extend(mine.iter().filter_map(|d| classify_duplicate(d, ch.as_deref())).map(|m| (name.clone(), m)));
         }
-        let ch = crypt::content_hash_from_sha1(&h, sha1_hex);
-        Ok(candidates
-            .iter()
-            .any(|d| d.hash == name_hash && d.content_hash.as_deref() == Some(ch.as_str())))
+        Ok(out)
     }
 
     /// Upload a photo into the timeline (§20.18.3). `params.photo` carries
@@ -141,8 +148,12 @@ impl DriveClient {
             .await
     }
 
-    /// Add (`add`) or remove tags.
+    /// Add (`add`) or remove tags. Tag 0 (favourites) goes through
+    /// [`DriveClient::favorite_photo`] instead.
     pub async fn tag_photo(&self, link: &str, tags: &[i64], add: bool) -> Result<()> {
+        if tags.contains(&0) {
+            return Err(Error::Invalid("the favourites tag is set through /favorite".into()));
+        }
         let root = self.photo_root().await?;
         self.api.photo_tags(&root.volume_id, link, tags, add).await
     }
@@ -317,8 +328,9 @@ impl DriveClient {
         }
     }
 
-    /// Add same-volume photos (with all their related photos) to an album,
-    /// in batches of 10 main photos (§20.18.6).
+    /// Add same-volume photos (with all their related photos) to an album
+    /// (§20.18.6), at most 10 links per request counting the related
+    /// photos; a photo is never split from its related photos.
     pub async fn add_to_album(
         &self,
         vol: &str,
@@ -327,17 +339,19 @@ impl DriveClient {
     ) -> Result<MultiStatus> {
         let a = self.node(vol, album).await?;
         let signer = self.signer_for(vol, album).await?;
-        let mut all = MultiStatus::default();
-        for batch in photos.chunks(limits::ALBUM_BATCH) {
-            let mut data = Vec::new();
-            for p in batch {
-                for n in self.with_related(vol, p).await? {
-                    let e = self.prepare_move(&n, &a, &signer)?;
-                    let adopt = e.node_passphrase_signature.is_some();
-                    data.push(album_entry(e, &signer, adopt));
-                }
+        let mut groups = Vec::new();
+        for p in photos {
+            let mut g = Vec::new();
+            for n in self.with_related(vol, p).await? {
+                let e = self.prepare_move(&n, &a, &signer)?;
+                let adopt = e.node_passphrase_signature.is_some();
+                g.push(album_entry(e, &signer, adopt));
             }
-            let r = self.api.album_add(vol, album, &data).await?;
+            groups.push(g);
+        }
+        let mut all = MultiStatus::default();
+        for batch in link_batches(groups) {
+            let r = self.api.album_add(vol, album, &batch).await?;
             all.responses.extend(r.responses);
         }
         self.invalidate_node(vol, album);
@@ -370,31 +384,42 @@ impl DriveClient {
     ) -> Result<MultiStatus> {
         let t = self.node(vol, target).await?;
         let signer = self.signer_for(vol, target).await?;
-        let mut links = Vec::new();
-        let mut adopt = false;
+        let mut groups = Vec::new();
         for p in photos {
+            let mut g = Vec::new();
             for n in self.with_related(vol, p).await? {
-                let e = self.prepare_move(&n, &t, &signer)?;
-                adopt |= e.node_passphrase_signature.is_some();
-                links.push(e);
+                g.push(self.prepare_move(&n, &t, &signer)?);
+            }
+            groups.push(g);
+        }
+        let mut all = MultiStatus::default();
+        let mut result = Ok(());
+        for links in link_batches(groups) {
+            let adopt = links.iter().any(|e| e.node_passphrase_signature.is_some());
+            match self
+                .api
+                .transfer_photos(
+                    vol,
+                    &MoveMultiple {
+                        parent_link_id: target.to_string(),
+                        name_signature_email: signer.email(),
+                        signature_email: if adopt { signer.email() } else { None },
+                        links,
+                    },
+                )
+                .await
+            {
+                Ok(r) => all.responses.extend(r.responses),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
             }
         }
-        let r = self
-            .api
-            .transfer_photos(
-                vol,
-                &MoveMultiple {
-                    parent_link_id: target.to_string(),
-                    name_signature_email: signer.email(),
-                    signature_email: if adopt { signer.email() } else { None },
-                    links,
-                },
-            )
-            .await;
         for p in photos {
             self.invalidate_node(vol, p);
         }
-        r
+        result.map(|()| all)
     }
 
     /// Copy a photo from another volume (e.g. a shared album) into an album
@@ -427,5 +452,84 @@ impl DriveClient {
         let photos = json!({ "ContentHash": me.content_hash, "RelatedPhotos": related });
         self.copy_node(vol, link, target_vol, target, None, Some(photos))
             .await
+    }
+}
+
+/// What a duplicate entry means for a photo (§20.18.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DuplicateMatch {
+    /// A draft (unfinished upload) under the same name, possibly this
+    /// client's (`client_uid`).
+    Unfinished { link_id: String, client_uid: Option<String> },
+    /// An active photo with the same name and content.
+    Active { link_id: String },
+    /// A trashed or deleted photo with the same name and content.
+    Removed { link_id: Option<String> },
+}
+
+/// Classify one entry for a photo whose content hash is `content_hash`
+/// (computed only when needed): drafts match on the name hash alone and
+/// need a link; active photos need a link and both hashes; trashed and
+/// deleted ones need both hashes.
+pub fn classify_duplicate(d: &DuplicateHash, content_hash: Option<&str>) -> Option<DuplicateMatch> {
+    let content = || d.content_hash.is_some() && d.content_hash.as_deref() == content_hash;
+    match d.link_state {
+        Some(link_state::DRAFT) => d.link_id.clone().map(|link_id| DuplicateMatch::Unfinished {
+            link_id,
+            client_uid: d.client_uid.clone(),
+        }),
+        Some(link_state::ACTIVE) => match &d.link_id {
+            Some(l) if content() => Some(DuplicateMatch::Active { link_id: l.clone() }),
+            _ => None,
+        },
+        _ if content() => Some(DuplicateMatch::Removed { link_id: d.link_id.clone() }),
+        _ => None,
+    }
+}
+
+/// Batches of at most 10 links that keep each photo with its related
+/// photos (a group larger than 10 goes alone).
+fn link_batches<T>(groups: Vec<Vec<T>>) -> Vec<Vec<T>> {
+    let mut out: Vec<Vec<T>> = Vec::new();
+    for g in groups {
+        match out.last_mut() {
+            Some(b) if b.len() + g.len() <= limits::ALBUM_BATCH => b.extend(g),
+            _ => out.push(g),
+        }
+    }
+    out
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_classes_and_batches() {
+        let d = |state: Option<i64>, link: Option<&str>, ch: Option<&str>| DuplicateHash {
+            hash: "h".into(),
+            content_hash: ch.map(Into::into),
+            link_state: state,
+            client_uid: Some("me".into()),
+            link_id: link.map(Into::into),
+            revision_id: None,
+        };
+        assert!(matches!(
+            classify_duplicate(&d(Some(0), Some("l"), None), None),
+            Some(DuplicateMatch::Unfinished { .. })
+        ));
+        assert_eq!(classify_duplicate(&d(Some(0), None, None), None), None);
+        assert_eq!(
+            classify_duplicate(&d(Some(1), Some("l"), Some("c")), Some("c")),
+            Some(DuplicateMatch::Active { link_id: "l".into() })
+        );
+        assert_eq!(classify_duplicate(&d(Some(1), Some("l"), Some("c")), Some("x")), None);
+        assert_eq!(
+            classify_duplicate(&d(None, None, Some("c")), Some("c")),
+            Some(DuplicateMatch::Removed { link_id: None })
+        );
+        let b = link_batches(vec![vec![1; 4], vec![2; 5], vec![3; 3], vec![4; 12]]);
+        assert_eq!(b.iter().map(Vec::len).collect::<Vec<_>>(), [9, 3, 12]);
     }
 }

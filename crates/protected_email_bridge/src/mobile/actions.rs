@@ -1001,9 +1001,9 @@ async fn execute(session: &MobileSession, entry: &PendingEntry) -> Result<Outcom
             mapi::messages::mark_unsubscribed(api, std::slice::from_ref(id)).await?;
         }
         Action::CategorySeen { label } => {
-            if !label_id::is_category(label) {
+            if !label_id::is_active_category(label) {
                 return Err(Error::Invalid(
-                    "only category labels accept the seen marker".into(),
+                    "only the active category labels accept the seen marker".into(),
                 ));
             }
             let cursor = session

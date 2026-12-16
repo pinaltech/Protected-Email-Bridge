@@ -397,12 +397,13 @@ pub async fn send_reply(
     let ring = session.address_ring(&address.id)?;
     let summary = ctx.state.summary.clone();
     let text = reply_text(&attendee, answer, summary.as_deref());
-    let body = ring.encrypt_armored(text.as_bytes(), true)?;
+    let body = ring.encrypt_to_self_armored(text.as_bytes(), true)?;
     // Attachment: data packet ‖ key packets ‖ binary detached signature.
-    let sk = SessionKey::generate();
-    let primary = ring.first()?;
+    let own = ring.self_encryption_key()?.public_key();
+    let sk = SessionKey::for_key(&own);
+    let primary = ring.signing_key()?;
     let data_packet = sk.encrypt_data(ics.as_bytes())?;
-    let key_packets = sk.encrypt_to(&primary.public_key())?;
+    let key_packets = sk.encrypt_to(&own)?;
     let signature = primary.sign_detached(ics.as_bytes())?;
     let mut contents = data_packet;
     contents.extend_from_slice(&key_packets);

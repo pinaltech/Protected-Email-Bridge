@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Local encrypted-mail gateway library: bridges an end-to-end encrypted mail API to standard mail clients (IMAP backend + SMTP submission), with the mobile push, contacts/calendar and mail client profiles, the account/key/mail-management profile, the password-manager profile, the calendar profile and the file-storage profile."
+description = "Local encrypted-mail gateway library: bridges an end-to-end encrypted mail API to standard mail clients (IMAP backend + SMTP submission), with the mobile push, contacts/calendar and mail client profiles, the account/key/mail-management profile, the password-manager profile, the calendar profile, the file-storage profile and the video-meeting profile."
 publish = false
 
 [dependencies]

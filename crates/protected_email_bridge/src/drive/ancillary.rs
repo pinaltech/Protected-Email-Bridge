@@ -21,6 +21,8 @@ pub struct DriveSettings {
     pub sort: Option<i64>,
     pub revision_retention_days: Option<i64>,
     pub photo_tags: Option<Vec<i64>>,
+    /// Encrypted content search (§20.26) enabled.
+    pub content_search_enabled: Option<bool>,
     pub docs_comments_notifications_enabled: Option<bool>,
     pub docs_comments_notifications_include_document_name: Option<bool>,
     pub docs_font_preference: Option<String>,
@@ -38,6 +40,7 @@ impl DriveSettings {
             photo_tags: s
                 .get("PhotoTags")
                 .and_then(|t| serde_json::from_value(t.clone()).ok()),
+            content_search_enabled: s.get("ContentSearchEnabled").and_then(Value::as_bool),
             docs_comments_notifications_enabled: s
                 .get("DocsCommentsNotificationsEnabled")
                 .and_then(Value::as_bool),

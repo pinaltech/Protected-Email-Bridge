@@ -8,11 +8,11 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use super::scopes::srp_fields;
-use super::session::{AuthResponseExt, claimed_address_fallback, claimed_addresses};
+use super::session::{AuthOptions, AuthResponseExt, claimed_addresses};
 use crate::mobile::account::keysetup::KeySetupOptions;
 use crate::api::client::{HumanVerificationChallenge, Request};
 use crate::api::types::{Key, KeySalt};
@@ -217,6 +217,19 @@ pub async fn password_auth(
     info: &Value,
     payload: Option<&Value>,
 ) -> Result<PasswordAuth> {
+    password_auth_with(api, username, password, info, payload, AuthOptions::default()).await
+}
+
+/// [`password_auth`] with auth options, for example an ephemeral hand-off
+/// session (§17.19.12).
+pub async fn password_auth_with(
+    api: &ApiClient,
+    username: &str,
+    password: &[u8],
+    info: &Value,
+    payload: Option<&Value>,
+    opts: AuthOptions,
+) -> Result<PasswordAuth> {
     let declared = info.get("Version").and_then(Value::as_i64).unwrap_or(4);
     let versions = versions_to_try(declared, username);
     let mut last = None;
@@ -234,6 +247,7 @@ pub async fn password_auth(
         let (mut fields, m2) = srp_fields(api, &attempt_info, username, password)?;
         fields.insert("Username".into(), json!(username));
         fields.insert("PersistentCookies".into(), json!(0));
+        opts.apply(&mut fields);
         if let Some(p) = payload {
             fields.insert("Payload".into(), p.clone());
         }
@@ -262,7 +276,7 @@ pub async fn password_auth(
     if ids.is_empty() {
         return Err(wrong);
     }
-    let auth = claimed_address_fallback(api, username, &ids, password, wrong).await?;
+    let auth = super::session::claimed_address_fallback_with(api, username, &ids, password, wrong, opts).await?;
     Ok(PasswordAuth {
         auth,
         version: 4,
@@ -909,11 +923,28 @@ pub async fn address_available(api: &ApiClient, local: &str, domain: &str) -> Re
 // §17.28.10 Managed-member reset
 // ---------------------------------------------------------------------------
 
-/// `POST /core/v4/member/reset` with `{"Username", "Token"}` on the
-/// anonymous session (the client MUST hold one, §17.28.1) → (UID, LocalID, Scopes). The returned UID replaces
-/// the session UID of the client.
+/// `POST /core/v4/member/reset` with `{"Username", "Token",
+/// "PersistentCookies": 0}` on the anonymous session (the client MUST hold
+/// one, §17.28.1) → (UID, LocalID, Scopes). The returned UID replaces the
+/// session UID of the client.
 pub async fn member_reset_session(api: &ApiClient, username: &str, token: &str) -> Result<(String, Option<i64>, Vec<String>)> {
-    let v = get_json(api, Request::post("/core/v4/member/reset").json(json!({"Username": username, "Token": token}))).await?;
+    member_reset_session_with(api, username, token, false, AuthOptions::default()).await
+}
+
+/// [`member_reset_session`] with `PersistentCookies` and auth options.
+pub async fn member_reset_session_with(
+    api: &ApiClient,
+    username: &str,
+    token: &str,
+    persistent_cookies: bool,
+    opts: AuthOptions,
+) -> Result<(String, Option<i64>, Vec<String>)> {
+    let mut body = Map::new();
+    body.insert("Username".into(), json!(username));
+    body.insert("Token".into(), json!(token));
+    body.insert("PersistentCookies".into(), json!(u8::from(persistent_cookies)));
+    opts.apply(&mut body);
+    let v = get_json(api, Request::post("/core/v4/member/reset").json(Value::Object(body))).await?;
     let uid = v.get("UID").and_then(Value::as_str).unwrap_or_default().to_string();
     let scopes: Vec<String> = field_or_default(&v, "Scopes")?;
     let mut t = api.tokens().await;

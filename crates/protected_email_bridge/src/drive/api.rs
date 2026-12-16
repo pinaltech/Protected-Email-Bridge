@@ -127,6 +127,12 @@ impl DriveApi {
         }
     }
 
+    /// Send a non-idempotent request without automatic retries (small
+    /// uploads, §20.3.4).
+    pub(crate) async fn call_once(&self, req: Request) -> Result<Value> {
+        self.transport.send_once(req, &self.auth()).await
+    }
+
     async fn unit(&self, req: Request) -> Result<()> {
         self.call(req).await.map(|_| ())
     }
@@ -723,9 +729,10 @@ impl DriveApi {
     }
 
     /// `POST /drive/v2/volumes/{vol}/files/small` → (LinkID, RevisionID).
+    /// Sent once: it creates and commits in one non-idempotent call.
     pub async fn small_file(&self, vol: &str, parts: Vec<FormPart>) -> Result<(String, String)> {
         let v = self
-            .call(
+            .call_once(
                 Request::post(format!("/drive/v2/volumes/{}/files/small", seg(vol)))
                     .multipart(parts),
             )
@@ -733,7 +740,8 @@ impl DriveApi {
         Ok((field(&v, "LinkID")?, field(&v, "RevisionID")?))
     }
 
-    /// `POST /drive/v2/volumes/{vol}/files/{link}/revisions/small`.
+    /// `POST /drive/v2/volumes/{vol}/files/{link}/revisions/small`, sent
+    /// once.
     pub async fn small_revision(
         &self,
         vol: &str,
@@ -741,7 +749,7 @@ impl DriveApi {
         parts: Vec<FormPart>,
     ) -> Result<(String, String)> {
         let v = self
-            .call(
+            .call_once(
                 Request::post(format!(
                     "/drive/v2/volumes/{}/files/{}/revisions/small",
                     seg(vol),
@@ -753,7 +761,21 @@ impl DriveApi {
         Ok((field(&v, "LinkID")?, field(&v, "RevisionID")?))
     }
 
-    /// `POST /drive/volumes/{vol}/thumbnails` (≤ 30 IDs).
+    /// `POST /drive/volumes/{vol}/revisions/thumbnails` (≤ 150 revision
+    /// IDs): storage URLs for the thumbnail of type `kind` of each revision
+    /// (§20.13.6). Code 2501 in `Errors` means "no such thumbnail".
+    pub async fn revision_thumbnails(&self, vol: &str, revision_ids: &[String], kind: i64) -> Result<RevisionThumbnailUrls> {
+        Ok(serde_json::from_value(
+            self.call(
+                Request::post(format!("/drive/volumes/{}/revisions/thumbnails", seg(vol)))
+                    .json(json!({ "RevisionIDs": revision_ids, "Type": kind })),
+            )
+            .await?,
+        )?)
+    }
+
+    /// Deprecated: `POST /drive/volumes/{vol}/thumbnails` (≤ 30 thumbnail
+    /// IDs). Use [`DriveApi::revision_thumbnails`].
     pub async fn thumbnails(&self, vol: &str, ids: &[String]) -> Result<ThumbnailUrls> {
         Ok(serde_json::from_value(
             self.call(
@@ -1253,20 +1275,25 @@ impl DriveApi {
     }
 
     /// `POST /drive/volumes/{vol}/photos/duplicates`.
+    /// Sent in batches of at most 150 name hashes.
     pub async fn photo_duplicates(
         &self,
         vol: &str,
         name_hashes: &[String],
     ) -> Result<Vec<DuplicateHash>> {
-        field_or_default(
-            &self
-                .call(
-                    Request::post(format!("/drive/volumes/{}/photos/duplicates", seg(vol)))
-                        .json(json!({ "NameHashes": name_hashes })),
-                )
-                .await?,
-            "DuplicateHashes",
-        )
+        let mut out = Vec::new();
+        for chunk in name_hashes.chunks(crate::config::limits::drive::PHOTO_DUPLICATES_BATCH) {
+            out.extend(field_or_default::<Vec<DuplicateHash>>(
+                &self
+                    .call(
+                        Request::post(format!("/drive/volumes/{}/photos/duplicates", seg(vol)))
+                            .json(json!({ "NameHashes": chunk })),
+                    )
+                    .await?,
+                "DuplicateHashes",
+            )?);
+        }
+        Ok(out)
     }
 
     /// `PUT /drive/photos/volumes/{vol}/links/{link}/capture-time`.
@@ -1626,14 +1653,26 @@ impl DriveApi {
 
     /// `GET /drive/v2/volumes/{vol}/events/{event}`.
     pub async fn events(&self, vol: &str, event: &str) -> Result<VolumeEvents> {
-        Ok(serde_json::from_value(
-            self.call(Request::get(format!(
-                "/drive/v2/volumes/{}/events/{}",
-                seg(vol),
-                seg(event)
-            )))
-            .await?,
-        )?)
+        self.events_from(vol, event, None, None).await
+    }
+
+    /// [`DriveApi::events`] with `CalledFrom` (`Foreground`, `Background`,
+    /// `EncryptedSearch`) and `Trigger` (`Timer`, `Ping`, `User`, `Code`).
+    pub async fn events_from(
+        &self,
+        vol: &str,
+        event: &str,
+        called_from: Option<&str>,
+        trigger: Option<&str>,
+    ) -> Result<VolumeEvents> {
+        let mut req = Request::get(format!("/drive/v2/volumes/{}/events/{}", seg(vol), seg(event)));
+        if let Some(c) = called_from {
+            req = req.query("CalledFrom", c);
+        }
+        if let Some(t) = trigger {
+            req = req.query("Trigger", t);
+        }
+        Ok(serde_json::from_value(self.call(req).await?)?)
     }
 
     /// `GET /drive/volumes/{vol}/events/{event}` (previous format).
@@ -1917,7 +1956,8 @@ pub struct CreateFolder {
 #[serde(rename_all = "PascalCase")]
 pub struct Rename {
     pub name: String,
-    pub hash: String,
+    /// `null` for roots, like `OriginalHash`.
+    pub hash: Option<String>,
     pub name_signature_email: Option<String>,
     pub original_hash: Option<String>,
     #[serde(rename = "MIMEType", skip_serializing_if = "Option::is_none")]
@@ -2170,6 +2210,37 @@ pub struct ThumbnailUrls {
     pub thumbnails: Vec<ThumbnailUrl>,
     #[serde(deserialize_with = "crate::util::null_default")]
     pub errors: Vec<IdError>,
+}
+
+/// One revision thumbnail URL.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct RevisionThumbnailUrl {
+    #[serde(rename = "RevisionID")]
+    pub revision_id: String,
+    #[serde(rename = "BareURL")]
+    pub bare_url: String,
+    pub token: String,
+}
+
+/// One per-revision failure.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct RevisionError {
+    #[serde(rename = "RevisionID")]
+    pub revision_id: String,
+    pub error: String,
+    pub code: i64,
+}
+
+/// `POST /drive/volumes/{vol}/revisions/thumbnails` response.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct RevisionThumbnailUrls {
+    #[serde(deserialize_with = "crate::util::null_default")]
+    pub thumbnails: Vec<RevisionThumbnailUrl>,
+    #[serde(deserialize_with = "crate::util::null_default")]
+    pub errors: Vec<RevisionError>,
 }
 
 /// A pending invitation addressed to the user (listing).

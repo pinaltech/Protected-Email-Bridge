@@ -76,7 +76,7 @@ pub fn accept_payload(
         }
         Some(ok)
     };
-    let sig = crypto::armor_signature(&ring.first()?.sign_detached(&text)?)?;
+    let sig = crypto::armor_signature(&ring.signing_key()?.sign_detached(&text)?)?;
     Ok((sig, verified))
 }
 
@@ -165,7 +165,7 @@ impl CalendarClient {
         let ring = self.address_ring(&address.id)?;
         let sig = invite_signature(
             &keys.passphrase_session_key,
-            ring.first()?,
+            ring.signing_key()?,
             &self.ctx(context::SHARING_INVITE),
         )?;
         let body = invite_body(&address.id, &sig, &ok, &keys.passphrase_session_key)?;

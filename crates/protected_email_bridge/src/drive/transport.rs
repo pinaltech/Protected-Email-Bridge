@@ -370,6 +370,9 @@ impl Transport {
             "Language",
             self.cfg.language.clone().unwrap_or_else(|| "en".into()),
         );
+        if let Some(v) = self.cfg.sdk_version.as_deref().filter(|v| !v.is_empty()) {
+            req = req.header("x-pm-drive-sdk-version", v);
+        }
         if let Auth::Anonymous = auth {
             req = req.unauthenticated();
         }
@@ -386,8 +389,21 @@ impl Transport {
     }
 
     /// Send a metadata request with the retry profile and return its JSON
-    /// body (an empty object for empty bodies).
+    /// body (an empty object for empty bodies). The body is read inside the
+    /// retry boundary, so a connection reset mid-body is retried; JSON
+    /// errors are not.
     pub(crate) async fn send(&self, req: Request, auth: &Auth) -> Result<Value> {
+        self.send_with(req, auth, true).await
+    }
+
+    /// Send a non-idempotent request once: single-request small uploads
+    /// create and commit at once and MUST NOT be retried automatically
+    /// after a timeout, a connection loss or a 5xx (§20.3.4).
+    pub(crate) async fn send_once(&self, req: Request, auth: &Auth) -> Result<Value> {
+        self.send_with(req, auth, false).await
+    }
+
+    async fn send_with(&self, req: Request, auth: &Auth, retry: bool) -> Result<Value> {
         let req = self.prepare(req, auth);
         let mut attempt = 1;
         loop {
@@ -409,6 +425,10 @@ impl Transport {
                     let v: Value = raw.json()?;
                     check_drive_code(&v)?;
                     return Ok(v);
+                }
+                Err(e) if !retry => {
+                    let _ = self.verdict(&e, attempt);
+                    return Err(e);
                 }
                 Err(e) => match self.verdict(&e, attempt) {
                     Verdict::Retry(w) => {
@@ -476,13 +496,19 @@ impl Transport {
     async fn storage(
         &self,
         url: &str,
+        upload: bool,
         build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<Vec<u8>> {
         let client = self.storage_for(url)?;
         let mut attempt = 1;
         loop {
             self.check_breaker()?;
-            match self.storage_once(client, build(&client.http)).await {
+            let rb = build(&client.http);
+            let rb = match self.cfg.sdk_version.as_deref().filter(|v| !v.is_empty()) {
+                Some(v) => rb.header("x-pm-drive-sdk-version", v),
+                None => rb,
+            };
+            match self.storage_once(client, rb).await {
                 Ok(b) => {
                     self.note_success();
                     return Ok(b);
@@ -490,6 +516,9 @@ impl Transport {
                 // 404: expired or consumed token; the caller fetches a new
                 // URL (§20.3.5).
                 Err(e) if e.status() == Some(404) => return Err(e),
+                // A slow upload aborted by the storage server: the upload
+                // scheduler handles it (§20.12.6).
+                Err(e) if upload && is_server_timeout(&e) => return Err(e),
                 Err(e) => match self.verdict(&e, attempt) {
                     Verdict::Retry(w) => {
                         tokio::time::sleep(w).await;
@@ -503,7 +532,7 @@ impl Transport {
 
     /// `GET <BareURL>` with `pm-storage-token`: the raw encrypted block.
     pub async fn storage_get(&self, bare_url: &str, token: &str) -> Result<Vec<u8>> {
-        self.storage(bare_url, |http| {
+        self.storage(bare_url, false, |http| {
             http.get(bare_url).header("pm-storage-token", token)
         })
         .await
@@ -512,7 +541,7 @@ impl Transport {
     /// `POST <BareURL>` with `pm-storage-token` and one multipart part
     /// `Block` (file name `blob`).
     pub async fn storage_post(&self, bare_url: &str, token: &str, data: &[u8]) -> Result<()> {
-        self.storage(bare_url, |http| {
+        self.storage(bare_url, true, |http| {
             let part = reqwest::multipart::Part::bytes(data.to_vec()).file_name("blob");
             let form = reqwest::multipart::Form::new().part("Block", part);
             http.post(bare_url)
@@ -522,6 +551,16 @@ impl Transport {
         .await
         .map(|_| ())
     }
+}
+
+/// HTTP 408, 499 or 504 from a storage server: a slow upload it aborted.
+pub fn is_server_timeout(e: &Error) -> bool {
+    matches!(e.status(), Some(408 | 499 | 504))
+}
+
+/// A client-side request timeout.
+pub fn is_client_timeout(e: &Error) -> bool {
+    matches!(e, Error::Network(m) if m.contains("timed out") || m.contains("timeout") || m.contains("deadline"))
 }
 
 #[cfg(test)]

@@ -206,7 +206,7 @@ impl CalendarClient {
     ) -> Result<(CalendarKey, Passphrase)> {
         let ring = self.address_ring(address_id)?;
         let key = generate()?;
-        let data = setup_data(address_id, ring.first()?, &key)?;
+        let data = setup_data(address_id, ring.signing_key()?, &key)?;
         let out = api::post_keys(self.api(), cal, &data.to_json()).await?;
         self.invalidate(cal);
         Ok(out)
@@ -242,7 +242,7 @@ impl CalendarClient {
 
     /// Reset the keys of the given owned calendars (§19.6.5). The map may be
     /// empty when only shared or holiday calendars need cleaning. Callers
-    /// MUST have the user's explicit confirmation (§20 item 64).
+    /// MUST have the user's explicit confirmation (§22 item 64).
     pub async fn reset_keys(&self, owned: &[Calendar]) -> Result<Value> {
         let mut map = Map::new();
         for cal in owned {
@@ -259,7 +259,7 @@ impl CalendarClient {
                 .member_address(member)
                 .ok_or_else(|| Error::NotFound("member address".into()))?;
             let ring = self.address_ring(&address.id)?;
-            let data = setup_data(&address.id, ring.first()?, &generate()?)?;
+            let data = setup_data(&address.id, ring.signing_key()?, &generate()?)?;
             map.insert(cal.id.clone(), data.to_json());
         }
         let out = api::reset_keys(self.api(), &map).await?;

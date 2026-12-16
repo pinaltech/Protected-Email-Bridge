@@ -425,8 +425,10 @@ pub fn decrypt_content_key(packet_b64: &str, node: &UnlockedKey) -> Result<Sessi
     ring_of(node).decrypt_session_key(&b64_decode(packet_b64)?)
 }
 
-/// Verify `ContentKeyPacketSignature` with `keys`, over the session key,
-/// then (historical writer) over the key-packet octets.
+/// Verify `ContentKeyPacketSignature` with `keys` over the session-key
+/// octets, then over the binary `ContentKeyPacket` octets (older mobile
+/// uploads signed the packet, §20.6.8). When neither verifies, the result
+/// is that of the session-key verification.
 pub fn verify_content_key(
     keys: &[SignedPublicKey],
     sk: &SessionKey,

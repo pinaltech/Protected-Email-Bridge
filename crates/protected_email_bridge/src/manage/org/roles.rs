@@ -11,7 +11,9 @@ use crate::mobile::{field_or_default, get_json};
 
 /// The account resources and their actions.
 pub const ACCOUNT_PERMISSIONS: [(&str, &[&str]); 10] = [
-    ("user", &["create", "read", "update", "delete"]),
+    // `approve_password_reset`: restore access for a managed member who
+    // lost their password (§17.5.2).
+    ("user", &["create", "read", "update", "delete", "approve_password_reset"]),
     ("group", &["create", "read", "update", "delete"]),
     ("security_policy", &["create", "read", "update", "delete"]),
     ("data_retention", &["create", "read", "update", "delete"]),
@@ -58,8 +60,13 @@ impl Permissions {
 pub struct Role {
     #[serde(rename = "OrganizationRoleID")]
     pub id: String,
+    /// Empty for predefined roles.
     #[serde(rename = "OrganizationID", default, deserialize_with = "null_string")]
     pub organization_id: String,
+    /// `predefined` or `custom`; predefined roles cannot be edited or
+    /// deleted.
+    #[serde(rename = "Type", default, deserialize_with = "null_string")]
+    pub kind: String,
     #[serde(default, deserialize_with = "null_string")]
     pub name: String,
     #[serde(default, deserialize_with = "null_string")]
@@ -70,6 +77,154 @@ pub struct Role {
     pub create_time: i64,
     #[serde(default, deserialize_with = "flex_i64")]
     pub update_time: i64,
+}
+
+impl Role {
+    pub fn is_custom(&self) -> bool {
+        self.kind == "custom"
+    }
+}
+
+/// A role with its permissions and assignment counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RoleDetails {
+    #[serde(default)]
+    pub role: Role,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub assignment_user_count: i64,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub assignment_group_count: i64,
+    #[serde(default, deserialize_with = "crate::util::null_default")]
+    pub permissions: Vec<String>,
+}
+
+/// A holder of a role.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RoleHolder {
+    /// `user` or `group`.
+    #[serde(default, deserialize_with = "null_string")]
+    pub source: String,
+    #[serde(rename = "SourceID", default, deserialize_with = "null_string")]
+    pub source_id: String,
+    #[serde(default)]
+    pub source_display_name: Option<String>,
+    #[serde(default)]
+    pub source_email: Option<String>,
+    #[serde(default)]
+    pub source_group_member_count: Option<i64>,
+}
+
+/// Permission catalog flags (§D.10).
+pub mod catalog_flags {
+    /// Holders need organisation-key promotion.
+    pub const REQUIRES_ORG_KEY: i64 = 1;
+    /// Cannot be placed in a custom role.
+    pub const NOT_IN_CUSTOM_ROLE: i64 = 2;
+}
+
+/// A permission that may be granted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CatalogEntry {
+    #[serde(default, deserialize_with = "null_string")]
+    pub permission: String,
+    #[serde(default, deserialize_with = "flex_i64")]
+    pub permission_flags: i64,
+}
+
+impl CatalogEntry {
+    /// May be offered when building a custom role.
+    pub fn allowed_in_custom_role(&self) -> bool {
+        self.permission_flags & catalog_flags::NOT_IN_CUSTOM_ROLE == 0
+    }
+}
+
+/// The definition of a custom role.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CustomRole {
+    pub name: String,
+    pub description: Option<String>,
+    pub permissions: Vec<String>,
+}
+
+/// `GET /permissions/v1/roles/details` (paged from page 0).
+pub async fn role_details(api: &ApiClient) -> Result<Vec<RoleDetails>> {
+    crate::manage::fetch_paged(api, Request::get("/permissions/v1/roles/details"), "RoleDetails").await
+}
+
+/// `GET /permissions/v1/catalog`.
+pub async fn catalog(api: &ApiClient) -> Result<Vec<CatalogEntry>> {
+    field_or_default(&get_json(api, Request::get("/permissions/v1/catalog")).await?, "Catalog")
+}
+
+/// Reject permissions a custom role may not hold: those outside `catalog`
+/// and those with flag 2.
+fn check_custom(role: &CustomRole, catalog: &[CatalogEntry]) -> Result<()> {
+    for p in &role.permissions {
+        if !catalog.iter().any(|c| c.permission == *p && c.allowed_in_custom_role()) {
+            return Err(crate::error::Error::Invalid(format!("{p} cannot be placed in a custom role")));
+        }
+    }
+    Ok(())
+}
+
+/// `POST /permissions/v1/roles`: create a custom role. Its permissions are
+/// checked against the `catalog`.
+pub async fn create_role(api: &ApiClient, role: &CustomRole, catalog: &[CatalogEntry]) -> Result<Value> {
+    check_custom(role, catalog)?;
+    get_json(api, Request::post("/permissions/v1/roles").json(role)).await
+}
+
+/// `PUT /permissions/v1/roles/{roleID}`: replace a custom role's name,
+/// description and permission set.
+pub async fn update_role(api: &ApiClient, role_id: &str, role: &CustomRole, catalog: &[CatalogEntry]) -> Result<Value> {
+    check_custom(role, catalog)?;
+    get_json(api, Request::put(crate::util::api_path!("/permissions/v1/roles/{}", role_id)).json(role)).await
+}
+
+/// `DELETE /permissions/v1/roles/{roleID}`: its assignments end.
+pub async fn delete_role(api: &ApiClient, role_id: &str) -> Result<()> {
+    get_json(api, Request::delete(crate::util::api_path!("/permissions/v1/roles/{}", role_id)))
+        .await
+        .map(|_| ())
+}
+
+/// `GET /permissions/v1/roles/{roleID}/role-holders`, paged from page 0.
+/// The response key of the list is not documented: the first array among
+/// `RoleHolders`, `Holders` and `Items`, else the only array field, is read.
+pub async fn role_holders(api: &ApiClient, role_id: &str) -> Result<Vec<RoleHolder>> {
+    let base = Request::get(crate::util::api_path!("/permissions/v1/roles/{}/role-holders", role_id));
+    let size = crate::config::limits::manage::PAGE_SIZE;
+    let mut out = Vec::new();
+    for page in 0.. {
+        let v = get_json(api, base.clone().query("Page", page).query("PageSize", size)).await?;
+        let items = holder_list(&v);
+        let n = items.len();
+        out.extend(items.into_iter().filter_map(|h| serde_json::from_value(h).ok()));
+        let total = v.get("Total").and_then(Value::as_u64).map(|t| t as usize);
+        if n < size || total.is_some_and(|t| out.len() >= t) {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn holder_list(v: &Value) -> Vec<Value> {
+    let known = ["RoleHolders", "Holders", "Items"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_array));
+    let arrays: Vec<&Vec<Value>> = v
+        .as_object()
+        .map(|o| o.values().filter_map(Value::as_array).collect())
+        .unwrap_or_default();
+    match (known, arrays.as_slice()) {
+        (Some(a), _) => a.clone(),
+        (None, [only]) => (*only).clone(),
+        _ => Vec::new(),
+    }
 }
 
 /// Assignment.
@@ -186,6 +341,19 @@ mod tests {
         assert!(is_known_permission("account.user.create"));
         assert!(is_known_permission("account.activity_log.export"));
         assert!(!is_known_permission("account.activity_log.delete"));
+        assert!(is_known_permission("account.user.approve_password_reset"));
+        let cat = vec![
+            CatalogEntry { permission: "account.user.read".into(), permission_flags: 1 },
+            CatalogEntry { permission: "account.domain.read".into(), permission_flags: 2 },
+        ];
+        let ok = CustomRole { name: "R".into(), description: None, permissions: vec!["account.user.read".into()] };
+        assert!(check_custom(&ok, &cat).is_ok());
+        let bad = CustomRole { permissions: vec!["account.domain.read".into()], ..ok.clone() };
+        assert!(check_custom(&bad, &cat).is_err());
+        let h = |v: Value| holder_list(&v).len();
+        assert_eq!(h(json!({"Code": 1000, "RoleHolders": [{}, {}], "Total": 2})), 2);
+        assert_eq!(h(json!({"Code": 1000, "Whatever": [{}], "Total": 1})), 1);
+        assert_eq!(h(json!({"Code": 1000, "A": [{}], "B": [{}]})), 0);
         assert!(!is_known_permission("account.user"));
         assert!(!is_known_permission("pass.user.read"));
         let p = Permissions::new(&["account.domain.read".into(), "account.unknown.read".into(), "x".into()]);

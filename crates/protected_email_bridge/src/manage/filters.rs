@@ -329,7 +329,8 @@ pub fn build_tree(f: &SimpleFilter, version: i64, spam_env: &str) -> Value {
     let mut text = format!("/**\r\n * @type {kind}");
     for c in &f.conditions {
         let comparator = if c.kind.value == "attachments" {
-            "default".to_string()
+            let neg = split_comparator(&c.comparator.value).is_some_and(|(_, n)| n);
+            if neg { "!default" } else { "default" }.to_string()
         } else {
             let (pos, neg) = split_comparator(&c.comparator.value).unwrap_or(("contains", false));
             if neg {

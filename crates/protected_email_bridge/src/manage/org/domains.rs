@@ -80,6 +80,19 @@ pub struct Domain {
 }
 
 impl Domain {
+    /// A `Flags` entry (`mail-intent`, `sso-intent`, `dark-web-monitoring`,
+    /// `external-address`).
+    pub fn flag(&self, name: &str) -> bool {
+        self.flags.as_ref().and_then(|f| f.get(name)).and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// Addresses on the domain are external (type 5) rather than
+    /// custom-domain (type 3) addresses, for example on a domain used only
+    /// for single sign-on.
+    pub fn external_address(&self) -> bool {
+        self.flag("external-address")
+    }
+
     /// Every DNS check passed.
     pub fn fully_configured(&self) -> bool {
         self.verify_state == states::verify::GOOD
@@ -119,6 +132,25 @@ pub async fn create(api: &ApiClient, name: &str, allowed_for_mail: Option<bool>,
     field(&get_json(api, Request::post("/core/v4/domains").json(b)).await?, "Domain")
 }
 
+/// `PUT /core/v4/domains/{id}/flags` with `AllowedForExternalAddress`
+/// (and optionally the other flags).
+pub async fn set_flags(
+    api: &ApiClient,
+    id: &str,
+    allowed_for_mail: Option<bool>,
+    allowed_for_sso: Option<bool>,
+    allowed_for_external_address: Option<bool>,
+) -> Result<Domain> {
+    let mut b = flags_body(allowed_for_mail, allowed_for_sso);
+    if let Some(x) = allowed_for_external_address {
+        b["AllowedForExternalAddress"] = json!(x);
+    }
+    field(
+        &get_json(api, Request::put(crate::util::api_path!("/core/v4/domains/{}/flags", id)).json(b)).await?,
+        "Domain",
+    )
+}
+
 /// `PUT /core/v4/domains/{id}` (`flags_only`: `…/flags`).
 pub async fn update(
     api: &ApiClient,
@@ -156,6 +188,46 @@ pub async fn registrar(api: &ApiClient, id: &str) -> Result<Option<i64>> {
     Ok(v.get("RegistrarID").and_then(crate::mobile::wire::value_i64))
 }
 
+/// A DNS provider detected for a domain.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Provider {
+    /// A stable provider key.
+    #[serde(default, deserialize_with = "null_string")]
+    pub key: String,
+    #[serde(default, deserialize_with = "null_string")]
+    pub name: String,
+}
+
+/// The DNS records the Service currently sees for each check, to show what
+/// is wrong next to what is expected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DnsLookup {
+    #[serde(default)]
+    pub verify: Option<Vec<String>>,
+    #[serde(default)]
+    pub mx: Option<Vec<String>>,
+    #[serde(default)]
+    pub spf: Option<Vec<String>>,
+    #[serde(default)]
+    pub dmarc: Option<Vec<String>>,
+    /// By selector host.
+    #[serde(default)]
+    pub dkim: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    #[serde(default)]
+    pub registrar: Option<Provider>,
+    #[serde(default)]
+    pub zone_manager: Option<Provider>,
+}
+
+/// `GET /core/v4/domains/{id}/lookup`.
+pub async fn lookup(api: &ApiClient, id: &str) -> Result<DnsLookup> {
+    Ok(serde_json::from_value(
+        get_json(api, Request::get(crate::util::api_path!("/core/v4/domains/{}/lookup", id))).await?,
+    )?)
+}
+
 /// Service-hosted domains available for new addresses.
 pub async fn available(api: &ApiClient, kind: Option<&str>) -> Result<Vec<String>> {
     let mut r = Request::get("/core/v4/domains/available");
@@ -168,6 +240,118 @@ pub async fn available(api: &ApiClient, kind: Option<&str>) -> Result<Vec<String
 /// Premium short domains.
 pub async fn premium(api: &ApiClient) -> Result<Vec<String>> {
     field_or_default(&get_json(api, Request::get("/core/v4/domains/premium")).await?, "Domains")
+}
+
+/// The outcome of an address-type conversion on a domain.
+#[derive(Debug, Default)]
+pub struct DomainConversion {
+    /// Addresses converted, by ID.
+    pub converted: Vec<String>,
+    /// Addresses whose conversion failed.
+    pub failed: Vec<(String, crate::error::Error)>,
+    /// `AllowedForMail` was turned off (SSO-only conversion only).
+    pub mail_disabled: bool,
+}
+
+static CONVERTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Marks a domain conversion as running; a second one for the same domain
+/// is refused until the first ends.
+struct ConversionGuard(String);
+
+impl ConversionGuard {
+    fn take(domain_id: &str) -> Result<Self> {
+        let mut c = CONVERTING.lock().unwrap_or_else(|e| e.into_inner());
+        if c.iter().any(|d| d == domain_id) {
+            return Err(crate::error::Error::Invalid("a conversion of this domain is already running".into()));
+        }
+        c.push(domain_id.to_string());
+        Ok(Self(domain_id.to_string()))
+    }
+}
+
+impl Drop for ConversionGuard {
+    fn drop(&mut self) {
+        CONVERTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|d| *d != self.0);
+    }
+}
+
+fn on_domain(a: &Address, d: &Domain) -> bool {
+    a.email.rsplit_once('@').is_some_and(|(_, dom)| dom.eq_ignore_ascii_case(&d.domain_name))
+}
+
+async fn convert(
+    km: &crate::manage::keys::KeyManager,
+    domain: &Domain,
+    addresses: &[(Address, Vec<crate::manage::keys::AddressKey>)],
+    from: i64,
+    to: i64,
+) -> DomainConversion {
+    let mut out = DomainConversion::default();
+    for (a, keys) in addresses.iter().filter(|(a, _)| a.kind == from && on_domain(a, domain)) {
+        match crate::manage::addresses::set_type(km, a, to, keys).await {
+            Ok(()) => out.converted.push(a.id.clone()),
+            Err(e) => out.failed.push((a.id.clone(), e)),
+        }
+    }
+    out
+}
+
+/// Use a verified domain for single sign-on only (§D.5): set
+/// `AllowedForExternalAddress` unless `external-address` is already set (so
+/// that the conversion can be resumed), convert every custom-domain address
+/// on it to an external address, then turn `AllowedForMail` off.
+/// `addresses` are the administrator's own addresses and those of
+/// non-private members, with their active keys (unlocked through the
+/// organisation key, §D.2.4). Turning mail off fails while custom-domain
+/// addresses remain, for example of private members, whose own clients
+/// finish the conversion ([`finish_sso_only`]); `mail_disabled` then stays
+/// false. A conversion already running for the domain is refused.
+pub async fn convert_to_sso_only(
+    km: &crate::manage::keys::KeyManager,
+    domain: &Domain,
+    addresses: &[(Address, Vec<crate::manage::keys::AddressKey>)],
+) -> Result<DomainConversion> {
+    use crate::api::types::address_type::{CUSTOM, EXTERNAL};
+    let _guard = ConversionGuard::take(&domain.id)?;
+    let api = &km.m.api;
+    if !domain.external_address() {
+        set_flags(api, &domain.id, None, None, Some(true)).await?;
+    }
+    let mut out = convert(km, domain, addresses, CUSTOM, EXTERNAL).await;
+    out.mail_disabled = set_flags(api, &domain.id, Some(false), None, None).await.is_ok();
+    Ok(out)
+}
+
+/// The background step of an SSO-only conversion: on a domain with
+/// `external-address` set and no custom-domain address left, turn
+/// `AllowedForMail` off. Returns whether it was turned off.
+pub async fn finish_sso_only(api: &ApiClient, domain: &Domain) -> Result<bool> {
+    if !domain.external_address() {
+        return Ok(false);
+    }
+    let remaining = addresses(api, &domain.id).await?;
+    if remaining.iter().any(|a| a.kind == crate::api::types::address_type::CUSTOM) {
+        return Ok(false);
+    }
+    set_flags(api, &domain.id, Some(false), None, None).await?;
+    Ok(true)
+}
+
+/// The reverse conversion (§D.5): external addresses on a verified mail
+/// domain without `external-address` become custom-domain addresses again
+/// (key flags 4 and 8 cleared).
+pub async fn convert_to_custom(
+    km: &crate::manage::keys::KeyManager,
+    domain: &Domain,
+    addresses: &[(Address, Vec<crate::manage::keys::AddressKey>)],
+) -> Result<DomainConversion> {
+    use crate::api::types::address_type::{CUSTOM, EXTERNAL};
+    if domain.external_address() || domain.state != states::domain::VERIFIED {
+        return Err(crate::error::Error::Invalid("the domain is not a verified mail domain".into()));
+    }
+    let _guard = ConversionGuard::take(&domain.id)?;
+    Ok(convert(km, domain, addresses, EXTERNAL, CUSTOM).await)
 }
 
 #[cfg(test)]
@@ -183,5 +367,10 @@ mod tests {
         .unwrap();
         assert!(d.fully_configured());
         assert_eq!(d.extra["CheckTime"], 1);
+        assert!(d.flag("mail-intent") && !d.external_address());
+        let g = ConversionGuard::take("d").unwrap();
+        assert!(ConversionGuard::take("d").is_err());
+        drop(g);
+        assert!(ConversionGuard::take("d").is_ok());
     }
 }

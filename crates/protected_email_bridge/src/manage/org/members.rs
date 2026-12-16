@@ -402,6 +402,18 @@ pub async fn invite_existing(api: &ApiClient, email: &str, q: Quotas) -> Result<
     .await
 }
 
+/// `PUT /core/v4/members/{id}/addresses/order`: order a non-private
+/// member's addresses; the first becomes the member's default sender.
+pub async fn set_address_order(api: &ApiClient, member_id: &str, address_ids: &[String]) -> Result<()> {
+    get_json(
+        api,
+        Request::put(crate::util::api_path!("/core/v4/members/{}/addresses/order", member_id))
+            .json(json!({ "AddressIDs": address_ids })),
+    )
+    .await
+    .map(|_| ())
+}
+
 /// `PUT /core/v4/members/invitations/{memberID}`.
 pub async fn edit_invitation(api: &ApiClient, member_id: &str, max_space: i64, max_vpn: Option<i64>) -> Result<()> {
     let mut b = json!({ "MaxSpace": max_space });

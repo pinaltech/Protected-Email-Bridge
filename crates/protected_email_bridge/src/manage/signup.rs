@@ -271,6 +271,9 @@ pub struct SignupCompletion<'a> {
     pub display_name: Option<&'a str>,
     pub organization: Option<OrganizationSetup<'a>>,
     pub notation: &'a str,
+    /// Ask for an ephemeral session when the sign-up only hands a session
+    /// to another application (§17.19.12).
+    pub auth_options: super::session::AuthOptions,
 }
 
 /// The outcome of a completed sign-up.
@@ -295,7 +298,7 @@ pub async fn complete_signup<'a>(api: &'a ApiClient, c: &SignupCompletion<'a>) -
         Request::post("/auth/v4/info").unauthenticated().json(json!({"Username": c.username, "Intent": "Auto"})),
     )
     .await?;
-    let auth = signin::password_auth(api, c.username, c.password, &info, None).await?.auth;
+    let auth = signin::password_auth_with(api, c.username, c.password, &info, None, c.auth_options).await?.auth;
     // 2. Subscribe.
     if c.referral.is_none()
         && let Some(sub) = c.subscribe

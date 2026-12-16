@@ -1,6 +1,6 @@
 //! Public links (§19.16): creating links, rebuilding their URLs, purposes,
 //! and deleting them. A link URL is a bearer credential and MUST NOT be
-//! logged (§20 item 59).
+//! logged (§22 item 59).
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;

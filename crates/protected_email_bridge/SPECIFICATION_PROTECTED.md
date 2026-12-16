@@ -55,7 +55,8 @@ The document covers:
   optional AI writing assistance (§17),
   together with session extensions (claimed-address and single-sign-on
   completion, persisted session secrets, general session forks, challenge
-  iframes and third-party/partner authorisation), device-bound session
+  iframes and third-party/partner authorisation, ephemeral hand-off
+  sessions), sign-in approval from another session, device-bound session
   cryptography, delegated access through emergency and recovery contacts,
   organisation membership and joining links, billing, payment tokens, invoices
   and entitlements, referrals, the account entities of the core change log,
@@ -89,7 +90,18 @@ The document covers:
   password-protected public links with SRP access, anonymous editing and
   bookmarks; devices; the photo volume, de-duplication, tags, favourites and
   albums; document nodes; the per-volume change feed; settings, abuse
-  reporting and maintenance migrations (§20),
+  reporting and maintenance migrations, encrypted server-stored search
+  extracts and hybrid folder keys (§20),
+* the video-meeting client profile: meeting records and their link-derived
+  secrets (session key, metadata key, password escrow and SRP verifier),
+  instant, scheduled, recurring, personal and permanent meetings, the
+  link-scoped SRP grant and the join sequence, media access tokens, the
+  per-meeting continuous group key agreement and the derivation of media,
+  chat and whiteboard keys from its epochs, end-to-end encrypted media frames,
+  in-meeting data messages, chat attachments shared through file storage,
+  hosts, locking and the waiting room, the live-captions agent, meeting
+  expiry, the meeting change log and the calendar and booking integration
+  (§21),
 * optional organisation and business-account endpoints (Appendix D):
   organisation settings, member creation and management, member keys and
   acting as a member, administrator key access, member devices, custom
@@ -103,7 +115,8 @@ The document covers:
   password-manager item encoding, encryption and links, attendee tokens,
   calendar UIDs and public calendar links, and file-storage lookup hashes,
   content hashes, verification tokens, manifests, external-invitation
-  payloads and size rounding (Appendix E).
+  payloads and size rounding, and meeting links, meeting metadata
+  encryption and whiteboard envelopes (Appendix E).
 
 ## Table of Contents
 
@@ -127,12 +140,13 @@ The document covers:
 18. Password-Manager Client Profile
 19. Calendar Client Profile
 20. File-Storage Client Profile
-21. Security Considerations
-22. Appendix A — Message Fingerprint Algorithm
-23. Appendix B — Default Values and Limits
-24. Appendix C — Status and Error Code Tables
-25. Appendix D — Organisation and Business-Account Endpoints (Optional)
-26. Appendix E — Test Vectors
+21. Video-Meeting Client Profile
+22. Security Considerations
+23. Appendix A — Message Fingerprint Algorithm
+24. Appendix B — Default Values and Limits
+25. Appendix C — Status and Error Code Tables
+26. Appendix D — Organisation and Business-Account Endpoints (Optional)
+27. Appendix E — Test Vectors
 
 ---
 
@@ -193,6 +207,7 @@ described in RFC 2119 and RFC 8174.
 | **Device key** | A device-local OpenPGP key pair. Its public half is registered with the Service and used to encrypt push notifications to the device (§14.2). |
 | **Calendar Client** | An API client that implements the complete calendar profile of §19. Further terms are defined in §19.2. |
 | **File-Storage Client** | An API client that implements the file-storage profile of §20: encrypted files, folders, sharing, public links, devices and photos. Further terms are defined in §20.2. |
+| **Meeting Client** | An API client that implements the video-meeting profile of §21: encrypted meeting records, joining meetings, group-keyed media and in-meeting messages. Further terms are defined in §21.2. |
 | **Mobile Client** | A mobile mail application that keeps a local replica of contacts and reads calendar data (§15), and keeps a local replica of mail (§16). Further terms specific to these profiles are defined in §15.2 and §16.2. |
 | **LE(x)** | The fixed-length little-endian byte encoding of integer *x*. |
 | **B64** | Standard Base64 (RFC 4648 §4) with padding, unless stated otherwise. |
@@ -243,6 +258,8 @@ not reproduce their values.
 | `CALENDAR_PUBLIC_LINK_BASE_URL` | Absolute HTTPS base URL under which public calendar feeds are served (§19.16.2). |
 | `BOOKING_PAGE_BASE_URL` | Absolute HTTPS base URL of the public booking pages (§19.22.1). |
 | `BOOKING_CONFERENCE_FLAG_KEY` | The JSON key, in the encrypted booking-page content, of the boolean that asks for a generated conference link (§19.22.2). |
+| `CALENDAR_CONF_SEPARATOR` | Fixed delimiter line separating user-written event descriptions from generated video-conferencing invitation blocks (§19.23). |
+| `CONTACT_UID_PREFIX` | Prefix prepended to the generated UUID when synthesising a missing vCard `UID` on contact creation (§17.17). |
 | `SIG_CONTEXT_NOTATION` | The OpenPGP notation name that carries a signature context (§17.6.3). |
 | `TOTP_ISSUER` | The issuer label placed in TOTP enrolment URIs (§17.4.3). |
 | `SIEVE_SPAM_ENV` | The Sieve `environment` item name through which the Service exposes its spam threshold to filters (§17.11.3). |
@@ -269,6 +286,13 @@ not reproduce their values.
 | `API_ACCEPT_MEDIA_TYPE` | OPTIONAL vendor media type sent in the `Accept` header of file-storage requests (§20.3.1). |
 | `DOC_MEDIA_TYPE`, `SHEET_MEDIA_TYPE` | Media types of collaborative document and spreadsheet nodes (§20.19). |
 | `EMPTY_FOLDER_PLACEHOLDER_NAME` | File name of the zero-length placeholder some clients create to preserve empty folders (§20.12.12). |
+| `MEET_APP_BASE_URL` | Absolute HTTPS origin of the meeting application; meeting links are built on it (§21.5). |
+| `MEET_INFO_METADATA_KEY` | HKDF info string that derives the meeting metadata key from the meeting session key (§21.6.3). |
+| `MEET_AAD_METADATA`, `MEET_AAD_DISPLAY_NAME` | AES-GCM associated-data strings for encrypted meeting names and participant display names (§21.6.3). |
+| `MEET_CTX_PASSWORD` | Signature-context value (§17.6.3) of the escrowed meeting password (§21.6.4). |
+| `PROP_HOSTED_CALENDAR_FLAG` | The JSON property name of the IntBool on a meeting that says it was created for an event of the Service's own calendar (§21.3.1, §21.7.1). |
+| `MEET_CHAT_FOLDER_PATH` | The two-level folder path, under the user's file-storage root, where chat attachments are uploaded (§21.12). |
+| `MEET_DEEP_LINK_SCHEME` | OPTIONAL URI scheme registered by desktop meeting clients to open meeting links (`<scheme>://<host><path><query><fragment>`, §21.5). |
 
 ### 3.2 Local Artifacts
 
@@ -321,6 +345,7 @@ but MUST use them consistently. Recommended neutral names are shown.
 | `x-enforce-unauthsession` | Creating an anonymous session from a browser (§17.19.11) | `true`. |
 | `x-pm-locale` | Every request, where the account locale is known (§16.3.9) | The locale chosen in the account settings. |
 | `x-pm-product` | Subscription and product purchase requests (§17.24.6) | Product identifier string for checkout attribution. |
+| `x-pm-drive-sdk-version` | File-storage SDK metadata and storage requests (§20.3.1) | SDK runtime identifier and version (e.g., `js@<ver>`, `dotnet@<ver>`). |
 | `X-PM-Payment-Info-Token` | Username availability checks during paid sign-up (§16.4.8, §17.28.7) | Opaque payment-info token. |
 | `x-lumo-resume-token` | Resumable AI completion requests and job control (§17.18.6) | Opaque resumption token for a server-side completion job. |
 | `Priority` | Metrics submission (§8.12) | `u=6`. |
@@ -865,6 +890,7 @@ types 4, 3 and 1.
 | `9` | Outbox | no |
 | `10` | Starred | yes |
 | `12` | All Scheduled | yes (as `Scheduled`, hidden when empty) |
+| `40` | Soft Deleted | no (messages held under organisation retention policies; unmodifiable) |
 
 A Label is **wanted** if it has type 1 or 3, or if it has type 4 and its ID is
 in the "yes" rows above. Only wanted labels become Mailboxes, and only wanted
@@ -920,7 +946,7 @@ that field, in order. Any other value type is an error.
 | 3 | End-to-end | | 18 | Signed |
 | 4 | Auto | | 19 | Unsubscribed |
 | 5 | Replied | | 20 | Scheduled send |
-| 6 | Replied-all | | 21 | Alias |
+| 6 | Replied-all | | 21 | Alias (Gateway) / Unsubscribable (web mail) |
 | 7 | Forwarded | | 23 | DMARC pass |
 | 8 | Auto-replied | | 24 | SPF fail |
 | 9 | Imported | | 25 | DKIM fail |
@@ -928,8 +954,8 @@ that field, in order. Any other value type is an error.
 | 11 | Receipt sent | | 27 | Ham (manual) |
 | 12 | Notified | | 28 | Spam (auto) |
 | 13 | Touched | | 29 | Spam (manual) |
-| | | | 30 | Phishing (auto) |
-| | | | 31 | Phishing (manual) |
+| 38 | Expiring by retention rule | | 30 | Phishing (auto) |
+| 40 | Third-party registration | | 31 | Phishing (manual) |
 
 Derived predicates:
 
@@ -951,12 +977,14 @@ Derived predicates:
 **Contact**: `ID`, `Name`, `UID`, `Size`, `CreateTime`, `ModifyTime`,
 `ContactEmails []ContactEmail`, `LabelIDs`, `Cards []Card`.
 
-**Card**: `Type I`, `Data S`, `Signature S`.
+**Card**: `Type I`, `Data S`, `Signature S or null`.
 
 The Mobile Client profile reads further ContactEmail fields and specifies the
-full card lifecycle in §15.4.
+card decryption lifecycle in §15.4; full contact creation, editing, pinning,
+import and export are specified in §17.17.
 
-`Type` is a bitmask: 0 = clear, bit 0 (1) = encrypted, bit 1 (2) = signed.
+`Type` is a bitmask: 0 = clear (`Signature` is `null`), bit 0 (1) = encrypted
+(`Signature` is `null`), bit 1 (2) = signed, 3 = encrypted and signed.
 For an encrypted card, `Data` is an armored OpenPGP message; decrypt it with
 the User key ring. For a signed card, `Signature` is an armored detached
 signature over the vCard text; verify it with the User key ring.
@@ -968,10 +996,11 @@ whose value equals the recipient address. Recognised properties in that group:
 | Property | Values | Meaning |
 |---|---|---|
 | `X-PM-SCHEME` | `pgp-mime` \| `pgp-inline` | Preferred PGP scheme. |
-| `X-PM-MIMETYPE` | `text/plain` \| `text/html` \| … | Preferred body format. |
+| `X-PM-MIMETYPE` | `text/plain` | Preferred body format. Absent or empty selects the account default (`MailSettings.DraftMIMEType`); `text/html` is not emitted. |
 | `X-PM-SIGN` | `true` \| `false` | Sign messages to this contact. |
 | `X-PM-ENCRYPT` | `true` \| `false` | Encrypt messages to this contact. |
 | `X-PM-ENCRYPT-UNTRUSTED` | `true` \| `false` | Encrypt with server-discovered (WKD) keys. Default **true** when absent. |
+| `X-PM-TLS` | `true` \| `false` | Opportunistic TLS preference for external delivery. |
 | `KEY` | `data:…;base64,<B64>` | A pinned public key. Everything after the first comma is B64 of a binary (unarmored) key. May repeat. |
 
 The Gateway reads preferences **only from the signed card** (type 2). If the
@@ -1084,7 +1113,7 @@ ones require the authenticated headers of §4.2.
 | GET | `/auth/v4/sessions/forks/{selector}` | Collect a forked session | 16.4.5, 16.4.6 |
 | GET | `/auth/v4/sessions/uuid` | Stable session identifier | 16.4.6 |
 | GET | `/auth/v4/sessions/forks/code/{userCode}` | Location of the device that displayed a user code | 17.19.7 |
-| POST | `/core/v4/auth/cookies` | Exchange tokens for session cookies | 17.19.11 |
+| POST | `/auth/v4/cookies` (alias `/core/v4/auth/cookies`) | Exchange tokens for session cookies | 17.19.11 |
 | POST | `/auth/refresh` | Refresh (cookie or token transport) | 17.19.11 |
 | GET | `/auth/v4/password-policies` | Password rules | 16.4.8 |
 | POST | `/core/v4/keys/setup` | First-login key setup | 16.4.3 |
@@ -1161,6 +1190,7 @@ ones require the authenticated headers of §4.2.
 | various | `/mail/v4/forwardings…` | Forwarding | 17.12 |
 | various | `/mail/v4/messages/batch…`, `/expire`, `/{id}/force_send`, `/{id}/receipt`, `/{id}/unsubscribe` | Message operations | 17.13 |
 | various | `/mail/v4/newsletter-subscriptions…`, `/mail/v4/smtptokens…` | Subscriptions, SMTP tokens | 17.14, 17.15 |
+| various | `/contacts/v4/contacts…`, `/contacts/v4/contacts/emails…` | Full contact create, update, labelling, import, export, delete | 17.17 |
 | GET, POST | `/mail/v4/eo/…` | Password-protected message access | 17.16 |
 | various | `/core/v4/auth…` (aliases), `/auth/v4/jwt`, `/auth/v4/sessions/local…`, `/auth/v4/sessions/forks/code/{code}`, `/auth/v4/sessions/payload`, `/oauth/v1/…`, `/core/v4/users/disable/{jwt}` | Session extensions | 17.19 |
 | various | `/auth/v4/devices/{id}`, `/auth/v4/recovery/devices…` | Device-bound sessions | 17.20 |
@@ -1183,6 +1213,9 @@ ones require the authenticated headers of §4.2.
 | various | `/drive/volumes…`, `/drive/v2/volumes…`, `/drive/shares…`, `/drive/v2/shares…`, `/drive/blocks`, `/drive/devices…`, `/drive/photos…`, `/drive/me/…`, `/drive/entitlements`, `/drive/report/…`, `/drive/migrations/…`, `/drive/health/…` | File storage: volumes, shares, nodes, revisions, blocks, sharing, devices, photos, events, settings | 20.5 |
 | various | `/drive/urls/{token}…`, `/drive/v2/urls/{token}/bookmark`, `/drive/v2/shared-bookmarks`, `/drive/unauth/…` | File-storage public links, bookmarks and link sessions | 20.5.8, 20.5.9, 20.5.13 |
 | various | `/docs/volumes/{vol}/documents/{link}/…`, `/docs/urls/{token}/documents/{link}/…`, `/docs/recent` | Document-collaboration content (informative) | 20.19 |
+| various | `/drive/search/…` | Encrypted file-storage search extracts | 20.26 |
+| various | `/meet/v1/meetings…`, `/meet/v1/meetings/links/{linkName}…`, `/meet/v1/user-settings…`, `/meet/v1/events…` | Video meetings | 21.4 |
+| various | `/account/v1/session-verifications…` | Approving sign-ins from another session | 17.28.3 |
 
 ### 8.2 Users and Addresses
 
@@ -1638,8 +1671,14 @@ The persisted-state key SHOULD be held in the OS credential store.
   KeyUsage = keyEncipherment | digitalSignature | certSign;
   ExtKeyUsage = serverAuth, clientAuth; validity 20 years.
   It MUST be regenerated if it expires within 31 days.
-* TLS parameters: minimum protocol version **TLS 1.2**. The server does not
-  request client certificates. The same TLS configuration applies to the
+* TLS parameters: minimum protocol version **TLS 1.2**. The server accepts
+  connections without a client certificate, while verifying a client
+  certificate if one is presented (causing a TLS `CertificateRequest` to be
+  sent during the handshake). The `certificate_authorities` list of that
+  request contains exactly the Gateway's own self-signed certificate (above),
+  never the platform's trust store, so it is never empty and no mail client
+  holds a matching identity; clients therefore answer with an empty
+  certificate and no certificate picker is shown. The same TLS configuration applies to the
   IMAP and SMTP listeners, for both implicit TLS and STARTTLS.
 
 ### 11.2 Greeting and Capabilities
@@ -1944,24 +1983,25 @@ followed by the decrypted body.
 
 #### 11.8.5 Build Failure Placeholder
 
-If building or parsing fails entirely, the message is still exposed in its
-Mailboxes, as the following literal:
+If building or parsing fails entirely, the message ID MUST be recorded as
+**failed**; a later successful build (for example, from an update event) MUST
+clear that record. An implementation MAY either omit the unbuildable message
+from IMAP (the reference Gateway records the failure and drops the update
+during both initial synchronisation and live event processing) or expose a
+placeholder literal of the form:
 
 ```
-Date: <Time as RFC 1123Z>
+Date: <Time as RFC 822 ("DD Mon YY HH:MM TZ")>
 Subject: Message failed to build
 Content-Type: text/plain
 Content-Transfer-Encoding: base64
 
 <base64, wrapped at 76 columns, of:>
 Failed to build message: 
-Subject:   <Subject>
-Error:     <error text>
+Subject:   <HTML-escaped Subject>
+Error:     <HTML-escaped error text>
 MessageID: <ID>
 ```
-
-The message ID MUST be recorded as **failed**. A later successful build (for
-example, from an update event) MUST clear that record.
 
 ### 11.9 Flag Semantics
 
@@ -2013,7 +2053,10 @@ Messages in `RECOVERY_MAILBOX` never trigger Service calls.
   2. Let *expunge-source* = (the source is a user label, type 1) **or** (the
      target is a folder or system label, types 3 or 4).
   3. If *expunge-source* is true: unlabel the messages from the source label,
-     and expunge them from the source Mailbox in IMAP.
+     and expunge them from the source Mailbox in IMAP. When server-side
+     exclusive-folder moves are enabled by feature configuration, the unlabel
+     call is omitted when the source is a folder or system mailbox (types 3
+     or 4) and sent only for user labels (type 1).
   4. Otherwise the messages stay in the source Mailbox. This happens when
      moving from a folder to a user label: IMAP MOVE then behaves like COPY.
 * Moving out of `RECOVERY_MAILBOX` re-imports the messages and removes them
@@ -2027,7 +2070,9 @@ The messages flagged `\Deleted` in the selected Mailbox (restricted to the
 given UID set for `UID EXPUNGE`) are removed from that Mailbox:
 
 1. Refused for All Mail and Scheduled.
-2. Unlabel the messages from the Mailbox's label.
+2. Unlabel the messages from the Mailbox's label (when folder unlabelling is
+   disabled by feature configuration, this call is sent only for user labels,
+   type 1).
 3. If the Mailbox is **Trash** (`3`) or **Drafts** (`8`):
    1. Fetch the metadata of the affected messages in chunks of ≤ 150
       (`ID` filter, §8.6).
@@ -2226,8 +2271,8 @@ user-requested repair.
       chunk, if the previous chunk hit any 429/5xx, concurrency resets to 2;
       otherwise it doubles, capped at the maximum.
    4. Each request uses the back-off of §4.6.
-7. **Build.** Decrypt and build each literal (§11.8). Build failures produce
-   placeholders (§11.8.5) and are recorded as failed.
+7. **Build.** Decrypt and build each literal (§11.8). Build failures are
+   recorded as failed and handled per §11.8.5.
 8. **Apply.**
    * Combined mode: all messages go to the single IMAP set.
    * Split mode: each message goes to the set of its `AddressID`.
@@ -3467,25 +3512,35 @@ dependency order.
 
 #### 15.3.8 Contacts Domain Processing
 
+In addition to `Contacts` and `Labels`, `GET /contacts/v6/events/{id}` MAY
+carry a `ContactEmails` collection (`[{"ID", "Action"}]`) reporting changes to
+individual contact email entries.
+
 1. **Fetch phase.** Run the following requests concurrently:
    * for every `Contacts` entry whose action is neither delete nor
      update-flags, and which is not already in the per-event cache:
      `GET /contacts/v4/contacts/{ID}` (full contact, §15.4.2). HTTP 422 with
      code **2501** means the contact no longer exists. It is skipped with a
      warning, not an error.
+   * for every `ContactEmails` entry whose action is not delete (where the
+     client tracks contact emails separately):
+     `GET /contacts/v4/contacts/emails/{ID}` (§17.17); on error, fall back to
+     a full `GET /contacts/v4/contacts/emails` listing.
    * for the `Labels` entries whose action is not delete: fetch the contact
      groups with `POST /core/v4/labels/by-ids`, in chunks of at most **50**
      IDs per request.
 
    If any request failed, fail with the first error.
 2. **Apply phase.** In one transaction, **contact groups first**, then
-   contacts:
+   contacts (and contact emails, if tracked independently):
    * Contact group: delete → remove the local group and its links;
      create, update or update-flags → upsert the fetched group. A missing
      fetched group is logged and skipped.
    * Contact: delete → remove the local contact with its emails, cards and
      group links; create or update → upsert the full contact (§15.4.3,
      *Upsert rule*); update-flags → no effect.
+   * Contact email (when tracked): delete → remove the email entry; create or
+     update → upsert the fetched `ContactEmail`.
 3. Rebase pending local contact actions (§15.3.5).
 
 #### 15.3.9 Mail Domain Envelope (informative)
@@ -3678,9 +3733,13 @@ cards as follows, using the **primary** User key:
   operation.
 
 Conventionally, identity and crypto-preference properties (`FN`, `UID`,
-`EMAIL`, `KEY`, `X-PM-*`) live in the signed card, and private properties
-(`TEL`, `ADR`, `NOTE`, `BDAY` and so on) live in the encrypted and signed card.
-A receiver MUST NOT rely on this split and MUST apply §15.4.6.
+`EMAIL`, `KEY`, `X-PM-*`) live in the signed card (type 2), clear-text
+`CATEGORIES` live in an optional clear card (type 0), and private properties
+(`TEL`, `ADR`, `NOTE`, `BDAY` and so on) live in the encrypted and signed card
+(type 3); the exact card-splitting and normalisation rules for writers are
+specified in §17.17. A receiver MUST NOT rely on this split and MUST apply
+§15.4.6. When decrypting legacy type-1 or type-3 cards, full clients strip any
+stray `UID:` line inside the encrypted payload before merging.
 
 #### 15.4.6 vCard Parsing and Merging
 
@@ -4879,15 +4938,15 @@ these states:
 1. After authentication, if the installation already has a device ID, device
    token and device secret for this user, associate the new session with the
    device (`…/associate`), decrypt `EncryptedSecret` with the device secret
-   and use the result as the key password.
+   and use the result as the salted key passphrase (§6.2).
 2. Otherwise create a device (`POST /auth/v4/devices`), generate a new device
    secret and keep it locally. Activation then happens through one of:
-   * another active device of the user (state 2), which encrypts the key
-     password to the new device and calls `POST /auth/v4/devices/{id}`;
+   * another active device of the user (state 2), which encrypts the salted
+     key passphrase to the new device and calls `POST /auth/v4/devices/{id}`;
    * an administrator (state 3, after `…/admin`), see Appendix D.4;
    * the user entering a backup password, after which the client itself
-     encrypts the key password with the device secret and calls
-     `POST /auth/v4/devices/{id}`.
+     derives the salted key passphrase, encrypts it with the device secret
+     and calls `POST /auth/v4/devices/{id}`.
 
    The device secret, activation token, confirmation code and encrypted
    secret are specified in §17.20.
@@ -4950,8 +5009,10 @@ The response is either the SRP challenge of §5.1.1 or, for an SSO account,
 #### 16.4.15 Adding and Updating User Keys
 
 * **Add a user key:** `POST /core/v4/keys/user` with
-  `{"PrivateKey": "<armored, protected with the current salted key passphrase>", "Primary": 0|1}`
-  → `{"Code": 1000, "KeyID": "<id>"}`.
+  `{"PrivateKey": "<armored, protected with the current salted key passphrase>", "Primary": 0|1, "PersistPasswordScope"?: bool}`
+  → `{"Code": 1000, "KeyID": "<id>"}`. `PersistPasswordScope` keeps the
+  `password` scope (§17.3.2) after the call, for a follow-up call that needs
+  it (for example re-encrypting the recovery phrase, §17.6.2).
 * **Replace a user key's private part** (for example to re-protect it):
   `PUT /core/v4/keys/user/{keyID}` with
   `{"PrivateKey": "<armored>", "AddressKeyFingerprints": ["<hex>", ...], "SignedKeyLists": {"<addressID>": {"Data", "Signature"}}}`.
@@ -4999,6 +5060,7 @@ both.
 | `24` | Category: Primary (default) | |
 | `25` | Category: Newsletters | |
 | `26` | Category: Transactions | |
+| `40` | Soft Deleted | Messages held under organisation retention policies; unmodifiable, excluded from all other folders. |
 
 * **Exclusive locations:** `0`, `3`, `4`, `6`, `7`, `8`, `9`, `12`, `16`,
   and every label of type 3.
@@ -5023,11 +5085,15 @@ both.
 | `Size` | I | Octets. |
 | `Order` | I | Tie-breaker for equal times; higher is newer. |
 | `ExpirationTime` | I | Unix seconds; 0 = none. |
-| `DisplaySnoozedReminder` | B | Set when the conversation returned from snooze; cleared by marking it read. |
+| `DisplaySnoozedReminder` | boolean | Set when the conversation returned from snooze; cleared by marking it read. |
 | `Labels` | []ConversationLabel | One entry per label present on any message. |
 | `AttachmentInfo` | object | MIME type → `{"attachment": I, "inline": I}`. |
 | `AttachmentsMetadata` | []AttachmentMetadata | Previews of non-inline attachments. |
-| `ContextTime` | I | Only in filtered listings (§16.7.6). |
+| `Time` | I | Optional. Latest message timestamp. |
+| `ContextTime`, `ContextNumUnread`, `ContextNumMessages`, `ContextNumAttachments`, `ContextExpirationTime` | I | Optional. Contextual values in filtered listings (§16.7.6); omitted on single-conversation retrieval. |
+| `CategoryID` | S | Optional. Active category label ID (`20`–`22`, `24`–`26`). |
+| `ExpiringByRetention` | boolean | Optional. Set when expiring under an organisation retention rule. |
+| `IsThirdPartyRegistration` | boolean | Optional. Set when classified as a third-party registration message. |
 
 **ConversationLabel**: `ID S`, `ContextNumMessages I`, `ContextNumUnread I`,
 `ContextNumAttachments I`, `ContextSize I`, `ContextTime I`,
@@ -5051,7 +5117,7 @@ In addition to §7.4, MessageMetadata carries:
 | `AttachmentsMetadata` | []AttachmentMetadata | |
 | `AttachmentInfo` | object | Optional. MIME type → `{"attachment"?: I, "inline"?: I}`. |
 | `CategoryID` | S | Optional. Category label ID (`20`–`26`). |
-| `DisplaySnoozedReminder` | B | Optional. Set when returned from snooze. |
+| `DisplaySnoozedReminder` | boolean | Optional. Set when returned from snooze. |
 | `NewsletterSubscriptionID` | S | Optional. Associated newsletter subscription ID (§17.14). |
 | `Sender` | Sender | See below. |
 | `ToList`, `CCList`, `BCCList` | []Recipient | See below. |
@@ -5078,14 +5144,19 @@ recipient was added through a group).
 | 35 | Auto-forwardee | The message was auto-forwarded to this account. |
 | 36 | Password-protected reply | A reply received through a password-protected message. |
 | 37 | Display snooze reminder | |
+| 38 | Expiring by retention rule | Message is scheduled to expire under an organisation retention policy (§17.18.2). |
+| 40 | Third-party registration | Message classified as a third-party sign-up, verification or OTP. |
 
-`Flags` is a 64-bit unsigned integer. Bit 21 MUST be ignored by this profile.
+`Flags` is a 64-bit unsigned integer. Bit 21 MUST be ignored by the Mobile
+Client profile (web clients interpret bit 21 as "unsubscribable"; the Gateway
+interprets it as "alias", §7.4).
 
 #### 16.5.4 Message Body (Extensions)
 
 The full message (§7.4) additionally carries `ReplyTo` (a Sender, the
 primary reply address), `ReplyTos` ([]Sender), and optional draft/EO fields
-`Password` (S), `PasswordHint` (S), `RightToLeft` (B), and `EORecipient` (S).
+`Password` (S), `PasswordHint` (S), `RightToLeft` (B), and `EORecipient` (a
+`Recipient` object).
 `ParsedHeaders` values are strings or arrays of strings. `MIMEType` MAY also be
 `multipart/related`, `message/rfc822`, `application/json` or `application/pdf`;
 values other than `text/plain`, `text/html` and `multipart/mixed` are treated as
@@ -5147,7 +5218,7 @@ nullable).
 | `ShowImages` | I | 2 | Legacy form of the above: 0 none, 1 remote, 2 embedded, 3 both. |
 | `ViewMode` | I | 0 | 0 = conversations, 1 = messages; selects conversation or message listings (§16.7.3, §16.7.6). |
 | `AlmostAllMail` | I | 1 | §16.5.1. |
-| `NextMessageOnMove` | I | 0 | 0 disabled (explicit), 1 disabled (implicit), 2 enabled. Nullable. Updated with §16.6.9. |
+| `NextMessageOnMove` | I | 0 | 0 disabled (explicit), 1 default (interpreted as disabled implicitly on mobile and enabled by default on web), 2 enabled (explicit). Nullable. Updated with §16.6.9. |
 | `MailCategoryView` | boolean | false | Category classification enabled. Updated with §16.6.9. |
 | `MailCategoryViewCountersEnabled` | boolean | | Category counters enabled. Updated with §17.10. |
 | `ByoeNewMessageReminder` | boolean | | Reminder flag for bring-your-own-email accounts. Updated with §17.10. |
@@ -5319,7 +5390,7 @@ Message bulk actions use `"IDs"` with at most **150** IDs per request (§4.9).
 | `PUT /mail/v4/messages/mark/unsubscribed` | `{"IDs"}` | — | Records that the user unsubscribed (sets flag 19). |
 | `POST /mail/v4/messages/{id}/relabel` | `{"LabelIDs": [...]}` | `{"Message": MessageMetadata}` | Replaces the label set. |
 | `DELETE /mail/v4/messages/empty?LabelID=<id>[&AddressID=<id>]` | — | — | Empties a label (Trash, Spam, Drafts or a user folder/label) asynchronously (§16.8.7); optional `AddressID` scopes the operation to one address. |
-| `POST /core/v4/reports/phishing` | `{"MessageID", "MIMEType", "Body"}` | — | Reports phishing. `Body` is the **decrypted** message body (§21, item 23). |
+| `POST /core/v4/reports/phishing` | `{"MessageID", "MIMEType", "Body"}` | — | Reports phishing. `Body` is the **decrypted** message body (§22, item 23). |
 
 `SpamAction` = 1 on a move to Spam asks the Service to also perform a
 one-click unsubscribe when the message supports it.
@@ -5444,16 +5515,18 @@ Absent optional fields are omitted. Response:
 | `BodyKeyPacket` | B64 PKESK (or SKESK for EO) of the body session key. |
 | `AttachmentKeyPackets` | Per attachment: B64 key packet for this recipient. |
 | `AttachmentEncSignatures` | Per attachment: B64 encrypted detached signature for this recipient. |
-| `Signature` | 0 = no attachment signatures, 1 = attachment signatures provided. |
+| `Signature` | 0 = no attachment signatures, 1 = attachment signatures provided; omitted for scheme 16 (PGP/MIME), where attachments and signatures live inside the MIME body. |
 | `Token`, `EncToken`, `Auth`, `PasswordHint` | EO only (§16.10.6). `Auth` = `{"Version", "ModulusID", "Salt", "Verifier"}`. |
 
 Per-attachment collections are objects keyed by attachment ID for a draft
-send, and arrays in attachment order for a direct send (§15.6.15).
+send, and arrays in attachment order for a direct send (§15.6.15). On direct
+send, `AttachmentKeys` appears inside each `Package` as an array (web clients
+MAY additionally pass a top-level map).
 
 **Direct send:** `POST /mail/v4/messages/send/direct` (§15.6.15):
 `{"Message": {"Subject", "Sender", "ToList", "CCList"?, "BCCList"?, "MIMEType"?, "Flags"?, "Body", "Attachments": [{"Filename", "MIMEType", "Contents": B64}]}, "ParentID"?, "Action"?, "Packages", "AutoSaveContacts", "AttachmentKeys"?, "ExpirationTime"?, "ExpiresIn"?}`.
 `Action` takes the same values as §8.8 (`0` reply, `1` reply-all, `2` forward,
-`3` auto-response, `4` read-receipt); `ParentID` and `Action` MAY be `null` or
+3 auto-response, 4 read-receipt); `ParentID` and `Action` MAY be `null` or
 omitted when unused. Each attachment's `Contents` is the encrypted data packet
 followed by its key packets and, if present, its binary detached signature.
 Response: `{"Sent": Message}`.
@@ -5466,7 +5539,7 @@ Response: `{"Sent": Message}`.
 | Method & path | Body | Response |
 |---|---|---|
 | `PUT /mail/v4/settings/mobilesettings` | `{"ListToolbar": [actions], "MessageToolbar": [actions], "ConversationToolbar": [actions]}` | `{"Code"}` |
-| `PUT /mail/v4/settings/next-message-on-move` | `{"NextMessageOnMove": 0\|1}` | `{"Code", "MailSettings"}` |
+| `PUT /mail/v4/settings/next-message-on-move` | `{"NextMessageOnMove": 0\|1}` | `{"Code", "MailSettings"}`. The request value is a boolean: 1 = enable, 0 = disable; every reference client (web and mobile) sends only 0 or 1. The three-valued encoding (0 disabled, 1 default, 2 enabled) applies only to the value **read** from mail settings; after a successful request a client records the setting as explicitly enabled (2) or explicitly disabled (0). A client MUST NOT send 2. |
 | `PUT /mail/v4/settings/mail-category-view` | `{"MailCategoryView": true\|false}` | `{"Code", "MailSettings"}` |
 
 #### 16.6.10 Incoming Defaults
@@ -5625,7 +5698,11 @@ This completes §15.3.9. The mail domain is polled after the core domain
    5. counters: upsert every fetched message and conversation count;
    6. incoming defaults: if `IncomingDefaults` is non-empty, schedule a full
       re-synchronisation of incoming defaults (§16.6.10) after the
-      transaction.
+      transaction;
+   7. filters and forwardings (full mail clients): `GET /mail/v6/events/{id}`
+      MAY also carry `Filters`, `IncomingForwardings` and
+      `OutgoingForwardings` (`[{"ID", "Action"}] | null`), which trigger
+      updates to filters (§17.11) and address forwardings (§17.12).
 4. **Rebase** pending actions over the changed objects (§16.8.1).
 5. Optionally schedule body prefetch (§16.7.8) for the created and updated
    conversations and messages.
@@ -5764,7 +5841,11 @@ removes the previous exclusive location. Locally, for each item:
      user folder or Snoozed;
    * if an original location was Trash or Spam, add Almost All Mail (`15`).
 4. Add *D*.
-5. If *D* is a category: remove every other category; the folder is kept.
+5. If *D* is an active category (`20`, `21`, `22`, `24`, `25`, `26`): remove
+   every other active category; the exclusive folder is kept. Category
+   destinations are offered only for items currently in Inbox (`0`); for any
+   other item a client MUST NOT offer them and SHOULD reject such a move as
+   invalid rather than send it or treat it as a silent no-op.
 6. If nothing changed, the move is a no-op and SHOULD NOT be sent.
 
 A move whose destination is "no folder" (All Mail) is a local no-op; it can
@@ -5833,7 +5914,7 @@ The deleted items are removed from the replica by the change log.
   (concurrently).
 * **Report phishing:** a move to Spam, followed by an action that sets flag
   31 locally and sends the report of §16.6.5. The report includes the
-  decrypted body (§21, item 23).
+  decrypted body (§22, item 23).
 * **Block sender:** create an incoming default with `Location` = 14 for the
   sender address (`POST`), or update the existing one for that address
   (`PUT`). **Unblock:** `PUT /mail/v4/incomingdefaults/delete` with its ID.
@@ -5850,15 +5931,16 @@ The deleted items are removed from the replica by the change log.
    the Service). A non-success status is an error. Retry at most 3 times.
 5. On success, `PUT /mail/v4/messages/mark/unsubscribed` with the message ID.
 
-Step 4 reveals the device's network address to the list operator (§21,
+Step 4 reveals the device's network address to the list operator (§22,
 item 23).
 
 #### 16.8.10 Category Seen Marker
 
 To mark a category label as seen when its `LastUnseenMessageEventID` is
 non-null, the Mobile Client clears the marker locally and sends `POST /core/v4/labels/{id}/seen` with `LastEventID` = the current
-mail-domain cursor (§15.3.1). Only category labels (20–26) accept this
-action. If no cursor is known, the action fails and is reverted.
+mail-domain cursor (§15.3.1). Only the six active category labels (`20`, `21`, `22`, `24`, `25`, `26`)
+accept this action; deprecated category `23` is rejected. If no cursor is
+known, the action fails and is reverted.
 
 #### 16.8.11 Label and Folder Management
 
@@ -5913,7 +5995,8 @@ marks it read (§16.8.4), which clears the flag.
    * **Attachments.** Every other leaf becomes an attachment, except parts of
      type `application/pgp-signature`. Its filename is the part's filename or
      a generated name derived from its content type; duplicate names get
-     ` (2)`, ` (3)`, … appended. Its Content-ID is the part's Content-ID or a
+     ` (1)`, ` (2)`, … appended (first duplicate gets ` (1)`). Its Content-ID
+     is the part's Content-ID or a
      random one. Its disposition is the part's disposition, `attachment` by
      default. These attachments exist only on the device; they are not
      downloaded separately.
@@ -6081,7 +6164,10 @@ body and the attachment key packets to the new address (§16.10.4).
    packets MUST be decrypted with the original address keys and re-encrypted
    to the new sender's primary key, then sent in `AttachmentKeyPackets` with
    the next create or update.
-6. **Remove:** `DELETE /mail/v4/attachments/{id}`. **Inline ↔ attachment:**
+6. **Remove:** `DELETE /mail/v4/attachments/{id}`. HTTP 422 with code
+   **11127** (attachment does not exist) MUST be treated as success (already
+   removed in another session) so local state is cleaned up; any other
+   removal failure blocks sending. **Inline ↔ attachment:**
    `PUT …/disposition` (§16.6.7); code 11126 means the message is no longer a
    draft.
 
@@ -6093,13 +6179,24 @@ these differences:
 * **Keys** come from `GET /core/v4/keys/all` (§16.6.12) and from the pinned
   keys in the signed contact card. A recipient with `Address.Keys` is
   internal; with only `Unverified.Keys`, external with keys.
+* **Key order and v6 preference.** For mail, a client **prefers v6
+  (post-quantum) keys**. The Service keys are ordered by the following
+  criteria, most significant first: trusted (pinned or Key-Transparency
+  verified) before untrusted; not compromised before compromised; not
+  obsolete before obsolete; primary before non-primary; preferred version
+  (6 when preferring v6, else 4) before the other. The selected key is the
+  first in that order, so a **non-primary** v6 key never wins over a primary
+  v4 key (which would break end-to-end encrypted forwarding). Pinned keys
+  are ordered by: can encrypt before cannot; not compromised; not obsolete;
+  preferred version. Key lookups not intended for e-mail encryption prefer
+  v4 keys in the same position of the order.
 * **Encryption disabled.** If an internal recipient's address keys are all
   unusable for encryption (the recipient disabled end-to-end encryption, for
   example for forwarding), then *e* = false, *s* = false and the scheme is
   not 1.
 * **Pinned-key mismatch.** If the contact pins keys but none matches a key
   served by the Service, sending MUST NOT proceed until one of the served keys
-  is explicitly trusted (§21, item 24).
+  is explicitly trusted (§22, item 24).
 * **Password protection (EO).** If the draft has a message password and the
   recipient is external with *e* = false, the scheme is **2**; then *e* =
   true and *s* = true.
@@ -6134,7 +6231,9 @@ recipient. Recipients are validated syntactically before resolution.
      recipient key (`AttachmentKeyPackets`) and, if a signature exists,
      encrypt the signature to the recipient key
      (`AttachmentEncSignatures`); `Signature` = 1 if *s* and every attachment
-     has a signature, else 0. A missing selected key is an error.
+     has a signature, else 0. For scheme 16, `Signature` is omitted (because
+     attachments and signatures are embedded in the MIME body). A missing
+     selected key is an error.
    * **4 (clear):** package `BodyKey` = clear body session key; package
      `AttachmentKeys` = clear attachment session keys (filled once per
      package); `Signature` = 0.
@@ -6368,7 +6467,7 @@ Appendix C.23.
 | 10400 | 422 | login | Missing SRP parameters; key/password setup needed. |
 | 11100 | 422 | upload | Storage quota exceeded. |
 | 11109 | 422 | upload | Message already sent. |
-| 11125, 11127 | 422 | attachments | Message / attachment does not exist. |
+| 11125, 11127 | 422 | attachments | Message / attachment does not exist (11127 on `DELETE` is treated as success, §16.10.4). |
 | 11126 | 422 | disposition | Message is not a draft. |
 | 12087 | 422 | sign-up, login | Human-verification token invalid. |
 | 15033 | 422 | draft update | Draft no longer exists; create a new one. |
@@ -6709,7 +6808,10 @@ removes every second factor.
 
 Registration is specified in §16.4.14. The registration-options request
 accepts `CrossPlatform=0|1` (1 = roaming authenticator). Registered keys
-appear in `2FA.RegisteredKeys`.
+appear in `2FA.RegisteredKeys`. `2FA.MaxRegisteredKeys` (I) is the number of
+security keys the account may register; a client MUST NOT offer registration
+beyond it and SHOULD warn when more than four keys are registered, since
+every key is an additional way into the account.
 
 * Rename: `PUT /core/v4/settings/2fa/{CredentialID}/rename` with `{"Name"}`.
 * Remove: `POST /core/v4/settings/2fa/{CredentialID}/remove` with
@@ -6810,6 +6912,7 @@ unreadable until those keys are reactivated (§17.6.7).
    | `Sessions` | `[{"CreateTime", "LocalizedClientName"}]`: other signed-in sessions, which may still hold unlocked keys (§17.5.7). |
    | `2FA` | `{"Enabled"}`. |
    | `DelegatedAccesses` | Emergency-access grants: `[{"DelegatedAccessID", "State", "Types", "TargetEmail", "CreateTime"}]` (informative). |
+   | `Methods` | Optional. The recovery methods that remain usable now that the code is verified: any of `email`, `sms`, `login`, `mnemonic`, and `admin`. `admin` (returned only at this point) means an organisation administrator with the permission `account.user.approve_password_reset` (§D.10) can restore access for this managed account, so the client SHOULD offer that path before a key-replacing reset. |
 
    HTTP 422 with code 2001 means an invalid code.
 3. If the device holds a recovery file whose keys cover the user keys
@@ -6860,8 +6963,8 @@ unreadable until those keys are reactivated (§17.6.7).
 `MnemonicUserKeys` contains every unlocked user key. `MnemonicAuth` is an
 SRP verifier (§16.4.3 step 4) for the password *P*.
 
-* `PUT /core/v4/settings/mnemonic/reactivate` with the same body (without
-  `PersistPasswordScope`) replaces an outdated phrase copy.
+* `PUT /core/v4/settings/mnemonic/reactivate` with the same body (with an
+  optional `PersistPasswordScope`) replaces an outdated phrase copy.
 * `POST /core/v4/settings/mnemonic/disable` disables the phrase.
 * `GET /core/v4/settings/mnemonic` →
   `{"MnemonicUserKeys": [{"ID", "PrivateKey", "Salt"}]}`.
@@ -6890,7 +6993,7 @@ This flow keeps the user keys, and therefore the data.
 2. *Anonymous.* `POST /auth/v4/mnemonic/info` with `{"Username"?}` → an SRP
    challenge for the phrase verifier (§5.1.1). `Username` is omitted when called
    on an authenticated session.
-3. `POST /auth/v4/mnemonic` with `{"Username", "PersistentCookies": 0|1}` plus
+3. `POST /auth/v4/mnemonic` with `{"Username", "PersistentCookies": 0|1, "Ephemeral"?: 1}` (§17.19.12) plus
    the SRP proof fields computed with password *P*. The response is the auth
    response of §5.1.6. `ServerProof` MUST be checked. Code 8002 means a wrong
    phrase.
@@ -7028,6 +7131,65 @@ Flag changes:
 * v6 keys are created only when the user setting `Flags.SupportPgpV6Keys` = 1.
   They use the post-quantum profile of the deployment. v6 keys do not
   support forwarding (§17.12).
+* **Post-quantum profile.** A v6 key (RFC 9580) generated under this
+  profile is a composite (hybrid) key as defined by the OpenPGP
+  post-quantum composite algorithms specification:
+  * primary key: ML-DSA-65 + Ed25519 composite signature algorithm (public
+    key algorithm ID 30), used for certification and signing;
+  * one encryption subkey: ML-KEM-768 + X25519 composite KEM (public key
+    algorithm ID 35).
+
+  Messages to v6 keys use v6 PKESK packets and SEIPD version 2 (AEAD).
+  Key-generation requests never mix profiles: a "PQC" key configuration
+  always produces a v6 key, and classic configurations (Curve25519 or RSA)
+  always produce v4 keys. Clients display the profile as one
+  "ML-DSA, ML-KEM + Curve25519 hybrid" algorithm.
+* **Which key is used for what.** Unless stated otherwise:
+
+  | Operation | Key |
+  |---|---|
+  | Decryption | Any active key of either version. |
+  | Encryption to one's own address (drafts, draft attachments, sent copies, calendar invitations sent by mail) by full clients (§16, §17, §19) | The primary v6 key if the address has one, else the primary v4 key. Sending is unaffected: the body is freshly encrypted per package (§16.10.6) and only attachment session keys are re-wrapped. |
+  | Encryption by the Gateway (§9: draft bodies, attachments, imports, sent copies) | The address's **first key** as defined in §6.3, unchanged. The reference Gateway's OpenPGP library predates RFC 9580 and cannot use v6 keys; a Gateway that does support them MAY follow the full-client rule, but only after verifying that it can also decrypt SEIPD v2 messages and v6 PKESKs. |
+  | Signing mail, attachments and calendar mail | Primary v4 key **only**. v6 signatures are not added yet, because their presence breaks parsing in some third-party OpenPGP implementations and in older versions of the reference libraries. |
+  | Signed key lists (§17.6.3) | Primary v4 key and, when present, primary v6 key. |
+  | Public key attached to outgoing mail (`AttachPublicKey`, §16.10.1) | Primary v4 key **only**, until the composite algorithms are standardised. |
+  | Calendar signatures (§19.8) | v4 keys only. |
+  | Group, booking-page and group-owner operations | v4 keys only. |
+  | End-to-end encrypted forwarding (§17.12) | Primary v4 key; v6 keys never support proxy re-encryption. |
+* **Post-quantum opt-in.** A client that enables v6 keys for a user:
+  1. warns that active end-to-end encrypted outgoing forwardings (type
+     internal-encrypted, state neither outdated nor rejected, §17.12) will
+     stop working, since forwarding requires the primary v4 key;
+  2. sets `Flags.SupportPgpV6Keys` = 1 (§17.4.2);
+  3. refuses to continue if an emergency or recovery-contact access
+     (§17.21) is in progress, since a new user key would disrupt it; then
+     adds a v6 user key (§16.4.15) **as primary** (`Primary: 1`) with
+     `PersistPasswordScope: true`, and:
+     * re-wraps every address-key token not yet decryptable by the new key
+       to it (§17.6.6), signing with it. Tokens whose re-wrap fails are
+       skipped, and a failure of the whole `PUT /core/v4/keys/tokens`
+       request is ignored; the sign-in check of §17.6.6 completes it later.
+       The token data packets are unchanged (SEIPD v1), so the new key
+       packets are v3 PKESKs to the composite ML-KEM + X25519 subkey;
+     * in a passwordless organisation, re-encrypts the organisation-key token
+       to the new key and re-activates it (§D.8.3), ignoring failure;
+     * if a recovery file is enabled (§17.5.6), stores a new one covering the
+       new key;
+     * re-enables the user's previously enabled outgoing delegated accesses
+       (§17.21), so that they cover the new key;
+  4. adds a v6 address key to every address (§17.6.4), continuing with the
+     other addresses if one fails, then re-reads the addresses so that a
+     retry only creates the missing keys;
+  5. if a recovery phrase is set, keeps it valid for the new key: either the
+     user re-enters the existing phrase, and the client re-encrypts all
+     current user keys with it (a new phrase key salt, same phrase secret)
+     and sends it with `PUT /core/v4/settings/mnemonic/reactivate`; or the
+     client generates a new phrase (§17.5.3). Otherwise the phrase becomes
+     outdated (`MnemonicStatus` 2).
+
+  While keys are being generated, the client SHOULD pause processing of the
+  core change log, so that half-created key sets are not acted on.
 * The **active keys** of an address are its unlocked keys. For each one, the
   primary and flag values are taken from the signed-key-list entry whose
   `SHA256Fingerprints` match the key, or from the Key object if there is no
@@ -7054,7 +7216,15 @@ constructs it from the active keys **as they will be after the change**:
    v4; 0x9B, four-octet length and packet body for v6).
 4. `Signature` is an armored detached text-mode signature over `Data`
    (trailing whitespace of each line removed), made with the primary v4
-   address key and, when present, also with the primary v6 key. It carries
+   address key and, when present, also with the primary v6 key. When the
+   primary keys change (adding a key, changing the primary, removing v6
+   primary status, post-quantum opt-in), the new list is signed with the
+   **new** primary keys of both versions. A verifier accepts the list if
+   any one signature in `Signature` is valid under the address's
+   verification keys; it MUST NOT require the v6 (post-quantum) signature
+   to verify in addition to the v4 one, nor restrict verification to the
+   primary keys listed in the list itself (older lists may be signed by
+   keys since demoted or deleted). It carries
    the signature context `key-transparency.key-list` as a **non-critical**
    notation (see below).
 5. After the Service accepts the change, the client records the new list
@@ -7534,7 +7704,7 @@ organisation, 16 send to the organisation), `Flags` (§17.6.1). The address
 |---|---|---|
 | `GET /core/v4/addresses?Page=&PageSize=[&Handles]` | — | `{"Addresses", "Total"}`; paged (§17.3.1). Optional presence-only `Handles` includes address handles. |
 | `GET /core/v4/addresses/{id}` | — | `{"Address"}`. |
-| `POST /core/v4/addresses` | `{"Local", "Domain", "DisplayName"?, "Signature"?, "MemberID"?}` | `{"Address"}`. Then create a key (§17.6.4). |
+| `POST /core/v4/addresses` | `{"Local", "Domain", "DisplayName"?, "Signature"?, "MemberID"?, "UpdateSsoLogin"?: bool}` | `{"Address"}`. Then create a key (§17.6.4). `UpdateSsoLogin` (administrators, for another single-sign-on member of an organisation without directory provisioning): instead of adding an address, changes that member's SSO email — its login name, identity-provider name identifier and address — to `Local@Domain`. |
 | `PUT /core/v4/addresses/{id}` | `{"DisplayName"?, "Signature"?}` | Only `Code`; read the address back with `GET /core/v4/addresses/{id}`. |
 | `PUT /core/v4/addresses/order` | `{"AddressIDs": [...]}` | The first address becomes the default sender. |
 | `PUT /core/v4/addresses/{id}/enable` | — | |
@@ -7543,7 +7713,7 @@ organisation, 16 send to the organisation), `Flags` (§17.6.1). The address
 | `GET /core/v4/addresses/allowAddressDeletion` | — | `{"AddressDeletion": {"Allow": boolean}}`: whether the account may delete addresses. |
 | `PUT /core/v4/addresses/{id}/rename/internal` | `{"Local", "AddressKeys": [{"ID", "PrivateKey"}]}` | |
 | `PUT /core/v4/addresses/{id}/rename/external` | `{"Local", "Domain", "AddressKeys": [...]}` | |
-| `PUT /core/v4/addresses/{id}/type` | `{"Type", "SignedKeyList"}` | |
+| `PUT /core/v4/addresses/{id}/type` | `{"Type", "SignedKeyList"?}` | Converts between custom-domain (3) and external (5) addresses. For an address with keys, the client recomputes the signed key list of the converted address (flags adjusted for the new type, §17.6.3) and publishes it to Key Transparency after success. An address without keys (`HasKeys` = 0, for example of a single-sign-on member who never signed in) is converted without `SignedKeyList`. |
 | `GET /core/v4/addresses/canonical?Emails[]=<e1>&Emails[]=<e2>…` | — | `{"Code": 1001, "Responses": [{"Email", "Response": {"Code", "CanonicalEmail"}}]}`. At most 100 percent-encoded emails per request. |
 
 **Renaming.** Every address key is re-issued with the user ID
@@ -7607,7 +7777,7 @@ client MUST preserve them (§16.5.7) but need not offer them.
 | `fontface`, `fontsize` | `{"FontFace": S}`, `{"FontSize": I}` | Presentation preferences (default composer font). |
 | `unread-favicon` | `{"UnreadFavicon": 0\|1}` | Presentation preference (unread badge in browser tab icon). |
 | `swipeleft`, `swiperight` | `{"SwipeLeft": I}`, `{"SwipeRight": I}` | Presentation preferences (mobile swipe actions). |
-| `display`, `signature` | `{"DisplayName": S}`, `{"Signature": S}` | Legacy account-wide defaults (superseded by per-address `PUT /core/v4/addresses/{id}`, §17.8). |
+| `display`, `signature` | `{"DisplayName": S}`, `{"Signature": S}` | Removed in modern clients; superseded by per-address `PUT /core/v4/addresses/{id}` (§17.8). |
 | `autoresponder` | `{"AutoResponder": AutoResponder}` | See below. |
 
 **AutoResponder:**
@@ -7707,7 +7877,7 @@ The tree is a JSON array of nodes. For `Version` 2 it is built in this order:
 5. A comment node with `Text` = `/**` CRLF ` * @type and|or` followed, for
    each condition, by CRLF ` * @comparator <c>`, then CRLF ` */`. `<c>` is the
    positive comparator with a `!` prefix if negated; for attachment conditions
-   it is `default`.
+   it is `default` (or `!default` when negated).
 6. `{"If": {"Tests": [...], "Type": "AllOf"|"AnyOf"}, "Then": [...], "Type": "If"}`,
    with `AllOf` for `all` and `AnyOf` for `any`.
 
@@ -7999,15 +8169,117 @@ Inline images quoted from the original message are re-encrypted to
 The reference profile allows at most **5** replies per message and **10**
 attachments per reply.
 
-### 17.17 Contacts (Extensions)
+### 17.17 Contacts (Full Management Profile)
 
-| Method & path | Body | Meaning |
+This subsection extends the read-and-delete mobile profile of §15.4 with full
+contact creation, editing, cryptographic card splitting, key pinning,
+maintenance, import, export and merging.
+
+#### 17.17.1 Additional Endpoints
+
+| Method & path | Body | Response / Meaning |
 |---|---|---|
+| `POST /contacts/v4/contacts` | `{"Contacts": [{"Cards": [Card]}], "Overwrite": 0\|1, "Labels"?: 0\|1, "Import"?: 0\|1}` | Multi-status (`Code`: 1001): `{"Responses": [{"Index": I, "Response": {"Code": I, "Contact"?: ContactMetadata, "Error"?: S}}]}`. `Overwrite`: 0 = reject on email/UID conflict (code `2500`), 1 = overwrite existing contact (used on import and merge). `Labels`: 0 = ignore `CATEGORIES`, 1 = process `CATEGORIES` from the clear-text card (set to 1 when non-empty categories exist). `Import`: 1 during batch import. |
+| `PUT /contacts/v4/contacts/{contactID}` | `{"Cards": [Card]}` | `{"Code": 1000, "Contact"?: ContactMetadata}`. Replaces the contact's cards. |
+| `GET /contacts/v4/contacts/emails/{contactEmailID}` | — | `{"Code": 1000, "ContactEmail": ContactEmail}`. Fetches one contact email (used when processing `ContactEmails` in `/contacts/v6/events/{id}`, §15.3.8). |
 | `PUT /contacts/v4/contacts/label` | `{"LabelID", "ContactIDs": [...]}` | Adds all emails of the contacts to a contact group. |
 | `PUT /contacts/v4/contacts/emails/label` | `{"LabelID", "ContactEmailIDs": [...]}` | Adds specific contact emails to a group. |
 | `PUT /contacts/v4/contacts/emails/unlabel` | `{"LabelID", "ContactEmailIDs": [...]}` | Removes them from a group. |
-| `GET /contacts/v4/contacts/export?Page=&PageSize=&LabelID=` | — | `{"Contacts": [{"ID", "Cards": [...]}]}`, at most 50 per page. Cards are decrypted and verified as in §15.4.5, and merged into vCards. |
+| `GET /contacts/v4/contacts/export?Page=&PageSize=&LabelID=` | — | `{"Contacts": [{"ID", "Cards": [...]}]}`, at most 50 per page. May return duplicate entries (one per email); clients MUST deduplicate by `Contact.ID`. |
 | `DELETE /contacts/v4/contacts` | — | Deletes every contact. |
+
+#### 17.17.2 vCard Normalisation and Cryptographic Card Split
+
+Before producing cards for `POST /contacts/v4/contacts` or
+`PUT /contacts/v4/contacts/{contactID}`, a writer normalises the vCard 4.0
+object:
+
+1. **Strip empty properties:** remove properties with empty values (for `ADR`,
+   keep if any of the 7 components is non-empty; for `BDAY`/`ANNIVERSARY`,
+   keep if a text or valid date is present; for `GENDER`, keep if text is
+   non-empty). Split multi-valued `CATEGORIES` into individual single-value
+   `CATEGORIES` properties.
+2. **Normalise `PREF` and groups:** assign 1-based ascending integer `PREF`
+   parameters on `FN`, `EMAIL`, `TEL`, `ADR`, `KEY` and `PHOTO`. Every `EMAIL`
+   property lacking an RFC 6350 group prefix is assigned the first unused group
+   name `item1`, `item2`, …
+3. **Ensure mandatory properties:** emit `VERSION:4.0` as the first property
+   of every generated card. Ensure `FN` is present on the signed card (falling
+   back to `"<given> <family>"`, then first `EMAIL`, then a placeholder such
+   as `Unknown`). Ensure `UID` is present on the signed card; if absent,
+   generate `<CONTACT_UID_PREFIX><UUIDv4>` (§3.1).
+
+The properties are then partitioned deterministically into up to three cards
+(legacy type-1 encrypted-only cards are read-only and MUST NOT be emitted):
+
+| Card `Type` | Emitted when | Properties | Cryptography (using primary User key) |
+|---|---|---|---|
+| `0` (clear) | At least one non-empty `CATEGORIES` property is present | `VERSION`, `PRODID`, `CATEGORIES` | `Data` = vCard text; `Signature` = `null`. |
+| `2` (signed) | Always | `VERSION`, `PRODID`, `FN`, `UID`, `EMAIL`, `KEY`, `X-PM-MIMETYPE`, `X-PM-ENCRYPT`, `X-PM-ENCRYPT-UNTRUSTED`, `X-PM-SIGN`, `X-PM-SCHEME`, `X-PM-TLS` | Normalise lines (strip trailing whitespace, §15.4.5), compute armored detached `Signature` with the primary User private key; `Data` = vCard text. |
+| `3` (encrypted & signed) | At least one remaining property exists | All remaining properties (`N`, `NICKNAME`, `PHOTO`, `BDAY`, `ANNIVERSARY`, `GENDER`, `ADR`, `TEL`, `IMPP`, `LANG`, `TZ`, `GEO`, `TITLE`, `ROLE`, `LOGO`, `ORG`, `MEMBER`, `RELATED`, `NOTE`, `REV`, `SOUND`, `CLIENTPIDMAP`, `URL`, `FBURL`, `CALADRURI`, `CALURI`, other `X-*`) | Encrypt UTF-8 vCard text to the primary User public key and compute an armored detached `Signature` over the plaintext with the primary User private key in one operation. |
+
+Note that `VERSION` and `PRODID` are duplicated in both Type 0 and Type 2
+when Type 0 is emitted. On decryption, full clients classify per-card errors
+independently (`success`, `signature not verified`, `fail to read`, `fail to
+load`, `fail to decrypt`), strip any stray `UID:` line inside decrypted Type 1
+or Type 3 cards, and MAY still present unverified card properties with an
+unverified status (unlike the strict fail-closed merge of the Mobile Client
+profile in §15.4.6).
+
+#### 17.17.3 Key Pinning, Preferences and Maintenance
+
+* **Lookup short-circuit:** when `ContactEmail.Defaults = 1`, the contact has
+  no custom sending preferences and clients MAY skip fetching
+  `GET /contacts/v4/contacts/{id}`. When matching an email inside the Type 2
+  card, full clients canonicalise internal addresses per §15.4.10 and
+  lower-case external addresses.
+* **Encoding pinned keys:** each pinned public key is written as a `KEY`
+  property in the email's group with value
+  `data:application/pgp-keys;base64,<B64(binary public key)>` and 1-based
+  `PREF`. OpenPGP v6 keys MUST NOT be pinned unless the account has
+  `UserSettings.Flags.SupportPgpV6Keys = 1`.
+* **Pinning on a new contact:** emit a Type 2 card with `FN`, `UID`,
+  `item1.EMAIL`, `item1.KEY;PREF=1`, and (for external recipients)
+  `item1.X-PM-ENCRYPT:true` and `item1.X-PM-SIGN:true`.
+* **Pinning on an existing contact:** verify the existing Type 2 card, locate
+  the email's group, insert the new `KEY` at `PREF=1`, increment existing
+  group `KEY` `PREF` values by 1, re-sign the Type 2 card, preserve all other
+  cards unchanged, and save with `PUT /contacts/v4/contacts/{id}`.
+* **External encryption preference:** when updating preferences for an
+  external contact, write `X-PM-ENCRYPT` if pinned keys exist, or
+  `X-PM-ENCRYPT-UNTRUSTED` if only Service/WKD keys exist.
+* **Re-signing contacts:** after key changes, a client MAY verify every
+  contact's Type 2 card against the current User public keys and, where
+  verification fails, re-sign the Type 2 card with the current primary User
+  key and save via `PUT /contacts/v4/contacts/{id}`.
+* **Dropping undecryptable cards:** after a password reset or User-key
+  deletion, a client MAY inspect the encryption key IDs of Type 1 and Type 3
+  cards, drop cards encrypted solely to unavailable User keys, re-sign the
+  remaining Type 2 card with the current primary User key, and save via
+  `PUT /contacts/v4/contacts/{id}`.
+
+#### 17.17.4 Import, Export, Merge and Limits
+
+* **Limits:** maximum import file size **10 MiB**; maximum contacts per
+  import **100 000**; maximum contact name length **190 characters** (given
+  and family name ≤ 94 characters each). Supported import formats are vCard
+  3.0/4.0 and CSV; vCard 2.1 MUST be rejected.
+* **Batching and rate limits:** the contacts API enforces a rate limit of
+  **100 requests per 10 seconds** (100 ms safe interval). Batch import submits
+  at most **10 contacts per `POST /contacts/v4/contacts` request** (`Import:
+  1`, `Overwrite: 1`), up to 10 concurrent requests per group with at least
+  1 112 ms between groups. After import, `CATEGORIES` matched by group to
+  imported `ContactEmail` entries (or ungrouped, applying to all emails of the
+  contact) are assigned to Type 2 labels via `POST /core/v4/labels`,
+  `PUT /contacts/v4/contacts/label` (whole contact) or
+  `PUT /contacts/v4/contacts/emails/label` (subset of emails).
+* **Export:** paginate `GET /contacts/v4/contacts/export` (≤ 50 per page,
+  100 ms interval) and deduplicate by `Contact.ID`; for small explicit
+  selections (≤ 300 contacts), clients MAY fetch each contact individually via
+  `GET /contacts/v4/contacts/{id}`.
+* **Merge:** merge the decrypted vCards locally, submit the merged contact
+  with `POST /contacts/v4/contacts` (`Overwrite: 1`), and delete the superseded
+  contact IDs via `PUT /contacts/v4/contacts/delete`.
 
 ### 17.18 Optional Account and Mail Services
 
@@ -8156,6 +8428,11 @@ either form:
 | `GET /auth/v4/modulus` | `GET /core/v4/auth/modulus` |
 | `POST /auth/v4/jwt` (§17.19.4) | `POST /core/v4/auth/jwt` |
 | `GET /auth/v4/scopes` | `GET /core/v4/auth/scopes` (§17.3.2) |
+| `POST /auth/v4/cookies` (§17.19.11) | `POST /core/v4/auth/cookies` |
+
+Current clients send the info, second-factor and cookie requests to the
+canonical `/auth/v4` paths; new implementations SHOULD do the same and use
+the aliases only for compatibility with older deployments.
 
 Likewise, some organisation resources (custom domains, member keys and
 member sessions) are addressed without the `/core/v4` prefix by the
@@ -8171,6 +8448,7 @@ In addition to §5.1.1, §5.1.6 and §16.4.13:
 | info, auth | `ClaimedAddressID` (S) | Authenticates to the account that a **claimed address** belonged to (below). |
 | auth | `PersistentCookies` (IntBool) | Asks for a long-lived session. Clients that hold tokens themselves MAY send 0. |
 | auth | `SSOResponseToken` (S) | Completes a single-sign-on login (§17.19.3). Sent **instead of** `Username` and the SRP proof fields. |
+| auth, recovery-phrase auth (§17.5.4), managed-member reset (§17.28.10) | `Ephemeral` (IntBool, only `1` is sent) | Asks for an **ephemeral session** (§17.19.12). |
 
 **Info response extension.** `ClaimedAddresses` (`[S]`, optional) appears on
 both the SRP and the SSO form of the info response. Each entry is an opaque
@@ -8360,10 +8638,10 @@ cookies (cookie transport, §17.19.11).
 |---|---|---|---|---|
 | `GET /auth/v4/sessions/forks` | child (flow C) | `x-pm-appversion` of the **child**. Session headers of an anonymous session if the child holds one (§16.3.2); otherwise none. | — | `{"Selector": S, "UserCode": S}` |
 | `POST /auth/v4/sessions/forks` | parent | Session headers of the **parent**; `x-pm-appversion` of the parent. | §17.19.7.3 | `{"Selector": S}`. The response MAY set the cookie `Session-Id` (below). |
-| `GET /auth/v4/sessions/forks/{selector}` | child | `x-pm-appversion` of the **child**, whose client identifier MUST equal the `ChildClientID` of the push. `x-pm-fork-secret: <fork secret>` when the push carried a `ForkChallenge`. No session headers are required; a child MAY send those of its anonymous session. | — | §17.19.7.3 |
+| `GET /auth/v4/sessions/forks/{selector}[?Ephemeral=1]` | child | `x-pm-appversion` of the **child**, whose client identifier MUST equal the `ChildClientID` of the push. `x-pm-fork-secret: <fork secret>` when the push carried a `ForkChallenge`. No session headers are required; a child MAY send those of its anonymous session. | — | §17.19.7.3 |
 | `GET /auth/v4/sessions/forks/code/{userCode}` | parent (flow C) | Session headers of the parent. The user code is percent-encoded in the path. | — | `{"IP": S\|null, "CountryCode": S\|null}` |
 | `DELETE /auth/v4?Child=1` | either | Session headers of the session to revoke. | — | — |
-| `POST /core/v4/auth/cookies` | child, cookie transport | `x-pm-uid` and `Authorization: Bearer` of the new session. | §17.19.11 | sets the session cookies |
+| `POST /auth/v4/cookies` | child, cookie transport | `x-pm-uid` and `Authorization: Bearer` of the new session. | §17.19.11 | sets the session cookies |
 | `POST /auth/refresh` | child | §17.19.11 | §17.19.11 | refresh response (§17.19.2) |
 
 **`x-pm-fork-secret`.** Carries the fork secret in clear, over TLS, on the
@@ -8673,7 +8951,7 @@ Browser clients may hold sessions in HTTP-only cookies instead of keeping
 tokens in script-readable storage. In this transport:
 
 * After obtaining tokens (login, fork pull, anonymous session creation), the
-  client sends `POST /core/v4/auth/cookies` with headers `x-pm-uid` and
+  client sends `POST /auth/v4/cookies` with headers `x-pm-uid` and
   `Authorization: Bearer <AccessToken>` and body
   `{"UID", "ResponseType": "token", "GrantType": "refresh_token", "RefreshToken", "RedirectURI": <REFRESH_REDIRECT_URI>, "Persistent": 0|1, "State": <random 24-character string>}`.
   The Service answers with cookies that carry the credentials. `Persistent`
@@ -8697,6 +8975,38 @@ MAY refresh anonymous sessions via `POST /auth/v4/refresh`, §16.3.2). Two
 contexts of the same installation SHOULD NOT create anonymous sessions
 concurrently, because they could be assigned the same `LocalID`.
 
+#### 17.19.12 Ephemeral Sessions
+
+A sign-in whose only purpose is to hand a session to another application
+(for example a desktop or extension client completing a fork, §17.19.7)
+SHOULD ask for an **ephemeral session**, so that the intermediate session
+does not linger:
+
+* The client adds `"Ephemeral": 1` to the auth request (`POST /auth/v4`),
+  to the recovery-phrase auth request (`POST /auth/v4/mnemonic`) or to the
+  managed-member reset (`POST /core/v4/member/reset`). The field is omitted
+  otherwise; `0` is never sent.
+* A child that pulls a fork for the same hand-off purpose adds the query
+  parameter `Ephemeral=1` to `GET /auth/v4/sessions/forks/{selector}`.
+* The Service ends an ephemeral session **30 minutes** after its creation,
+  regardless of activity and refreshes. A client MUST NOT persist an
+  ephemeral session for later reuse, and SHOULD NOT report such a sign-in
+  as a user login in its own sign-in history.
+
+**When the reference portal uses it.** A sign-in is "for another
+application" when the portal was opened to produce a fork for a desktop
+application (browser hand-off, §17.19.7.6) or an **independent** fork
+(§17.19.7.1), for an account of the Service's own login type (not partner
+or third-party OAuth accounts). In that case **every** session-creating
+request of the flow carries `Ephemeral: 1`: password sign-in, single
+sign-on completion, partner-provider callback, sign-up, password reset,
+recovery-phrase sign-in and managed-member reset, and the pull of a fork
+obtained by signing in with another device. Dependent forks and ordinary
+sign-ins never use it. Once the other application has its session (or the
+hand-off definitively fails), the portal revokes the ephemeral session with
+`DELETE /auth/v4`; a single-sign-on device registered during the flow is
+kept. Ephemeral sessions are not listed among the switchable accounts.
+
 ### 17.20 Device-Bound Session Cryptography
 
 This subsection specifies the cryptography that §16.4.12 leaves implicit.
@@ -8715,7 +9025,7 @@ the device **invalid**: the client deletes the local secret, deletes the
 device (`DELETE /auth/v4/devices/{id}`) and creates a new one.
 
 * **Encrypted secret.** `EncryptedSecret` = B64(AES-256-GCM(key = *D*,
-  plaintext = UTF-8 key password, associated data = UTF-8
+  plaintext = UTF-8 salted key passphrase (§6.2), associated data = UTF-8
   `account.device-secret`)), serialised as 12-octet IV ‖ ciphertext ‖ tag.
 * **Confirmation code.** Let *h* = SHA-256 over the octets of B64(*D*) (the
   Base64 text, each character as one octet). The code is the first four
@@ -8748,12 +9058,12 @@ returns `{"AuthDevice"}` for one device. `POST /auth/v4/devices` accepts
    confirmation code from the decrypted secret. The user MUST confirm that
    the code matches the one displayed on the new device. A mismatch MUST
    abort the activation.
-3. The active device encrypts its own key password with *D*
+3. The active device encrypts its own salted key passphrase with *D*
    (`EncryptedSecret`, §17.20.1) and sends `POST /auth/v4/devices/{id}`.
 4. The new device associates its session (`…/associate`), decrypts
-   `EncryptedSecret` with *D*, and unlocks the user keys with the result. If
-   the primary user key does not unlock, the device secret is invalid and
-   MUST be discarded.
+   `EncryptedSecret` with *D*, and unlocks the user keys with the resulting
+   salted key passphrase. If the primary user key does not unlock, the device
+   secret is invalid and MUST be discarded.
 
 Administrator activation (state 3) follows the same pattern from the
 administrator side (§D.4).
@@ -8768,11 +9078,11 @@ ask an administrator to restore access:
    token is encrypted to the armored public key of the primary address. The
    created device has `IsRecovery` = true.
 2. An administrator activates it (§D.4). Activation replaces the user keys'
-   protection with a new key password, which the administrator stores in
-   `EncryptedSecret`.
+   protection with a new salted key passphrase, which the administrator stores
+   in `EncryptedSecret`.
 3. The device sends `POST /auth/v4/recovery/devices/{id}/associate` with
    `{"DeviceToken"}` → `{"AuthDevice": {"ID", "EncryptedSecret"}}`, decrypts
-   the key password and unlocks the keys.
+   the salted key passphrase and unlocks the keys.
 
 #### 17.20.5 Association Errors
 
@@ -9162,8 +9472,10 @@ subdomain.
 #### 17.24.6 Subscribing and Renewal
 
 * `POST /payments/v5/subscription` (with optional header `x-pm-product`) with
-  `{"Plans", "Currency", "Cycle", "Amount", "PaymentToken"?, "v"?: 5, "Codes"?, "Offer"?, "StartTrial"?, "BillingAddress", "ProvisioningToken"?}`
-  creates or changes the subscription. A VAT number travels inside
+  `{"Plans", "Currency", "Cycle", "Amount", "PaymentToken"?, "v"?: 5, "Codes"?, "Offer"?, "StartTrial"?, "AutoRenew"?: 0|1, "BillingAddress", "ProvisioningToken"?}`
+  creates or changes the subscription. `AutoRenew` = 0 creates a
+  subscription that will not renew at the end of its period (as if renewal
+  had been disabled at once, below). A VAT number travels inside
   `BillingAddress` as `VatId`. When `AmountDue` is 0 (credits cover it, or a
   trial starts), `PaymentToken` is omitted. The response carries the new
   subscription (and optional `GuardFields`).
@@ -9280,7 +9592,7 @@ and, for direct email invitations, the invitation's `ReferralID`.
 
 | Method & path | Body | Meaning |
 |---|---|---|
-| `PUT /core/v4/users/check` | `{"Token", "TokenType": "email"\|"sms"\|"invite"\|"coupon"\|"payment", "Type"}` | *Anonymous.* Validates a sign-up verification token before account creation. `Type` 1 = mail client, 2 = VPN client. |
+| `PUT /core/v4/users/check` | `{"Token", "TokenType": "email"\|"sms"\|"invite"\|"coupon"\|"payment"\|"session-notification", "Type"}` | *Anonymous.* Validates a sign-up verification token before account creation. `Type` 1 = mail client, 2 = VPN client. |
 | `POST /core/v4/invites/check` | `{"Selector", "Token", "Type"}` | *Anonymous.* Validates a sign-up invitation. |
 | `GET /core/v4/system/config` | — | `{"Config": {"oauth.google.client_id": S, "oauth.outlook.client_id": S, "oauth.zoom.client_id": S}}`: public identifiers of the third-party OAuth clients the deployment uses. |
 | `GET /core/v4/connection-information` | — | `{"Ip", "CountryCode", "IspProvider", "IsVpnConnection"}` of the requesting connection. |
@@ -9288,7 +9600,7 @@ and, for direct email invitations, the invitation's `ReferralID`.
 | `PUT /partner/v1/domain` | `{"Token"}` | Claims a domain prepared by a reseller partner. |
 | `POST /partner/v1/whitelist` | `{"Token"}` | Registers the account with a partner programme. |
 | `GET /core/v4/settings/news/external`, `PATCH` same | partial boolean object (same keys as `PATCH /core/v4/settings/news`, §17.4.2) | Newsletter preferences of an address without a full session, authenticated with the limited session obtained from `POST /core/v4/auth/jwt` (§17.19.4). Returns `{"UserSettings": {"News": I}}`. |
-| `POST /core/v4/reports/bug` | `{"ClientType", "Client", "ClientVersion", "Title", "Description", "Email", "Username", "OS", "OSVersion", "Browser"?, "BrowserVersion"?, "BrowserExtensions"?, "DisplayMode"?, "Resolution"?, "DeviceName"?, "DeviceModel"?, "Country"?, "ISP"?, "AsyncAttachments"?: 0\|1}` | Problem report (JSON or `multipart/form-data` with attachments). Returns `{"Code": 1000, "Token"?: S}`. When `AsyncAttachments=1`, upload attachments via `POST /core/v4/reports/bug/attachments` (§16.6.13). |
+| `POST /core/v4/reports/bug` | `{"ClientType", "Client", "ClientVersion", "Title", "Description", "Email", "Username", "OS", "OSVersion", "Browser"?, "BrowserVersion"?, "BrowserExtensions"?, "DisplayMode"?, "Resolution"?, "DeviceName"?, "DeviceModel"?, "Country"?, "ISP"?, "AsyncAttachments"?: 0\|1, "AIAgentConsent"?: bool}` | `AIAgentConsent`: the user agrees that an automated support assistant may process the report. Problem report (JSON or `multipart/form-data` with attachments). Returns `{"Code": 1000, "Token"?: S}`. When `AsyncAttachments=1`, upload attachments via `POST /core/v4/reports/bug/attachments` (§16.6.13). |
 | `DELETE /core/v4/reports/bug/{ticketID}?RequesterID=&CreatedAt=&BrandID=` | — | Closes a support ticket from a link. |
 | `POST /core/v4/reports/cancel-plan` | `{"Reason", "Message", "Email", "OS", "OSVersion", "Browser"?, "BrowserVersion"?, "Client", "ClientVersion", "ClientType", "Tags"}` | Cancellation feedback. |
 | `POST /core/v4/reports/sentry/api/{projectId}/envelope/?sentry_key=<key>&sentry_version=7` | Crash-report envelope (`Content-Type: application/x-sentry-envelope`) | Crash-report relay endpoint, called with the session's headers. `<key>` is the public key of the project's DSN; a crash-report SDK is configured with the DSN `https://<key>@<API host>/core/v4/reports/sentry/{projectId}` and derives this path itself. The response is the crash-report server's, not a Service `Code` object. |
@@ -9348,6 +9660,7 @@ as an error, and MUST NOT retry it until the preconditions change.
 | `PaymentsMethods` | `GET /payments/v5/methods/{ID}` | 17.24.7 |
 | `Invoices` | re-fetch the invoice list | 17.24.8 |
 | `OrganizationEntitlements`, `MemberEntitlements` | re-fetch `GET /core/v5/entitlements` | 17.24.9 |
+| `SessionVerification` | re-fetch `GET /account/v1/session-verifications` | 17.28.3 |
 
 A change of `Organizations` MUST also invalidate the cached organisation key
 (§D.8). Other collections in the core log (importer state, assistant
@@ -9409,7 +9722,7 @@ These rules apply to every authenticated request and refine §4.5–§4.7.
 
 A request that needs proof of a human, or of ownership of a contact
 address, fails with code **9001** and
-`Details: {"HumanVerificationToken": S, "HumanVerificationMethods": [S], "Title"?: S}`.
+`Details: {"HumanVerificationToken": S, "HumanVerificationMethods": [S], "Title"?: S, "SessionVerificationDestinations"?: [S]}`.
 The client solves one of the offered methods and repeats the **same**
 request with:
 
@@ -9425,6 +9738,37 @@ request with:
 | `invite` | `<selector>:<token>` from a sign-up invitation (§17.28.7). |
 | `payment` | A chargeable payment token (§17.24.5). |
 | `coupon` | A coupon code accepted for verification. |
+| `session-notification` | Approval of the sign-in from another, already signed-in session of the same account (below). The token is the empty string. |
+
+**Session verification (`session-notification`).** The Service MAY hold a
+new sign-in until the user approves it from a session that is already signed
+in to the same account. It offers this method in `HumanVerificationMethods`
+and lists in `SessionVerificationDestinations` human-readable names of where
+the approval prompt was sent (for example the other devices' client names).
+
+* *Challenged client.* It tells the user where to approve, then polls
+  `GET /account/v1/session-verifications/{UID}/status` with its **own**
+  session `UID`. HTTP 200 means approved; code **10408** means still pending;
+  code **10409** means the request expired or was denied, and the sign-in
+  MUST be abandoned. A RECOMMENDED schedule is every 2.5 s for the first 30 s,
+  every 5 s until 2 min, every 10 s until 5 min, then every 30 s, for at most
+  the 30-minute lifetime of the held session. Once approved, the client
+  repeats the original request with
+  `x-pm-human-verification-token-type: session-notification` and an empty
+  token. The user MAY switch to another offered method at any time.
+* *Approving client.* A signed-in client lists pending requests with
+  `GET /account/v1/session-verifications` →
+  `{"SessionVerificationRequests": [{"SessionUID", "LocalizedClientName": S|null, "ExpiresAt", "Time", "Details": [{"Icon", "Title", "Value"}]}]}`.
+  `Details` describes the requesting sign-in; `Icon` is one of `device`,
+  `location`, `isp`, `ip` (others are generic) and `Title` is localised by
+  the Service. The client approves with
+  `POST /account/v1/session-verifications/{SessionUID}/approve` or refuses
+  with `…/deny`. Either call MAY fail because another session answered
+  first; the client then re-fetches the list. It drops requests past
+  `ExpiresAt`. The core change log carries a `SessionVerification`
+  collection (§17.27); any entry means "re-fetch the list". A client MUST
+  show enough of `Details` for the user to recognise the sign-in before
+  offering approval.
 
 Code **12087** on the repeated request means the token is wrong or
 expired; the client lets the user try again (for codes, re-entering or
@@ -9799,8 +10143,9 @@ fail ("no decrypted keys").
 
 #### 17.28.10 Password Reset of a Managed Member (Informative)
 
-`POST /core/v4/member/reset` with `{"Username", "Token"}` exchanges a reset
-code of a member whose keys are held by the organisation for a session
+`POST /core/v4/member/reset` with
+`{"Username", "Token", "PersistentCookies": 0|1, "Ephemeral"?: 1}` exchanges a
+reset code of a member whose keys are held by the organisation for a session
 (`{"UID", "LocalID", "Scopes"}`). It is sent on an anonymous session like a
 sign-in request (§17.28.1 step 2). The steps that follow are those of the
 organisation's key management (§D.2.5).
@@ -9817,6 +10162,8 @@ organisation's key management (§D.2.5).
 | 9100 | 403 | any | Scope missing in a way re-authentication cannot fix; report. |
 | — | 403 | any | `Details.MissingScopes`: handle as §17.3.2. |
 | 9107 | 422 | SSO re-authentication | SSO re-authentication token invalid; restart. |
+| 10408 | 4xx | session verification | Sign-in approval still pending; keep polling (§17.28.3). |
+| 10409 | 4xx | session verification | Sign-in approval expired or denied; abandon the sign-in. |
 | 12060 | 422 | TOTP enrolment | Wrong confirmation code. |
 | 12087 | 422 | ownership verification | Wrong verification code. |
 | 12100 | 422 | any | Account restricted; report the message. |
@@ -9953,7 +10300,8 @@ fields:
 | `PublicLinkCreationAllowed` | Secure links may be created; existing ones keep working. |
 | `CliAllowed`, `SshAgentAllowed`, `AutoTypeAllowed` | Local integrations. |
 | `OrganizationPolicies`, `OrganizationActivityLog`, `OrganizationUserReports` | Organisation features (§18.16). |
-| `MonitorDarkWeb`, `MonitorMaxCustomEmails`, `MonitorCompromisedPasswords`, `MonitorDeduplication`, `MonitorInactive2FA` | Security-monitor features (§18.14). |
+| `MonitorDarkWeb`, `MonitorMaxCustomEmails`, `MonitorCompromisedPasswords`, `MonitorDeduplication`, `MonitorInactive2FA` | Security-monitor features (§18.14). When `MonitorDeduplication` is false the client MUST NOT report passwords reused across logins. |
+| `MonitorReusedPasswords` | Always true (reused-password reporting is available on every plan); kept for compatibility. |
 
 A client MUST NOT offer a feature whose capability is false. It MUST still
 display existing data covered by a disabled capability, unless the field
@@ -10952,8 +11300,11 @@ holder know.
 4. **Grant vault access:** wrap every rotation of the vault key with *A*
    (tag `sharekey`), then send
    `POST /pass/v1/personal-access-token/{patID}/access` with
-   `{"ShareID": <user's share>, "TargetType": 1, "ShareRoleID": "3", "Keys": [{"KeyRotation", "Key"}]}`
-   → `{"Access": {"ShareID"}}`. Item grants use `TargetType` 2 and
+   `{"ShareID": <user's share>, "TargetType": 1, "ShareRoleID": "3" | "2", "Keys": [{"KeyRotation", "Key"}]}`
+   → `{"Access": {"ShareID"}}`. The role is chosen per grant: `"3"` read or
+   `"2"` write; a client offers only vaults the user can write to. A
+   manager role (`"1"`) MAY be kept on grants created by other tools but
+   SHOULD NOT be offered. Item grants use `TargetType` 2 and
    `TargetID`.
 5. `GET /pass/v1/personal-access-token/{patID}/access[?Since=&PageSize=]` →
    `{"Shares": [{"ShareID", "VaultID", "TargetID", "TargetType", "ShareRoleID", "ExpireTime", "CreateTime", "ParentShareID"}], "LastToken"}`.
@@ -10977,7 +11328,14 @@ one, even if `NextSince` is non-null.
 
 ### 18.16 Organisation Policies
 
-`GET /pass/v1/organization` → `{"Organization": {"CanUpdate", "Settings": {...}}}`:
+`GET /pass/v1/organization` → `{"Organization": {"CanUpdate", "Settings": {...}}}`.
+A business client MAY also show the organisation's branding: when the core
+organisation settings (§D.1) have `ShowName` set and a `LogoID`, it fetches
+the image with `GET /core/v4/organizations/logo/{LogoID}` (raw bytes) and
+displays it with the organisation name; otherwise it shows no branding. A
+failed logo fetch MUST keep the previously resolved branding.
+
+Organisation settings:
 
 | Setting | Values |
 |---|---|
@@ -11293,7 +11651,7 @@ Account-wide calendar preferences (`GET /calendar/v1/user-settings`, `PUT /calen
 | `ViewPreference` | I | 1 | Appendix C.48. |
 | `InviteLocale` | S or null | null | Locale for the text of outgoing invitation mail. null = the user's interface locale. |
 | `AutoImportInvite` | I | 0 | 1 = the Service adds received invitations to the default calendar automatically. |
-| `AutoAddConferenceLink` | Object or I | — | `{"Provider": I or null, "DisplayNotification": I}` on read; a provider code (Appendix C.57) on write. |
+| `AutoAddConferenceLink` | Object or I | `{"Provider": 2, "DisplayNotification": 1}` | `{"Provider": I or null, "DisplayNotification": I}` on read; a provider code (Appendix C.57) on write. |
 
 A `PUT` carries only the fields to change. The response is
 `{"Code":1000,"CalendarUserSettings":{…}}`.
@@ -11495,7 +11853,7 @@ per item.
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| GET | `/calendar/v1/{calID}/events` | Window query (§19.9.1), UID query (§19.9.2) or `Page`/`PageSize` | `{"Events": [Event], "More": I}` |
+| GET | `/calendar/v1/{calID}/events` | Window query (§19.9.1), UID query (§19.9.2), or `Page`/`PageSize` (plus optional legacy export `BeginID`) | `{"Events": [Event], "More": I}` |
 | GET | `/calendar/v1/events` | `UID`, optional `RecurrenceID`, `CalendarType`, `Page`, `PageSize` | `{"Events": [Event]}` across all the user's calendars |
 | GET | `/calendar/v1/{calID}/events/{eventID}` | — | `{"Event": Event}` |
 | GET | `/calendar/v1/{calID}/events/ids` | `Limit`, `AfterID` | `{"IDs": [S]}` |
@@ -11540,12 +11898,12 @@ sent.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/calendar/v1/booking` | Session | The user's booking pages. |
-| POST | `/calendar/v1/booking` | Session | Create a booking page (§19.22.2). |
-| GET | `/calendar/v1/booking/{bookingUID}` | Session | Owner view of one page. |
-| PUT | `/calendar/v1/booking/{bookingUID}` | Session | Update a page. |
-| DELETE | `/calendar/v1/booking/{bookingUID}` | Session | Delete a page. |
-| GET | `/calendar/v1/booking/external/{bookingUID}` | None or session | Public view with slots in `[Start, End)`. |
+| GET | `/calendar/v1/booking` | Session | The user's booking pages (`{"BookingPages": [...]}`). |
+| POST | `/calendar/v1/booking` | Session | Create a booking page (`{"BookingPage": ...}`, §19.22.2). |
+| GET | `/calendar/v1/booking/{bookingID}` | Session | Owner view of one page by server `ID` (`{"BookingPage": ...}`). |
+| PUT | `/calendar/v1/booking/{bookingID}` | Session | Update a page by server `ID` (`{"BookingPage": ...}`). |
+| DELETE | `/calendar/v1/booking/{bookingID}` | Session | Delete a page by server `ID`. |
+| GET | `/calendar/v1/booking/external/{bookingUID}` | None or session | Public view (`{"BookingPage": ...}`) with slots in `[Start, End)`. |
 | GET | `/calendar/v1/booking/external/{bookingUID}/next-slot` | None or session | First free slot at or after `StartTime`. |
 | POST | `/calendar/v1/booking/external/{bookingUID}/slots/{slotID}/confirm` | None or session | Book a slot (§19.22.4). |
 
@@ -11982,9 +12340,10 @@ optionally the existing shared and calendar session keys.
      who accepts an internal invitation reuses the session key received in
      the invitation (§19.14.4).
    * **Update in the same calendar**: reuse both existing session keys. Do
-     **not** send `SharedKeyPacket` or `CalendarKeyPacket` again. If a
-     calendar encrypted part is needed and there is no calendar session key
-     yet, generate one and send its packet.
+     **not** send `SharedKeyPacket` or `CalendarKeyPacket` again (reference
+     clients send `CalendarKeyPacket` only on create or calendar switch; if a
+     client ever adds a calendar encrypted part to an event lacking a calendar
+     session key, a new calendar session key and packet would be required).
    * **Move to another calendar**: decrypt the existing session keys with
      the **old** calendar's keys (or the old address keys for an auto-added
      invitation), and wrap them to the **new** calendar key *C*. Send both
@@ -12284,7 +12643,6 @@ There are four operation shapes:
     "IsPersonalSingleEdit": false,
     "SharedEventContent": [Part, Part],
     "CalendarEventContent": [Part, …],
-    "CalendarKeyPacket": "<B64, only if new>",
     "AttendeesEventContent": [Part],
     "Attendees": […],
     "Notifications": […]|null,
@@ -13132,7 +13490,7 @@ The feed endpoint is unauthenticated. The Service checks
 recovers the passphrase as `PassphraseKey ⊕ EncryptedPassphrase`, unlocks the
 calendar key and decrypts the events on the fly. A full-access link
 therefore gives the Service transient access to the calendar content when
-the feed is fetched (§21). Deleting a link
+the feed is fetched (§22). Deleting a link
 (`DELETE …/urls/{urlID}`) invalidates it. Link changes appear in the
 per-calendar change log as `CalendarURL`.
 
@@ -13181,9 +13539,8 @@ then the preferred languages, else the first by language name.
 
 **Joining.** With the primary address and its first (primary) key:
 
-1. Wrap `SessionKey` to the address public key, and sign the session key
-   octets with the address private key under the critical context
-   `calendar.sharing.invite` (as in §19.15.1).
+1. Wrap `SessionKey` to the address public key (`PassphraseKeyPacket`; the
+   session-key signature is not transmitted on this endpoint).
 2. Sign the `Passphrase` text with the address private key, detached,
    armored.
 3. `POST /calendar/v1/{calID}/invitations/{addressID}/join`:
@@ -13310,8 +13667,9 @@ Applied to every imported event, and in invitation mode to invitations:
 4. Make each event publishable: add `SUMMARY` (empty if none); add the
    VALARM fields of §19.12.1; normalise `SEQUENCE`.
 5. A failure to decrypt is reported per event. It is classified as "lost
-   after password reset" when any event signature was made by one of the
-   calendar's **inactive** keys, else as a decryption error.
+   after password reset" when any event part signature (`SharedEvents`,
+   `CalendarEvents` or `AttendeesEvents`) was made by one of the user's
+   **inactive Address keys** (`Active = 0`), else as a decryption error.
 6. Output:
 
 ```
@@ -13338,17 +13696,33 @@ in the booking link.
 
 * **Secret** *S*: 32 random octets.
 * **Booking UID**: HKDF-SHA-256(IKM = *S*, salt = empty, info =
-  `bookings.booking_id`), 32 octets. It is sent B64-encoded in owner
-  requests and as URL-safe Base64 in the paths of the public endpoints.
-* **Booking key salt**: 32 random octets, B64.
-* **Booking key password**: B64 of HKDF-SHA-256(IKM = *S*, salt = booking key
-  salt, info = `bookings.booking_key.<calendarID>`), 32 octets.
-* **Link**: `BOOKING_PAGE_BASE_URL` + `/bookings#` + B64URL-NP(*S*). The
-  secret is in the fragment and MUST NOT be sent to the Service.
+  `bookings.booking_id`), 32 octets. Two encodings of the same 32 octets
+  are used, and they MUST NOT be mixed:
+  * **B64 (standard alphabet, padded, 44 characters)** — the `BookingUID`
+    field of `POST`/`PUT /calendar/v1/booking…`, the `BookingUID` returned in
+    `BookingPage` objects, and every signature context that embeds
+    `<BookingUID>` (`bookings.content.`, `bookings.calendarKey.`,
+    `bookings.slot.`).
+  * **URL-safe Base64 (padded, 44 characters)** — only in the paths of the
+    `/calendar/v1/booking/external/…` public endpoints, derived by the
+    visitor from *S*.
+
+  A verifier MUST build signature contexts from the `BookingUID` string as
+  returned by the Service, not re-encode it. Owner single-page endpoints (`GET`/`PUT`/`DELETE
+  /calendar/v1/booking/{bookingID}`) are addressed by the server-assigned
+  `BookingPage.ID`, not `BookingUID`.
+* **Booking key salt**: 32 random octets, wire-encoded as B64 (`BookingKeySalt`).
+* **Booking key password**: B64 of HKDF-SHA-256(IKM = *S*, salt = raw
+  32-octet booking key salt, info = `bookings.booking_key.<calendarID>`), 32
+  octets.
+* **Link**: `BOOKING_PAGE_BASE_URL` + `/bookings#` + Base64URL(*S*) (padded
+  `base64url` in reference clients; parsers SHOULD accept with or without
+  padding). The secret is in the fragment and MUST NOT be sent to the Service.
 
 #### 19.22.2 Creating and Editing
 
-`POST /calendar/v1/booking`:
+Owner booking operations disable OpenPGP v6 keys for both encryption and
+signing. `POST /calendar/v1/booking`:
 
 | Field | Content |
 |---|---|
@@ -13362,6 +13736,8 @@ in the booking link.
 | `MinimumNoticeMode` | Appendix C.55. |
 | `ConflictCalendarIDs` | Calendars whose events block slots. |
 
+Response: `{"Code": 1000, "BookingPage": BookingPage}`.
+
 **Content JSON** (keys in this exact order, no whitespace):
 `{"description":"…","location":"…","summary":"…","<BOOKING_CONFERENCE_FLAG_KEY>":<bool>}`.
 The last key is the "generate a conference link" flag; its name is a
@@ -13374,25 +13750,34 @@ empty.
 (keys in this order). `RRule` is `FREQ=WEEKLY` for a recurring page, else
 null. `DetachedSignature` is its B64.
 
-**Edit**: `PUT /calendar/v1/booking/{bookingUID}` with `EncryptedContent`,
-`EncryptedSecret`, `CalendarKeySignature`, `Slots`, `MinimumNoticeMode`,
-`ConflictCalendarIDs`, computed from the decrypted secret and the stored
-salt.
+**Edit**: `PUT /calendar/v1/booking/{bookingID}` (using server `ID`) with
+`EncryptedContent`, `EncryptedSecret`, `CalendarKeySignature`, `Slots`,
+`MinimumNoticeMode`, `ConflictCalendarIDs`, computed from the decrypted secret
+and the stored salt → `{"Code": 1000, "BookingPage": BookingPage}`. When
+editing, reference clients preserve the stored `EncryptedSecret` verbatim
+unless secret signature verification failed, in which case it is re-encrypted
+and re-signed.
 
-**Owner view**: `GET /calendar/v1/booking` and `GET …/{bookingUID}` return
-`ID`, `CalendarID`, `BookingUID`, `BookingKeySalt`, `EncryptedSecret`,
-`EncryptedContent`, `CreateTime`, `ModifyTime`, `MinimumNoticeMode`,
-`ConflictCalendarIDs` (and slots). The owner decrypts `EncryptedSecret` with
-its address keys, verifying the context `bookings.secret.<calendarID>`.
+**Owner view**: `GET /calendar/v1/booking` returns
+`{"Code": 1000, "BookingPages": [BookingPage]}` (omitting `ConflictCalendarIDs`
+in the list response), and `GET /calendar/v1/booking/{bookingID}` returns
+`{"Code": 1000, "BookingPage": BookingPage}` with `ID`, `CalendarID`,
+`BookingUID`, `BookingKeySalt`, `EncryptedSecret`, `EncryptedContent`,
+`CreateTime`, `ModifyTime`, `MinimumNoticeMode`, `ConflictCalendarIDs`, and
+`Slots` (`[{"ID", "StartTime", "EndTime", "Timezone", "RRule",
+"DetachedSignature", "BookingKeyPacket", "SharedKeyPacket"}]`). The owner
+decrypts `EncryptedSecret` with its address keys, verifying the context
+`bookings.secret.<calendarID>`, and verifies the slot signatures on load.
 
 #### 19.22.3 Public View
 
-`GET /calendar/v1/booking/external/{bookingUID}?Start=<s>&End=<e>` returns:
+`GET /calendar/v1/booking/external/{bookingUID}?Start=<s>&End=<e>` returns
+`{"Code": 1000, "BookingPage": {…}}` with:
 
 | Field | Notes |
 |---|---|
 | `CalendarID`, `BookingUID`, `BookingKeySalt` | |
-| `CalendarPublicKey` | Armored primary calendar public key. |
+| `CalendarPublicKey` | B64 of the **binary** (unarmored) primary calendar public key. |
 | `CalendarKeySignature` | §19.22.2. |
 | `EncryptedContent` | §19.22.2. |
 | `Duration` | Slot length in seconds, or null. |
@@ -13402,10 +13787,12 @@ its address keys, verifying the context `bookings.secret.<calendarID>`.
 | `Version` | 2. |
 
 The visitor derives the password from the link secret and decrypts the
-content. If verification keys for `Email` are available, the content, the
-slot signatures and the calendar-key signature MUST be verified with the
-required contexts, and a failure MUST be shown. The next free slot after a
-time is `GET …/next-slot?StartTime=<t>` → `{"NextSlot": Slot}`.
+content. If verification keys for `Email` are available, the content and the
+calendar-key signature MUST be verified with the required contexts (clients
+MAY also verify slot signatures; reference clients verify slot signatures on
+owner load rather than on public view), and a failure MUST be reported. The
+next free slot after a time is `GET …/next-slot?StartTime=<t>` →
+`{"NextSlot": Slot}`.
 
 #### 19.22.4 Booking a Slot
 
@@ -13416,8 +13803,8 @@ time is `GET …/next-slot?StartTime=<t>` → `{"NextSlot": Slot}`.
    * `AttendeeSharedKeyPacket` (optional): the session key wrapped to the
      visitor's default calendar key, only if the visitor is logged in, has a
      default calendar, and the entered email is one of the visitor's own
-     internal, active addresses. With a disabled address, booking MUST be
-     refused.
+     internal, non-BYOE, active addresses. With a disabled own internal
+     address, booking MUST be refused.
 2. **Event**: new `UID` (§19.7.6); `DTSTART`/`DTEND` in the slot zone;
    `SUMMARY` = `<page summary> (<visitor name>)`; `LOCATION` = the page
    location or a generated conference link; `DESCRIPTION` = the page
@@ -13447,11 +13834,17 @@ time is `GET …/next-slot?StartTime=<t>` → `{"NextSlot": Slot}`.
     "Subject": "<REQUEST subject>", "Body": "<REQUEST body>",
     "Title": "<title>", "Location": "…", "Description": "…",
     "Ics": "<METHOD:REQUEST ics with VTIMEZONEs>",
-    "Type": "external"
+    "Type": "external",
+    "Timezone": "<IANA zone chosen by the visitor>"
   },
   "MeetingLinkName": "<conference link name> | null"
 }
 ```
+
+`EmailData.Timezone` is the time zone the visitor selected on the booking
+page (by default the browser's zone); the Service uses it to format the
+times in the confirmation mail. `MeetingLinkName` links the booking to a
+meeting created for it (§21.17).
 
 The Service creates the event in the owner's calendar and mails the
 invitation to the visitor. Because the visitor may be anonymous, this
@@ -13467,17 +13860,21 @@ An event may carry a conference:
 | `X-PM-CONFERENCE-URL` | Shared encrypted | Join URL; optional parameters `X-PM-PASSWORD` and `X-PM-HOST` (host email). |
 
 When a conference is present, the client also appends a human-readable block
-with the URL, meeting ID, password and host to `DESCRIPTION`, after removing
-any previous such block, and truncates the description so that the result
-fits the limit. Readers that find no conference properties MAY recognise a
-conference link in `DESCRIPTION` or `LOCATION`.
+delimited by `CALENDAR_CONF_SEPARATOR` (§3.1) to `DESCRIPTION`, after removing
+any previous such block, and truncates the description so that the result fits
+the limit. For provider 1 (third-party), the block includes the URL, meeting
+ID, password and host; for provider 2 (operator conference service), it
+includes only the join URL line. Readers that find no conference properties
+MAY recognise a conference link in `DESCRIPTION` or `LOCATION`.
 
 * **Third-party provider** (code 1): `POST /calendar/v1/videoconferences` with
   `{"Provider": 1}` → `{"VideoConference": {"ID", "URL", "Password"?}}`. The
   user must have connected the provider account through external OAuth
-  (§17.18.5).
+  (§17.18.5). Error codes: `2001` (invalid value), `2032` (feature disabled),
+  `2501` (organisation not existing), `2900` (provider unavailable), `2902`
+  (provider failed), `2904` (meeting provider error).
 * **Operator conference service** (code 2): meetings are created with that
-  service's API. The meeting title, encrypted with the meeting's own key, is
+  service's API (§21, in particular §21.17). The meeting title, encrypted with the meeting's own key, is
   sent as `VideoConferencingData.MeetEncryptedTitle` in the event write.
 * `AutoAddConferenceLink` (§19.3.6) asks clients to add a link
   automatically when the first attendee is added to an event that has none.
@@ -13632,6 +14029,8 @@ log (§17.27).
 | Maintenance | Share-key migration, missing hash keys, health checks. | 20.23 |
 | Organisation volumes | Volumes owned by an organisation (OPTIONAL). | 20.24 |
 | Errors | Error-code summary. | 20.25 |
+| Search extracts | Encrypted, server-stored search extracts and the extraction queue (OPTIONAL). | 20.26 |
+| Crypto-version migration | Hybrid folder keys (informative). | 20.27 |
 
 **Relationship to SRP.** An authenticated File-Storage Client uses the
 session established by §5.1–§5.4 and refreshed by §4.7. File-storage
@@ -13707,11 +14106,14 @@ wire, this section says so.
    Multipart bodies (§20.12.7) MUST NOT set `Content-Type` manually other than
    with the generated boundary.
 3. The authenticated headers of §4.2 (`x-pm-uid`, `Authorization`) apply. A
-   client MAY send `Accept: <API_ACCEPT_MEDIA_TYPE>` and SHOULD send a
-   `Language` header with the user's language tag (default `en`); the Service
-   localises the `Error` string with it.
+   client MAY send `Accept: <API_ACCEPT_MEDIA_TYPE>`, SHOULD send a
+   `Language` header with the user's language tag (default `en`; the Service
+   localises the `Error` string with it), and SDK clients additionally send
+   `x-pm-drive-sdk-version` (`js@<version>`, `dotnet@<version>`, or
+   `dotnet-<language>@<version>`).
 4. **Timeouts.** Metadata requests SHOULD time out after 30 s. Storage
-   requests (§20.3.5) SHOULD time out after 600 s.
+   requests (§20.3.5) SHOULD time out after 300–600 s (reference SDK defaults:
+   300 s native, 600 s web).
 
 #### 20.3.2 Client Identification
 
@@ -13768,22 +14170,38 @@ asynchronous processing (revision restore, emptying a large trash).
 Because a retried mutation may already have been applied, clients MUST make
 retried mutations safe: a commit retried after an ambiguous failure is
 checked with §20.12.9, and a create retried after an ambiguous failure is
-reconciled through the conflict details of §20.4.12.
+reconciled through the conflict details of §20.4.12. Single-request small
+uploads (`/files/small`, `/revisions/small`, §20.12.7) create and commit in
+one non-idempotent call and MUST NOT be automatically retried after a
+timeout, connection loss or 5xx response.
+
+Clients SHOULD read the complete JSON response body inside the retryable
+transport boundary so that mid-body connection resets after HTTP 200 headers
+are retried as transient network errors, while keeping JSON parsing outside
+the retry loop so malformed JSON is not retried.
 
 #### 20.3.5 Storage Requests
 
 Block and thumbnail content moves directly between the client and storage
 URLs returned by the API.
 
-* **Download:** `GET <BareURL>` with header `pm-storage-token: <Token>`. The
-  response body is the raw encrypted block. No session headers are sent and
-  no cookies or credentials are attached.
-* **Upload:** `POST <BareURL>` with header `pm-storage-token: <Token>` and a
-  `multipart/form-data` body with exactly one part named `Block` (file name
-  `blob`) holding the encrypted block octets.
+* **Download:** `GET <BareURL>` with header `pm-storage-token: <Token>` (and
+  optionally `Language` and `x-pm-drive-sdk-version`). The response body is
+  the raw encrypted block. No session headers are sent and no cookies or
+  credentials are attached. Browser clients SHOULD bypass HTTP caching
+  (`no-store`) because multiple blocks share one `BareURL`.
+* **Upload:** `POST <BareURL>` with header `pm-storage-token: <Token>`
+  (browser clients also send `Cache-Control: no-cache, no-store, max-age=0`)
+  and a `multipart/form-data` body with exactly one part named `Block` (file
+  name `blob`) holding the encrypted block octets.
 * HTTP 404 from a storage URL means the token has expired or was consumed.
-  The client MUST obtain a fresh URL (§20.12.6, §20.13.3) and retry. Other
-  statuses ≥ 400 carry an API Error object (§4.4).
+  The client MUST obtain a fresh URL (§20.12.6, §20.13.3) and retry (for
+  block uploads, token refresh does not consume the upload retry budget).
+  Other statuses ≥ 400 carry an API Error object (§4.4).
+* Slow block uploads may be aborted by the storage server with HTTP **408**,
+  **499** or **504**. On block uploads, clients SHOULD disable generic
+  transport 5xx retries for `{408, 499, 504}` and instead hand them to the
+  upload scheduler (§20.12.6).
 * Download tokens are valid for `DownloadTokenExpirationTimeInSec` (1800 s);
   upload tokens for `UploadTokenExpirationTimeInSec` (10 800 s).
 * Storage requests are subject to the 429 and 5xx rules of §20.3.4.
@@ -13794,13 +14212,16 @@ URLs returned by the API.
 |---|---|
 | Metadata requests in flight per client | 15 |
 | Node IDs per details request | 100 |
-| Thumbnail IDs per thumbnail request | 30 (Service maximum) |
-| Concurrent file uploads | 5 |
-| Blocks uploading per file | 5 (reduced to 1 after an upload timeout) |
+| Revision IDs per thumbnail request (`…/revisions/thumbnails`) | 150 (deprecated `…/thumbnails`: 30) |
+| Name hashes per photo duplicate lookup (`…/photos/duplicates`) | 150 |
+| Links per batch move (`…/links/move-multiple`) | 150 |
+| Links per album add/transfer/remove request | 10 (add/transfer count each main photo **plus** all its related photos) |
+| Concurrent file uploads | 5 (also capped by upload byte weight: 40 MiB total; 20 MiB per unknown-size upload) |
+| Blocks uploading per file | 5 (reduced to 1 after an upload timeout; native SDK default queue: 6 blocks) |
 | Encrypted blocks buffered per file | 15 |
 | Concurrent file downloads | 5 |
-| Blocks downloading per file | 10 |
-| Thumbnail downloads in flight | 10 |
+| Blocks downloading per file | 10 (native SDK default queue: 6 blocks) |
+| Thumbnail downloads in flight | 8–10 |
 | Blocks per revision page when downloading | 20 |
 | Recently-accessed items per report | 50 |
 
@@ -13889,7 +14310,7 @@ volume).
 | `AddressID` | The requesting user's address of the membership. Null when the user reaches the share only through an ancestor. |
 | `AddressKeyID` | Deprecated. |
 | `Memberships` | The user's own memberships of this share (MemberResponse objects, §20.4.11). |
-| `PossibleKeyPackets` | Deprecated. `[{AddressID, AddressKeyID, KeyPacket, State}]`. |
+| `PossibleKeyPackets` | Deprecated. `[{AddressID, AddressKeyID, KeyPacket, State, Unlockable?: bool\|null}]`. |
 | `RootLinkRecoveryPassphrase` | PGPMessage or null: the root folder passphrase encrypted to the share key, kept for recovering locked volumes (§20.7.4). |
 | `EditorsCanShare` | true if editors may re-share this standard share. |
 
@@ -13928,7 +14349,7 @@ list of **details objects**, one per node, each with these members:
 | Member | Present for | Content |
 |---|---|---|
 | `Link` | all | LinkDto (below). |
-| `Folder` | folders | `{ "NodeHashKey": PGPMessage, "XAttr": PGPMessage or null, "IsImported": bool }` |
+| `Folder` | folders | `{ "NodeHashKey": PGPMessage or null, "XAttr": PGPMessage or null, "IsImported": bool }` |
 | `File` | files | FileDto (below). |
 | `Album` | albums | AlbumDto (§20.18.6). |
 | `Photo` | photos (photo volume) | PhotoFileDto (§20.18.2). |
@@ -14179,27 +14600,31 @@ may change it.
 **Membership** (own view, inside a share bootstrap):
 `{ "MemberID", "ShareID", "AddressID", "AddressKeyID", "Inviter",
 "Permissions", "KeyPacket", "KeyPacketSignature", "SessionKeySignature",
-"State" (1 active, 2 deleted, 3 locked), "CreateTime", "ModifyTime" }`. A
+"State" (1 active, 2 deleted, 3 locked), "Unlockable"?: bool|null,
+"CreateTime", "ModifyTime" }`. A
 locked membership belongs to a disabled address or to keys made inactive by a
 password reset; it cannot decrypt until the keys are recovered.
 
 **MembershipDto** (inside node details): `{ "ShareID", "MembershipID",
 "AddressID", "Permissions", "InviteTime", "InviterEmail",
-"MemberSharePassphraseKeyPacket", "InviterSharePassphraseKeyPacketSignature",
-"InviteeSharePassphraseSessionKeySignature", "SharePassphrase",
+"MemberSharePassphraseKeyPacket", "InviterSharePassphraseKeyPacketSignature"?,
+"InviteeSharePassphraseSessionKeySignature"?, "SharePassphrase",
 "SharePassphraseSignature", "ShareCreatorEmail", "ShareKey" }`.
 
 | Field | Meaning |
 |---|---|
 | `KeyPacket` / `MemberSharePassphraseKeyPacket` | BinaryString: the share passphrase session key encrypted to the member's Address key. |
-| `KeyPacketSignature` / `InviterSharePassphraseKeyPacketSignature` | Signature by the inviter over the key packet octets, context `drive.share-member.inviter`. |
-| `SessionKeySignature` / `InviteeSharePassphraseSessionKeySignature` | Signature by the member over the raw session key, context `drive.share-member.member`. |
+| `KeyPacketSignature` / `InviterSharePassphraseKeyPacketSignature` | Optional, nullable. Signature by the inviter over the key packet octets, context `drive.share-member.inviter`. |
+| `SessionKeySignature` / `InviteeSharePassphraseSessionKeySignature` | Optional, nullable. Signature by the member over the raw session key, context `drive.share-member.member`. |
+
+When either membership signature is absent or `null`, the client skips
+verification for that side and reports a membership verification failure
+without failing node decryption.
 
 **Invitation** (to a user who has an account): `{ "InvitationID",
 "InviterEmail", "InviteeEmail", "Permissions", "KeyPacket",
-"KeyPacketSignature", "CreateTime", "State" }`. State: 1 pending, 2 rejected,
-3 deleted. The inviter never learns that an invitation was rejected; it
-remains listed.
+"KeyPacketSignature", "CreateTime" }`. The inviter never learns that an
+invitation was rejected; it remains listed.
 
 **External invitation** (to an e-mail address without an account):
 `{ "ExternalInvitationID", "InviterEmail", "InviteeEmail", "Permissions",
@@ -14272,7 +14697,7 @@ include `"Code"`; it is omitted below. "MS" denotes a multi-status response
 | GET | `/drive/volumes/{vol}/links/{link}/context` | — | `{"ContextShareID"}` | The highest share the user can access above the node. 2501 if none. |
 | GET | `/drive/v2/volumes/{vol}/shares` | query `AnchorID?` | `{"Links": [{"ShareID", "LinkID", "ContextShareID"}], "AnchorID", "More"}` | Shared by me: standard shares that still have members, invitations or URLs. |
 | GET | `/drive/v2/sharedwithme` | query `AnchorID?` | `{"Links": [{"VolumeID", "ShareID", "LinkID", "ShareTargetType"}], "AnchorID", "More"}` | Shares the user can access as a non-owner. |
-| GET | `/drive/v2/user-link-access` | query `LinkID`, `VolumeID?`, `ShareID?` | `{"ContextShare": {"VolumeID", "ShareID", "LinkID"} or null, "Invitations": [PendingInvitationItem] or null}` | Resolves how the user can reach a node referenced by a copied URL: an existing context share, or pending invitations. |
+| GET | `/drive/v2/user-link-access` | query `LinkID`, `VolumeID?`, `ShareID?` | `{"ContextShare": {"VolumeID", "ShareID", "LinkID"} or null, "Invitations": [{"VolumeID", "ShareID", "InvitationID", "ShareTargetType"}] or null}` | Resolves how the user can reach a node referenced by a copied URL: an existing context share, or pending invitations (unlike `…/shares/invitations`, no target-type query filter is accepted; clients filter client-side). |
 
 #### 20.5.3 Nodes: Reading
 
@@ -14289,10 +14714,10 @@ include `"Code"`; it is omitted below. "MS" denotes a multi-status response
 | Method | Path | Request | Response | Notes |
 |---|---|---|---|---|
 | POST | `/drive/v2/volumes/{vol}/folders` | `{"ParentLinkID", "Name", "Hash", "NodeKey", "NodePassphrase", "NodePassphraseSignature", "NodeHashKey", "SignatureAddress", "XAttr"}` | `{"Folder": {"ID"}}` | §20.9. The reference client sends the signer as `SignatureEmail`; the Service accepts either name. Errors: 2500 (conflict), 2501 (parent not active), 2011, 2511 (parent is a photo), 200300, 200301. |
-| PUT | `/drive/v2/volumes/{vol}/links/{link}/rename` | `{"Name", "Hash", "NameSignatureEmail", "OriginalHash", "MIMEType"?}` | — | §20.10.1. `Hash` is ignored for roots. 2000: the node changed since it was read (`OriginalHash` mismatch). |
-| PUT | `/drive/v2/volumes/{vol}/links/{link}/move` | `{"ParentLinkID", "Name", "Hash", "OriginalHash", "NameSignatureEmail", "NodePassphrase", "NodePassphraseSignature"?, "SignatureEmail"?, "ContentHash"?}` | — | §20.10.2. |
-| PUT | `/drive/volumes/{vol}/links/move-multiple` | `{"ParentLinkID", "NameSignatureEmail", "SignatureEmail"?, "Links": [{"LinkID", "Name", "NodePassphrase", "Hash", "OriginalHash", "ContentHash"?, "NodePassphraseSignature"?, "MIMEType"?}]}` | MS | Batch move into one parent. |
-| POST | `/drive/volumes/{vol}/links/{link}/copy` | `{"TargetVolumeID", "TargetParentLinkID", "Name", "Hash", "NodePassphrase", "NameSignatureEmail", "NodePassphraseSignature"?, "SignatureEmail"?, "Photos"?, "ContentKeyPacketSignature"?, "NodeHashKey"?}` | `{"LinkID"}` | §20.10.3. Errors: 200002 quota, 200300, 200301, 2011, 2000 (root), 2501. |
+| PUT | `/drive/v2/volumes/{vol}/links/{link}/rename` | `{"Name", "Hash": Hex\|null, "NameSignatureEmail": Email\|null, "OriginalHash": Hex\|null, "MIMEType"?, "SignatureAddress"?}` | — | §20.10.1. `Hash` and `OriginalHash` are `null` for roots (`SignatureAddress` is deprecated). 2000: the node changed since it was read (`OriginalHash` mismatch). |
+| PUT | `/drive/v2/volumes/{vol}/links/{link}/move` | `{"ParentLinkID", "Name", "Hash", "OriginalHash": Hex\|null, "NameSignatureEmail", "NodePassphrase", "NodePassphraseSignature"?, "SignatureEmail"?, "SignatureAddress"?, "ContentHash"?}` | — | §20.10.2. (`SignatureAddress` is deprecated.) |
+| PUT | `/drive/volumes/{vol}/links/move-multiple` | `{"ParentLinkID", "NameSignatureEmail", "SignatureEmail"?, "Links": [{"LinkID", "Name", "NodePassphrase", "Hash", "OriginalHash", "ContentHash"?, "NodePassphraseSignature"?, "MIMEType"?}]}` | MS | Batch move (≤ 150 links) into one parent. `MIMEType` MAY be set for files only. |
+| POST | `/drive/volumes/{vol}/links/{link}/copy` | `{"TargetVolumeID", "TargetParentLinkID", "Name", "Hash", "NodePassphrase", "NameSignatureEmail", "NodePassphraseSignature"?, "SignatureEmail"?, "Photos"?, "ContentKeyPacketSignature"?, "NodeHashKey"?}` | `{"LinkID"}` | §20.10.3. Errors: 200002 quota, 200300, 200301, 2011, 2000 (root, or photo missing related photos with `Details.Missing`), 2501. |
 | POST | `/drive/v2/volumes/{vol}/trash_multiple` | LinkIDs | MS | §20.11. |
 | PUT | `/drive/v2/volumes/{vol}/trash/restore_multiple` | LinkIDs | MS | |
 | POST | `/drive/v2/volumes/{vol}/trash/delete_multiple` | LinkIDs | MS | Permanent deletion of trashed nodes. Owner (or organisation admin) only. |
@@ -14317,7 +14742,8 @@ include `"Code"`; it is omitted below. "MS" denotes a multi-status response
 | POST | `/drive/v2/volumes/{vol}/files/{link}/revisions/{rev}/restore` | — | 1000 or 1002 | Makes an obsolete revision active again; 1002 when queued. |
 | POST | `/drive/v2/volumes/{vol}/files/small` | multipart: `Metadata` (JSON), `ContentBlock`?, `ThumbnailBlockType_1`?, `_2`?, `_3`? | `{"LinkID", "RevisionID"}` | Single-request upload of a new small file (§20.12.7). 200003: over 128 KiB. |
 | POST | `/drive/v2/volumes/{vol}/files/{link}/revisions/small` | multipart as above | `{"LinkID", "RevisionID"}` | Single-request new revision. |
-| POST | `/drive/volumes/{vol}/thumbnails` | `{"ThumbnailIDs": [ID] (≤ 30)}` | `{"Thumbnails": [{"ThumbnailID", "BareURL", "Token"}], "Errors": [{"ThumbnailID", "Error", "Code"}]}` | Storage URLs for thumbnails (§20.13.6). |
+| POST | `/drive/volumes/{vol}/revisions/thumbnails` | `{"RevisionIDs": [ID] (≤ 150), "Type": 1\|2\|3}` | `{"Thumbnails": [{"RevisionID", "BareURL", "Token"}], "Errors": [{"RevisionID", "Error", "Code"}]}` | Storage URLs for the thumbnail of the given type of each revision (§20.13.6). Serves active and obsolete revisions of active or trashed files (trashed only for the volume owner); drafts are not served. A revision without such a thumbnail appears in `Errors` with code 2501. |
+| POST | `/drive/volumes/{vol}/thumbnails` | `{"ThumbnailIDs": [ID] (≤ 30)}` | `{"Thumbnails": [{"ThumbnailID", "BareURL", "Token"}], "Errors": [{"ThumbnailID", "Error", "Code"}]}` | **Deprecated** form addressed by thumbnail ID. |
 
 #### 20.5.6 Sharing with Users
 
@@ -14352,7 +14778,7 @@ include `"Code"`; it is omitted below. "MS" denotes a multi-status response
 | PUT | `/drive/shares/{share}/urls/{url}` | any subset of `{"Permissions", "Flags", "ExpirationTime", "ExpirationDuration", "UrlPasswordSalt", "SharePasswordSalt", "SRPVerifier", "SRPModulusID", "SharePassphraseKeyPacket", "Password", "MaxAccesses"}` | `{"ShareURL": ShareURL}` | Only sent fields change. Password, `SharePassphraseKeyPacket` and the SRP fields MUST change together. `ExpirationTime: null` removes the expiration. |
 | DELETE | `/drive/shares/{share}/urls/{url}` | — | — | |
 | POST | `/drive/shares/{share}/urls/delete_multiple` | `{"ShareURLIDs": [ID]}` | MS keyed by `ShareURLID` | |
-| GET | `/drive/volumes/{vol}/urls` | query `Page`, `PageSize` | `{"ShareURLContexts": [{"ContextShareID", "ShareURLs", "LinkIDs"}], "More"}` | All URLs in a volume; `LinkIDs` holds the related nodes and their ancestors up to the context share. |
+| GET | `/drive/volumes/{vol}/urls` | query `Page`, `PageSize`, `Recursive=0\|1`? | `{"ShareURLContexts": [{"ContextShareID", "ShareURLs", "LinkIDs"}], "More"}` | All URLs in a volume; `LinkIDs` holds the related nodes and their ancestors up to the context share. |
 
 #### 20.5.8 Public Links (Visitor Side)
 
@@ -14362,16 +14788,16 @@ include `"Code"`; it is omitted below. "MS" denotes a multi-status response
 | POST | `/drive/urls/{token}/auth` | `{"ClientEphemeral", "ClientProof", "SRPSession"}` | `{"UID", "ServerProof", "AccessToken"?, "ExpiresIn"?, "TokenType"?, "Share": {"VolumeID", "LinkID", "SharePasswordSalt", "SharePassphrase", "ShareKey", "PublicPermissions"}}` | Completes the handshake. Access token only for a new session. 2026: wrong password. |
 | GET | `/drive/urls/{token}/links/{link}/path` | — | `{"ParentLinkIDs": [ID]}` | Ancestors of a node within the link. |
 | POST | `/drive/urls/{token}/security` | `{"Hashes"}` | as §20.5.6 | 2028: feature disabled, rate-limited or blocked; 9001: human verification. |
-| GET | `/drive/urls/{token}` | — | `{"Token": TokenInfo}` | Deprecated bootstrap (§20.16.9). |
-| POST | `/drive/urls/{token}/links/fetch_metadata` | LinkIDs | `{"Links": [ExtendedLink]}` | Deprecated. |
-| PUT | `/drive/urls/{token}/links/{link}/rename` | `{"Name", "Hash", "OriginalHash", "NameSignatureEmail"?, "MIMEType"?, "AuthorizationToken"?}` | — | Deprecated. |
-| POST | `/drive/urls/{token}/documents` | as §20.19 | `{"Document", "AuthorizationToken"}` | Deprecated anonymous document creation. |
+| GET | `/drive/urls/{token}` | — | `{"Token": TokenInfo}` | Removed from current schema (legacy bootstrap, §20.16.9). |
+| POST | `/drive/urls/{token}/links/fetch_metadata` | LinkIDs | `{"Links": [ExtendedLink]}` | Removed from current schema. |
+| PUT | `/drive/urls/{token}/links/{link}/rename` | `{"Name", "Hash", "OriginalHash", "NameSignatureEmail"?, "MIMEType"?, "AuthorizationToken"?}` | — | Removed from current schema. |
+| POST | `/drive/urls/{token}/documents` | as §20.19 | `{"Document", "AuthorizationToken"}` | Removed from current schema. |
 
 #### 20.5.9 Bookmarks
 
 | Method | Path | Request | Response | Notes |
 |---|---|---|---|---|
-| POST | `/drive/v2/urls/{token}/bookmark` | `{"BookmarkShareURL": {"EncryptedUrlPassword", "AddressID", "AddressKeyID"}}` | `{"BookmarkShareURL": {"UserID", "Token", "ShareURLID", "EncryptedUrlPassword", "State", "CreateTime", "ModifyTime"}}` | §20.16.8. 200001/200800: bookmark limit; 2500: already saved. |
+| POST | `/drive/v2/urls/{token}/bookmark` | `{"BookmarkShareURL": {"EncryptedUrlPassword", "AddressID", "AddressKeyID"}}` | `{"BookmarkShareURL": {"UserID", "Token", "ShareURLID", "EncryptedUrlPassword": PGPMessage\|null, "State": 1\|3, "CreateTime", "ModifyTime"}}` | §20.16.8. 200001/200800: bookmark limit; 2500: already saved. |
 | DELETE | `/drive/v2/urls/{token}/bookmark` | — | — | |
 | GET | `/drive/v2/shared-bookmarks` | — | `{"Bookmarks": [{"EncryptedUrlPassword", "CreateTime", "Token": TokenInfo}]}` | Active bookmarks of the caller. |
 
@@ -14381,20 +14807,20 @@ include `"Code"`; it is omitted below. "MS" denotes a multi-status response
 |---|---|---|---|---|
 | POST | `/drive/photos/volumes` | `{"Share": {"AddressID", "AddressKeyID", "Key", "Passphrase", "PassphraseSignature"}, "Link": {"Name", "NodeKey", "NodePassphrase", "NodePassphraseSignature", "NodeHashKey"}}` | `{"Volume": PhotoVolume}` | Creates the photo volume, its photo share and root (§20.18.1). 2500: one exists. |
 | POST | `/drive/photos/volumes/{vol}/links` | LinkIDs | `{"Links": [PhotoDetails]}` | Details for photo-volume nodes. |
-| GET | `/drive/volumes/{vol}/photos` | query `Desc` (default true), `PageSize` (default 500), `PreviousPageLastLinkID?`, `MinimumCaptureTime?`, `Tag?` | `{"Photos": [{"LinkID", "CaptureTime", "Hash", "ContentHash", "Tags", "RelatedPhotos": [{"LinkID", "CaptureTime", "Hash", "ContentHash"}]}]}` | Timeline by capture time. |
-| POST | `/drive/volumes/{vol}/photos/duplicates` | `{"NameHashes": [Hex]}` | `{"DuplicateHashes": [{"Hash", "ContentHash", "LinkState", "ClientUID", "LinkID", "RevisionID"}]}` | §20.18.4. |
+| GET | `/drive/volumes/{vol}/photos` | query `Desc` (default true), `PageSize` (default 500), `PreviousPageLastLinkID?`, `MinimumCaptureTime?`, `Tag?` | `{"Photos": [{"LinkID", "RevisionID", "CaptureTime", "Hash", "ContentHash", "Tags"?: [int], "RelatedPhotos": [{"LinkID", "CaptureTime", "Hash", "ContentHash"}]}]}` | Timeline by capture time. `RevisionID` lets clients fetch thumbnails directly (§20.13.6). `Tags` MAY be omitted by older servers; ignore unknown tag numbers outside `0..9`. |
+| POST | `/drive/volumes/{vol}/photos/duplicates` | `{"NameHashes": [Hex] (≤ 150)}` | `{"DuplicateHashes": [{"Hash", "ContentHash": Hex\|null, "LinkState": 0\|1\|2\|null, "ClientUID": S\|null, "LinkID": ID\|null, "RevisionID": ID\|null}]}` | §20.18.4. |
 | PUT | `/drive/photos/volumes/{vol}/links/{link}/capture-time` | `{"CaptureTime"}` | — | Updates only the clear-text capture time. |
-| POST / DELETE | `/drive/photos/volumes/{vol}/links/{link}/tags` | `{"Tags": [int]}` | — | Adds / removes tags (§20.18.5). |
+| POST / DELETE | `/drive/photos/volumes/{vol}/links/{link}/tags` | `{"Tags": [int]}` | — | Adds / removes tags (§20.18.5). Tag `0` (Favourites) MUST use `/favorite` (2000 otherwise). |
 | POST | `/drive/photos/volumes/{vol}/links/{link}/favorite` | `{"PhotoData": {…} or null}` | `{"LinkID", "VolumeID", "RelatedPhotos": [{"LinkID"}]}` | §20.18.5. |
-| PUT | `/drive/photos/volumes/{vol}/links/transfer-multiple` | `{"ParentLinkID", "NameSignatureEmail", "SignatureEmail"?, "Links": [{"LinkID", "Name", "NodePassphrase", "Hash", "OriginalHash", "ContentHash", "NodePassphraseSignature"?}]}` | MS | Moves photos between the timeline root and albums. Main photos MUST be sent with all related photos (2000). |
+| PUT | `/drive/photos/volumes/{vol}/links/transfer-multiple` | `{"ParentLinkID", "NameSignatureEmail", "SignatureEmail"?, "Links": [{"LinkID", "Name", "NodePassphrase", "Hash", "OriginalHash", "ContentHash", "NodePassphraseSignature"?}]}` | MS | Moves photos between the timeline root and albums (≤ 10 total links per request, main + related). Main photos MUST be sent with all related photos (2000 with `Details.Missing`). |
 | PUT | `/drive/photos/volumes/{vol}/recover-multiple` | as transfer-multiple | MS | Recovers photos from a legacy photo share. |
-| GET | `/drive/photos/volumes/{vol}/albums` | query `AnchorID?` | `{"Albums": [{"LinkID", "VolumeID", "ShareID", "Locked", "LastActivityTime", "PhotoCount", "CoverLinkID"}], "AnchorID", "More"}` | |
+| GET | `/drive/photos/volumes/{vol}/albums` | query `AnchorID?` | `{"Albums": [{"LinkID", "VolumeID", "ShareID": ID\|null, "Locked", "LastActivityTime", "PhotoCount", "CoverLinkID": ID\|null}], "AnchorID", "More"}` | |
 | POST | `/drive/photos/volumes/{vol}/albums` | `{"Locked", "Link": {"Name", "Hash", "NodePassphrase", "NodePassphraseSignature", "SignatureEmail", "NodeKey", "NodeHashKey", "XAttr"}}` | `{"Album": {"Link": {"LinkID"}}}` | 200300: album limit. |
 | PUT | `/drive/photos/volumes/{vol}/albums/{link}` | `{"CoverLinkID"?, "Link"?: {"Name", "Hash", "OriginalHash", "NameSignatureEmail", "XAttr"?}}` | — | Rename and/or set the cover. |
 | DELETE | `/drive/photos/volumes/{vol}/albums/{link}` | query `DeleteAlbumPhotos=0\|1` | — | 200302: the album holds photos that are not in the owner's timeline (`Details.ChildLinkIDs`); repeat with `DeleteAlbumPhotos=1` to delete them too. |
-| GET | `/drive/photos/volumes/{vol}/albums/{link}/children` | query `AnchorID?`, `Sort=Captured\|Added`, `Desc`, `Tag?`, `OnlyChildren`, `IncludeTrashed` | `{"Photos": [{"LinkID", "CaptureTime", "Hash", "ContentHash", "RelatedPhotos", "AddedTime", "IsChildOfAlbum", "Tags"}], "AnchorID", "More"}` | |
-| POST | `/drive/photos/volumes/{vol}/albums/{link}/add-multiple` | `{"AlbumData": [{"LinkID", "Hash", "Name", "NameSignatureEmail", "NodePassphrase", "ContentHash", "NodePassphraseSignature"?, "SignatureEmail"?}]}` | MS | Same-volume photos only. 200300: album full. `Details.Missing` lists related photos not sent. |
-| POST | `/drive/photos/volumes/{vol}/albums/{link}/remove-multiple` | LinkIDs | MS | |
+| GET | `/drive/photos/volumes/{vol}/albums/{link}/children` | query `AnchorID?`, `Sort=Captured\|Added`, `Desc`, `Tag?`, `OnlyChildren`, `IncludeTrashed` | `{"Photos": [{"LinkID", "RevisionID", "CaptureTime", "Hash", "ContentHash", "RelatedPhotos", "AddedTime", "IsChildOfAlbum", "Tags"?: [int]}], "AnchorID", "More"}` | `RevisionID` is returned on main photos only (not `RelatedPhotos`). |
+| POST | `/drive/photos/volumes/{vol}/albums/{link}/add-multiple` | `{"AlbumData": [{"LinkID", "Hash", "Name", "NameSignatureEmail", "NodePassphrase", "ContentHash", "NodePassphraseSignature"?, "SignatureEmail"?}]}` | MS | Same-volume photos only (≤ 10 total links per request, main + related). 200300: album full. `Details.Missing` lists related photos not sent. |
+| POST | `/drive/photos/volumes/{vol}/albums/{link}/remove-multiple` | LinkIDs (≤ 10) | `{"Code": 1001, "Responses": [{}]}` | Response items are empty objects (no per-photo error breakdown). |
 | POST | `/drive/photos/volumes/{vol}/albums/{link}/duplicates` | `{"NameHashes"}` | as photo duplicates | |
 | GET | `/drive/photos/albums/shared-with-me` | query `AnchorID?` | `{"Albums": [...], "AnchorID", "More"}` | |
 | GET / POST | `/drive/photos/volumes/{vol}/tags-migration` | POST: `{"Finished", "Anchor": {"LastProcessedLinkID", "LastProcessedCaptureTime", "CurrentTimestamp", "ClientUID"}}` | GET: `{"Finished", "Anchor": {"LastProcessedLinkID", "LastProcessedCaptureTime", "LastMigrationTimestamp", "LastClientUID"} or null}` | §20.18.5. |
@@ -14416,10 +14842,10 @@ include `"Code"`; it is omitted below. "MS" denotes a multi-status response
 | Method | Path | Request | Response | Notes |
 |---|---|---|---|---|
 | GET | `/drive/volumes/{vol}/events/latest` | — | `{"EventID"}` | |
-| GET | `/drive/v2/volumes/{vol}/events/{event}` | — | `{"Events": [{"EventID", "EventType", "Link": {"LinkID", "ParentLinkID", "IsShared", "IsTrashed"}}], "ConvertibleExternalInvitations": [{"LinkID"}], "EventID", "More", "Refresh", "DisableSdkQuotaChecks"}` | §20.20. |
-| GET | `/drive/volumes/{vol}/events/{event}` | — | `{"Events": [{"EventID", "EventType", "CreateTime", "Link": ExtendedLink or {"LinkID"}, "ContextShareID", "FromContextShareID", "Data"}], "EventID", "More": 0\|1, "Refresh": 0\|1}` | Previous event format. |
+| GET | `/drive/v2/volumes/{vol}/events/{event}` | query `CalledFrom?`, `Trigger?` | `{"Events": [{"EventID", "EventType", "Link": {"LinkID", "ParentLinkID", "IsShared", "IsTrashed"}}], "ConvertibleExternalInvitations": [{"LinkID"}], "EventID", "More", "Refresh", "DisableSdkQuotaChecks"}` | §20.20. `CalledFrom`: `Foreground`\|`Background`\|`EncryptedSearch`; `Trigger`: `Timer`\|`Ping`\|`User`\|`Code`. |
+| GET | `/drive/volumes/{vol}/events/{event}` | query `CalledFrom?`, `Trigger?` | `{"Events": [{"EventID", "EventType", "CreateTime", "Link": ExtendedLink or {"LinkID"}, "ContextShareID", "FromContextShareID", "Data"}], "EventID", "More": 0\|1, "Refresh": 0\|1}` | Previous event format. |
 | GET | `/drive/me/settings` | — | `{"UserSettings": {...}, "Defaults": {...}}` | §20.21.1. |
-| PUT | `/drive/me/settings` | at least one of `{"Layout", "Sort", "RevisionRetentionDays", "PhotoTags", "DocsCommentsNotificationsEnabled", "DocsCommentsNotificationsIncludeDocumentName", "DocsFontPreference"}` | as GET | |
+| PUT | `/drive/me/settings` | at least one of `{"Layout", "Sort", "RevisionRetentionDays", "PhotoTags", "ContentSearchEnabled", "DocsCommentsNotificationsEnabled", "DocsCommentsNotificationsIncludeDocumentName", "DocsFontPreference"}` | as GET | |
 | GET | `/drive/entitlements` | — | `{"Entitlements": {"MaxRevisionCount", "MaxRevisionDays", "PublicCollaboration"}}` | |
 | GET | `/drive/me/active` | — | `{"Active": true}` | Activity ping (§20.21.3). |
 | POST | `/drive/recently-accessed-items` | `{"RecentlyAccessedItems": [{"VolumeID", "LinkID", "AccessTime"}]}` | — | ≤ 50 per request. `/drive/photos/recently-accessed-items` for photos. |
@@ -14448,7 +14874,7 @@ counterparts: `v2/volumes/{vol}/links`, `v2/volumes/{vol}/folders/{link}/childre
 `v2/volumes/{vol}/delete_multiple`, `v2/volumes/{vol}/remove-mine`,
 `v2/volumes/{vol}/documents`, `v2/volumes/{vol}/files/small`,
 `v2/volumes/{vol}/files/{link}/revisions/small`, `blocks`,
-`volumes/{vol}/thumbnails`, `report/share`.
+`volumes/{vol}/revisions/thumbnails`, `volumes/{vol}/thumbnails` (deprecated), `report/share`.
 
 #### 20.5.14 Deprecated Share-Addressed Forms
 
@@ -14476,14 +14902,22 @@ where noted:
 | `POST /drive/volumes/{vol}/photos/share` (answers "update app") | `POST /drive/photos/volumes` |
 | `GET`/`POST /drive/photos/migrate-legacy` | none (migration finished) |
 | `POST /drive/report/url` | `POST /drive/report/share` |
-| `GET /drive/shares/{share}/map` (query `SessionName`, `LastIndex`, `PageSize` ≤ 500; response `{"SessionName", "More", "Total", "Links": [{"Index", "LinkID", "ParentLinkID", "Type", "Name", "Hash", "State", "Size", "MIMEType", "CreateTime", "ModifyTime", "NodeKey", "NodePassphrase", "NodePassphraseSignature", "NodeSignatureEmail"}]}`) | none; full-tree map for local search, does not scale |
+| `GET /drive/shares/{share}/map` (removed from current schema) | none; full-tree map for local search, does not scale |
 
-**Next-generation forms.** Paths under `/drive/v3/…` (folders, files, small
-uploads, documents, albums, revision commit) carry a different cryptographic
-model (binary key material, `NameHash` plus a salted manifest hash). They are
-not specified here. A client implementing this section MUST use the v2 forms
-and MUST expect that the Service may announce a migration to the new model;
-clients that implement only this model will then stop interoperating.
+**Next-generation forms (Informative).** Paths under `/drive/v3/…` carry
+crypto version 2 (symmetric node keys, `NameHash`, salted manifest hash
+`ManifestHash` signed ahead of block download). The observed endpoints are:
+`POST /drive/v3/volumes/{vol}/folders` (`{"ParentLinkID", "NodeKey", "Name",
+"NameHash", "XAttr"}`), `POST /drive/v3/volumes/{vol}/files`
+(`{"ParentLinkID", "MIMEType", "ClientUID", "IntendedUploadSize", "NodeKey",
+"Name", "NameHash"}`), `POST /drive/v3/photos/volumes/{vol}/albums` (folder
+shape), `PUT /drive/v3/volumes/{vol}/files/{link}/revisions/{rev}`
+(`{"ManifestHash", "SignatureEmail", "ManifestSignature", "Salt", "XAttr",
+"Photo", "ChecksumVerified"}`), `POST /drive/v3/volumes/{vol}/files/small`
+and `…/revisions/small`, and `POST /drive/v3/volumes/{vol}/links/hybrid-keys`
+(§20.27). Version-2 key formats are outside this specification; a client
+implementing this section MUST use the v2 endpoints and MUST expect code
+`2032` when crypto version 2 is disabled.
 
 ### 20.6 Cryptographic Model
 
@@ -14647,13 +15081,19 @@ Unicode form before hashing.
    node key** over the raw session-key octets of *c*.
 
 **Verification on read.** Decrypt *c* from `ContentKeyPacket` with the node
-key. Verify the signature with the node key **or** the keys of the node's
-`SignatureEmail`. If that fails, also try verifying it over the
-`ContentKeyPacket` octets (one historical writer signed the packet instead
-of the key). For nodes created before 2023-01-01 in the user's own volume,
-if verification still reports an invalid signature, retry with the keys of
-all the user's addresses (historical nodes were signed with an Address key
-that later changed by rename or move) before reporting a failure.
+key. Verify the signature over the raw session-key octets of *c* with the
+node key **or** the keys of the node's `SignatureEmail` (current reference
+SDKs verify only over the raw session-key octets, not over the
+`ContentKeyPacket` octets). For nodes created before 2023-01-01 in the user's
+own volume, if verification still reports an invalid signature, retry with
+the keys of all the user's addresses (historical nodes were signed with an
+Address key that later changed by rename or move) before reporting a failure.
+This own-address retry is not applied to nodes reached through a public link.
+A client SHOULD additionally accept a signature made over the **binary
+`ContentKeyPacket` octets** instead of the session-key octets, with the same
+keys: files uploaded by older mobile clients were signed that way, and the
+reference web client still accepts them. When neither form verifies, the
+status reported is that of the session-key verification.
 
 #### 20.6.9 Extended Attributes
 
@@ -14727,7 +15167,8 @@ verified. The following historical gaps MUST be tolerated (treated as valid):
 | Name | Unsigned, node created before 2021-01-01. |
 | Hash key | Unsigned, node created before 2021-08-01. |
 | Hash key | Signed with an Address key instead of the node key. |
-| Content key packet | Signed over the key packet instead of the session key; signed with an Address key; see §20.6.8 fallback for nodes before 2023-01-01. |
+| Content key packet | Signed with an Address key; see §20.6.8 fallback for nodes before 2023-01-01. |
+| Content key packet | Signature over the key-packet octets instead of the session key (older mobile uploads, §20.6.8). |
 | XAttr block sizes | Unordered, file created before 2025-01-01 (§20.4.7). |
 
 When a field fails to **decrypt**, the client MUST still present the node
@@ -14845,7 +15286,10 @@ Given details *D* and the parent key (§20.8.3):
 3. Folders and albums: decrypt the hash key (§20.6.7) and, if present, the
    folder XAttr (§20.6.9).
 4. Files: decrypt the content key (§20.6.8) and, if the active revision has
-   `XAttr`, decrypt it with the revision's `SignatureEmail` keys.
+   `XAttr`, decrypt it with the revision's `SignatureEmail` keys. When `XAttr`
+   is `null`, do not fetch verification keys or flag a content-author error at
+   metadata load; treat claimed authorship as pending until `ManifestSignature`
+   is verified on download (§20.13.4).
 5. Share roots with `Membership`: verify the inviter's signature on
    `MemberSharePassphraseKeyPacket` (context `drive.share-member.inviter`,
    keys of `InviterEmail`) and the member's own signature on the session key
@@ -15050,10 +15494,17 @@ type, expected size *s* (if known).
 **Conflicts.** On code 2500 inspect `Details` (§20.4.12):
 
 * If `ConflictDraftRevisionID` is set and `ConflictDraftClientUID` equals
-  this client's client UID, the conflict is this client's own abandoned
-  draft: delete it (`POST /drive/v2/volumes/{vol}/delete_multiple` with
-  `ConflictLinkID`) and retry once. A client MAY also do this for a draft of
-  another client when the user explicitly chooses to override it.
+  this client's client UID (or the user explicitly chooses to override another
+  client's draft):
+  * if `ConflictRevisionID` is `null` (pure draft file): delete the draft node
+    via `POST /drive/v2/volumes/{vol}/delete_multiple` with `[ConflictLinkID]`
+    and retry once;
+  * if `ConflictRevisionID` is non-null (an active file exists with a leftover
+    draft revision): delete **only** the draft revision via
+    `DELETE /drive/v2/volumes/{vol}/files/{ConflictLinkID}/revisions/{ConflictDraftRevisionID}`
+    (MUST NOT call `delete_multiple` on the node) and do **not** retry file
+    creation; instead surface the name conflict with `ConflictLinkID` so the
+    caller can upload a new revision.
 * Otherwise a node with that name exists. The caller decides: pick another
   name (§20.12.11), upload a new revision of `ConflictLinkID` (§20.12.3), or
   abort.
@@ -15086,11 +15537,13 @@ Before uploading blocks, fetch
 Decrypt the content session key *c*′ from that `ContentKeyPacket` with the
 file node key. For every encrypted block *e*:
 
-1. **Self-check.** Decrypt *e* with *c*′ (signature not checked). If this
-   fails, the block is corrupt (for example, a memory bit-flip) and MUST be
-   re-encrypted; a second failure aborts the upload with an integrity error.
-   Using *c*′ rather than the locally held key also proves that the block
-   was encrypted with the key the Service holds for the file.
+1. **Self-check.** Decrypt *e* with *c*′ (signature not checked; native SDKs
+   stream through the first 128 KiB AEAD chunk and verify at least the first
+   `min(16, plainLength)` octets). If this fails, the block is corrupt (for
+   example, a memory bit-flip) and MUST be re-encrypted; a second failure
+   aborts the upload with an integrity error. Using *c*′ rather than the
+   locally held key also proves that the block was encrypted with the key the
+   Service holds for the file.
 2. **Verifier token.** `Verifier.Token` = B64(*v* ⊕ *e*[0 .. 31]), where
    *e* is zero-padded to 32 octets if shorter. The Service checks the token
    against the uploaded data and rejects mismatches.
@@ -15117,16 +15570,29 @@ file node key. For every encrypted block *e*:
    consecutive from 1 over the whole revision.
 2. Upload each block to its `UploadLinks[]` entry and each thumbnail to its
    `ThumbnailLinks[]` entry (§20.3.5).
-3. **Retries.** On a storage timeout, reduce the parallel block uploads to 1
-   and retry. On 404 (expired token), request a new URL for that block
-   alone and retry. Other failures are retried up to 3 times; blocks MAY be
-   re-encrypted for the retry.
+3. **Retries.** On a client timeout or storage server timeout (HTTP 408, 499
+   or 504), reduce per-file parallel block uploads from 5 down to 1 and
+   serialise all in-flight block uploads in ascending block-index order before
+   retrying; server-timeout retries are bounded to 3 retries (4 total
+   attempts), whereas client timeouts retry without consuming that counter. On
+   HTTP 404 (expired token), request a new URL for that block alone and retry
+   without consuming the retry counter (thumbnail tokens are not refreshed on
+   404; thumbnails MUST be requested with the first block request). Other
+   failures are retried up to 3 times; blocks MAY be re-encrypted for the
+   retry.
 
 #### 20.12.7 Small-File Upload (OPTIONAL)
 
-When the expected size is known and below 128 KiB, a client MAY create and
-commit the file in one request. The Service rejects requests whose
-encrypted content plus thumbnails exceed 128 KiB (code 200003).
+When the expected size is known, the input is seekable, and the expected
+encrypted payload plus thumbnails fits below 128 KiB, a client MAY create
+and commit the file in one request. The reference test is a single formula,
+applied whether or not there are thumbnails:
+`(expectedSize + Σ plaintext thumbnail sizes) × 1.1 < 131 072`
+(the factor 1.1 is a margin for encryption overhead; with no thumbnails the
+sum is 0). Clients MAY additionally require the size not to exceed one block. The
+Service rejects requests whose encrypted content plus thumbnails exceed
+128 KiB (code 200003). Small uploads MUST NOT be automatically retried on
+timeout, connection loss or 5xx (§20.3.4).
 
 1. Generate node keys, name, hash and content key exactly as in §20.12.2.
 2. **Verification code:** the **last 32 octets** of the binary
@@ -15186,10 +15652,14 @@ any) becomes obsolete, and the node becomes Active.
 #### 20.12.9 Ambiguous Commit Failures
 
 If the commit request fails without a definitive answer (for example a
-network error after which the retry is rejected), the client MUST check the
-outcome with `POST /drive/v2/volumes/{vol}/links` for the node: the commit
-succeeded if `Link.State` = 1 and `File.ActiveRevision.RevisionID` equals
-the draft revision. Only if not, the original error is reported.
+network error after which a retry is rejected, including code `2511`
+incompatible state), the client MUST check the outcome: either via
+`POST /drive/v2/volumes/{vol}/links` (committed if `Link.State` = 1 and
+`File.ActiveRevision.RevisionID` equals the draft revision) or via
+`GET /drive/v2/volumes/{vol}/files/{link}/revisions/{rev}` (committed if
+`Revision.State` is `1` Active or `2` Obsolete, accounting for a subsequent
+revision committing immediately afterwards). Only if neither holds is the
+original error reported.
 
 #### 20.12.10 Abort and Cleanup
 
@@ -15282,9 +15752,14 @@ content as verified.
 
 #### 20.13.6 Thumbnails
 
-1. Thumbnail IDs come from the active revision's `Thumbnails`.
-2. `POST /drive/volumes/{vol}/thumbnails` with up to 30 `ThumbnailIDs` per
-   request (grouped by volume). Per-ID failures appear in `Errors`.
+1. Group the wanted revisions (normally each file's active revision) by
+   volume and thumbnail type (§20.4.6).
+2. `POST /drive/volumes/{vol}/revisions/thumbnails` with up to 150
+   `RevisionIDs` and the `Type` per request; larger batches MUST be split.
+   Per-revision failures appear in `Errors`; code 2501 there is a normal
+   "no thumbnail" answer, not an error to report. (Older clients fetched by
+   `ThumbnailID`, from the revision's `Thumbnails`, with the deprecated
+   `POST /drive/volumes/{vol}/thumbnails`, at most 30 IDs per request.)
 3. Download from `BareURL` with `Token` (§20.3.5) and decrypt with the
    file's content session key. Signature verification is OPTIONAL. Retry a
    failed thumbnail download at most once.
@@ -15717,16 +16192,28 @@ photo metadata.
 
 #### 20.18.4 De-duplication
 
-Before uploading a photo named *n*:
+Before uploading one or more photos, a client checks for duplicates in
+batches of at most **150** `NameHashes`:
 
-1. `NameHash` = Hash(*n*) under the photo root hash key.
-2. `POST /drive/volumes/{vol}/photos/duplicates` with `{"NameHashes":
-   [NameHash]}`.
-3. Ignore entries whose `LinkState` is not 1 (active) or whose `LinkID` or
-   `ContentHash` is null.
-4. Only if any entry remains, compute the content hash of the file and keep
-   entries whose `Hash` and `ContentHash` both match. Those nodes are
-   duplicates and the upload SHOULD be skipped.
+1. For each candidate photo named *n*, compute `NameHash` = Hash(*n*) under
+   the photo root hash key.
+2. `POST /drive/volumes/{vol}/photos/duplicates` with `{"NameHashes": [...]}`.
+3. Classify returned `DuplicateHashes` entries by `LinkState`:
+   * `LinkState = 0` (draft / unfinished upload): requires non-null `LinkID`;
+     matched on `Hash` alone (no SHA-1 / `ContentHash` required); classified
+     as an unfinished timeline upload and exposes `ClientUID`.
+   * `LinkState = 1` (active): requires non-null `LinkID` and `ContentHash`;
+     classified as an active timeline duplicate if both `Hash` and
+     `ContentHash` match.
+   * `LinkState = 2` (trashed) or `LinkState = null` / omitted (deleted
+     tombstone, where `LinkID` MAY be `null`): requires non-null
+     `ContentHash`; classified as a removed duplicate if both `Hash` and
+     `ContentHash` match.
+4. Compute the plaintext SHA-1 and `ContentHash` lazily **only** for
+   candidates that have at least one non-draft (`LinkState ≠ 0`) server entry
+   matching their `NameHash` and requested match class. Matching entries are
+   duplicates and the upload SHOULD be skipped (or reconciled according to
+   the match class).
 
 Content hashes derived from XAttr SHA-1 values are claims; a malicious
 uploader can only cause de-duplication to miss or misfire, never expose
@@ -15798,7 +16285,8 @@ photos) with name session key *k*ₙ, passphrase *P* and passphrase session key
    `NodePassphraseSignature` and `SignatureEmail`.
 5. `POST /drive/photos/volumes/{vol}/albums/{link}/add-multiple` with
    `AlbumData` holding the main photos **and all their related photos**, in
-   batches of 10 main photos. Per-item failures with `Details.Missing` list
+   batches of at most **10 total links** per request (counting each main photo
+   plus all its related photos). Per-item failures with `Details.Missing` list
    related photos that were not sent.
 
 The Service records the album-context copy of the name and passphrase on
@@ -15815,8 +16303,9 @@ batches of 10.
 **Transferring** photos between the timeline root and albums, or out of a
 deleted album: `PUT /drive/photos/volumes/{vol}/links/transfer-multiple`
 with `ParentLinkID`, `NameSignatureEmail` and `Links` prepared as a move
-(§20.10.2) plus `OriginalHash` and `ContentHash` under the target; main
-photos MUST be accompanied by their related photos (2000 otherwise).
+(§20.10.2) plus `OriginalHash` and `ContentHash` under the target, in batches
+of at most **10 total links** (main plus related); main photos MUST be
+accompanied by their related photos (2000 with `Details.Missing` otherwise).
 
 ### 20.19 Document Nodes
 
@@ -15937,6 +16426,7 @@ items (§20.15.9) and pending invitations.
 | `Sort` | 1 name ↑, 2 size ↑, 4 modified ↑, −1 name ↓, −2 size ↓, −4 modified ↓ | Presentation preference. |
 | `RevisionRetentionDays` | 0, 7, 30, 180, 365, 3650 | Days to keep obsolete revisions. Null means the default. Only paid plans may change it; free plans always use the default. |
 | `PhotoTags` | list of tag numbers | Order and visibility of photo tags; null = default, `[]` = show none. |
+| `ContentSearchEnabled` | bool or null | Enables encrypted content search (§20.26). `Defaults.ContentSearchEnabled` is boolean. |
 | `DocsCommentsNotificationsEnabled`, `DocsCommentsNotificationsIncludeDocumentName` | bool or null | E-mail notifications for document comments. |
 | `DocsFontPreference` | string or null | Preferred document font. |
 | `B2BPhotosEnabled` | — | Deprecated (always null; default always true). |
@@ -16039,8 +16529,9 @@ Organisations may own volumes (type 3) with an organisation root share
 
 * `GET /drive/organization/volumes` → `{"Volumes": [{"ShareID", "VolumeID",
   "Name", "CreateTime"}]}` lists those the user belongs to.
-* `GET /drive/organization/volumes/admin` lists all organisation volumes
-  for an administrator.
+* `GET /drive/organization/volumes/admin` → `{"Volumes": [{"VolumeID",
+  "Name"}]}` lists all organisation volumes for an administrator (omitting
+  `ShareID` and `CreateTime`).
 * `POST /drive/organization/volumes` (administrators): the body of
   §20.7.2 plus `OrganizationID`, `VolumeName` (clear text, displayed in
   menus) and `MaxSpace` (bytes).
@@ -16055,16 +16546,22 @@ share type 5.
 |---|---|---|
 | 1001 | Multi-status | Inspect each item (§20.4.12). |
 | 1002 | Accepted, processing asynchronously | Treat as success; observe the result through events. |
-| 2000 | Invalid requirements | On rename: node out of sync, refresh (§20.10.1). On moves/transfers: related photos missing. On copy: cannot copy a root. |
-| 2001 | Invalid value | Malformed PGP data or ID; do not retry unchanged. |
+| 2000 | Invalid requirements | On rename: node out of sync, refresh (§20.10.1). On moves/transfers/copy: related photos missing (`Details.Missing`) or cannot copy a root. On tags: tag `0` used on `/tags`. On search: missing `RevisionID` for files, uninitialised search, or invalid `PreviousVersion`. On hybrid-keys: target is a file. |
+| 2001 | Invalid value | Malformed PGP data or ID, unsupported search `Context`/`Anchor`, invalid `SearchBlobKeyForNodeKey` exclusivity, wrong signature email, or self/non-hosted internal invitation; do not retry unchanged. |
 | 2005 | Share not empty | Delete members, invitations and URLs first, or use `Force=1`. |
+| 2008 | Inviter email mismatch | Inviter email does not match the context share's membership address. |
 | 2011 | Not enough permissions | Refresh the node's role; do not retry. |
-| 2026 | Invalid SRP parameters; not enough permissions to grant permissions | Public link: wrong or missing custom password, or link expired (§20.16.4). Sharing: the requested permissions exceed the caller's. |
+| 2023 | Payload too short | Search `ExtractedData` decodes to fewer than 28 octets (§20.26). |
+| 2024 | Payload too large | Search `ExtractedData` exceeds extractor limit, `ClientUID` too long, or `SearchBlobKeyForV1NodeKey` > 2048 decoded octets. |
+| 2026 | Invalid SRP parameters; not enough permissions to grant permissions | Public link: wrong or missing custom password, or link expired (§20.16.4). Sharing: requested permissions exceed caller's, or removing/modifying a share owner. |
 | 2028 | Feature disabled or abuse protection | Malware check unavailable. |
-| 2032 | Feature temporarily disabled | Refresh feature availability; sharing may be temporarily disabled for non-owners. |
+| 2032 | Feature temporarily disabled | Refresh feature availability; sharing may be temporarily disabled for non-owners, or crypto version 2 (`/drive/v3/…`) is disabled. |
+| 2061 | Invalid ID | Malformed identifier. |
 | 2500 | Already exists | Name or share conflict; read `Details` (§20.4.12). |
 | 2501 | Does not exist | Treat the object as deleted; for event polling, stop the volume. |
-| 2511 | Incompatible state | Operation not allowed in the current state (active revision, photo link, legacy share). |
+| 2511 | Incompatible state | Operation not allowed in current state (active/already-committed revision — check §20.12.9; photo missing metadata on small upload; photo multiple revisions; legacy share; non-v1 link on `hybrid-keys`; hash check already complete). |
+| 5002 | Invalid version | Search extractor `Version` is not valid semver. |
+| 12087 | Invalid human verification | Human-verification address mismatch, or invalid/expired/reused token. |
 | 200001 | Insufficient quota (for example the bookmark limit) | |
 | 200002 | Storage quota exceeded | Stop uploading. |
 | 200003 | File too large (free plan or small-upload limit) | Use the regular upload path, or inform the user. |
@@ -16072,11 +16569,13 @@ share type 5.
 | 200100 | Volume quota exceeded | |
 | 200101 | Device quota exceeded | |
 | 200201 | Already a member through another address | |
+| 200202 | Group sharing not available | |
 | 200300 | Folder or album full (too many children) | |
 | 200301 | Folder nesting too deep | |
 | 200302 | Album contains photos outside the owner's timeline | §20.18.6. |
 | 200303 | Related photo's main photo already in an album | |
-| 200501 | Operation failed, client outdated | Upgrade. |
+| 200501 | Operation failed, client outdated or invalid key packet | Upgrade, or check invitation key packet. |
+| 200502 | Invalid cryptographic signature | Invalid signature on sharing or invitation payload. |
 | 200600 | Invitation quota exceeded | |
 | 200601 | Share quota exceeded | |
 | 200602 | Joined-shares quota exceeded | |
@@ -16084,9 +16583,927 @@ share type 5.
 | 200800 | Bookmark quota exceeded | |
 | 9001 | Human verification required | §5.3. |
 
+### 20.26 Encrypted Search Extracts (OPTIONAL)
+
+A File-Storage Client MAY offer full-text search over the user's files
+without revealing names or content to the Service. Clients extract
+searchable data from nodes, encrypt it, and store it on the Service so that
+the user's other clients can build their local search index without
+re-downloading and re-decrypting every file. The Service stores only
+ciphertext and coordinates which client extracts what.
+
+#### 20.26.1 Keys
+
+* **User search key.** One symmetric key per user, created by the first
+  client that initialises search and stored encrypted for the user
+  (`EncryptedSearchKey`, B64). It is versioned (`Version`).
+* **Search blob key.** A fresh symmetric key per stored extract. The
+  extracted data is encrypted with it. It is stored twice: wrapped with the
+  user search key (`SearchBlobKeyForUser`, B64), so the user's clients can
+  read every extract they submitted, and wrapped for the node
+  (`SearchBlobKeyForNodeKey`), so that any user who can decrypt the node can
+  read the extract:
+  * `SearchBlobKeyForV1NodeKey`: an armored OpenPGP message encrypted to the
+    node key, for nodes of crypto version 1 and hybrid nodes (§20.27);
+  * `SearchBlobKeyForV2NodeKey`: the key wrapped with the node's
+    key-encryption key, B64, for nodes of crypto version 2.
+  Exactly one of the two is non-null, matching the node's crypto version.
+
+The concrete wrapping algorithms of the user search key and of the
+extract payload are defined by the search module and are outside this
+specification; a client that does not implement them MUST NOT write
+extracts.
+
+#### 20.26.2 Endpoints
+
+| Method | Path | Body | Response | Notes |
+|---|---|---|---|---|
+| GET | `/drive/search/initialize` | — | `{"EncryptedSearchKey": S\|null, "Version": I\|null}` | `null` until search is initialised. |
+| POST | `/drive/search/initialize` | `{"EncryptedSearchKey", "PreviousVersion"?: I\|null}` | — | Stores the user search key (`EncryptedSearchKey` is validated as an OpenPGP message, code 2001 otherwise). Accepted once (code 2500 if already set); after a password reset (old key unreadable) a client stores a new key with `PreviousVersion` set to the current `Version` (code 2000 if invalid or user key missing). |
+| POST | `/drive/search/extraction-queue` | `{"ClientUID", "ActiveSearch": bool, "Limit": I, "AvailableExtractors": [{"Name", "Version", "Type", "MediaTypes": [S]\|null}]}` | `{"Queue": [{"VolumeID", "LinkID", "Extractors": [S]}], "UpToDate": [{"Extractor", "UpToDate": bool}], "BlockedExtractors", "DeadlineBy": I, "RequestAgainAfter": I}` | Asks for nodes to extract. `ClientUID` identifies the extracting client installation; the Service hands a node to one client at a time and expects results by `DeadlineBy`. `ActiveSearch` signals that the user is searching now. `MediaTypes` is given for content extractors only. `Version` MUST be valid semver (code 5002). The client waits `RequestAgainAfter` seconds before asking again. |
+| POST | `/drive/search/extracted-data` | `{"ClientUID", "ExtractedData": [{"VolumeID", "LinkID", "RevisionID": ID\|null, "Extractor": {"Name", "Version"}, "ExtractedSearchDataPayload": {"ExtractedData", "SearchBlobKeyForUser", "SearchBlobKeyForNodeKey"}}]}` | Multi-status (code 1001): `{"Responses": [{"LinkID", "VolumeID", "Extractor", "Response": {"Code", "Error"?}}]}` in request order | Stores extracts; each item is accepted or rejected on its own. `RevisionID` is required for files and ignored for folders. `ExtractedData` MUST decode to at least 28 octets (code 2023) and at most the extractor maximum (code 2024); `SearchBlobKeyForV1NodeKey` MUST decode to ≤ 2048 octets (code 2024). |
+| GET | `/drive/search/extracted-data?Context=&Extractor[]=&Anchor=` | — | `{"ExtractedData": [{"VolumeID", "LinkID", "Extractor", "ExtractedBlobDataID", "ExtractedSearchDataPayload", "LastAccessedAt": I\|null}], "ExtractsFullyUpToDate": bool, "Anchor": S\|null}` | Lists stored extracts, ≤ 50 per page. `Context` is `RecentlyAccessed` (the 100 most recently accessed nodes the user can still access, most recent first); `MyFiles`, `Devices`, `SharedWithMe` are reserved (code 2001). `Anchor` is opaque: send `null` (omit) to start and the returned value to continue; do not compare anchors, stop when `ExtractsFullyUpToDate` is true (extracts added before the anchor or nodes re-accessed since the anchor appear only when restarting without an anchor). An anchor not issued by the Service is rejected (HTTP 422). `ExtractedBlobDataID` changes whenever the extract is replaced. In listed payloads `SearchBlobKeyForUser` is `null` when another user submitted the extract; unwrap with the node key instead. |
+| POST | `/drive/search/extraction-issues` | `{"ExtractionIssues": [{"ClientUID", "VolumeID", "LinkID", "RevisionID": ID\|null, "Extractor": {"Name", "Version"}, "Reason"}]}` | — | Reports nodes the client could not extract, so that they are not re-queued to it indefinitely. `Reason`: `DECRYPTION_KEY`, `DECRYPTION_NAME`, `DECRYPTION_CONTENT`, `EXTRACTING`, `OTHER`. A later report for the same node and extractor replaces the earlier one. |
+
+The only extractor name defined today is `drive-node-metadata` (node
+metadata such as the decrypted name; `Version` is a semantic version).
+
+#### 20.26.3 Procedure
+
+1. `GET /drive/search/initialize`. If no key exists, generate the user search
+   key and `POST` it. If the stored key cannot be decrypted (for example
+   after a password reset), store a new one with `PreviousVersion`;
+   previously stored extracts then remain readable only through their
+   node-key wrapping.
+2. Build the local index from `GET /drive/search/extracted-data`, page by page.
+3. Loop: ask the extraction queue; for each queued node, decrypt it (§20.8.2),
+   run the requested extractors, encrypt and submit the results, and report
+   failures as extraction issues. A client MUST only submit extracts for
+   nodes it was able to decrypt and verify, and MUST NOT include data from
+   other nodes.
+4. Apply the volume change feed (§20.20) to the local index; removed or
+   trashed nodes are dropped from it.
+
+### 20.27 Hybrid Folder Keys (Informative)
+
+The Service is introducing a second node crypto version (version 2), in
+which node keys are symmetric. Folders and albums of version 1 can be made
+**hybrid**, so that they can hold children of both versions:
+`POST /drive/v3/volumes/{vol}/links/hybrid-keys` with
+`{"Links": [{"LinkID", "HybridFolderKey"}]}`, where `HybridFolderKey` is the
+version-2 symmetric node key encrypted and signed with the folder's version-1
+node key (an OpenPGP message). The key can be set only once per folder. The
+response is multi-status with per-link codes: 2011 (no write permission or
+link not active), 2501 (no such link in the volume), 2000 (the link is a
+file), 2500 (already hybrid), 2511 (the link is not of version 1), or 2032
+(crypto version 2 disabled). The
+version-2 key formats are outside this specification; a client that does not
+implement version 2 MUST NOT call this endpoint and MUST treat nodes it
+cannot decrypt as degraded rather than fail the whole listing.
+
 ---
 
-## 21. Security Considerations
+## 21. Video-Meeting Client Profile
+
+This section specifies the behaviour of a **Meeting Client**. A Meeting
+Client is an API client that creates, manages and joins end-to-end encrypted
+video meetings on the Service. Meeting metadata (names, participant display
+names) is encrypted with a key that only holders of the meeting link can
+derive. Audio, video, chat, reactions and the shared whiteboard are
+encrypted with keys negotiated among the participants through a
+continuous group key agreement, so that neither the Service nor the media
+relay can read them.
+
+The profile reuses the transport (§4), sessions and SRP (§5.1, §16.3.2,
+§17.28.1), the salted key passphrase (§6.2), user-key unlocking (§6.3), the
+change-log model (§15.3.2) and the file-storage profile (§20) for chat
+attachments. A Meeting Client MAY run without an account: a guest uses an
+anonymous session (§16.3.2) and can join meetings and create instant
+meetings, but cannot keep a meeting list.
+
+### 21.1 Overview and Scope
+
+| Area | Purpose | § |
+|---|---|---|
+| Data model | Meetings, link-scoped meeting information, participants, user settings. | 21.3 |
+| Endpoints | Complete endpoint reference of the meeting domain. | 21.4 |
+| Links and secrets | Link format, meeting password, link name. | 21.5 |
+| Meeting cryptography | Session key, metadata key, password escrow, SRP verifier. | 21.6 |
+| Creating and managing meetings | Instant, scheduled, recurring, personal and permanent meetings; renaming, rescheduling, deleting, rotating. | 21.7, 21.8 |
+| Joining | Link-scoped SRP grant, meeting information, media access token, group join, media connection. | 21.9 |
+| Group keys and media encryption | Group epochs, media-frame keys, key rotation, verification code. | 21.10 |
+| In-meeting messages | Chat, reactions, raised hands, recording status, whiteboard. | 21.11 |
+| Chat attachments | Sharing files through the file-storage service. | 21.12 |
+| Moderation | Hosts, permissions, locking, waiting room, removal. | 21.13 |
+| Live captions | Transcription agent admission. | 21.14 |
+| Limits and expiry | Plan limits, meeting expiry, server clock. | 21.15 |
+| Change log | Meeting-domain events. | 21.16 |
+| Calendar and booking integration | Conferences attached to events and booking pages. | 21.17 |
+| Errors | Error codes and client behaviour. | 21.18 |
+
+Out of scope: device selection, layouts, noise suppression, background
+effects, local recording and its storage, and every other presentation
+matter. The wire format of the group-key-agreement coordination channel
+(§21.10.1) is defined by the group-messaging component of the Service and is
+outside this specification; this section specifies its externally
+observable inputs and outputs.
+
+### 21.2 Additional Terminology
+
+| Term | Meaning |
+|---|---|
+| **Meeting** | A persistent meeting room record owned by a user (or by nobody, for guest-created instant meetings). |
+| **Link name** | The public, 10-character identifier of a meeting, used in links and in link-scoped endpoints. |
+| **Meeting ID** | The opaque identifier of the meeting record, used by owner endpoints. |
+| **Meeting password** *P* | A 12-character secret carried only in the link fragment. Every meeting secret derives from it. |
+| **Meeting session key** *SK* | A random AES-256 OpenPGP session key, stored by the Service encrypted with a passphrase derived from *P*. |
+| **Metadata key** *K*ₘ | The AES-256-GCM key derived from *SK* that encrypts the meeting name and display names. |
+| **Link grant** | The right of a session to act on one meeting, obtained by proving knowledge of *P* with SRP (§21.9). |
+| **Media access token** | A short-lived token that admits one participant to the media relay. |
+| **Media relay** | The selective forwarding unit (SFU) that routes encrypted audio, video and data packets between participants. The reference deployment uses an SFU speaking the open LiveKit signalling and frame-encryption protocols. |
+| **Group** | The participants' continuous group key agreement state, one per meeting, following the Messaging Layer Security protocol (RFC 9420). |
+| **Epoch** | The 64-bit counter of the group state. Every membership change starts a new epoch. |
+| **Group key** *G*ₑ | The secret exported from the group at epoch *e*; the root of all in-meeting encryption keys. |
+| **Participant UUID** | The identifier of one participant connection, equal to its media-relay identity. |
+| **Host** | A participant with administrative permission over the meeting. |
+| **Agent** | A Service-operated participant, such as the live-captions transcriber (§21.14). |
+
+### 21.3 Data Model
+
+#### 21.3.1 Meeting
+
+Returned by the owner endpoints (`{"Meeting": Meeting}` or
+`{"Meetings": [Meeting]}`):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ID` | S | Meeting ID. |
+| `MeetingLinkName` | S | Link name (§21.5). |
+| `MeetingName` | S | Meeting name encrypted with *K*ₘ (§21.6.3), B64. |
+| `Password` | S \| null | The meeting password escrowed for the owner: an armored OpenPGP message (§21.6.4). `null` for meetings created without an owner key. Older records MAY hold *P* in clear; a client distinguishes the two by the presence of the armor header. |
+| `Salt` | S | Salt of the session-key passphrase (§21.6.2), B64 of 16 octets. |
+| `SessionKey` | S | *SK* encrypted with the session-key passphrase: one or more OpenPGP symmetric-key encrypted session key packets, binary, B64. |
+| `SRPModulusID`, `SRPSalt`, `SRPVerifier` | S | SRP verifier of *P* (§21.6.5). The Service MAY omit them from responses. |
+| `AddressID` | S \| null | Address of the owner the meeting belongs to; `null` for guest meetings. |
+| `Type` | I | Meeting type (Appendix C.69). |
+| `State` | I | 0 deleted, 1 active. |
+| `StartTime`, `EndTime` | S \| null | Scheduled start and end (`null` for unscheduled meetings). In **requests** (`POST /meet/v1/meetings`, `PUT …/schedule`), encoded as ISO 8601 UTC timestamps (for example `2026-12-15T15:00:00.000Z`); in **responses** (`Meeting` objects), encoded as Unix seconds in decimal strings (for example `"1756492800"`). |
+| `Timezone` | S \| null | IANA zone of the schedule. |
+| `RRule` | S \| null | RFC 5545 recurrence rule (without the `RRULE:` prefix) for recurring meetings. |
+| `CustomPassword` | I | 0: the meeting has no password other than *P*. Other values are reserved. |
+| `PROP_HOSTED_CALENDAR_FLAG` | I | Wire name is a deployment constant (§3.1). 1 when the meeting was created for an event of the Service's calendar (§21.17), else 0. |
+| `WaitingRoom` | I | 0 disabled, 1 enabled (§21.13.3). |
+| `CalendarEventID`, `CalendarID` | S | Optional. The calendar event the meeting is attached to. |
+| `CreateTime` | I | Unix time. |
+| `LastUsedTime` | I \| null | Unix time of the last join. |
+
+#### 21.3.2 Meeting Information (Link-Scoped)
+
+`GET /meet/v1/meetings/links/{linkName}` returns, to a session holding the
+link grant, `{"MeetingInfo": {...}}`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `MeetingLinkName` | S | |
+| `MeetingName` | S | Encrypted name (§21.6.3). |
+| `Salt`, `SessionKey` | S | As in §21.3.1. |
+| `CustomPassword` | I | As in §21.3.1. |
+| `Locked` | I | 1 when the meeting is locked (§21.13.2). |
+| `MaxDuration` | I | Maximum duration allowed by the owner's plan, in seconds. |
+| `MaxParticipants` | I | Maximum number of simultaneous participants. |
+| `ExpirationTime` | I \| null | Unix time at which the running meeting ends. Present only once the meeting has started. |
+| `WaitingRoom` | I | Optional. 1 when the waiting room is enabled. |
+| `ManageWaitingRoom` | I | Optional. 1 when the caller may manage the waiting room (the caller is the host). |
+| `PersonalMeeting` | I | Optional. 1 when this is the caller's own personal meeting. |
+
+#### 21.3.3 Participant
+
+`GET /meet/v1/meetings/links/{linkName}/participants` returns
+`{"Participants": [Participant]}`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ParticipantUUID` | S | Media-relay identity of the participant. |
+| `EncryptedDisplayName` | S | Display name encrypted with *K*ₘ (§21.6.3). Empty when the participant joined without the key. |
+| `CanSubscribe`, `CanPublish`, `CanPublishData` | I | Optional. 1 when the participant may receive media, send media, send data packets. |
+| `IsAdmin` | I | Optional. 1 for participants with administrative permission. |
+| `IsHost` | I | Optional. 1 for the host. |
+
+The Service lists a participant only after the media relay has accepted its
+connection.
+
+#### 21.3.4 Meeting User Settings
+
+`GET /meet/v1/user-settings` → `{"UserSettings": {...}}`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `MeetingID` | S | ID of the user's personal meeting (§21.7.3). |
+| `AddressID` | S | Address used for meetings. |
+| `LiveCaptionsLocale` | S \| null | Underscore-separated region-qualified locale of live captions (`ar_SA`, `zh_CN`, `zh_TW`, `nl_NL`, `en_US`, `fr_FR`, `de_DE`, `hi_IN`, `id_ID`, `it_IT`, `ja_JP`, `ko_KR`, `pl_PL`, `pt_PT`, `pt_BR`, `ru_RU`, `es_ES`, `tr_TR`, `uk_UA`, `vi_VN`), or `null` for automatic language detection. |
+
+### 21.4 Endpoint Reference
+
+All paths are relative to the API base URL. "Owner" endpoints require an
+authenticated (non-anonymous) session. "Link" endpoints require a session,
+anonymous or not, that holds the link grant for the meeting (§21.9), except
+the handshake endpoints themselves.
+
+| Method | Path | Auth | Body | Response | § |
+|---|---|---|---|---|---|
+| POST | `/meet/v1/meetings` | Owner or anonymous | Create body (§21.7.1) | `{"Meeting"}` | 21.7 |
+| GET | `/meet/v1/meetings/upcoming` | Owner | — | `{"Meetings": [Meeting]}`: the user's active meetings, including the personal meeting. | 21.8.1 |
+| GET | `/meet/v1/meetings/{meetingID}` | Owner | — | `{"Meeting"}` | 21.8.1 |
+| DELETE | `/meet/v1/meetings/{meetingID}` | Owner | — | — | 21.8.4 |
+| GET | `/meet/v1/meetings/by-link/{linkName}` | Owner | — | `{"Meeting"}` | 21.17 |
+| PUT | `/meet/v1/meetings/{meetingID}/name` | Owner | `{"Name"}` | `{"Meeting"}` | 21.8.2 |
+| PUT | `/meet/v1/meetings/{meetingID}/schedule` | Owner | `{"StartTime", "EndTime", "Timezone", "RRule": S\|null}` | `{"Meeting"}` | 21.8.3 |
+| POST | `/meet/v1/meetings/personal/rotate` | Owner | Create body with `Type` = 1 | `{"Meeting"}` | 21.7.3 |
+| GET | `/meet/v1/meetings/links/{linkName}/info` | Any session | — | `{"Modulus", "ServerEphemeral", "Salt", "SRPSession", "Version"}` | 21.9 |
+| POST | `/meet/v1/meetings/links/{linkName}/auth` | Any session | `{"ClientEphemeral", "ClientProof", "SRPSession"}` | `{"ServerProof", "UID", "AccessToken"?, "TokenType"?}` | 21.9 |
+| GET | `/meet/v1/meetings/links/{linkName}` | Link | — | `{"MeetingInfo"}` | 21.3.2 |
+| POST | `/meet/v1/meetings/links/{linkName}/access-tokens` | Link | `{"EncryptedDisplayName"}` | `{"AccessToken", "WebsocketUrl"}` | 21.9 |
+| GET | `/meet/v1/meetings/links/{linkName}/participants` | Link | — | `{"Participants"}` | 21.3.3 |
+| GET | `/meet/v1/meetings/links/{linkName}/participants/count` | Link | — | `{"Current": I}` | 21.9 |
+| PUT | `/meet/v1/meetings/links/{linkName}/participants/{participantUUID}/permissions` | Link, host | `{"Publish", "PublishData", "Subscribe", "Admin", "AccessToken"}` | — | 21.13.1 |
+| POST | `/meet/v1/meetings/links/{linkName}/lock` | Link, host | `{"AccessToken"}` | — | 21.13.2 |
+| POST | `/meet/v1/meetings/links/{linkName}/unlock` | Link, host | `{"AccessToken"}` | — | 21.13.2 |
+| PUT | `/meet/v1/meetings/links/{linkName}/waiting-room` | Owner | `{"WaitingRoom": 0\|1}` | `{"Meeting"}` (inactive meetings only; active meetings return 2000) | 21.13.3 |
+| POST | `/meet/v1/meetings/links/{linkName}/feedback` | Link | `{"Score": I, "Feedback": S}` | — | 21.8.5 |
+| GET | `/meet/v1/user-settings` | Owner | — | `{"UserSettings"}` | 21.3.4 |
+| PUT | `/meet/v1/user-settings/live-captions-locale` | Owner | `{"LiveCaptionsLocale": S\|null}` | `{"UserSettings"}` | 21.14 |
+| GET | `/meet/v1/events/latest` | Owner | — | `{"EventID"}` | 21.16 |
+| GET | `/meet/v1/events/{eventID}` | Owner | — | Change-log page (§21.16) | 21.16 |
+
+In the host endpoints, `AccessToken` is the caller's media access token
+(§21.9 step 6); it proves that the caller is the host currently connected to
+the meeting.
+
+### 21.5 Links and Secrets
+
+A meeting link has the form
+
+```
+<meeting-app-origin>/join/id-<LinkName>#pwd-<P>
+```
+
+* `<LinkName>`: exactly 10 characters from `A–Z a–z 0–9`, assigned by the
+  Service.
+* `<P>`: the meeting password, exactly 12 characters from `A–Z a–z 0–9`,
+  drawn by the creator from a cryptographically secure generator.
+* The password is in the URL fragment and MUST NOT be sent to the Service,
+  logged or reported.
+
+A client parsing a link MUST split it at `#`, take the last path segment
+after the `id-` prefix as the link name and the fragment after the `pwd-`
+prefix as *P*, and reject the link unless both have their exact length and
+character set. A stored password MAY carry a suffix introduced by `_`; only
+the part before the first `_` is *P*.
+
+A user who opens `/join/…` **without** an authenticated session is rewritten
+to the guest form of the same link (`/guest/join/…` in the reference
+deployment); conversely, a user who **has** an authenticated session and
+opens `/guest/join/…` is rewritten back to `/join/…`. Both forms denote the
+same meeting. Desktop clients MAY additionally register the custom URI scheme
+`MEET_DEEP_LINK_SCHEME` (§3.1) and rewrite `<scheme>://<host><path><query><fragment>`
+to `https://<host><path><query><fragment>` after validating the meeting origin.
+
+### 21.6 Meeting Cryptography
+
+#### 21.6.1 Overview
+
+```
+P ──bcrypt(Salt)──► passphrase ──OpenPGP SKESK──► SK (AES-256)
+                                                  │
+                               HKDF-SHA-256 (MEET_INFO_METADATA_KEY)
+                                                  ▼
+                                    Kₘ ─AES-256-GCM─► meeting name, display names
+P ──SRP verifier──► Service (link grant)
+P ──OpenPGP to owner's user key──► Password escrow
+```
+
+#### 21.6.2 Session Key
+
+1. Draw a 16-octet random salt; `Salt` = B64 of the salt.
+2. The **session-key passphrase** is the salted key passphrase of §6.2
+   computed with password *P* and `Salt` (bcrypt cost 10, last 31 octets of
+   the result).
+3. Generate *SK*: 32 random octets, algorithm AES-256.
+4. `SessionKey` = B64 of the binary OpenPGP symmetric-key encrypted session
+   key packet(s) that encrypt *SK* with the session-key passphrase as
+   password.
+
+To recover *SK*, a client computes the passphrase from *P* and `Salt` and
+decrypts `SessionKey` as a password-encrypted session key. A client MUST
+reject a recovered session key whose algorithm is not AES-256. Because
+bcrypt is slow, a client SHOULD cache the passphrase for the (P, `Salt`) pair
+for the duration of a join.
+
+#### 21.6.3 Metadata Key and Encrypted Metadata
+
+*K*ₘ = HKDF-SHA-256(IKM = *SK*, salt = 32 zero octets, info = UTF-8
+`MEET_INFO_METADATA_KEY` (§3.1)), 32 octets, used as an AES-256-GCM key.
+
+Every metadata ciphertext is `IV ‖ ciphertext ‖ tag` with a fresh 12-octet
+random IV and a 16-octet tag, B64-encoded. The associated data identifies
+the kind of value:
+
+| Value | Associated data (UTF-8) |
+|---|---|
+| Meeting name (`MeetingName`, `Name`) | `MEET_AAD_METADATA` (§3.1) |
+| Participant display name (`EncryptedDisplayName`) | `MEET_AAD_DISPLAY_NAME` (§3.1) |
+
+The plaintext is the UTF-8 text of the value. A display name SHOULD be
+sanitised (control characters removed, length bounded) before encryption. A
+participant whose name cannot be decrypted is shown with a placeholder.
+
+#### 21.6.4 Password Escrow
+
+To let the owner rebuild the link later, a signed-in creator escrows *P*:
+the field `Password` is the armored OpenPGP message of the UTF-8 *P*,
+encrypted to the creator's **primary user key** and signed with it under the
+critical signature context `MEET_CTX_PASSWORD` (§3.1). On decryption the client
+MUST require a valid signature by one of its user keys with that context.
+
+Guests (and any creator without user keys) send `Password: null`; such a
+meeting can only be reached through the link that was shown at creation.
+
+#### 21.6.5 SRP Verifier
+
+The creator computes a fresh SRP verifier for the password *P* exactly as for
+an account password (§16.4.3 step 4): fetch `GET /core/v4/auth/modulus`,
+verify the modulus signature (§5.1.2), draw a random 10-octet SRP salt and
+compute the verifier with auth version 4. The results are sent as
+`SRPModulusID`, `SRPSalt` and `SRPVerifier`. The Service never learns *P*.
+
+### 21.7 Creating Meetings
+
+#### 21.7.1 Create Body
+
+`POST /meet/v1/meetings` with:
+
+| Field | Value |
+|---|---|
+| `Name` | Encrypted meeting name (§21.6.3). |
+| `Password` | Escrowed password (§21.6.4) or `null`. |
+| `Salt`, `SessionKey` | §21.6.2. |
+| `SRPModulusID`, `SRPSalt`, `SRPVerifier` | §21.6.5. |
+| `AddressID` | The first active address of the user; `null` for guests. |
+| `StartTime`, `EndTime`, `Timezone`, `RRule` | Schedule, or all `null`. |
+| `Type` | Appendix C.69. |
+| `CustomPassword` | 0. |
+| `PROP_HOSTED_CALENDAR_FLAG` (§3.1) | 1 when created for a calendar event (§21.17), else 0. |
+| `WaitingRoom` | 0 or 1 (§21.13.3). Clients that do not offer a waiting room MAY omit it (treated as 0). |
+
+The response is `{"Meeting"}`. The client builds the link from the returned
+`MeetingLinkName` and the *P* it drew (§21.5). *P* MUST NOT be sent in any
+other field.
+
+#### 21.7.2 Meeting Types
+
+| Type | Schedule | Notes |
+|---|---|---|
+| Instant (0) | none | Created to be joined at once. Guests MAY create instant meetings (anonymous session, `AddressID` and `Password` `null`). Clients name it with a generic plan-dependent title. |
+| Personal (1) | none | One per user, reusable; its ID is `UserSettings.MeetingID`. |
+| Scheduled (2) | `StartTime`, `EndTime`, `Timezone` | |
+| Recurring (3) | as Scheduled plus `RRule` | |
+| Permanent (4) | none | A long-lived room that is not the personal meeting. |
+
+#### 21.7.3 Rotating the Personal Meeting Link
+
+`POST /meet/v1/meetings/personal/rotate` takes a complete create body with
+**new** secrets (new *P*, `Salt`, *SK*, SRP verifier, encrypted name and
+escrow) and `Type` = 1, schedule fields `null` and `WaitingRoom` = 0. The
+Service replaces the personal meeting's link name and secrets and returns the
+new `{"Meeting"}`. The old link stops working.
+
+### 21.8 Managing Meetings
+
+#### 21.8.1 Listing and Reading
+
+`GET /meet/v1/meetings/upcoming` returns the user's active meetings. A client
+SHOULD keep this list as a local model and update it from the change log
+(§21.16). To show a meeting's link, the client decrypts `Password`
+(§21.6.4), takes *P* and rebuilds the link (§21.5). To show its name, it
+recovers *SK* (§21.6.2) and decrypts `MeetingName`.
+
+#### 21.8.2 Renaming
+
+Recover *P* from the escrow, recover *SK*, encrypt the new name with
+*K*ₘ (§21.6.3) and send `PUT /meet/v1/meetings/{id}/name` with
+`{"Name"}`. The response carries the updated meeting.
+
+#### 21.8.3 Rescheduling
+
+Only meetings of type Scheduled or Recurring can be rescheduled:
+`PUT /meet/v1/meetings/{id}/schedule` with
+`{"StartTime", "EndTime", "Timezone", "RRule"}` (`RRule` `null` for a single
+occurrence).
+
+#### 21.8.4 Deleting
+
+`DELETE /meet/v1/meetings/{id}`. The link stops working: later handshake,
+information and access-token requests answer code 2501. Clients still in the
+meeting that observe 2501 when re-reading the meeting information (for
+example after a disconnection) MUST leave.
+
+#### 21.8.5 Feedback
+
+After leaving, a client MAY send `POST /meet/v1/meetings/links/{linkName}/feedback`
+with an integer `Score` and free-text `Feedback`.
+
+### 21.9 Joining a Meeting
+
+A participant joins in the following order. Steps 2–4 MAY be started before
+the user confirms the pre-join screen.
+
+1. **Parse the link** (§21.5). Ensure a session exists: the user's session or,
+   for a guest, an anonymous session (§16.3.2).
+2. **SRP handshake.** `GET /meet/v1/meetings/links/{linkName}/info` returns the
+   SRP challenge `{"Modulus", "ServerEphemeral", "Salt", "SRPSession",
+   "Version"}`. The client verifies the modulus (§5.1.2) and computes the
+   proof for password *P* with salt `Salt` exactly as in §5.1.3–§5.1.5.
+3. **Link grant.** `POST /meet/v1/meetings/links/{linkName}/auth` with
+   `{"ClientEphemeral", "ClientProof", "SRPSession"}` and the session headers
+   (`x-pm-uid`) of the current session. The response carries
+   `ServerProof`, which the client MUST verify (§5.1.6), and the session
+   `UID`. On success the session holds the link grant for this meeting. Code
+   **2026** means a wrong password; the client MUST NOT retry with the same
+   *P*. An SRP challenge is single-use.
+4. **Meeting information.** `GET /meet/v1/meetings/links/{linkName}` →
+   `MeetingInfo` (§21.3.2). Recover *SK* (§21.6.2), derive *K*ₘ and decrypt
+   the meeting name. Code **2501** means the meeting no longer exists.
+5. **Media access token.** `POST /meet/v1/meetings/links/{linkName}/access-tokens`
+   with `{"EncryptedDisplayName"}` (the display name encrypted with *K*ₘ, or
+   the empty string if *SK* could not be recovered). The response carries
+   `AccessToken` (a media-relay token naming the participant's UUID and its
+   permissions) and `WebsocketUrl` (the media relay's signalling URL; a
+   trailing `/rtc` path segment, if present, is removed before use). Code
+   **2502** means the meeting is locked; code **2011** means the caller is
+   not allowed into this meeting.
+6. **Waiting room (if required).** If `WaitingRoom` = 1 and the caller cannot
+   manage it (`ManageWaitingRoom` ≠ 1), follow §21.13.3 using the
+   `AccessToken` obtained in step 5. On admission, reuse the same
+   `AccessToken` and `WebsocketUrl` (do **not** request a second token) and
+   continue with step 7 in waiting-room mode.
+7. **Group join.** Join the meeting's group through the coordination channel
+   (§21.10.1), presenting the link name, the media access token, *P*, the
+   session UID (if authenticated) and whether admission came via the waiting
+   room. The result is the current epoch *e* and group key *G*ₑ. A join MUST
+   time out (reference: 20 s overall; peer-connection timeout 10 s) and fail
+   cleanly.
+8. **Install the media key** for epoch *e* (§21.10.2) and enable frame
+   encryption **before** connecting to the media relay, so that no media
+   is ever sent in clear.
+9. **Connect to the media relay** with `WebsocketUrl` and `AccessToken`,
+   without automatic subscription. If the direct connection fails or times
+   out, the client SHOULD retry once forcing relayed ICE transport (TURN
+   only); browsers that lack camera/microphone permissions MAY try relayed
+   ICE first and fall back to direct. Whenever the media relay refreshes the
+   connection token, the client MUST update its stored `AccessToken` so host
+   moderation requests remain valid. If the media connection fails after the
+   group join, the client MUST leave the group (§21.10.4) before reporting
+   the failure.
+10. **Participants.** Fetch the participant list (§21.3.3) and decrypt the
+    display names. `GET …/participants/count` → `{"Current"}` MAY be used
+    beforehand to show how many people are present.
+11. **Refresh meeting information** (step 4 without the handshake) to obtain
+    `ExpirationTime`, which exists only once the meeting has started
+    (§21.15).
+
+A session that already holds the grant MAY skip steps 2–3 (for example when
+rejoining). After an involuntary disconnection (or a media-relay reconnect
+stalled for 60 s), a client SHOULD re-run steps 5–10; it MUST first re-read
+the meeting information and stop if the meeting was deleted (2501) or the
+grant was revoked (2026 or HTTP 401). Terminal media-relay disconnect reasons
+(`ROOM_DELETED`, `PARTICIPANT_REMOVED`, `DUPLICATE_IDENTITY`, `ROOM_CLOSED`,
+`CLIENT_INITIATED`) MUST NOT trigger automatic rejoin. If `WaitingRoom` = 1
+and the participant is not a host (`ManageWaitingRoom` ≠ 1), any new access
+token is placed back into the waiting room; the client MUST return to the
+waiting-room flow instead of auto-rejoining directly.
+
+### 21.10 Group Keys and Media Encryption
+
+#### 21.10.1 Coordination Channel and Group
+
+Each meeting has one group (RFC 9420). The coordination channel is a
+WebSocket service of the Service that carries the group's handshake messages
+(proposals, commits, welcomes), join requests and agent notifications. Its
+framing is outside this specification. A conforming client MUST implement
+the following observable behaviour:
+
+* Exactly one group member commits each membership change. Commits are
+  staggered by a deterministic rank among members so that a stalled member
+  cannot block the others; a member that observes a newer epoch during its
+  wait drops its own commit.
+* A new group key *G*ₑ is exported from the group at every epoch with the
+  exporter label `meet-key`. *G*ₑ is delivered to the application as
+  B64 together with *e*.
+* Epochs increase by exactly 1. A client that observes a lower epoch, or a
+  gap, MUST treat the group state as out of sync and re-join (§21.9 from
+  step 6).
+* The client's clock MUST be close to the Service clock; the coordination
+  channel rejects members with a skewed clock (the client reports "check
+  device clock").
+* The channel rejects clients whose protocol version is no longer supported
+  (the client reports that it must be updated).
+* As a safety net, a client SHOULD poll the current group key and group
+  freshness every 5 s (triggering a full rejoin if out of date or if epoch
+  synchronisation fails), check WebSocket connection state every 2 s, and
+  apply the group key whenever its epoch differs from the last applied one.
+* The client MUST tell the coordination channel the complete list of
+  participant UUIDs (local and remote) currently connected on the media relay
+  together with whether an agent is present, updating on join/leave events
+  and refreshing every 10 s, so that departed participants are removed from
+  the group.
+
+**Verification code.** The group exposes a short **display code** derived
+from the group state. Participants MAY compare it out of band to detect a
+man in the middle; equal codes mean equal group state.
+
+#### 21.10.2 Media-Frame Encryption
+
+Media frames are encrypted end to end with the media relay's
+frame-encryption scheme in shared-key mode:
+
+* The key material for epoch *e* is the 32 octets of *G*ₑ (B64-decoded). The
+  frame key is derived from it with PBKDF2-HMAC-SHA-256 (the scheme's fixed
+  salt and iteration count) into an AES-GCM key. PBKDF2 is used only because
+  native media stacks support no other derivation; the input is already a
+  uniformly random key.
+* The **key index** of epoch *e* is *e* mod 256 (key ring of 256 slots).
+  Every frame carries the key index of the key that encrypted it, so
+  receivers can decrypt frames of the previous epoch during a transition.
+* Key ratcheting is disabled (ratchet window 0), and a receiver MUST NOT
+  give up on a sender after decryption failures (unlimited failure
+  tolerance): failures are expected briefly around epoch changes.
+* A client MUST NOT re-import a key for an (*e*, index) pair it already
+  holds; it re-activates the cached key instead.
+
+**Seamless rotation (RECOMMENDED).** When a new epoch arrives, a client
+installs the new key for decryption at once but keeps encrypting with the
+previous key for a short delay (reference: 3 s after the latest key change,
+but never more than 5 s after the first pending change), so that slower
+participants have installed the new key before frames encrypted under it
+arrive. If several epochs arrive during the delay, only the newest is
+switched to. A client that has no previous key (first join) switches at
+once.
+
+#### 21.10.3 Key Rotation Triggers
+
+A new epoch begins when a participant joins or leaves, when an agent is
+admitted (§21.14), or when a member is removed. Each rotation re-keys media,
+chat and whiteboard. Participants that leave lose access to all later
+content; participants that join cannot read earlier content.
+
+#### 21.10.4 Leaving and Ending
+
+* **Leave.** The client leaves the group through the coordination channel,
+  then disconnects from the media relay, and discards all keys.
+* **End for everyone.** A host MAY end the meeting through the coordination
+  channel; every participant is disconnected.
+* **Remove a participant.** A host MAY remove a participant through the
+  coordination channel; the removal triggers a new epoch.
+
+### 21.11 In-Meeting Messages
+
+#### 21.11.1 Data Packets and Envelopes
+
+In-meeting messages travel as data packets through the media relay. Each
+packet has an optional **topic** and is sent reliably (ordered, retransmitted)
+or lossily. Data packets are not covered by frame encryption, so their
+content MUST be encrypted at the application layer.
+
+Except for chat (§21.11.2) and the whiteboard (§21.11.6), a message is a
+UTF-8 JSON **envelope**:
+
+```json
+{ "id": "<sender UUID>-<ms timestamp>", "message": "<ciphertext as a binary string>",
+  "timestamp": 1765800000000, "type": "<topic>", "version": 1 }
+```
+
+`message` holds the group application-message ciphertext of the inner JSON
+(one character per octet). It is produced and opened by the group (§21.10.1),
+which authenticates the sender. Receivers MUST enforce **sender binding** on
+every participant-originated data packet: reject any packet where the
+media-relay sender identity does not equal the group-authenticated sender
+participant UUID, or (for JSON envelopes) where `id` does not start with
+`<authenticated sender UUID>-` (exception: for `lowerHandAdmin`, `id` starts
+with `<target UUID>-` instead, and the authenticated sender MUST be a host or
+admin). Receivers MUST drop envelopes they cannot decrypt after short retries
+(reference: `[0, 2000, 4000]` ms for legacy chat, `raiseHand` and
+`lowerHandAdmin`; `[0, 2000, 5000]` ms for current chat; single attempt
+without retry for `emojiReaction`, `chatMessageReaction` and
+`recordingStatus`) and MUST ignore unknown `type` values.
+
+| Topic / `type` | Delivery | Inner plaintext | Meaning |
+|---|---|---|---|
+| `emojiReaction` | lossy | the emoji | A transient reaction. The emoji MUST be one of the allowed set published by the group component. |
+| `raiseHand` | reliable | `{"raised": bool}` | Raise or lower the sender's hand. Re-sent to each newly connected participant and broadcast on every epoch change while raised. |
+| `lowerHandAdmin` | reliable | `{"identity": "<target UUID>"}` | A host or admin lowers another participant's hand. Envelope `id` is `<target UUID>-<ms timestamp>`. Receivers MUST verify the sender is a host or admin. |
+| `recordingStatus` (no topic) | reliable | `{"status": "started"\|"stopped"}` | Published **without** a topic (`"type": "recordingStatus"`). Accepted ONLY from hosts or admins; re-sent to late joiners and cleared when the recording participant disconnects. |
+| `chatMessageReaction` | reliable | `{"messageId", "emoji"}` | Legacy chat reaction. |
+| `message` (no topic) | reliable | text | Legacy chat message. Envelope carries `"messageType": "chat"` and omits `"version"`. |
+| `room_deleted` (server-only, clear text) | reliable | UTF-8 reason string (≤ 256 chars) | Published by the Service **without** a sender participant before closing the room. Receivers MUST ignore packets on this topic that carry a sender participant (prevents impersonation). Known reasons: `"AnotherMeetingInProgress"`, `"TimeLimitExceeded"`. |
+
+#### 21.11.2 Chat
+
+Current clients exchange chat through the group component's chat protocol:
+the sender asks the component to **compose** a message or reaction, publishes
+the returned opaque payload reliably without a topic, and displays the
+returned local echo. A receiver passes every untopiced payload to the
+component's **decode** operation (verifying that the media-relay sender
+identity matches the group-authenticated sender UUID) and drops it if the
+decoded event declares a type other than `message`. A decoded chat event has:
+
+| Element | Meaning |
+|---|---|
+| Event identifier | Unique ID of the chat event. |
+| Kind | `Message` or `Reaction` (other kinds are ignored). An un-reaction is a `Reaction` event with `Replaced event` set. |
+| Sender | Sender participant UUID, authenticated by the group. |
+| Text | Message text: MAY be empty when a valid `Attachment` is present; receivers reject payloads > 50 000 characters and clamp rendered text to 2 048 characters. |
+| Reply and thread | The message replied to, and the root of the thread. |
+| Target and emoji | For reactions: the message reacted to and the emoji (either a single Unicode grapheme or a custom token `[lumo_emoji:<id>]`). |
+| Replaced event | For un-reactions: the identifier of the reaction removed. |
+| Attachment | A file link URL and its expiry in Unix seconds (§21.12). |
+| Receive time | Milliseconds since the Unix epoch. |
+
+A client MUST accept both the current and the legacy form while legacy
+clients exist, and MUST treat message text as plain text (escape it before
+rendering). Chat history is not stored by the Service; a participant sees
+only messages sent while it is in the group.
+
+#### 21.11.3 Mentions
+
+Mentions are encoded inline in the message text as structured tokens:
+
+* `[participant_uuid:<UUID>]` (a standard 8-4-4-4-12 hexadecimal UUID) to
+  mention one participant;
+* `[participant_uuid:everyone]` to mention all participants.
+
+Receivers resolve these tokens locally to current participant display names
+(or a localised "everyone" label); raw display names are not used on the wire
+for mention targeting.
+
+#### 21.11.4 Recording
+
+Recording, when offered, happens locally on the recording participant's
+device; nothing is uploaded to the Service. The recorder MUST announce it
+with `recordingStatus` (§21.11.1) so that every participant knows the
+meeting is being recorded.
+
+#### 21.11.5 Room and Participant Metadata
+
+The media relay carries clear-text room metadata and participant attributes.
+A client MUST NOT put secrets in them.
+
+* **Room metadata** (set by the Service / coordination channel): JSON that
+  MAY carry `"captions_disabled": true|false` (§21.14).
+* **Participant attributes** (set by each participant on its own media-relay
+  state):
+  * `wants_captions`: `"true"` when the participant wants live captions, `""`
+    otherwise (used to count active demand across non-agent participants);
+  * `caption_language`: short language code (`ar`, `zh`, `zh-TW`, `nl`, `en`,
+    `fr`, `de`, `hi`, `id`, `it`, `ja`, `ko`, `pl`, `pt`, `pt-BR`, `ru`,
+    `es`, `tr`, `uk`, `vi`) or `""` for automatic detection (initialised from
+    `UserSettings.LiveCaptionsLocale`, §21.3.4, and read directly by the
+    transcription agent);
+  * `whiteboard`: `"holder-v2"` when the participant holds the version-2
+    binary-envelope whiteboard (legacy `"holder"` is ignored by version-2
+    clients).
+
+#### 21.11.6 Whiteboard
+
+The shared whiteboard sends drawing events, snapshots and presence with topic
+`whiteboard`.
+
+* **Key.** *K*_w,e = HKDF-SHA-256(IKM = *G*ₑ, salt = empty, info = UTF-8
+  `meet-whiteboard`), 32 octets, AES-256-GCM. Deriving a separate key keeps
+  whiteboard traffic from consuming group application-message generations.
+* **Associated data** (sender binding): the UTF-8 of the compact JSON array
+  `["whiteboard",2,"<e in decimal>","<sender participant UUID>"]`.
+* **Envelope** (binary): `version` (1 octet, = 2) ‖ `epoch` (8 octets,
+  unsigned big-endian) ‖ AES-GCM output (12-octet IV ‖ ciphertext ‖ tag) of
+  the UTF-8 JSON event.
+* **Event kinds:** `update` (`elements`), `stroke` (`id`, `version`,
+  `fromIndex`, `points`), `cursor` (`x`, `y`, `tool`: `pointer`|`laser`,
+  `button`: `up`|`down`), `sceneFingerprint` (`fingerprint`), `syncRequest`
+  (`versions`: `[id, version, versionNonce][]`), `snapshot` (`elements`,
+  `wanted`: `[id]`). Receivers MUST drop unsupported/unsafe embedded element
+  types (`image`, `embeddable`, `iframe`, `magicframe`) and strip external
+  links and custom data.
+* **Delivery and limits.** Pointer and presence updates go lossily; drawing
+  events go reliably; reliable payloads larger than **14 000 octets**, and
+  snapshots, go as a byte stream on the same topic. Limits: maximum snapshot
+  size **5 MiB**; maximum envelope size **5 MiB + 64 KiB** (receivers MUST
+  discard larger envelopes without buffering them); maximum non-snapshot,
+  non-syncRequest event size **1 MiB**; at most **5 000** live elements and
+  **20 000** elements (including deleted tombstones) per event.
+* **Epoch handling.** A receiver keeps the key of the previous epoch for
+  10 s after an epoch change. For a reliable envelope whose epoch is up to 2
+  epochs ahead of its current one, it waits up to 6 s for the key (queueing
+  at most 64 such envelopes); otherwise, or for lossy envelopes, it drops
+  the envelope.
+* **State.** Clients restrict whiteboard reset to hosts as a client policy
+  (not enforced on the wire). Late joiners request and receive a snapshot.
+  The whiteboard exists for the lifetime of the meeting.
+
+### 21.12 Chat Attachments
+
+Files are shared in chat through the file-storage service (§20), never
+through the media relay:
+
+1. The sender locates or creates the folder path `MEET_CHAT_FOLDER_PATH`
+   (§3.1; two levels, a product-named folder and a chat-files folder) under
+   its **My files** root, creating missing folders and tolerating a
+   concurrent creation (code 2500 → re-list).
+2. It uploads the non-empty file (1 byte to 100 MiB; empty 0-byte files are
+   rejected) into that folder (§20.12), with thumbnails for images and videos.
+   On a name conflict it picks an available name (§20.12.11).
+3. It creates a public link with viewer role and an expiration 7 days ahead
+   (§20.16.2). The link URL, including its password fragment, and the
+   expiration (Unix seconds) form the chat `attachment`. The link MUST NOT be
+   logged.
+4. If anything after the upload fails, or the user cancels, the sender
+   removes the link and trashes the file.
+
+Receivers, including guests, open the link as a public link (§20.16.4).
+Files of up to 5 MiB MAY be fetched automatically for inline preview. The
+group component accepts an attachment URL only if it is a file-storage public
+link on `FILE_PUBLIC_LINK_BASE_URL`.
+
+**Clean-up.** A signed-in client SHOULD periodically trash files in the
+exact folder path above whose link has expired, and MUST leave alone any file
+without an expired link and any folder the user renamed or moved.
+
+### 21.13 Moderation
+
+#### 21.13.1 Hosts and Permissions
+
+The meeting creator is the first host. A host may transfer or share the role:
+`PUT /meet/v1/meetings/links/{linkName}/participants/{uuid}/permissions` with
+all of `Publish`, `PublishData`, `Subscribe` and `Admin` set to 1 and the
+host's `AccessToken` makes the target a host. Lower values restrict the
+target accordingly. Hosts (for any other participant) and admins (for
+non-host, non-admin participants) MAY also remotely mute a participant's
+audio or disable their video through the coordination channel (setting the
+track capability permission to `0` = not allowed). When the coordination
+channel reports an administrative change for the local participant, the
+client re-fetches the participant list; for a remote participant, clients MAY
+update `IsAdmin` directly from the notification without an extra HTTP call.
+
+#### 21.13.2 Locking
+
+A host locks the meeting with `POST …/lock` and unlocks it with
+`POST …/unlock`, both with `{"AccessToken"}`. While locked, new access-token
+requests fail with code 2502; participants already present stay.
+
+#### 21.13.3 Waiting Room
+
+When the waiting room is enabled (`WaitingRoom` = 1), a participant who is
+not the host (`ManageWaitingRoom` ≠ 1) waits for admission:
+
+1. After obtaining the media access token (§21.9 step 5), the waiting
+   participant prepares a provisional group session with the coordination
+   channel using the link name, `AccessToken`, *P* and session UID.
+2. If the host has not yet started the group, the client polls group
+   availability every **3 s** until the group exists.
+3. Once the group exists, the client submits a **join request** through the
+   coordination channel, bound to the meeting session key, and waits for a
+   decision and welcome message.
+4. Hosts receive join-request events (`change`: `0` added / `1` removed,
+   `requestId`, `participantUid`, `expiresAt` in Unix seconds) and admit or
+   reject them, individually or all at once. Admission adds the participant
+   to the group (a new epoch) and delivers the welcome/key material.
+5. The waiting participant receives the decision; on admission it reuses the
+   same `AccessToken` and `WebsocketUrl` from §21.9 step 5 and completes
+   §21.9 step 7 in waiting-room mode; on rejection or expiry it stops (and
+   refreshes its guest session if it retries). It MAY cancel the request.
+
+Toggling the waiting room uses two mutually exclusive paths:
+
+* **Inactive meeting (pre-join / management):** the owner calls
+  `PUT /meet/v1/meetings/links/{linkName}/waiting-room` with
+  `{"WaitingRoom": 0|1}` (authenticated owner session) → `{"Meeting"}`. If
+  the meeting is already active, the Service rejects this endpoint with code
+  **2000**.
+* **Active meeting (in-call):** the host toggles the waiting room **only**
+  through the coordination channel (bound to the meeting session key),
+  without calling the REST endpoint.
+
+A host SHOULD NOT admit participants beyond `MaxParticipants`.
+
+### 21.14 Live Captions
+
+Live captions are produced by a Service-operated **transcription agent**
+that joins the meeting as a participant.
+
+1. A participant signals interest by setting its participant attribute
+   `wants_captions` to `"true"` (§21.11.5) and asking for captions through
+   the coordination channel; the channel arbitrates so that only one request
+   is made. A host toggles captions availability for the meeting through the
+   coordination channel, which updates room metadata
+   `{"captions_disabled": true|false}` (§21.11.5).
+2. The agent appears as a **pending** agent. Because media is end-to-end
+   encrypted, the agent can transcribe only after it is admitted into the
+   group: every participant that receives the pending-agent notification
+   (or, after a 2 s grace, finds pending agents when listing them) asks the
+   coordination channel to admit it. The commit is arbitrated as in §21.10.1.
+   Admissions are retried for up to 30 s (3 s back-off).
+3. Admission starts a new epoch; from then on the agent can decrypt audio.
+   Clients MUST make the presence of the agent visible to all participants.
+4. **Caption delivery.** The agent publishes captions over media-relay text
+   streams on topic **`lk.transcription`**. Stream attributes carry
+   `lk.segment_id` (segment identifier), `lk.transcription_final` (`"true"`
+   when finalised) and `lk.transcribed_track_id` (media-relay audio track
+   SID, mapped locally to the speaking participant's UUID). The stream body
+   is B64 of an MLS application-message ciphertext decrypted through the
+   group to UTF-8 caption text. Receivers MUST verify that the stream sender
+   is a transcription agent (`isAgent` = true and identity prefixed with
+   `SttAgent#`) before accepting captions, because any group member holds the
+   group key.
+5. When the last participant with `wants_captions` = `"true"` stops wanting
+   captions (after a 10 s grace), the client asks the channel to stop
+   captions; the agent leaves and a new epoch starts.
+
+The default caption language is stored in `UserSettings.LiveCaptionsLocale`
+(`PUT /meet/v1/user-settings/live-captions-locale`, §21.3.4), while the
+active per-meeting language sent to the transcriber is the participant
+attribute `caption_language` (§21.11.5). Code **2902** on a captions request
+means the transcription provider failed.
+
+### 21.15 Limits and Expiry
+
+* `MaxParticipants` and `MaxDuration` depend on the owner's plan.
+* `ExpirationTime` (Unix seconds) is set when the meeting starts. At that
+  instant, measured on the **Service clock** — client time + (last server
+  `Date` − local time when it was received) (§4.3) — a host or admin MUST
+  end the meeting for everyone (§21.10.4), and non-host participants MUST
+  leave locally.
+
+### 21.16 Change Log
+
+The meeting domain has its own change log, of the shape of §15.3.2, with
+latest-ID endpoint `GET /meet/v1/events/latest` and event endpoint
+`GET /meet/v1/events/{id}`. A page carries `More` (boolean), `Refresh`
+(boolean), `EventID` and:
+
+| Collection | Client action |
+|---|---|
+| `MeetMeetings` | For each entry: fetch `GET /meet/v1/meetings/{ID}` on create/update (if more than 6 entries arrive in one page, a client MAY refetch `GET /meet/v1/meetings/upcoming` instead), remove on delete; on 4xx/2501 skip upsert (or remove on 2501). |
+| `MeetUserSettings` | Re-fetch `GET /meet/v1/user-settings`. |
+
+`Refresh` = true (non-zero) means re-fetch the meeting list and the user
+settings. The change-notification channel (§17.3.4) uses loop type `meet` for
+this log.
+
+### 21.17 Calendar and Booking Integration
+
+* **Calendar events.** A Calendar Client attaching a meeting creates it with
+  `Type` = 2, `PROP_HOSTED_CALENDAR_FLAG` = 1 and the event title as name, then writes
+  the conference properties (§19.23) with provider code 2: the meeting link
+  name as conference ID, the full link (with fragment) as conference URL,
+  the organiser's address as host, and `VideoConferencingData.MeetEncryptedTitle`
+  = the encrypted name. The URL is stored only in the encrypted part of the
+  event.
+* **Existing meeting.** To attach an existing meeting from its link, the
+  client parses the link, reads the meeting with
+  `GET /meet/v1/meetings/by-link/{linkName}` and verifies that *P* decrypts
+  its session key.
+* **Updates.** When the calendar event title changes, the organiser's
+  Calendar Client re-encrypts the new title with the meeting's metadata key
+  and sends `VideoConferencingData: {"MeetEncryptedTitle": "<B64>"}` in the
+  calendar event update (§19.10.3); the Service synchronises the meeting
+  record from the calendar event (the Calendar Client does not call
+  `PUT /meet/v1/meetings/{id}/name` or `…/schedule`).
+* **Auto-add.** With `AutoAddConferenceLink` (§19.3.6) a client adds a new
+  meeting when the first attendee is added to an event without a conference.
+* **Booking pages.** When the booking page asks for a conference link
+  (`BOOKING_CONFERENCE_FLAG_KEY`, §19.22.2), the visitor's client creates a
+  Scheduled meeting for the chosen slot (name = `<page summary> (<visitor name>)`,
+  `AddressID` and `Password` `null`, the hosted-calendar flag 1, schedule =
+  the slot start/end as ISO 8601 UTC strings and the slot's `Timezone`), puts
+  the full meeting link in the event's `LOCATION` (encrypted content part),
+  and sends the meeting's link name as `MeetingLinkName` in the confirmation
+  (§19.22.4). The owner can then reach the meeting from the event.
+
+### 21.18 Error Summary
+
+| Code | HTTP | Meaning | Client behaviour |
+|---|---|---|---|
+| 2000 | 422 | Invalid requirement (waiting room unavailable for plan, or `PUT …/waiting-room` called while meeting is active) | Show the message; for an active meeting, use the coordination channel instead. |
+| 2011 | 422 | Not allowed into this meeting (access-token request) | Stop joining. |
+| 2026 | 422 | Wrong meeting password, or link grant missing/revoked | Do not retry with the same *P*; re-run the handshake if the grant was lost. |
+| 2501 | 422 | Meeting does not exist (deleted or rotated) | Treat the link as invalid; leave if in the meeting. |
+| 2502 | 422 | Meeting locked | Inform the user; MAY retry later. |
+| 2902 | 422 | Transcription provider failed | Stop waiting for captions. |
+| — | 401 | Session expired | Refresh (§4.7); anonymous sessions are re-created. |
+| — | 426 | Coordination protocol version unsupported | Inform the user that the client must be updated. |
+| — | 429 | Rate limited | Back off per §4.5. |
+
+---
+
+## 22. Security Considerations
 
 1. **Loopback only.** Both listeners MUST bind to 127.0.0.1. They speak
    plaintext by default. Exposing them on other interfaces would leak
@@ -16345,7 +17762,7 @@ share type 5.
     could have altered, to limit the attack surface of signature
     malleability.
 63. **Invitation processing.** Received iCalendar data is untrusted
-    (§21, item 18). A client MUST NOT apply a received REPLY to an event when
+    (§22, item 18). A client MUST NOT apply a received REPLY to an event when
     the sender is not an attendee (party crasher) without the organizer's
     explicit action, and MUST ignore internal replies, which the Service
     applies itself (§19.13.7).
@@ -16401,10 +17818,55 @@ share type 5.
     identify themselves honestly (§20.3.2) and follow the operational rules
     of §20.3.3; misidentification or excessive traversal can lead to the
     client or the account being rate-limited or blocked.
+77. **Search extracts.** Extracts of file names and content are stored on
+    the Service encrypted with a per-extract key wrapped to the user and to
+    the node (§20.26). Anyone who can decrypt the node can read its
+    extract, exactly as they can read the node. A client MUST NOT submit
+    extracts in clear, MUST NOT submit data of one node under another node's
+    identifiers, and SHOULD treat extracts written by other users as
+    untrusted input to its index.
+78. **Ephemeral and verified sessions.** A session created only to hand off
+    to another client SHOULD be ephemeral (§17.19.12). A client offering
+    sign-in approval (§17.28.3) MUST show who is asking (device, location,
+    network) and MUST make denial as easy as approval; approving an
+    unrecognised sign-in hands the account to an attacker who already knows
+    the password.
+79. **Meeting link secrecy.** The meeting password travels only in the URL
+    fragment (§21.5) and is the root of every meeting secret. It MUST NOT be
+    sent to the Service, logged, or included in error reports. Twelve
+    characters from 62 symbols give about 71 bits; the Service enforces
+    online guessing limits on the link SRP exchange, and the bcrypt-derived
+    passphrase slows offline guessing against a leaked `SessionKey`.
+80. **What the Service learns about a meeting.** The Service sees link
+    names, schedules, participant counts, participant UUIDs, IP addresses,
+    timing, permissions and clear-text room metadata. It does not see the
+    meeting name, display names, media, chat, reactions or whiteboard
+    content. Clients MUST NOT place secrets in room metadata or participant
+    attributes (§21.11.5).
+81. **Media is keyed by the group, not by the link.** Knowing the link lets a
+    party join, which the other participants can observe in the participant
+    list and through the group verification code (§21.10.1). A host SHOULD
+    use locking or the waiting room for sensitive meetings. Participants that
+    want assurance against an active attacker at the Service MUST compare the
+    verification code out of band.
+82. **Captions agent.** Admitting the transcription agent (§21.14) gives a
+    Service-operated component the group key and therefore the audio of the
+    meeting until it leaves. Clients MUST make its presence visible to every
+    participant and MUST let hosts disable captions.
+83. **Epoch discipline.** Clients MUST refuse non-monotonic epochs
+    (§21.10.1), MUST bind whiteboard ciphertexts to the epoch and the
+    sender identity (§21.11.6), and MUST NOT encrypt media under a key before
+    frame encryption is enabled (§21.9 step 8).
+84. **Chat attachment links.** A chat attachment is a public file link with
+    its password in the URL (§21.12); anyone who obtains the chat message can
+    download the file until the link expires. Clients MUST NOT log attachment
+    URLs and SHOULD clean up expired attachments.
+85. **Local recording.** A participant can record what it receives; the
+    protocol can only make recording visible (§21.11.4), not prevent it.
 
 ---
 
-## 22. Appendix A — Message Fingerprint Algorithm
+## 23. Appendix A — Message Fingerprint Algorithm
 
 This fingerprint identifies "the same message" across SMTP submission and a
 subsequent IMAP APPEND, even though header ordering, boundaries and
@@ -16437,7 +17899,7 @@ fingerprint = B64( h.digest() )
 
 ---
 
-## 23. Appendix B — Default Values and Limits
+## 24. Appendix B — Default Values and Limits
 
 | Parameter | Value |
 |---|---|
@@ -16472,7 +17934,7 @@ fingerprint = B64( h.digest() )
 | UIDVALIDITY epoch | 2023-02-01T00:00:00Z |
 | New label color | `#f66` |
 | TLS certificate | RSA-2048, 20-year, CN/SAN 127.0.0.1; renew when < 31 days remain |
-| TLS minimum version | 1.2; no client certificate request |
+| TLS minimum version | 1.2; optional client certificate verification (accepts none) |
 | Gateway password | 16 random octets, B64URL-NP |
 | SRP size | 2048 bits, generator 2 |
 | bcrypt | `$2y$`, cost 10 |
@@ -16543,6 +18005,7 @@ fingerprint = B64( h.digest() )
 | KT self-audit interval | 4 h; on failure min(2ⁿ min, 4 h), 6 tries |
 | Canonical-address batch | 100 emails |
 | Contact export page | 50 |
+| Contact import | ≤ 10 MiB, ≤ 100 000 contacts, 10 contacts/request, 100 req/10 s |
 | Newsletter subscription page | 100 |
 | EO replies per message / attachments per reply | 5 / 10 |
 | Filter version for new filters | 2 |
@@ -16593,19 +18056,34 @@ fingerprint = B64( h.digest() )
 | Node key | Ed25519 (legacy EdDSA) + Curve25519, user ID name `Drive key`; AEAD-enabled for file keys |
 | Public-link generated password | 12 characters from `A–Z a–z 0–9`; share-password salt 16 octets; expiration ≤ 90 days |
 | File-storage revision page | 20 blocks (reference client) |
-| Node details batch | ≤ 100 IDs; thumbnails ≤ 30 IDs per request |
-| File-storage transfer concurrency | 5 files up, 5 files down; 5 blocks up, 10 blocks down per file; 15 buffered blocks |
+| Node details batch | ≤ 100 IDs; thumbnails ≤ 150 revision IDs (deprecated ≤ 30 thumbnail IDs); photo duplicates ≤ 150 hashes; batch move ≤ 150 links; album add/transfer ≤ 10 total links (main + related) |
+| File-storage transfer concurrency | 5 files up (≤ 40 MiB weight), 5 files down; 5 blocks up, 10 blocks down per file (native SDK: 6); 15 buffered blocks |
 | File-storage metadata concurrency | 15 requests |
 | File-storage 429 / 5xx circuit breaker | 50 consecutive 429 or 10 consecutive 5xx → pause 60 s |
-| File-storage timeouts | Metadata 30 s; storage 600 s |
+| File-storage timeouts | Metadata 30 s; storage 300–600 s |
 | Volume event polling | Own volume 30 s, other volumes 60 s, core 30 s; background 10 min; Fibonacci back-off ×1,1,2,3,5,8,13 |
 | Activity ping | At most every 6 h |
 | Available-name search | 10 candidates per request, ≤ 1000 candidates |
 | Recently-accessed report | ≤ 50 items per request |
+| Search extracts listing | ≤ 50 items per page; recently-accessed context covers 100 nodes |
+| Meeting link | Link name 10, password 12 characters from `A–Z a–z 0–9` |
+| Meeting session key | AES-256; passphrase = bcrypt (cost 10) of the password with a 16-octet salt |
+| Meeting join | 20 s overall timeout; direct media connection, then one relayed (TURN-only) retry |
+| Group-key safety poll | Every 5 s |
+| Media key ring | 256 slots; index = epoch mod 256; no ratcheting |
+| Seamless key rotation | Switch encryption key 3 s after the latest change, ≤ 5 s after the first |
+| Chat message | ≤ 2 048 characters |
+| Chat attachment | 1 B … 100 MiB; inline preview ≤ 5 MiB; link lifetime 7 days |
+| Whiteboard limits | Snapshot ≤ 5 MiB; envelope ≤ 5 MiB + 64 KiB; event ≤ 1 MiB; byte-stream threshold 14 000 B; ≤ 5 000 live / 20 000 per-event elements |
+| Whiteboard keys | Previous epoch kept 10 s; wait ≤ 6 s for a key ≤ 2 epochs ahead; ≤ 64 queued envelopes |
+| Waiting room host poll | Every 3 s when host has not started |
+| Captions agent | Admission retried every 3 s for 30 s; stop after 10 s without demand; pending sweep after 2 s |
+| Session-verification polling | 2.5 s (≤ 30 s), 5 s (≤ 2 min), 10 s (≤ 5 min), then 30 s; held session lives 30 min |
+| Ephemeral session | Ends 30 min after creation |
 
 ---
 
-## 24. Appendix C — Status and Error Code Tables
+## 25. Appendix C — Status and Error Code Tables
 
 ### C.1 SMTP Replies Used
 
@@ -16708,6 +18186,10 @@ target), 16 = Apple development.
 | Code | Meaning | Context |
 |---|---|---|
 | 2501 | Object does not exist | Fetches triggered by change references (§15.3.7, §15.3.8). Treat as deleted. |
+| 2502 | Locked | Meeting access-token request while the meeting is locked (§21.13.2). |
+| 2902 | Upstream provider failed | Live-captions request (§21.14). |
+| 10408 | Session verification pending | §17.28.3. Keep polling. |
+| 10409 | Session verification expired or denied | §17.28.3. Abandon the sign-in. |
 
 Mail-domain codes for the Mobile Client are listed in §16.12.
 
@@ -16727,6 +18209,7 @@ Mail-domain codes for the Mobile Client are listed in §16.12.
 | 9 | Outbox | 24 | Category: Primary |
 | 10 | Starred | 25 | Category: Newsletters |
 | 12 | All Scheduled | 26 | Category: Transactions |
+| 40 | Soft Deleted (retention) | | |
 
 ### C.18 Incoming-Default Locations
 
@@ -16945,6 +18428,7 @@ Low: 0.00 ≤ severity < 0.33; medium: 0.33 ≤ severity < 0.67; high:
 
 | Value | Meaning |
 |---|---|
+| 0 | Inactive |
 | 1 | Active |
 | 2 | Update passphrase (reactivable inactive keys) |
 | 4 | Reset needed |
@@ -17025,7 +18509,7 @@ All are critical when signing and required when verifying with known keys.
 
 | Context value | Signed data | § |
 |---|---|---|
-| `calendar.sharing.invite` | Passphrase session key octets | 19.15.1, 19.18 |
+| `calendar.sharing.invite` | Passphrase session key octets | 19.15.1 |
 | `calendar.rsvp.comment.<UID>` | RSVP comment text | 19.8.6 |
 | `bookings.secret.<calendarID>` | Booking secret | 19.22.2 |
 | `bookings.content.<BookingUID>` | Booking content JSON | 19.22.2 |
@@ -17088,11 +18572,10 @@ conference service.
 | 2 | Generated password | Yes |
 | 3 | Generated plus custom password | Yes |
 
-### C.64 Invitation States (§20.4.11)
+### C.64 External-Invitation States (§20.4.11)
 
 | Kind | Values |
 |---|---|
-| Invitation | 1 pending, 2 rejected, 3 deleted |
 | External invitation | 1 pending, 2 user registered, 4 deleted |
 
 ### C.65 Photo Tags (§20.18.5)
@@ -17124,9 +18607,32 @@ All are critical when signing and required when verifying with known keys.
 `spam`, `copyright`, `child-abuse`, `stolen-data`, `malware`,
 `non-consensual-intimate`, `other`.
 
+### C.69 Meeting Enumerations (§21.3)
+
+| Field | Values |
+|---|---|
+| Meeting `Type` | 0 instant, 1 personal, 2 scheduled, 3 recurring, 4 permanent |
+| Meeting `State` | 0 deleted, 1 active |
+| `CustomPassword` | 0 no custom password (other values reserved) |
+| `PROP_HOSTED_CALENDAR_FLAG` | 0 not from the Service's calendar, 1 from it |
+| `WaitingRoom` | 0 disabled, 1 enabled |
+| `Locked` | 0 unlocked, 1 locked |
+| `PersonalMeeting`, `ManageWaitingRoom` | 0 no, 1 yes |
+| Participant capability fields (`Publish`, `PublishData`, `Subscribe`, `Admin`, `Can…`, `IsAdmin`, `IsHost`) | 0 not allowed, 1 allowed |
+| Data-packet topics (§21.11.1) | `emojiReaction`, `raiseHand`, `lowerHandAdmin`, `chatMessageReaction`, `whiteboard`, `room_deleted` (server-only); untopiced types: `message`, `recordingStatus`; text-stream topic: `lk.transcription` |
+| Recording status | `started`, `stopped` |
+| Room-deleted reasons | `AnotherMeetingInProgress`, `TimeLimitExceeded` |
+| Waiting-room join-request change | 0 added, 1 removed |
+| Whiteboard envelope version | 2 |
+
+### C.70 Search Extraction Issue Reasons (§20.26)
+
+`DECRYPTION_KEY`, `DECRYPTION_NAME`, `DECRYPTION_CONTENT`, `EXTRACTING`,
+`OTHER`.
+
 ---
 
-## 25. Appendix D — Organisation and Business-Account Endpoints (Optional)
+## 26. Appendix D — Organisation and Business-Account Endpoints (Optional)
 
 These endpoints serve accounts that belong to an organisation, and the
 administrators of such organisations. A mail client needs them only for
@@ -17192,8 +18698,13 @@ and `MaxDedicatedIPs`.
 (S|null) and `InvoiceEmailState` (0 disabled, 1 enabled, 2 bounced);
 `PasswordPolicies` (`[{"PolicyName", "State": 1 enabled|2 optional, "Parameters": {"MinimumCharacters"}|null}]`,
 §17.23.1); `LogAuth`; `HighSecurity` (0|1); and `OrganizationPolicy`
-(`{"Enforced": 0|1}`). All except `LogoID`, `LogAuth`, `HighSecurity` and
-`OrganizationPolicy` are writable through `PUT /core/v4/organizations/settings`.
+(`{"Enforced": 0|1}`). All except `LogoID`, `LogAuth`, `HighSecurity`,
+`OrganizationPolicy` and `AdminOptionalForPasswordChange` are writable
+through `PUT /core/v4/organizations/settings`.
+`AdminOptionalForPasswordChange` (members may change their password without
+an administrator) has its own endpoint,
+`PUT /core/v4/organizations/settings/admin-optional-for-password-change` with
+`{"AdminOptionalForPasswordChange": bool}`.
 
 `AccessToOrgKey` (on the organisation key and on members): 0 no access
 (and none expected), 1 active, 2 missing (the member lacks the current
@@ -17265,6 +18776,7 @@ The reference client first checks every requested address with
 | `DELETE /core/v4/members/{id}/sessions` [`/members/{id}/sessions`] | — | Revokes every session of the member. |
 | `POST /core/v4/members/invitations` | `{"Email", "MaxSpace", "MaxAI"?, "MaxLumo"?, "MaxVPN"?}` | Invites an existing account to join (it receives a user invitation, §17.22.1). |
 | `PUT /core/v4/members/invitations/{memberID}` | `{"MaxSpace", "MaxVPN"?}` | Edits a pending invitation. |
+| `PUT /core/v4/members/{id}/addresses/order` | `{"AddressIDs": [...]}` | Orders a non-private member's addresses; the first becomes the member's default sender (as §17.8 for one's own addresses). |
 
 #### D.2.4 Member Keys (Non-Private Members)
 
@@ -17400,7 +18912,10 @@ MUST NOT upload keys.
 `InvitationData` is the compact JSON text `{"Address": S, "Revision": I, "Admin"?: true}`:
 the member address the invitation is for, the signed-key-list revision that
 address is expected to have, and whether the member will be an
-administrator. `Revision` is the latest revision of the address's signed key
+administrator. When selecting an address for an existing member, the client
+MUST pick the **first enabled address** (`Status = 1`), because disabled
+addresses MAY hold an obsolete signed key list (`Data: null`) that fails
+acceptance. `Revision` is the latest revision of the address's signed key
 lists (§17.7.2) plus 1 when keys are about to be created (new member), or 1
 if no list exists yet.
 
@@ -17449,7 +18964,9 @@ When `Member.Unprivatization.State` = 2:
 4. For each address key of the member: decrypt the `Token` key packet with
    the member's user keys, re-encrypt the same session key to the
    organisation key (`OrgTokenKeyPacket`, B64 binary PKESK), and sign the
-   token plaintext with the organisation key (`OrgSignature`).
+   token plaintext with the organisation key (`OrgSignature`). Native clients
+   attach the critical signature context `account.key-token.address` to
+   `OrgSignature` (web clients currently omit the signature context).
 5. If the member is to be an administrator in a passwordless organisation,
    add `OrganizationKeyActivation` (§D.8.3) made for the member's primary
    user key.
@@ -17465,7 +18982,10 @@ When `Member.Unprivatization.State` = 2:
 
 A member in state 2 without `InvitationData` (manual approval) SHOULD be
 completed before the administrator acts on the member (signing in as the
-member, password change, device approval).
+member, password change, device approval). In managed-subsidiary (MSP)
+organisations (§D.12), an administrator creating the organisation key MAY
+automatically self-unprivatise (request, accept and finalise in sequence)
+after key creation.
 
 ### D.4 Member Devices
 
@@ -17508,7 +19028,10 @@ none, 1 set without the Service, 2 includes the Service with wrong priority,
 Service, 2 several records, 3 good), `DmarcState` (0 none, 1 wrong format,
 2 several records, 3 good, 4 good with relaxed alignment), `DKIM`
 (`{"State": 0 default|3 error|4 good|5 delegated|6 warning, "Config": [{"Hostname", "CNAME", "Key": {"ID", "Selector", "PublicKey", "Algorithm", "State": I, "DNSState", "CreateTime"}|null}]}`)
-and `Flags` (`{"mail-intent", "sso-intent", "dark-web-monitoring": bool}`).
+and `Flags` (`{"mail-intent", "sso-intent", "dark-web-monitoring", "external-address": bool}`).
+`external-address` means addresses on the domain are external addresses
+(type 5) rather than custom-domain addresses (type 3), for example for a
+domain used only for single sign-on.
 
 | Method & path | Body | Response |
 |---|---|---|
@@ -17516,13 +19039,37 @@ and `Flags` (`{"mail-intent", "sso-intent", "dark-web-monitoring": bool}`).
 | `GET /core/v4/domains/{id}[?Refresh=0\|1]` | — | `{"Domain"}` (`Refresh=1` re-checks DNS now) |
 | `POST /core/v4/domains` | `{"Name", "AllowedForMail"?, "AllowedForSSO"?}` | `{"Domain"}` |
 | `PUT /core/v4/domains/{id}` | `{"AllowedForMail"?, "AllowedForSSO"?}` | `{"Domain"}` |
-| `PUT /core/v4/domains/{id}/flags` | `{"AllowedForMail"?, "AllowedForSSO"?}` | `{"Domain"}` |
+| `PUT /core/v4/domains/{id}/flags` | `{"AllowedForMail"?, "AllowedForSSO"?, "AllowedForExternalAddress"?}` | `{"Domain"}` |
 | `DELETE /core/v4/domains/{id}` | — | |
 | `GET /core/v4/domains/{id}/addresses` | `Page`, `PageSize` | `{"Addresses", "Total"}` |
 | `PUT /core/v4/domains/{id}/catchall` | `{"AddressID": S\|null}` | Sets or clears the catch-all address. |
 | `GET /core/v4/domains/{id}/registrar` | — | `{"RegistrarID": I\|null}`: the registrar, if known, so DNS set-up help can be targeted. |
+| `GET /core/v4/domains/{id}/lookup` [`/domains/{id}/lookup`] | — | `{"Verify": [S]\|null, "Mx": [S]\|null, "Spf": [S]\|null, "Dmarc": [S]\|null, "Dkim": {"<selector host>": [S]}\|null, "Registrar": Provider\|null, "ZoneManager": Provider\|null}`: the DNS records the Service currently sees for each check, and the detected registrar and DNS host, so the client can show what is wrong next to what is expected. `Provider` = `{"Key": S, "Name": S}` (a stable provider key and a display name). |
 | `GET /core/v4/domains/available[?Type=]` | — | `{"Domains": [S]}`: Service-hosted domains available for new addresses. |
 | `GET /core/v4/domains/premium` | — | `{"Domains": [S]}`: premium short domains. |
+
+**Using a domain for single sign-on only.** To stop receiving mail on a
+verified domain while keeping it for single sign-on, an administrator's
+client:
+
+1. sets `AllowedForExternalAddress` = true (`PUT …/flags`) unless the
+   `external-address` flag is already set; the flag lets the conversion be
+   resumed later, by this or another client;
+2. converts every custom-domain address on the domain — of non-private
+   members (with the organisation key, §D.2.4) and of the administrator's own
+   account — to an external address with `PUT /core/v4/addresses/{id}/type`
+   (§17.8). The converted keys get key flags 4 and 8 set (not for mail
+   encryption, signatures not expected; Appendix C.25);
+3. sets `AllowedForMail` = false. This fails while custom-domain addresses
+   remain, for example of private members, whose own clients finish the
+   conversion when they sign in; a client that finds a domain with
+   `external-address` set and no remaining custom-domain addresses turns off
+   `AllowedForMail` in the background.
+
+The reverse conversion (external to custom-domain, clearing flags 4 and 8)
+applies to addresses on a verified mail domain without `external-address`.
+A conversion that is already running for the same domain MUST NOT be
+started twice.
 
 ### D.6 Single Sign-On (SAML) and Directory Provisioning
 
@@ -17871,10 +19418,23 @@ signs the token with it (context `account.key-token.address`) and sends
 | `PUT /permissions/v1/members/{memberID}/roles` | `{"Add": [roleID], "Remove": [roleID]}` | |
 | `GET /permissions/v1/groups/{groupID}/roles` | — | `{"RoleAssignments"}` |
 | `PUT /permissions/v1/groups/{groupID}/roles` | `{"Add", "Remove"}` | Every group member holds the group's roles. |
+| `GET /permissions/v1/roles/details?Page=&PageSize=` | — | `{"RoleDetails": [{"Role": Role, "AssignmentUserCount", "AssignmentGroupCount", "Permissions": [S]}], "Total"}` (paged from page 0, §17.3.1). |
+| `POST /permissions/v1/roles` | `{"Name", "Description": S\|null, "Permissions": [S]}` | Creates a custom role. |
+| `PUT /permissions/v1/roles/{roleID}` | same body | Replaces a custom role's name, description and permission set. |
+| `DELETE /permissions/v1/roles/{roleID}` | — | Deletes a custom role; its assignments end. |
+| `GET /permissions/v1/roles/{roleID}/role-holders?Page=&PageSize=` | — | Paged list of role holders, each `{"Source": "user"\|"group", "SourceID", "SourceDisplayName": S\|null, "SourceEmail": S\|null, "SourceGroupMemberCount": I\|null}`. |
+| `GET /permissions/v1/catalog` | — | `{"Catalog": [{"Permission": S, "PermissionFlags": I}]}`: every permission that may be granted. |
 
-**Role:** `OrganizationRoleID`, `OrganizationID`, `Name`, `Description`,
-`Flags`, `CreateTime`, `UpdateTime`. Predefined roles include an owner role,
-a user-administration role and a security-administration role.
+**Role:** `OrganizationRoleID`, `OrganizationID` (`null` for predefined
+roles), `Type` (`predefined` or `custom`), `Name`, `Description`, `Flags`,
+`CreateTime`, `UpdateTime`. Predefined roles include an owner role, a
+user-administration role and a security-administration role; they cannot be
+edited or deleted.
+
+**Permission catalog flags:** bit 1 (`1`) the permission requires the
+organisation key (holders need organisation-key promotion); bit 2 (`2`) the
+permission cannot be placed in a custom role. A client building a custom
+role MUST offer only catalog permissions without bit 2.
 
 **Assignment:** `OrganizationID`, `AssignmentTime`, `Role`, `Source`
 (`user` or `group`), `SourceID`, `SourceGroupName`.
@@ -17883,7 +19443,9 @@ a user-administration role and a security-administration role.
 permissions are `account.<r>.<a>` for the resources `user`, `group`,
 `security_policy`, `data_retention`, `sso_config`, `domain`, `gateway`,
 `service_account` (actions `create`, `read`, `update`, `delete`),
-`activity_log` (`read`, `export`) and `shared_server` (`read`, `update`).
+`activity_log` (`read`, `export`) and `shared_server` (`read`, `update`),
+plus `account.user.approve_password_reset` (restore access for a managed
+member who lost their password, §17.5.2).
 A client MUST treat every permission not listed as absent.
 
 **Organisation-key promotion.** Roles that administer users require the
@@ -17990,7 +19552,7 @@ See §17.18.2 (retention rules), §17.18.3 (organisation sender rules) and
 
 ---
 
-## 26. Appendix E — Test Vectors
+## 27. Appendix E — Test Vectors
 
 All values in this appendix were computed independently from the algorithms
 in this document. Unless marked *illustrative*, they are exact. B64 values
@@ -18475,6 +20037,49 @@ Invitee `invitee@example.org`, share passphrase session key octets 0x00 …
 | 100 000 | `[100000]` | null |
 | 100 001 | `[100001]` | 100 000 |
 | 1 234 567 | `[1234567]` | 1 200 000 |
+
+### E.31 Meeting Link (§21.5)
+
+Link: `<MEET_APP_BASE_URL>/join/id-Ab3dE5gH9k#pwd-Q7wErT9yUi0p`
+
+| Item | Value |
+|---|---|
+| Link name | `Ab3dE5gH9k` (10 characters) |
+| Meeting password *P* | `Q7wErT9yUi0p` (12 characters) |
+| Invalid | `…/join/id-Ab3dE5gH9k#pwd-Q7wErT9y` (password too short); `…/join/Ab3dE5gH9k#pwd-Q7wErT9yUi0p` (missing `id-`); `…/join/id-Ab3dE5gH9!#pwd-Q7wErT9yUi0p` (character outside the set) |
+
+### E.32 Meeting Metadata Encryption (§21.6.3)
+
+The IV is fixed here so that the outputs can be reproduced. Real
+implementations MUST draw random IVs. The values below are those obtained
+with the deployment's `MEET_INFO_METADATA_KEY`, `MEET_AAD_METADATA` and
+`MEET_AAD_DISPLAY_NAME`; an implementation configured with those constants
+MUST reproduce them.
+
+| Item | Value |
+|---|---|
+| Session key *SK* | octets 0x00 … 0x1f (AES-256) |
+| *K*ₘ (hex) | `c539b199253a226bf263a035ca67a88cabb2d047f9fa03554011ac686735b01d` |
+| IV | octets 0x00 … 0x0b |
+| Encrypted meeting name `Weekly sync` | `AAECAwQFBgcICQoLzKsHyiy3N98UP7dFyEa+LImSMqlVwRqZWM7i` |
+| Encrypted display name `Alice` | `AAECAwQFBgcICQoL2qILwiWBTKfEJ1NAfbQTgHGZK0SX` |
+
+### E.33 Whiteboard Envelope (§21.11.6)
+
+| Item | Value |
+|---|---|
+| Group key *G*₇ | 32 octets of 0x11 |
+| Epoch *e* | 7 |
+| *K*_w,7 = HKDF-SHA-256(*G*₇, salt empty, info `meet-whiteboard`) (hex) | `2d1f7a39d5ef3ab5328cc9d60b4c98e8887b299decb23d1bc51cf433f19ce57c` |
+| Sender UUID | `participant-1` |
+| Associated data (UTF-8) | `["whiteboard",2,"7","participant-1"]` |
+| IV | octets 0x00 … 0x0b |
+| Plaintext event | `{"t":"ping"}` |
+| Envelope (hex) | `02` `0000000000000007` `000102030405060708090a0b` `c7c608950236c01c39a015befb0be15c4a6128651e95b56d33f0c02a` |
+
+The envelope is version ‖ big-endian epoch ‖ IV ‖ ciphertext ‖ tag.
+Opening it with any other sender UUID or epoch in the associated data MUST
+fail.
 
 ---
 

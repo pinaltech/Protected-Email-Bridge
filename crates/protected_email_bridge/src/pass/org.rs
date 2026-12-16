@@ -118,6 +118,38 @@ pub async fn get(api: &ApiClient) -> Result<Organization> {
     crate::mobile::field_or_default(&v, "Organization")
 }
 
+/// The organisation's branding shown by a business client (§18.16).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Branding {
+    pub name: String,
+    pub logo_id: String,
+    /// The raw image bytes.
+    pub logo: Vec<u8>,
+}
+
+/// Resolve the branding from the core organisation `name` and settings
+/// (§D.1): only with `ShowName` set and a `LogoID`, fetching the image with
+/// `GET /core/v4/organizations/logo/{LogoID}` unless `previous` already
+/// holds that logo. A failed fetch keeps `previous`.
+pub async fn branding(
+    api: &ApiClient,
+    name: &str,
+    settings: &crate::manage::org::OrganizationSettings,
+    previous: Option<Branding>,
+) -> Option<Branding> {
+    let logo_id = settings.logo_id.as_deref().filter(|l| !l.is_empty());
+    let (true, Some(logo_id)) = (settings.show_name(), logo_id) else {
+        return None;
+    };
+    if let Some(p) = previous.as_ref().filter(|p| p.logo_id == logo_id) {
+        return Some(Branding { name: name.to_string(), ..p.clone() });
+    }
+    match crate::manage::org::logo(api, logo_id).await {
+        Ok(logo) => Some(Branding { name: name.to_string(), logo_id: logo_id.to_string(), logo }),
+        Err(_) => previous,
+    }
+}
+
 /// Administrators: update settings (any subset except `PasswordPolicy`)
 /// → the organisation with its new settings.
 pub async fn update_settings(api: &ApiClient, settings: Value) -> Result<Organization> {

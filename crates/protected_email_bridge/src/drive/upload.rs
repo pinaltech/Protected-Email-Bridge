@@ -114,6 +114,18 @@ struct Draft<'a> {
     parent_hash_key: Option<Vec<u8>>,
 }
 
+/// Whether a file may go through the single-request small upload
+/// (§20.12.7): a known size, a seekable source, and
+/// `(size + Σ thumbnail sizes) × 1.1 < 131 072`, with or without
+/// thumbnails.
+pub fn small_upload_fits(expected_size: Option<u64>, thumbnail_sizes: &[u64], seekable: bool) -> bool {
+    let Some(size) = expected_size.filter(|_| seekable) else {
+        return false;
+    };
+    let thumbs: u64 = thumbnail_sizes.iter().sum();
+    (size + thumbs) * 11 < limits::SMALL_UPLOAD_MAX as u64 * 10
+}
+
 impl DriveClient {
     /// Find a free variant of `name` in `parent` (§20.12.11).
     pub async fn find_available_name(
@@ -191,8 +203,22 @@ impl DriveClient {
             Err(e) => match ConflictDetails::of(&e) {
                 Some(c) if self.is_own_draft(&c) => {
                     let l = c.conflict_link_id.clone().unwrap_or_default();
-                    self.api.delete_drafts(vol, &[l]).await?;
-                    self.api.create_file(vol, &body).await?
+                    match &c.conflict_revision_id {
+                        // A pure draft file: delete the node and retry once.
+                        None => {
+                            self.api.delete_drafts(vol, &[l]).await?;
+                            self.api.create_file(vol, &body).await?
+                        }
+                        // An active file with a leftover draft revision:
+                        // delete only that revision and report the name
+                        // conflict, so the caller uploads a new revision.
+                        Some(_) => {
+                            if let Some(d) = &c.conflict_draft_revision_id {
+                                self.api.delete_revision(vol, &l, d).await?;
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
                 _ => return Err(e),
             },
@@ -318,31 +344,44 @@ impl DriveClient {
         ))
     }
 
-    /// Upload one encrypted block or thumbnail; on 404 request a fresh URL
-    /// with `refresh` and retry; other failures are retried up to 3 times.
+    /// Upload one encrypted block or thumbnail (§20.12.6 step 3). A block
+    /// whose token expired (404) gets a fresh URL from `refresh` without
+    /// using up a retry; thumbnail tokens (`refreshable` false) are not
+    /// refreshed. A timeout — the client's, or the storage server's 408,
+    /// 499 or 504 — reduces the parallel uploads to 1; server timeouts and
+    /// other failures are retried up to 3 times, client timeouts do not
+    /// count.
     async fn put_storage<F, Fut>(
         &self,
         mut url: (String, String),
         data: &[u8],
         refresh: F,
+        refreshable: bool,
         parallel: &AtomicUsize,
     ) -> Result<()>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<(String, String)>>,
     {
-        let mut failures = 0;
+        use super::transport::{is_client_timeout, is_server_timeout};
+        let (mut failures, mut client_timeouts) = (0, 0);
         loop {
             match self.api.transport.storage_post(&url.0, &url.1, data).await {
                 Ok(()) => return Ok(()),
-                Err(e) if e.status() == Some(404) => url = refresh().await?,
+                Err(e) if refreshable && e.status() == Some(404) => url = refresh().await?,
                 Err(e) => {
-                    if matches!(&e, Error::Network(m) if m.contains("timed out") || m.contains("timeout"))
-                    {
+                    if is_client_timeout(&e) || is_server_timeout(&e) {
                         parallel.store(1, Ordering::SeqCst);
                     }
+                    if is_client_timeout(&e) {
+                        client_timeouts += 1;
+                        if client_timeouts > limits::UPLOAD_CLIENT_TIMEOUTS {
+                            return Err(e);
+                        }
+                        continue;
+                    }
                     failures += 1;
-                    if failures >= limits::UPLOAD_BLOCK_RETRIES {
+                    if failures > limits::UPLOAD_BLOCK_RETRIES {
                         return Err(e);
                     }
                 }
@@ -462,6 +501,7 @@ impl DriveClient {
                                 .map(|l| (l.bare_url, l.token))
                                 .ok_or_else(|| Error::Invalid("no thumbnail URL".into()))
                         },
+                        false,
                         &parallel,
                     )
                     .await?;
@@ -504,6 +544,7 @@ impl DriveClient {
                                 .map(|l| (l.bare_url, l.token))
                                 .ok_or_else(|| Error::Invalid("no block URL".into()))
                         },
+                        true,
                         parallel,
                     )
                     .await
@@ -622,17 +663,24 @@ impl DriveClient {
         }
     }
 
-    /// Whether the draft revision `rev` is now the active revision of an
-    /// active node (§20.12.9).
+    /// Whether the draft revision `rev` was committed (§20.12.9): it is the
+    /// active revision of an active node, or the revision itself is active
+    /// or obsolete (a later revision may have been committed since).
     pub async fn commit_succeeded(&self, vol: &str, link: &str, rev: &str) -> bool {
-        match self.details(vol, &[link.to_string()]).await {
+        let active = match self.details(vol, &[link.to_string()]).await {
             Ok(ds) => ds.iter().any(|d| {
                 d.link.link_id == link
                     && d.link.state == link_state::ACTIVE
                     && d.active_revision().is_some_and(|r| r.revision_id == rev)
             }),
             Err(_) => false,
-        }
+        };
+        active
+            || self
+                .api
+                .get_revision(vol, link, rev, None, Some(1), true)
+                .await
+                .is_ok_and(|r| matches!(r.state, revision_state::ACTIVE | revision_state::OBSOLETE))
     }
 
     /// The multipart body of a small upload (§20.12.7).
@@ -862,6 +910,18 @@ impl DriveClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_upload_heuristics() {
+        assert!(small_upload_fits(Some(1000), &[], true));
+        assert!(!small_upload_fits(Some(1000), &[], false));
+        assert!(!small_upload_fits(None, &[], true));
+        assert!(!small_upload_fits(Some(131_072), &[], true));
+        assert!(small_upload_fits(Some(119_156), &[], true));
+        assert!(!small_upload_fits(Some(119_157), &[], true), "the 1.1 margin applies without thumbnails");
+        assert!(small_upload_fits(Some(100_000), &[10_000], true));
+        assert!(!small_upload_fits(Some(110_000), &[10_000], true));
+    }
 
     #[test]
     fn candidates() {

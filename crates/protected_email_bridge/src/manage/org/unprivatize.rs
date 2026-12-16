@@ -105,6 +105,13 @@ impl InvitationData {
     }
 }
 
+/// The address an invitation for an existing member names: the first
+/// enabled one (`Status` = 1), since a disabled address may hold an
+/// obsolete signed key list that fails acceptance (§D.3.2).
+pub fn invitation_address(addresses: &[Address]) -> Option<&Address> {
+    addresses.iter().find(|a| a.is_enabled())
+}
+
 /// The expected revision: the latest revision plus 1 when keys are about
 /// to be created, the latest revision otherwise, or 1 if no list exists.
 pub fn expected_revision(latest: Option<i64>, creating_keys: bool) -> i64 {
@@ -349,7 +356,13 @@ pub fn completion_body(
             addr_entries.push(json!({
                 "AddressKeyID": k.id,
                 "OrgTokenKeyPacket": b64(pkesk),
-                "OrgSignature": crypto::armor_signature(&org.sign_detached(&plain)?)?,
+                // The critical `account.key-token.address` context, as
+                // native clients attach it.
+                "OrgSignature": crypto::armor_signature(&org.sign_detached_ctx(
+                    &plain,
+                    false,
+                    Some(&SigContext::new(notation, crate::manage::keys::CTX_ADDRESS_KEY_TOKEN, true)),
+                )?)?,
             }));
         }
     }

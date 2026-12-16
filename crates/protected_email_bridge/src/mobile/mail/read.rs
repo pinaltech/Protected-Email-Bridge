@@ -167,8 +167,9 @@ pub fn process_mime(plain: &[u8], out: &mut DecryptedBody) -> Result<()> {
             .or_else(|| ct.param("name").map(str::to_string))
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| format!("attachment.{}", ext_for(&mime)));
+        // The first duplicate gets " (1)".
         let mut name = base.clone();
-        let mut k = 2;
+        let mut k = 1;
         while names.contains(&name) {
             name = match base.rsplit_once('.') {
                 Some((stem, ext)) => format!("{stem} ({k}).{ext}"),
@@ -491,7 +492,7 @@ mod tests {
         assert_eq!(body.attachments.len(), 2);
         assert_eq!(body.attachments[0].content_id, "c1");
         assert_eq!(body.attachments[0].disposition, "inline");
-        assert_eq!(body.attachments[1].filename, "x (2).png");
+        assert_eq!(body.attachments[1].filename, "x (1).png");
         let (_, range) = body.mime_signature.clone().unwrap();
         assert_eq!(range, inner.as_bytes());
         body.is_mime = true;

@@ -44,6 +44,11 @@
 //!   with users and external invitations, password-protected public links
 //!   with SRP, bookmarks, devices, photos and albums, document nodes, the
 //!   per-volume change feed, settings and maintenance (§20).
+//! * [`meet`] — the video-meeting client profile: meeting records and
+//!   their link-derived secrets, creating and managing meetings, joining
+//!   with the link grant, group-keyed media, in-meeting messages and the
+//!   whiteboard, chat attachments, moderation, the meeting change log and
+//!   the calendar and booking integration (§21).
 //! * [`keyops`] — key-level OpenPGP operations shared by both (key
 //!   versions, fingerprints, reformatting, v6 keys, forwardee keys).
 
@@ -63,6 +68,7 @@ pub mod keyops;
 pub mod keys;
 pub mod literal;
 pub mod manage;
+pub mod meet;
 pub mod mime;
 pub mod mobile;
 pub mod pass;

@@ -2,7 +2,10 @@
 //! `127.0.0.1`, valid 20 years, regenerated when it expires within 31 days.
 //!
 //! TLS parameters: minimum protocol version TLS 1.2 (TLS 1.2 and 1.3 are
-//! offered), and the server never requests client certificates. One
+//! offered). The server sends a certificate request naming only its own
+//! self-signed certificate as acceptable CA, so mail clients answer with
+//! no certificate and show no picker; clients without one are accepted,
+//! and a presented one is verified against that certificate. One
 //! [`ServerConfig`] is shared by the IMAP and SMTP listeners, for both
 //! implicit TLS and STARTTLS.
 
@@ -28,6 +31,21 @@ pub static LISTENER_TLS_VERSIONS: &[&tokio_rustls::rustls::SupportedProtocolVers
     &tokio_rustls::rustls::version::TLS12,
 ];
 use crate::error::{Error, Result};
+
+/// A verifier that requests a client certificate without requiring one,
+/// with the listener's own certificate as the only trust anchor (never the
+/// platform store).
+fn optional_client_verifier(
+    own: CertificateDer<'static>,
+    provider: Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
+) -> Result<Arc<dyn tokio_rustls::rustls::server::danger::ClientCertVerifier>> {
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots.add(own).map_err(|e| Error::Tls(e.to_string()))?;
+    tokio_rustls::rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+        .allow_unauthenticated()
+        .build()
+        .map_err(|e| Error::Tls(e.to_string()))
+}
 
 /// A certificate and key, plus the expiry needed for renewal checks.
 #[derive(Clone, Serialize, Deserialize)]
@@ -95,16 +113,18 @@ impl TlsIdentity {
         }
     }
 
-    /// The shared listener TLS configuration (§11.1): TLS 1.2 minimum, no
-    /// client certificate request.
+    /// The shared listener TLS configuration (§11.1): TLS 1.2 minimum;
+    /// a client certificate is optional, requested with this certificate as
+    /// the only acceptable CA, and verified against it if presented.
     pub fn server_config(&self) -> Result<Arc<ServerConfig>> {
         let cert = CertificateDer::from(self.cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_pkcs8_der.clone()));
         let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = optional_client_verifier(cert.clone(), provider.clone())?;
         let cfg = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(LISTENER_TLS_VERSIONS)
             .map_err(|e| Error::Tls(e.to_string()))?
-            .with_no_client_auth()
+            .with_client_cert_verifier(verifier)
             .with_single_cert(vec![cert], key)
             .map_err(|e| Error::Tls(e.to_string()))?;
         Ok(Arc::new(cfg))
@@ -187,43 +207,58 @@ mod tests {
         }
     }
 
-    /// Handshake with a client limited to `versions` that also holds a
-    /// client certificate. Returns (negotiated version, whether the server
-    /// received a client certificate).
+    /// Handshake with a client limited to `versions`, presenting the
+    /// listener's own certificate with `with_cert`. Returns the negotiated
+    /// version, or the error.
     async fn handshake(
         id: &TlsIdentity,
         versions: &[&'static SupportedProtocolVersion],
-    ) -> (ProtocolVersion, bool) {
+        with_cert: bool,
+    ) -> std::io::Result<ProtocolVersion> {
+        handshake_with(id, versions, with_cert.then_some(id)).await
+    }
+
+    async fn handshake_with(
+        id: &TlsIdentity,
+        versions: &[&'static SupportedProtocolVersion],
+        client_id: Option<&TlsIdentity>,
+    ) -> std::io::Result<ProtocolVersion> {
         let acceptor = id.acceptor().unwrap();
         let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
-        let client_cert = CertificateDer::from(id.cert_der.clone());
-        let client_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key_pkcs8_der.clone()));
-        let cfg = ClientConfig::builder_with_provider(provider)
+        let b = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(versions)
             .unwrap()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(TrustAll))
-            .with_client_auth_cert(vec![client_cert], client_key)
-            .unwrap();
+            .with_custom_certificate_verifier(Arc::new(TrustAll));
+        let cfg = if let Some(cid) = client_id {
+            let client_cert = CertificateDer::from(cid.cert_der.clone());
+            let client_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cid.key_pkcs8_der.clone()));
+            b.with_client_auth_cert(vec![client_cert], client_key).unwrap()
+        } else {
+            b.with_no_client_auth()
+        };
         let connector = TlsConnector::from(Arc::new(cfg));
         let (c, s) = tokio::io::duplex(64 * 1024);
         let name = ServerName::try_from("127.0.0.1").unwrap().to_owned();
         let (client, server) = tokio::join!(connector.connect(name, c), acceptor.accept(s));
-        let client = client.unwrap();
-        let server = server.unwrap();
-        let v = client.get_ref().1.protocol_version().unwrap();
-        (v, server.get_ref().1.peer_certificates().is_some())
+        let client = client?;
+        server?;
+        Ok(client.get_ref().1.protocol_version().unwrap())
     }
 
     #[tokio::test]
     async fn listener_tls_parameters() {
         let id = TlsIdentity::generate().unwrap();
         assert!(!id.needs_renewal());
-        let (v12, cert12) = handshake(&id, &[&version::TLS12]).await;
-        assert_eq!(v12, ProtocolVersion::TLSv1_2);
-        assert!(!cert12, "server must not request client certificates");
-        let (v13, cert13) = handshake(&id, &[&version::TLS13]).await;
-        assert_eq!(v13, ProtocolVersion::TLSv1_3);
-        assert!(!cert13, "server must not request client certificates");
+        assert_eq!(handshake(&id, &[&version::TLS12], false).await.unwrap(), ProtocolVersion::TLSv1_2);
+        assert_eq!(handshake(&id, &[&version::TLS13], false).await.unwrap(), ProtocolVersion::TLSv1_3);
+        // The request names exactly the listener's own certificate.
+        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let v = optional_client_verifier(CertificateDer::from(id.cert_der.clone()), provider).unwrap();
+        assert_eq!(v.root_hint_subjects().len(), 1);
+        assert!(v.offer_client_auth() && !v.client_auth_mandatory());
+        // A presented certificate that doesn't chain to it is refused.
+        let other = TlsIdentity::generate().unwrap();
+        assert!(handshake_with(&id, &[&version::TLS13], Some(&other)).await.is_err());
     }
 }

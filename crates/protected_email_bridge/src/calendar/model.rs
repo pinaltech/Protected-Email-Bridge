@@ -16,6 +16,8 @@ pub mod calendar_type {
 
 /// Member status flags (§19.3.3, Appendix C.46).
 pub mod member_flag {
+    /// No flag set: the membership is inactive.
+    pub const INACTIVE: i64 = 0;
     pub const ACTIVE: i64 = 1;
     pub const UPDATE_PASSPHRASE: i64 = 2;
     pub const RESET_NEEDED: i64 = 4;
@@ -376,12 +378,17 @@ impl Default for CalendarUserSettings {
 }
 
 impl CalendarUserSettings {
-    /// The parsed read form of `AutoAddConferenceLink`.
+    /// The parsed read form of `AutoAddConferenceLink`; absent, the default
+    /// `{"Provider": 2, "DisplayNotification": 1}`.
     pub fn auto_add_conference(&self) -> Option<AutoAddConferenceLink> {
-        self.auto_add_conference_link
-            .as_ref()
-            .filter(|v| v.is_object())
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+        match self.auto_add_conference_link.as_ref() {
+            None | Some(Value::Null) => Some(AutoAddConferenceLink {
+                provider: Some(2),
+                display_notification: 1,
+            }),
+            Some(v) if v.is_object() => serde_json::from_value(v.clone()).ok(),
+            Some(_) => None,
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Booking pages (§19.22): key derivation, creating and editing pages, the
 //! public view and its verification, and booking a slot. The link secret is
 //! in the URL fragment and MUST NOT be sent to the Service or logged
-//! (§20 item 60).
+//! (§22 item 60).
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
@@ -21,7 +21,7 @@ use crate::config::limits::calendar as limits;
 use crate::crypto::{self, SessionKey, SigContext, UnlockedKey};
 use crate::error::{Error, Result};
 use crate::mobile::wire::{flex_i64, null_string};
-use crate::util::{b64, b64_decode, b64url_np, b64url_np_decode, random_bytes};
+use crate::util::{b64, b64_decode, b64url_np_decode, random_bytes};
 
 /// Minimum notice modes (Appendix C.55).
 pub mod notice {
@@ -60,18 +60,21 @@ impl BookingKeys {
         }
     }
 
-    /// Recover the secret from a booking link fragment.
+    /// Recover the secret from a booking link fragment, with or without
+    /// Base64URL padding.
     pub fn from_link(link: &str) -> Result<Self> {
         let frag = link.rsplit_once('#').map(|(_, f)| f).unwrap_or(link);
-        Ok(Self::from_secret(&b64url_np_decode(frag)?))
+        Ok(Self::from_secret(&b64url_np_decode(frag.trim_end_matches('='))?))
     }
 
-    /// The booking UID as sent in owner requests (B64).
+    /// The `BookingUID` (standard padded Base64): owner requests and the
+    /// signature contexts. Never mixed with [`BookingKeys::uid_b64url`].
     pub fn uid_b64(&self) -> String {
         b64(&self.uid)
     }
 
-    /// The booking UID as used in the public paths (URL-safe Base64).
+    /// The booking UID in URL-safe padded Base64: only in the paths of the
+    /// public `/booking/external/…` endpoints.
     pub fn uid_b64url(&self) -> String {
         URL_SAFE.encode(&self.uid)
     }
@@ -87,12 +90,12 @@ impl BookingKeys {
         Ok(Zeroizing::new(b64(&*k)))
     }
 
-    /// The booking link: the secret is in the fragment.
+    /// The booking link: the secret, padded Base64URL, is in the fragment.
     pub fn link(&self, base: &str) -> String {
         format!(
             "{}/bookings#{}",
             base.trim_end_matches('/'),
-            b64url_np(&*self.secret)
+            URL_SAFE.encode(&*self.secret)
         )
     }
 }
@@ -240,6 +243,8 @@ pub struct PublicPage {
     pub booking_uid: String,
     #[serde(default, deserialize_with = "null_string")]
     pub booking_key_salt: String,
+    /// B64 of the binary primary calendar public key (armored from older
+    /// servers).
     #[serde(default, deserialize_with = "null_string")]
     pub calendar_public_key: String,
     #[serde(default, deserialize_with = "null_string")]
@@ -260,13 +265,38 @@ pub struct PublicPage {
     pub version: i64,
 }
 
+impl PublicPage {
+    /// The primary calendar public key.
+    pub fn calendar_key(&self) -> Result<SignedPublicKey> {
+        let k = self.calendar_public_key.trim();
+        if k.starts_with("-----BEGIN") {
+            crypto::parse_public_key(k.as_bytes())
+        } else {
+            crypto::parse_public_key(&b64_decode(k)?)
+        }
+    }
+}
+
+/// The `BookingPage` of a booking response (older servers answered with
+/// the page's fields at the top level).
+pub fn booking_page(v: Value) -> Value {
+    match v.get("BookingPage") {
+        Some(p) if p.is_object() => p.clone(),
+        _ => v,
+    }
+}
+
 /// The decrypted public view and its verification.
 #[derive(Debug, Clone)]
 pub struct OpenedPage {
     pub page: PublicPage,
     pub content: BookingContent,
-    /// `None` without verification keys; `Some(false)` MUST be shown.
+    /// The content and the calendar-key signature, `None` without
+    /// verification keys; a failure MUST be reported.
     pub verified: Option<bool>,
+    /// The slot signatures (OPTIONAL on the public view), `None` without
+    /// verification keys.
+    pub slots_verified: Option<bool>,
 }
 
 /// Decrypt and (with keys) verify a public page (§19.22.3).
@@ -283,10 +313,11 @@ pub fn open_page(
         password.as_bytes(),
     )?;
     let content = BookingContent::from_json(&d.data, flag_key)?;
-    let verified = if owner_keys.is_empty() {
-        None
+    let (verified, slots_verified) = if owner_keys.is_empty() {
+        (None, None)
     } else {
-        let uid = keys.uid_b64();
+        // Contexts use the `BookingUID` string as served, not re-encoded.
+        let uid = if page.booking_uid.is_empty() { keys.uid_b64() } else { page.booking_uid.clone() };
         let req = |v: String| (notation.to_string(), v);
         let check = |data: &[u8], sig: &[u8], ctx: (String, String)| {
             crypto::verify_detached_ctx(
@@ -301,7 +332,7 @@ pub fn open_page(
             .signature
             .as_ref()
             .is_some_and(|(s, _)| check(&d.data, s, req(context::booking_content(&uid))));
-        let cal_key = crypto::parse_public_key(page.calendar_public_key.as_bytes())?;
+        let cal_key = page.calendar_key()?;
         let key_ok = b64_decode(&page.calendar_key_signature).is_ok_and(|s| {
             check(
                 calendar_key_text(&cal_key).as_bytes(),
@@ -314,9 +345,10 @@ pub fn open_page(
             b64_decode(&s.detached_signature)
                 .is_ok_and(|sig| check(text.as_bytes(), &sig, req(context::booking_slot(&uid))))
         });
-        Some(content_ok && key_ok && slots_ok)
+        (Some(content_ok && key_ok), Some(slots_ok))
     };
     Ok(OpenedPage {
+        slots_verified,
         page,
         content,
         verified,
@@ -331,10 +363,23 @@ pub struct Visitor {
     /// The visitor's default calendar key, when logged in with a default
     /// calendar and booking with one of their own active addresses.
     pub calendar_key: Option<SignedPublicKey>,
+    /// The IANA zone the visitor chose on the page (by default the
+    /// browser's), sent as `EmailData.Timezone` so the confirmation mail
+    /// shows times in it; `None` uses the slot's zone.
+    pub timezone: Option<String>,
+}
+
+/// A meeting created for a booking (§21.17): its full link goes into the
+/// event's `LOCATION` and its link name into `MeetingLinkName`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookingMeeting {
+    pub link: String,
+    pub link_name: String,
 }
 
 /// The confirmation request of §19.22.4 (without `EmailData`'s localised
-/// subject and body, which the caller supplies).
+/// subject and body, which the caller supplies). With `meeting`, the
+/// meeting link replaces `location` and its link name is sent.
 #[allow(clippy::too_many_arguments)]
 pub fn confirmation(
     opened: &OpenedPage,
@@ -348,8 +393,10 @@ pub fn confirmation(
     vtimezones: &[Component],
     subject: &str,
     body: &str,
+    meeting: Option<&BookingMeeting>,
 ) -> Result<Value> {
-    let cal_key = crypto::parse_public_key(opened.page.calendar_public_key.as_bytes())?;
+    let location = meeting.map(|m| m.link.as_str()).or(location);
+    let cal_key = opened.page.calendar_key()?;
     let sk = SessionKey::generate();
     let uid = parts::new_uid(uid_domain);
     let tz: chrono_tz::Tz = slot
@@ -438,8 +485,9 @@ pub fn confirmation(
             "Title": summary, "Location": location, "Description": opened.content.description,
             "Ics": cal.to_ics(),
             "Type": "external",
+            "Timezone": visitor.timezone.as_deref().unwrap_or(&slot.timezone),
         },
-        "MeetingLinkName": Value::Null,
+        "MeetingLinkName": meeting.map(|m| m.link_name.clone()),
     }))
 }
 
@@ -472,7 +520,7 @@ impl CalendarClient {
             &self.cfg.booking_conference_flag_key,
             slots,
             &ck.primary_public()?,
-            ring.first()?,
+            ring.signing_key()?,
             &self.cfg.sig_context_notation,
         )?;
         m.insert("CalendarID".into(), json!(cal));
@@ -481,7 +529,7 @@ impl CalendarClient {
         m.insert("MinimumNoticeMode".into(), json!(minimum_notice));
         m.insert("ConflictCalendarIDs".into(), json!(conflict_calendars));
         let v = api::create_booking(self.api(), &Value::Object(m)).await?;
-        Ok((keys.link(&self.cfg.booking_page_base_url), v))
+        Ok((keys.link(&self.cfg.booking_page_base_url), booking_page(v)))
     }
 
     /// Recover the secret of an owned page from `EncryptedSecret`,
@@ -498,11 +546,15 @@ impl CalendarClient {
         Ok(BookingKeys::from_secret(&secret))
     }
 
-    /// Edit a page (§19.22.2): everything recomputed from the decrypted
-    /// secret and the stored salt.
+    /// Edit a page (§19.22.2), addressed by its server `ID`: everything
+    /// recomputed from the decrypted secret and the stored salt. The stored
+    /// `EncryptedSecret` is sent back verbatim, unless its signature does
+    /// not verify, in which case it is re-encrypted and re-signed. Returns
+    /// the updated `BookingPage`.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_booking(
         &self,
+        booking_id: &str,
         cal: &str,
         encrypted_secret: &str,
         salt: &str,
@@ -511,9 +563,15 @@ impl CalendarClient {
         minimum_notice: i64,
         conflict_calendars: &[String],
     ) -> Result<Value> {
-        let keys = self.booking_secret(cal, encrypted_secret).await?;
         let ck = self.calendar_keys(cal).await?;
         let ring = self.address_ring(&ck.address_id)?;
+        let (keys, verified) = match self.booking_secret(cal, encrypted_secret).await {
+            Ok(k) => (k, true),
+            Err(_) => {
+                let d = ring.decrypt(&b64_decode(encrypted_secret)?)?;
+                (BookingKeys::from_secret(&d.data), false)
+            }
+        };
         let mut m = page_fields(
             &keys,
             salt,
@@ -522,12 +580,16 @@ impl CalendarClient {
             &self.cfg.booking_conference_flag_key,
             slots,
             &ck.primary_public()?,
-            ring.first()?,
+            ring.signing_key()?,
             &self.cfg.sig_context_notation,
         )?;
+        if verified {
+            m.insert("EncryptedSecret".into(), json!(encrypted_secret));
+        }
         m.insert("MinimumNoticeMode".into(), json!(minimum_notice));
         m.insert("ConflictCalendarIDs".into(), json!(conflict_calendars));
-        api::update_booking(self.api(), &keys.uid_b64(), &Value::Object(m)).await
+        let v = api::update_booking(self.api(), booking_id, &Value::Object(m)).await?;
+        Ok(booking_page(v))
     }
 
     /// Open a public page from its link (§19.22.3), verifying with the
@@ -542,7 +604,7 @@ impl CalendarClient {
         let keys = BookingKeys::from_link(link)?;
         let v =
             api::public_booking(self.api(), &keys.uid_b64url(), start, end, authenticated).await?;
-        let page: PublicPage = serde_json::from_value(v)?;
+        let page: PublicPage = serde_json::from_value(booking_page(v))?;
         let owner = if authenticated {
             self.author_keys(&page.email).await
         } else {
@@ -569,6 +631,23 @@ impl CalendarClient {
         subject: &str,
         body: &str,
         authenticated: bool,
+    ) -> Result<Value> {
+        self.book_slot_with(link, opened, slot, visitor, subject, body, authenticated, None).await
+    }
+
+    /// [`CalendarClient::book_slot`] with a meeting created for the booking
+    /// when the page asks for a conference link (§21.17).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn book_slot_with(
+        &self,
+        link: &str,
+        opened: &OpenedPage,
+        slot: &Slot,
+        visitor: &Visitor,
+        subject: &str,
+        body: &str,
+        authenticated: bool,
+        meeting: Option<&BookingMeeting>,
     ) -> Result<Value> {
         if authenticated
             && let Some(a) = self.address_for_email(&visitor.email)
@@ -610,6 +689,7 @@ impl CalendarClient {
             &zones,
             subject,
             body,
+            meeting,
         )?;
         api::confirm_slot(
             self.api(),
@@ -635,6 +715,8 @@ mod tests {
         assert!(link.starts_with("https://book.example/bookings#"));
         let back = BookingKeys::from_link(&link).unwrap();
         assert_eq!(back.uid, k.uid);
+        let unpadded = BookingKeys::from_link(link.trim_end_matches('=')).unwrap();
+        assert_eq!(unpadded.uid, k.uid);
         let salt = b64([1u8; 32]);
         assert_ne!(
             *k.password(&salt, "c1").unwrap(),
@@ -709,7 +791,7 @@ mod tests {
             calendar_id: "c1".into(),
             booking_uid: keys.uid_b64(),
             booking_key_salt: salt.clone(),
-            calendar_public_key: crypto::armored_public_key(&cal_pub).unwrap(),
+            calendar_public_key: b64(pgp::ser::Serialize::to_bytes(&cal_pub).unwrap()),
             calendar_key_signature: m["CalendarKeySignature"].as_str().unwrap().into(),
             encrypted_content: m["EncryptedContent"].as_str().unwrap().into(),
             email: "owner@x.org".into(),
@@ -725,7 +807,8 @@ mod tests {
         };
         let opened = open_page(page.clone(), &keys, "flag", &owner.public_keys(), "n@x").unwrap();
         assert_eq!(opened.content, content);
-        assert_eq!(opened.verified, Some(true));
+        assert_eq!((opened.verified, opened.slots_verified), (Some(true), Some(true)));
+        assert_eq!(keys.uid_b64url().len(), 44);
         assert_eq!(
             open_page(page.clone(), &keys, "flag", &ring().public_keys(), "n@x")
                 .unwrap()
@@ -741,6 +824,7 @@ mod tests {
             name: "Vi".into(),
             email: "vi@y.org".into(),
             calendar_key: None,
+            timezone: Some("Europe/Paris".into()),
         };
         let body = confirmation(
             &opened,
@@ -754,8 +838,11 @@ mod tests {
             &[],
             "S",
             "B",
+            None,
         )
         .unwrap();
+        assert_eq!(body["EmailData"]["Timezone"], "Europe/Paris");
+        assert!(body["MeetingLinkName"].is_null());
         assert!(
             body["TimePart"]
                 .as_str()

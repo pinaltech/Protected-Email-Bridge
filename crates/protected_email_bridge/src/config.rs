@@ -267,6 +267,8 @@ pub struct ManagementConfig {
     pub service_smtp_host: String,
     pub kt: KtConfig,
     pub v6_profile: V6KeyProfile,
+    /// `CONTACT_UID_PREFIX` — prefix of generated vCard `UID`s (§17.17.2).
+    pub contact_uid_prefix: String,
 }
 
 /// Deployment constants of the Vault Client (§3.1, §18).
@@ -327,6 +329,10 @@ pub struct CalendarConfig {
     /// `BOOKING_CONFERENCE_FLAG_KEY` — JSON key of the "generate a
     /// conference link" flag in booking-page content (§19.22.2).
     pub booking_conference_flag_key: String,
+    /// `CALENDAR_CONF_SEPARATOR` — the delimiter line around generated
+    /// conference blocks in `DESCRIPTION` (§19.23). Empty: the separator
+    /// written by earlier versions of this library.
+    pub calendar_conf_separator: String,
 }
 
 /// Deployment constants of the File-Storage Client (§3.1, §20).
@@ -365,6 +371,40 @@ pub struct DriveConfig {
     /// must present one of `storage_tls_pins`. Storage hosts elsewhere are
     /// validated by the platform alone.
     pub storage_pinned_domains: Vec<String>,
+    /// `x-pm-drive-sdk-version` for SDK clients (`js@<version>`,
+    /// `dotnet@<version>`, `dotnet-<language>@<version>`), sent on metadata
+    /// and storage requests; `None` sends nothing (§20.3.1).
+    pub sdk_version: Option<String>,
+}
+
+/// Deployment constants of the Meeting Client (§3.1, §21).
+#[derive(Debug, Clone, Default)]
+pub struct MeetConfig {
+    /// `MEET_APP_BASE_URL` — HTTPS origin of the meeting application;
+    /// links are `<origin>/join/id-<LinkName>#pwd-<P>` (§21.5).
+    pub meet_app_base_url: String,
+    /// `MEET_INFO_METADATA_KEY` — HKDF info deriving the metadata key from
+    /// the meeting session key (§21.6.3).
+    pub meet_info_metadata_key: String,
+    /// `MEET_AAD_METADATA` — associated data of encrypted meeting names.
+    pub meet_aad_metadata: String,
+    /// `MEET_AAD_DISPLAY_NAME` — associated data of encrypted display
+    /// names.
+    pub meet_aad_display_name: String,
+    /// `MEET_CTX_PASSWORD` — signature context of the escrowed meeting
+    /// password (§21.6.4).
+    pub meet_ctx_password: String,
+    /// `PROP_HOSTED_CALENDAR_FLAG` — JSON name of the IntBool saying a
+    /// meeting was created for an event of the Service's calendar.
+    pub prop_hosted_calendar_flag: String,
+    /// `MEET_CHAT_FOLDER_PATH` — the two folder names, under the user's
+    /// file-storage root, of chat attachments (§21.12).
+    pub meet_chat_folder_path: Vec<String>,
+    /// `SIG_CONTEXT_NOTATION` (§17.6.3): carries `MEET_CTX_PASSWORD`.
+    pub sig_context_notation: String,
+    /// `MEET_DEEP_LINK_SCHEME` — OPTIONAL URI scheme desktop clients register
+    /// to open meeting links (§21.5).
+    pub meet_deep_link_scheme: Option<String>,
 }
 
 /// The honest identification of a third-party file-storage client
@@ -451,6 +491,10 @@ pub struct GatewaySettings {
     pub max_sync_memory: u64,
     /// Maximum parallel downloads during sync.
     pub max_sync_parallelism: usize,
+    /// Server-side exclusive-folder moves (feature configuration, §11.10.2,
+    /// §11.10.3): MOVE and EXPUNGE unlabel only user labels (type 1), and
+    /// leave folders and system mailboxes to the Service.
+    pub exclusive_folder_moves: bool,
 }
 
 impl Default for GatewaySettings {
@@ -466,6 +510,7 @@ impl Default for GatewaySettings {
             imap_login_jail: Duration::ZERO,
             max_sync_memory: limits::SYNC_MEMORY_DEFAULT,
             max_sync_parallelism: limits::SYNC_MAX_PARALLEL_DOWNLOADS,
+            exclusive_folder_moves: false,
         }
     }
 }
@@ -570,6 +615,17 @@ pub mod limits {
         pub const KT_AUDIT_MAX_FAILURES: u32 = 6;
         pub const CANONICAL_EMAIL_BATCH: usize = 100;
         pub const CONTACT_EXPORT_PAGE: usize = 50;
+        pub const CONTACT_EXPORT_INTERVAL: Duration = Duration::from_millis(100);
+        /// Explicit selections up to this size MAY be exported contact by
+        /// contact (§17.17.4).
+        pub const CONTACT_EXPORT_SINGLE_MAX: usize = 300;
+        pub const CONTACT_IMPORT_MAX_BYTES: usize = 10 * 1024 * 1024;
+        pub const CONTACT_IMPORT_MAX_CONTACTS: usize = 100_000;
+        pub const CONTACT_IMPORT_BATCH: usize = 10;
+        pub const CONTACT_IMPORT_CONCURRENCY: usize = 10;
+        pub const CONTACT_IMPORT_GROUP_INTERVAL: Duration = Duration::from_millis(1112);
+        pub const CONTACT_NAME_MAX: usize = 190;
+        pub const CONTACT_NAME_PART_MAX: usize = 94;
         pub const NEWSLETTER_PAGE: usize = 100;
         pub const EO_MAX_REPLIES: usize = 5;
         pub const EO_MAX_REPLY_ATTACHMENTS: usize = 10;
@@ -597,6 +653,12 @@ pub mod limits {
         pub const FORK_PROMPT_BYPASS_SECS: i64 = 30;
         pub const USER_CODE_OCTETS: usize = 5;
         pub const USER_CODE_CHARS: usize = 8;
+        /// The Service ends an ephemeral session this long after creation
+        /// (§17.19.12).
+        pub const EPHEMERAL_SESSION_LIFETIME: Duration = Duration::from_secs(30 * 60);
+        /// A sign-in held for approval from another session lives this long
+        /// (§17.28.3).
+        pub const SESSION_VERIFICATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
         // Device-bound sessions (§17.20, §D.4).
         pub const DEVICE_SECRET_OCTETS: usize = 32;
@@ -752,7 +814,10 @@ pub mod limits {
         pub const INVITATION_MESSAGE_MAX: usize = 500;
         pub const REVISION_PAGE: usize = 20;
         pub const DETAILS_BATCH: usize = 100;
+        /// Thumbnail IDs per deprecated `…/thumbnails` request.
         pub const THUMBNAIL_BATCH: usize = 30;
+        /// Revision IDs per `…/revisions/thumbnails` request (§20.13.6).
+        pub const REVISION_THUMBNAIL_BATCH: usize = 150;
         pub const UPLOAD_FILES: usize = 5;
         pub const DOWNLOAD_FILES: usize = 5;
         pub const UPLOAD_BLOCKS_PER_FILE: usize = 5;
@@ -776,12 +841,19 @@ pub mod limits {
         pub const AVAILABLE_NAME_BATCH: usize = 10;
         pub const AVAILABLE_NAME_MAX: usize = 1000;
         pub const RECENT_ITEMS_BATCH: usize = 50;
+        /// Links (main photos plus their related photos) per album add,
+        /// transfer or remove request.
         pub const ALBUM_BATCH: usize = 10;
+        pub const PHOTO_DUPLICATES_BATCH: usize = 150;
+        pub const MOVE_MULTIPLE_BATCH: usize = 150;
         pub const MIGRATION_BATCH: usize = 50;
         pub const SHARE_INVITATIONS_PAGE: usize = 150;
         pub const PHOTOS_PAGE: usize = 500;
         pub const DOWNLOAD_RAPID_FAILURES: usize = 3;
         pub const UPLOAD_BLOCK_RETRIES: usize = 3;
+        /// Client-side timeouts of one block upload before giving up; they
+        /// do not use up `UPLOAD_BLOCK_RETRIES`.
+        pub const UPLOAD_CLIENT_TIMEOUTS: usize = 10;
         pub const EMPTY_FOLDER_MEDIA_TYPE: &str = "application/x-empty-directory";
         pub const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
         /// Content-key and name-tolerance cut-offs (§20.6.8, §20.6.13).
@@ -789,6 +861,56 @@ pub mod limits {
         pub const UNSIGNED_HASH_KEY_BEFORE: i64 = 1_627_776_000; // 2021-08-01
         pub const CONTENT_KEY_ADDRESS_RETRY_BEFORE: i64 = 1_672_531_200; // 2023-01-01
         pub const UNORDERED_BLOCK_SIZES_BEFORE: i64 = 1_735_689_600; // 2025-01-01
+    }
+
+    /// Meeting Client profile values (§21, Appendix B).
+    pub mod meet {
+        use std::time::Duration;
+
+        pub const LINK_NAME_CHARS: usize = 10;
+        pub const PASSWORD_CHARS: usize = 12;
+        pub const SALT_OCTETS: usize = 16;
+        pub const SRP_SALT_OCTETS: usize = 10;
+        pub const SESSION_KEY_OCTETS: usize = 32;
+        pub const IV_OCTETS: usize = 12;
+        pub const TAG_OCTETS: usize = 16;
+        pub const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
+        pub const GROUP_KEY_POLL: Duration = Duration::from_secs(5);
+        pub const MEDIA_KEY_SLOTS: u64 = 256;
+        pub const ROTATION_DELAY: Duration = Duration::from_secs(3);
+        pub const ROTATION_MAX_DELAY: Duration = Duration::from_secs(5);
+        pub const CHAT_MESSAGE_MAX_CHARS: usize = 2048;
+        pub const DISPLAY_NAME_MAX_CHARS: usize = 100;
+        pub const CHAT_ATTACHMENT_MAX: u64 = 100 * super::MIB;
+        pub const CHAT_PREVIEW_MAX: u64 = 5 * super::MIB;
+        pub const CHAT_LINK_LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
+        pub const WHITEBOARD_VERSION: u8 = 2;
+        pub const WHITEBOARD_PREVIOUS_KEY: Duration = Duration::from_secs(10);
+        pub const WHITEBOARD_KEY_WAIT: Duration = Duration::from_secs(6);
+        pub const WHITEBOARD_MAX_EPOCHS_AHEAD: u64 = 2;
+        pub const WHITEBOARD_MAX_QUEUED: usize = 64;
+        pub const WHITEBOARD_ENVELOPE_SLACK: usize = 64 * 1024;
+        pub const WHITEBOARD_KEY_INFO: &str = "meet-whiteboard";
+        pub const GROUP_EXPORTER_LABEL: &str = "meet-key";
+        pub const CAPTIONS_ADMIT_RETRY: Duration = Duration::from_secs(3);
+        pub const CAPTIONS_ADMIT_TIMEOUT: Duration = Duration::from_secs(30);
+        pub const CAPTIONS_STOP_GRACE: Duration = Duration::from_secs(10);
+        pub const CAPTIONS_PENDING_SWEEP: Duration = Duration::from_secs(2);
+        pub const PEER_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+        pub const RECONNECT_STALL: Duration = Duration::from_secs(60);
+        pub const SOCKET_CHECK: Duration = Duration::from_secs(2);
+        pub const CONNECTED_REFRESH: Duration = Duration::from_secs(10);
+        pub const WAITING_ROOM_POLL: Duration = Duration::from_secs(3);
+        pub const CHAT_PAYLOAD_MAX_CHARS: usize = 50_000;
+        pub const ROOM_DELETED_REASON_MAX_CHARS: usize = 256;
+        pub const WHITEBOARD_SNAPSHOT_MAX: usize = 5 * 1024 * 1024;
+        pub const WHITEBOARD_EVENT_MAX: usize = 1024 * 1024;
+        pub const WHITEBOARD_STREAM_THRESHOLD: usize = 14_000;
+        pub const WHITEBOARD_MAX_LIVE_ELEMENTS: usize = 5_000;
+        pub const WHITEBOARD_MAX_ELEMENTS: usize = 20_000;
+        /// Meeting entries in one change-log page above which the whole
+        /// upcoming list MAY be re-fetched instead (§21.16).
+        pub const EVENT_REFETCH_ABOVE: usize = 6;
     }
 
     /// Mobile Client profile values (§15, §16, Appendix B).

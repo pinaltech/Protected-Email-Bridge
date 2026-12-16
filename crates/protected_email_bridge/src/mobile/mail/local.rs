@@ -317,6 +317,11 @@ pub fn move_delta(
 ) -> (Vec<String>, Vec<String>) {
     let mut remove: BTreeSet<String> = BTreeSet::new();
     let mut add: BTreeSet<String> = BTreeSet::new();
+    // Category moves are for items in Inbox only (§16.8.2 step 5);
+    // `ops::move_to` rejects the others before they get here.
+    if label_id::is_active_category(dest) && !current.iter().any(|l| l == label_id::INBOX) {
+        return (Vec::new(), Vec::new());
+    }
     if dest == label_id::TRASH || dest == label_id::SPAM {
         for l in current {
             if !label_id::NON_REMOVABLE.contains(&l.as_str()) && l != dest {
@@ -343,9 +348,9 @@ pub fn move_delta(
     if !current.iter().any(|l| l == dest) {
         add.insert(dest.to_string());
     }
-    if label_id::is_category(dest) {
+    if label_id::is_active_category(dest) {
         for l in current {
-            if label_id::is_category(l) && l != dest {
+            if label_id::is_active_category(l) && l != dest {
                 remove.insert(l.clone());
             }
         }

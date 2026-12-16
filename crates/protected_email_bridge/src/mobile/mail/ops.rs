@@ -18,6 +18,18 @@ pub fn move_to(
     dest: &str,
     spam_action: bool,
 ) -> Result<Option<u64>> {
+    // Category destinations are only for items in Inbox (§16.8.2 step 5).
+    if crate::mobile::mail::model::label_id::is_active_category(dest)
+        && session.replica.read(|s| {
+            ids.iter().any(|id| {
+                !crate::mobile::mail::local::current_labels(&s.mail, target, id)
+                    .iter()
+                    .any(|l| l == crate::mobile::mail::model::label_id::INBOX)
+            })
+        })
+    {
+        return Err(crate::error::Error::Invalid("only items in Inbox can be moved to a category".into()));
+    }
     if session
         .replica
         .read(|s| actions::is_noop_move(s, target, ids, dest))
@@ -139,7 +151,7 @@ pub fn not_spam(session: &MobileSession, message_ids: &[String]) -> Result<Vec<u
 
 /// Report phishing: a move to Spam, then flag 31 and the report with the
 /// decrypted body, which removes end-to-end protection for that message
-/// (§20 item 23).
+/// (§22 item 23).
 pub fn report_phishing(
     session: &MobileSession,
     message_id: &str,
@@ -186,7 +198,7 @@ pub fn list_unsubscribe(header: &str) -> (Option<String>, Option<String>) {
 
 /// Queue a newsletter unsubscribe. Only non-`mailto` targets are
 /// supported. The direct request reveals the device's network address to
-/// the list operator (§20 item 22).
+/// the list operator (§22 item 22).
 pub fn unsubscribe(session: &MobileSession, message: &Message) -> Result<u64> {
     let header = message
         .header_value("List-Unsubscribe")

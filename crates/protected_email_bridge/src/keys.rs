@@ -68,7 +68,7 @@ pub fn unlock_address_keyring(keys: &[Key], user_ring: &KeyRing, passphrase: &[u
             Ok(Zeroizing::new(passphrase.to_vec()))
         };
         match pass.and_then(|p| UnlockedKey::unlock(&k.private_key, &p)) {
-            Ok(u) => ring.push(u),
+            Ok(u) => ring.push(u.with_primary(k.primary)),
             Err(e) => warn!(key = %k.id, "address key failed to unlock: {e}"),
         }
     }

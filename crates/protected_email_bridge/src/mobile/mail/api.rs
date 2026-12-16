@@ -530,7 +530,7 @@ pub mod messages {
         get_json(api, r).await.map(|_| ())
     }
 
-    /// `POST /core/v4/reports/phishing` with the decrypted body (§20 item
+    /// `POST /core/v4/reports/phishing` with the decrypted body (§22 item
     /// 23: the user MUST be told before this is sent).
     pub async fn report_phishing(
         api: &ApiClient,
@@ -842,13 +842,18 @@ pub async fn delete_attachment(api: &ApiClient, id: &str) -> Result<()> {
 }
 
 /// `DELETE /mail/v4/attachments/{id}[?MessageID=<draftID>]` (web clients
-/// name the draft).
+/// name the draft). Code 11127 (the attachment does not exist, removed in
+/// another session) is success.
 pub async fn delete_draft_attachment(api: &ApiClient, id: &str, draft_id: Option<&str>) -> Result<()> {
     let mut r = Request::delete(crate::util::api_path!("/mail/v4/attachments/{}", id));
     if let Some(d) = draft_id {
         r = r.query("MessageID", d);
     }
-    get_json(api, r).await.map(|_| ())
+    match get_json(api, r).await {
+        Ok(_) => Ok(()),
+        Err(e) if crate::mobile::api_code(&e) == Some(11127) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// `PUT /mail/v4/attachments/{id}/disposition`.
@@ -915,8 +920,10 @@ pub struct SubPackage {
         skip_serializing_if = "Option::is_none"
     )]
     pub attachment_enc_signatures: Option<PerAttachment<String>>,
-    #[serde(rename = "Signature")]
-    pub signature: i64,
+    /// Omitted for scheme 16 (PGP/MIME): attachments and their signatures
+    /// are inside the MIME body.
+    #[serde(rename = "Signature", skip_serializing_if = "Option::is_none")]
+    pub signature: Option<i64>,
     #[serde(rename = "Token", skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     #[serde(rename = "EncToken", skip_serializing_if = "Option::is_none")]
@@ -1103,12 +1110,13 @@ pub async fn put_mobile_settings(api: &ApiClient, s: &MobileSettings) -> Result<
     .map(|_| ())
 }
 
-/// `PUT /mail/v4/settings/next-message-on-move`.
+/// `PUT /mail/v4/settings/next-message-on-move` with 1 (enable) or 0
+/// (disable); 2 is never sent. Read back, the setting is 2 (explicitly
+/// enabled) or 0 (explicitly disabled).
 pub async fn put_next_message_on_move(api: &ApiClient, enabled: bool) -> Result<MailSettings> {
     let v = get_json(
         api,
-        Request::put("/mail/v4/settings/next-message-on-move")
-            .json(json!({"NextMessageOnMove": u8::from(enabled)})),
+        Request::put("/mail/v4/settings/next-message-on-move").json(json!({"NextMessageOnMove": u8::from(enabled)})),
     )
     .await?;
     field(&v, "MailSettings")
@@ -1654,7 +1662,7 @@ mod tests {
                 attachment_enc_signatures: Some(PerAttachment::ById(
                     [("att1".to_string(), "S".to_string())].into(),
                 )),
-                signature: 1,
+                signature: Some(1),
                 token: None,
                 enc_token: None,
                 auth: None,
@@ -1668,7 +1676,7 @@ mod tests {
                 body_key_packet: None,
                 attachment_key_packets: None,
                 attachment_enc_signatures: None,
-                signature: 0,
+                signature: Some(0),
                 token: None,
                 enc_token: None,
                 auth: None,

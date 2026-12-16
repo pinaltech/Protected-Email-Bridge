@@ -24,7 +24,9 @@
 //!   submission tokens (§17.14, §17.15).
 //! * [`eo`] — recipient-side access to password-protected messages
 //!   (§17.16).
-//! * [`contacts`] — contact extensions (§17.17).
+//! * [`contacts`] — full contact management: normalisation and the card
+//!   split, key pinning, preferences, maintenance, import, export and
+//!   merging (§17.17).
 //! * [`services`] — optional account services: breach alerts, retention
 //!   rules, organisation sender rules, bring-your-own-email (§17.18.1–4).
 //! * [`importer`] — mail import and sync, external-provider OAuth and
@@ -32,8 +34,8 @@
 //! * [`ai`] — the mail AI writing assistant and completions (§17.18.6).
 //! * [`session`] — session extensions: path aliases, claimed-address and
 //!   single-sign-on completion, token-based sessions, the session
-//!   inventory, persisted session secrets, third-party authorisation and
-//!   the cookie-based transport (§17.19).
+//!   inventory, persisted session secrets, third-party authorisation, the
+//!   cookie-based transport and ephemeral sessions (§17.19).
 //! * [`fork`] — session forks: fork secrets and challenges, user codes,
 //!   fork payloads and the redirect, extension, user-code, companion and
 //!   self-downgrade flows (§17.19.7).
@@ -46,6 +48,7 @@
 //!   (§17.24–§17.26).
 //! * [`account_events`] — the account entities of the core change log
 //!   (§17.27).
+//! * [`approval`] — approving a sign-in from another session (§17.28.3).
 //! * [`signin`], [`signup`], [`password`] — the complete sign-in, sign-up
 //!   and session-handling profile: session lifecycle, human verification,
 //!   password and single-sign-on sign-in, key setup, sign-up, invited
@@ -58,6 +61,7 @@
 //! functions over an [`ApiClient`].
 
 pub mod account_events;
+pub mod approval;
 pub mod addresses;
 pub mod ai;
 pub mod ancillary;

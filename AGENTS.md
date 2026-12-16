@@ -2,7 +2,7 @@
 
 Cargo workspace (edition 2024) with two independent library crates, one per service protocol. Both crates live under `crates/`, and the root README lists them.
 
-- `crates/protected_email_bridge`: implements the Local Encrypted-Mail Gateway in `SPECIFICATION_PROTECTED.md`: an end-to-end encrypted mail API bridged to IMAP/SMTP, plus the mobile, management, vault, calendar and file-storage client profiles. Picacho uses it (`../Picacho`, pinned by git `rev` with the `tls-cipher` feature).
+- `crates/protected_email_bridge`: implements the Local Encrypted-Mail Gateway in `SPECIFICATION_PROTECTED.md`: an end-to-end encrypted mail API bridged to IMAP/SMTP, plus the mobile, management, vault, calendar, file-storage and video-meeting client profiles. Picacho uses it (`../Picacho`, pinned by git `rev` with the `tls-cipher` feature).
 - `crates/safe_email_bridge`: implements the service in `SPECIFICATION_SAFE.md` (mail, calendar, contacts, drive, push over an entity/blob protocol). Currently an empty skeleton.
 
 The crates share no code; don't add a dependency between them or a third crate. Dependency versions go in the root `[workspace.dependencies]`; members use `name.workspace = true`.
@@ -16,9 +16,9 @@ Each crate's spec, README and tests sit in its directory. Paths below are relati
 
 ## protected_email_bridge
 
-Stub-Service integration tests are `src/mobile/tests.rs`, `src/calendar/tests.rs`, `src/drive/tests.rs`; OpenPGP round-trips are `tests/crypto_roundtrip.rs`.
+Stub-Service integration tests are `src/mobile/tests.rs`, `src/calendar/tests.rs`, `src/drive/tests.rs`, `src/meet/tests.rs`; OpenPGP round-trips are `tests/crypto_roundtrip.rs`.
 
-One module per profile: `api` (transport, endpoints, pinning, `observe`), `srp`/`auth`, `keys`/`crypto`/`keyops`, `imap`, `smtp`, `sync`, `account`/`gateway`, `push`, `mobile`, `manage`, `pass`, `calendar`, `drive`. Shared helpers in `util.rs`, `mime/`, `literal.rs`.
+One module per profile: `api` (transport, endpoints, pinning, `observe`), `srp`/`auth`, `keys`/`crypto`/`keyops`, `imap`, `smtp`, `sync`, `account`/`gateway`, `push`, `mobile`, `manage`, `pass`, `calendar`, `drive`, `meet`. Shared helpers in `util.rs`, `mime/`, `literal.rs`.
 
 Large files (`drive/api.rs`, `calendar/itip.rs`, `calendar/edit.rs`, `manage/fork.rs`): use `rg`, read around the symbol.
 

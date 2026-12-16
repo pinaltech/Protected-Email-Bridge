@@ -257,7 +257,7 @@ impl CalendarClient {
         makes_user_busy: Option<bool>,
     ) -> Result<Calendar> {
         let ring = self.address_ring(address_id)?;
-        let a = ring.first()?;
+        let a = ring.signing_key()?;
         let sk = entry
             .session_key
             .as_ref()
@@ -358,44 +358,60 @@ pub struct Conference {
     pub host: Option<String>,
 }
 
-const BLOCK_START: &str = "-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-";
-const BLOCK_END: &str = "-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~";
+/// The delimiter of conference blocks written before
+/// `CALENDAR_CONF_SEPARATOR` was configurable; also recognised on removal.
+const LEGACY_START: &str = "-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-";
+const LEGACY_END: &str = "-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~";
 
-/// The human-readable conference block appended to `DESCRIPTION`.
-pub fn conference_block(c: &Conference) -> String {
-    let mut s = format!("{BLOCK_START}\nJoin: {}\nMeeting ID: {}", c.url, c.id);
-    if let Some(p) = &c.password {
-        s.push_str(&format!("\nPassword: {p}"));
-    }
-    if let Some(h) = &c.host {
-        s.push_str(&format!("\nHost: {h}"));
+fn separators(separator: &str) -> (&str, &str) {
+    if separator.is_empty() { (LEGACY_START, LEGACY_END) } else { (separator, separator) }
+}
+
+/// The human-readable conference block appended to `DESCRIPTION`,
+/// delimited by `CALENDAR_CONF_SEPARATOR`: for a third-party conference the
+/// URL, meeting ID, password and host; for the operator's meeting service
+/// (provider 2) the join URL only.
+pub fn conference_block(c: &Conference, separator: &str) -> String {
+    let (start, end) = separators(separator);
+    let mut s = format!("{start}\nJoin: {}", c.url);
+    if c.provider != provider::OPERATOR {
+        s.push_str(&format!("\nMeeting ID: {}", c.id));
+        if let Some(p) = &c.password {
+            s.push_str(&format!("\nPassword: {p}"));
+        }
+        if let Some(h) = &c.host {
+            s.push_str(&format!("\nHost: {h}"));
+        }
     }
     s.push('\n');
-    s.push_str(BLOCK_END);
+    s.push_str(end);
     s
 }
 
 /// Remove a previous conference block from a description.
-pub fn strip_conference_block(desc: &str) -> String {
-    match (desc.find(BLOCK_START), desc.rfind(BLOCK_END)) {
-        (Some(a), Some(b)) if b >= a => {
-            let mut out = desc[..a].to_string();
-            out.push_str(&desc[b + BLOCK_END.len()..]);
-            out.trim_end().to_string()
-        }
-        _ => desc.to_string(),
-    }
+pub fn strip_conference_block(desc: &str, separator: &str) -> String {
+    let strip = |desc: &str, start: &str, end: &str| -> Option<String> {
+        let a = desc.find(start)?;
+        let b = a + start.len() + desc[a + start.len()..].find(end)?;
+        let mut out = desc[..a].to_string();
+        out.push_str(&desc[b + end.len()..]);
+        Some(out.trim_end().to_string())
+    };
+    let (start, end) = separators(separator);
+    strip(desc, start, end)
+        .or_else(|| strip(desc, LEGACY_START, LEGACY_END))
+        .unwrap_or_else(|| desc.to_string())
 }
 
 /// Set (or with `None`, remove) the conference of a component (§19.23):
 /// both properties and the description block, truncating the description
 /// so that the result fits the limit.
-pub fn set_conference(v: &mut Component, c: Option<&Conference>) {
+pub fn set_conference(v: &mut Component, c: Option<&Conference>, separator: &str) {
     let desc = v
         .prop("DESCRIPTION")
         .map(|p| unescape(&p.value))
         .unwrap_or_default();
-    let base = strip_conference_block(&desc);
+    let base = strip_conference_block(&desc, separator);
     remove_prop(v, "X-PM-CONFERENCE-ID");
     remove_prop(v, "X-PM-CONFERENCE-URL");
     let Some(c) = c else {
@@ -416,7 +432,7 @@ pub fn set_conference(v: &mut Component, c: Option<&Conference>) {
         set_param(&mut url, "X-PM-HOST", h);
     }
     v.properties.push(url);
-    let block = conference_block(c);
+    let block = conference_block(c, separator);
     let room = limits::EVENT_DESCRIPTION_MAX.saturating_sub(block.chars().count() + 2);
     let head: String = base.chars().take(room).collect();
     let text = if head.is_empty() {
@@ -445,7 +461,10 @@ pub fn conference_of(v: &Component) -> Option<Conference> {
 }
 
 impl CalendarClient {
-    /// Create a conference with the third-party provider (§19.23).
+    /// Create a conference with the third-party provider (§19.23). Codes:
+    /// 2001 invalid value, 2032 feature disabled, 2501 no organisation,
+    /// 2900 provider unavailable, 2902 provider failed, 2904 meeting
+    /// provider error.
     pub async fn create_conference(&self) -> Result<Conference> {
         let VideoConference { id, url, password } =
             api::create_video_conference(self.api(), provider::THIRD_PARTY).await?;
@@ -495,16 +514,23 @@ mod tests {
             password: Some("pw".into()),
             host: None,
         };
-        set_conference(&mut v, Some(&c));
+        set_conference(&mut v, Some(&c), "");
         assert_eq!(conference_of(&v), Some(c.clone()));
         let d = v.text("DESCRIPTION").unwrap();
         assert!(d.starts_with("Agenda\n\n") && d.contains("Meeting ID: 123"));
-        set_conference(&mut v, Some(&c));
+        set_conference(&mut v, Some(&c), "");
         assert_eq!(
             v.text("DESCRIPTION").unwrap().matches("Meeting ID").count(),
             1
         );
-        set_conference(&mut v, None);
+        // A configured separator replaces a legacy block; the operator's
+        // service shows the join URL only.
+        let op = Conference { provider: provider::OPERATOR, ..c.clone() };
+        set_conference(&mut v, Some(&op), "~~~~");
+        let d = v.text("DESCRIPTION").unwrap();
+        assert!(d.contains("~~~~\nJoin: https://meet.example/x\n~~~~") && !d.contains("Meeting ID"));
+        assert_eq!(d.matches("Join:").count(), 1);
+        set_conference(&mut v, None, "~~~~");
         assert_eq!(v.text("DESCRIPTION").as_deref(), Some("Agenda"));
         assert!(conference_of(&v).is_none());
     }

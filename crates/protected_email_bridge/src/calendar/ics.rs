@@ -757,11 +757,14 @@ impl CalendarClient {
             .unwrap_or_default();
         let _total = api::event_count(self.api(), cal).await?;
         let ids = self.all_event_ids(cal).await?;
-        let inactive: Vec<pgp::composed::SignedPublicKey> = api::all_keys(self.api(), cal)
-            .await
-            .unwrap_or_default()
+        // The user's inactive Address keys (`Active` = 0): events signed by
+        // them were lost in a password reset (§19.21 step 5).
+        let inactive: Vec<pgp::composed::SignedPublicKey> = self
+            .session
+            .addresses()
             .iter()
-            .filter(|k| !k.is_active())
+            .flat_map(|a| a.keys.iter())
+            .filter(|k| !k.active)
             .filter_map(|k| crate::crypto::parse_secret_key(k.private_key.as_bytes()).ok())
             .map(|k| k.to_public_key())
             .collect();
@@ -811,17 +814,16 @@ impl CalendarClient {
                 }
                 Err(e) => {
                     let lost = !inactive.is_empty()
-                        && ev.shared_events.iter().chain(&ev.calendar_events).any(|p| {
-                            p.signature.as_deref().is_some_and(|s| {
-                                crate::crypto::verify_detached_ctx(
-                                    &inactive,
-                                    p.data.as_bytes(),
-                                    s.as_bytes(),
-                                    None,
-                                )
-                                .is_ok()
-                            })
-                        });
+                        && ev
+                            .shared_events
+                            .iter()
+                            .chain(&ev.calendar_events)
+                            .chain(&ev.attendees_events)
+                            .any(|p| {
+                                p.signature
+                                    .as_deref()
+                                    .is_some_and(|s| crate::crypto::signed_by_any(s.as_bytes(), &inactive))
+                            });
                     failures.push((
                         id,
                         if lost {

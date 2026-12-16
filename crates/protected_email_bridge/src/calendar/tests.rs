@@ -86,6 +86,7 @@ async fn client(base: &str) -> Arc<CalendarClient> {
             calendar_public_link_base_url: "https://cal.test".into(),
             booking_page_base_url: "https://book.test".into(),
             booking_conference_flag_key: "withConference".into(),
+            calendar_conf_separator: String::new(),
         }),
     ))
 }

@@ -104,9 +104,12 @@ pub struct EncryptedAttachment {
 }
 
 pub fn encrypt_attachment(ring: &KeyRing, data: &[u8]) -> Result<EncryptedAttachment> {
-    let key = ring.first()?;
-    let sk = SessionKey::generate();
-    let key_packets = sk.encrypt_to(&key.public_key())?;
+    // Draft attachments go to the primary v6 key when there is one;
+    // signatures stay v4 (§17.6.2).
+    let key = ring.signing_key()?;
+    let own = ring.self_encryption_key()?.public_key();
+    let sk = SessionKey::for_key(&own);
+    let key_packets = sk.encrypt_to(&own)?;
     let data_packet = sk.encrypt_data(data)?;
     let signature = key.sign_detached(data)?;
     let enc_signature = sk.encrypt_data(&signature)?;
@@ -306,7 +309,7 @@ pub async fn resolve_prefs(
             sign: true,
             scheme: scheme::INTERNAL,
             mime_type: mime_for(scheme::INTERNAL, draft_mime, None),
-            key: Some(ring.first()?.public_key()),
+            key: Some(ring.self_encryption_key()?.public_key()),
             pinned: false,
             encryption_disabled: false,
             internal: true,
@@ -333,7 +336,7 @@ pub async fn resolve_prefs(
     } else {
         keys.unverified.iter().flat_map(|u| u.keys.iter()).collect()
     };
-    let usable: Vec<&mapi::ApiPublicKey> = served
+    let mut usable: Vec<&mapi::ApiPublicKey> = served
         .iter()
         .copied()
         .filter(|k| k.flags & 3 == 3)
@@ -355,7 +358,7 @@ pub async fn resolve_prefs(
         });
     }
     // A pinned-key mismatch stops the send until a served key is
-    // explicitly trusted (§20 item 24).
+    // explicitly trusted (§22 item 24).
     let served_fps: Vec<String> = usable
         .iter()
         .filter_map(|k| crypto::parse_public_key(k.public_key.as_bytes()).ok())
@@ -375,6 +378,9 @@ pub async fn resolve_prefs(
             "the keys pinned for {email} do not match the keys served by the Service"
         )));
     }
+    order_service_keys(&mut usable, &pinned_fps, true);
+    let mut contact = contact;
+    order_pinned_keys(&mut contact.pinned_keys, true);
     let gw_keys = PublicKeys {
         keys: usable
             .iter()
@@ -427,6 +433,41 @@ pub async fn resolve_prefs(
         warnings: keys.warnings,
         kt,
     })
+}
+
+/// Order a recipient's Service keys, most significant criterion first
+/// (§16.10.5): trusted (pinned, fingerprint in `trusted_fps`) before
+/// untrusted, not compromised, not obsolete, primary, then the preferred
+/// version (6 with `prefer_v6`, else 4). The first key is selected, so a
+/// non-primary v6 key never wins over a primary v4 key. The sort is stable.
+pub fn order_service_keys(keys: &mut [&mapi::ApiPublicKey], trusted_fps: &[String], prefer_v6: bool) {
+    let preferred = if prefer_v6 { 6 } else { 4 };
+    keys.sort_by_cached_key(|k| {
+        let parsed = crypto::parse_public_key(k.public_key.as_bytes()).ok();
+        let trusted = parsed
+            .as_ref()
+            .is_some_and(|p| trusted_fps.contains(&crypto::fingerprint_hex(p)));
+        let version = parsed.as_ref().map(crate::keyops::key_version).unwrap_or(4);
+        (
+            !trusted,
+            k.flags & 1 == 0,
+            k.flags & 2 == 0,
+            k.primary != 1,
+            version != preferred,
+        )
+    });
+}
+
+/// Order pinned keys (§16.10.5): keys that can encrypt first, then the
+/// preferred version.
+pub fn order_pinned_keys(keys: &mut [SignedPublicKey], prefer_v6: bool) {
+    let preferred = if prefer_v6 { 6 } else { 4 };
+    keys.sort_by_cached_key(|k| {
+        (
+            crypto::encryption_key(k).is_err(),
+            crate::keyops::key_version(k) != preferred,
+        )
+    });
 }
 
 /// Verify a recipient's keys with Key Transparency, if a context is
@@ -678,7 +719,7 @@ pub fn build_packages(
                 body_key_packet: None,
                 attachment_key_packets: None,
                 attachment_enc_signatures: None,
-                signature: 0,
+                signature: (p.scheme != scheme::PGP_MIME).then_some(0),
                 token: None,
                 enc_token: None,
                 auth: None,
@@ -708,7 +749,7 @@ pub fn build_packages(
                         }
                     }
                     if p.scheme == scheme::INTERNAL {
-                        sub.signature = i64::from(p.sign && all_signed);
+                        sub.signature = Some(i64::from(p.sign && all_signed));
                     }
                 }
                 scheme::CLEAR => {
@@ -730,11 +771,11 @@ pub fn build_packages(
                             )
                         });
                     }
-                    sub.signature = 0;
+                    sub.signature = Some(0);
                 }
                 scheme::CLEAR_MIME => {
                     pkg.body_key = Some(kj(&sk));
-                    sub.signature = i64::from(p.sign);
+                    sub.signature = Some(i64::from(p.sign));
                 }
                 scheme::ENCRYPTED_OUTSIDE => {
                     let eo = eo.ok_or_else(|| {
@@ -762,7 +803,7 @@ pub fn build_packages(
                                 .encrypt_with_password(&eo.password)?)))
                         })?);
                     }
-                    sub.signature = i64::from(p.sign && all_signed);
+                    sub.signature = Some(i64::from(p.sign && all_signed));
                 }
                 other => {
                     return Err(Error::Invalid(format!(

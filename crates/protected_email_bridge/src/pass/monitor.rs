@@ -385,6 +385,7 @@ impl LeakChecker {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct HealthReport {
+    /// 0 unless `Plan::may_report_reused_passwords`.
     pub reused_passwords: i64,
     #[serde(rename = "Inactive2FA")]
     pub inactive_2fa: i64,

@@ -98,10 +98,22 @@ pub struct Plan {
     pub monitor_max_custom_emails: Option<i64>,
     #[serde(default)]
     pub monitor_compromised_passwords: bool,
+    /// When false, passwords reused across logins MUST NOT be reported.
     #[serde(default)]
     pub monitor_deduplication: bool,
     #[serde(rename = "MonitorInactive2FA", default)]
     pub monitor_inactive_2fa: bool,
+    /// Always true on every plan; kept for compatibility. Reuse reporting
+    /// follows [`Plan::monitor_deduplication`].
+    #[serde(default)]
+    pub monitor_reused_passwords: Option<bool>,
+}
+
+impl Plan {
+    /// Whether passwords reused across logins may be reported (§18.3.2).
+    pub fn may_report_reused_passwords(&self) -> bool {
+        self.monitor_deduplication
+    }
 }
 
 /// `Access.UserData`.

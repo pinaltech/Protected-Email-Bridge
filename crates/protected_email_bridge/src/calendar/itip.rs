@@ -785,11 +785,11 @@ impl CalendarClient {
         let zones = self.vtimezone_components(&ics::tzids_of(component)).await;
         let ics_text = wrap(method, &self.mcfg().ical_prodid, &zones, component.clone());
         let ring = self.address_ring(&address.id)?;
-        let primary = ring.first()?;
-        let body = ring.encrypt_armored(text.as_bytes(), true)?;
-        let sk = SessionKey::generate();
+        let own = ring.self_encryption_key()?.public_key();
+        let body = ring.encrypt_to_self_armored(text.as_bytes(), true)?;
+        let sk = SessionKey::for_key(&own);
         let data_packet = sk.encrypt_data(ics_text.as_bytes())?;
-        let key_packets = sk.encrypt_to(&primary.public_key())?;
+        let key_packets = sk.encrypt_to(&own)?;
         let mut signature = Vec::new();
         for k in ring.keys.iter().filter(|k| k.version() == 4) {
             signature.extend(k.sign_detached(ics_text.as_bytes())?);

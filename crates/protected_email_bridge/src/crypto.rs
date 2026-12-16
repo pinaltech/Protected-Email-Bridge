@@ -320,6 +320,12 @@ impl SessionKey {
         Ok(out)
     }
 
+    /// A fresh session key for data encrypted to `key`: AEAD (SEIPD v2) for
+    /// a v6 key, as messages to v6 keys require (§17.6.2), else SEIPD v1.
+    pub fn for_key(key: &SignedPublicKey) -> Self {
+        if crate::keyops::key_version(key) == 6 { Self::generate_aead() } else { Self::generate() }
+    }
+
     /// A fresh random AES-256 session key (§15.5.4, §16.10.4).
     pub fn generate() -> Self {
         Self {
@@ -481,6 +487,26 @@ impl SessionKey {
         pgp::packet::PacketTrait::to_writer_with_header(&esk, &mut out)?;
         Ok(out)
     }
+}
+
+/// Recover a session key from binary SKESK packet(s) encrypted with
+/// `password`: the first packet that decrypts wins (meeting session keys,
+/// §21.6.2).
+pub fn session_key_from_password(packets: &[u8], password: &[u8]) -> Result<SessionKey> {
+    let pass = pw(password);
+    for p in pgp::packet::PacketParser::new(BufReader::new(packets)).flatten() {
+        if let pgp::packet::Packet::SymKeyEncryptedSessionKey(esk) = p
+            && let Ok(PlainSessionKey::V3_4 { ref key, sym_alg }) =
+                pgp::composed::decrypt_session_key_with_password(&esk, &pass)
+        {
+            return Ok(SessionKey {
+                algorithm: sym_alg,
+                key: Zeroizing::new(key.as_ref().to_vec()),
+                aead: false,
+            });
+        }
+    }
+    Err(Error::Pgp("no key packet could be decrypted with the password".into()))
 }
 
 /// Encrypt `data` to a public key (no signature), returning a binary
@@ -658,6 +684,7 @@ pub fn verify_detached_created(key: &SignedPublicKey, data: &[u8], sig: &[u8]) -
 pub struct UnlockedKey {
     pub key: SignedSecretKey,
     passphrase: Zeroizing<Vec<u8>>,
+    primary: bool,
 }
 
 impl UnlockedKey {
@@ -679,6 +706,7 @@ impl UnlockedKey {
         let k = Self {
             key,
             passphrase: Zeroizing::new(passphrase.to_vec()),
+            primary: false,
         };
         // Private/public consistency check.
         let probe = b"key-integrity-probe";
@@ -693,7 +721,21 @@ impl UnlockedKey {
         Self {
             key,
             passphrase: Zeroizing::new(Vec::new()),
+            primary: false,
         }
+    }
+
+    /// Mark the key as the primary key of its version (from the Key
+    /// object or the signed key list).
+    pub fn with_primary(mut self, primary: bool) -> Self {
+        self.primary = primary;
+        self
+    }
+
+    /// Whether the key is the primary key of its version; false unless set
+    /// with [`UnlockedKey::with_primary`].
+    pub fn is_primary(&self) -> bool {
+        self.primary
     }
 
     pub fn public_key(&self) -> SignedPublicKey {
@@ -705,6 +747,7 @@ impl UnlockedKey {
         Self {
             key: self.key.clone(),
             passphrase: self.passphrase.clone(),
+            primary: self.primary,
         }
     }
 
@@ -901,6 +944,27 @@ impl KeyRing {
             .ok_or_else(|| Error::Pgp("key ring is empty".into()))
     }
 
+    /// The key that signs mail, attachments and the attached public key
+    /// (§17.6.2): the primary v4 key, else the first v4 key, else the first
+    /// key. v6 signatures are not added, since some OpenPGP implementations
+    /// fail to parse them.
+    pub fn signing_key(&self) -> Result<&UnlockedKey> {
+        let v4 = || self.keys.iter().filter(|k| k.version() == 4);
+        v4().find(|k| k.primary)
+            .or_else(|| v4().next())
+            .map_or_else(|| self.first(), Ok)
+    }
+
+    /// The key that encrypts to one's own address (drafts, sent copies,
+    /// §17.6.2): the primary v6 key if there is one, else
+    /// [`KeyRing::signing_key`].
+    pub fn self_encryption_key(&self) -> Result<&UnlockedKey> {
+        match self.keys.iter().find(|k| k.primary && k.version() == 6) {
+            Some(k) => Ok(k),
+            None => self.signing_key(),
+        }
+    }
+
     /// Decrypt a binary or armored OpenPGP message. Signatures are not
     /// verified (§9.2); the first embedded signature, if any, is extracted.
     pub fn decrypt(&self, data: &[u8]) -> Result<Decrypted> {
@@ -971,19 +1035,72 @@ impl KeyRing {
         Err(Error::Pgp("no key packet could be decrypted".into()))
     }
 
-    /// Encrypt `data` to the first key (AES-256, uncompressed), optionally
-    /// signing with the first key. Returns the binary message and the
-    /// session key used.
+    /// Encrypt `data` to the first key (§6.3; AES-256, uncompressed),
+    /// optionally signed with [`KeyRing::signing_key`]. Returns the binary
+    /// message and the session key used. The Gateway encrypts drafts,
+    /// attachments, imports and sent copies this way, and package bodies
+    /// use it for a fresh session key.
     pub fn encrypt(
         &self,
         data: &[u8],
         sign: bool,
         filename: &str,
     ) -> Result<(Vec<u8>, SessionKey)> {
-        let first = self.first()?;
+        self.encrypt_with(self.first()?, data, sign, filename)
+    }
+
+    /// Encrypt `data` for one's own address as a full client does (drafts,
+    /// sent copies, invitations sent by mail, §17.6.2): to
+    /// [`KeyRing::self_encryption_key`], with a v6 PKESK and SEIPD v2 when
+    /// that is a v6 key, optionally signed with [`KeyRing::signing_key`].
+    /// Not for the Gateway, which keeps the first-key rule.
+    pub fn encrypt_to_self(
+        &self,
+        data: &[u8],
+        sign: bool,
+        filename: &str,
+    ) -> Result<(Vec<u8>, SessionKey)> {
+        self.encrypt_with(self.self_encryption_key()?, data, sign, filename)
+    }
+
+    /// [`KeyRing::encrypt_to_self`], armored.
+    pub fn encrypt_to_self_armored(&self, data: &[u8], sign: bool) -> Result<String> {
+        let (bin, _) = self.encrypt_to_self(data, sign, "")?;
+        armor_message(&bin, None)
+    }
+
+    fn encrypt_with(
+        &self,
+        to: &UnlockedKey,
+        data: &[u8],
+        sign: bool,
+        filename: &str,
+    ) -> Result<(Vec<u8>, SessionKey)> {
+        let signer = if sign { Some(self.signing_key()?) } else { None };
+        if to.version() == 6 {
+            let session = SessionKey {
+                algorithm: SymmetricKeyAlgorithm::AES256,
+                key: Zeroizing::new(crate::util::random_bytes(32)),
+                aead: true,
+            };
+            let mut out = session.encrypt_to(&to.public_key())?;
+            let mut builder = MessageBuilder::from_bytes(filename.to_string(), data.to_vec()).seipd_v2(
+                rng(),
+                SymmetricKeyAlgorithm::AES256,
+                pgp::crypto::aead::AeadAlgorithm::Gcm,
+                pgp::crypto::aead::ChunkSize::default(),
+            );
+            builder.set_session_key(RawSessionKey::from(session.key.to_vec()))?;
+            if let Some(k) = signer {
+                let sk = k.signing_key()?;
+                builder.sign_with_subpackets(sk, k.password(), HashAlgorithm::Sha256, subpacket_config(sk, None)?);
+            }
+            out.extend(builder.to_vec(rng())?);
+            return Ok((out, session));
+        }
         let mut builder = MessageBuilder::from_bytes(filename.to_string(), data.to_vec())
             .seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
-        match first.encryption_key()? {
+        match to.encryption_key()? {
             EncTarget::Subkey(k) => builder.encrypt_to_key(rng(), k)?,
             EncTarget::Primary(k) => builder.encrypt_to_key(rng(), k)?,
         };
@@ -992,9 +1109,9 @@ impl KeyRing {
             key: Zeroizing::new(builder.session_key().as_ref().to_vec()),
             aead: false,
         };
-        if sign {
-            let sk = first.signing_key()?;
-            builder.sign_with_subpackets(sk, first.password(), HashAlgorithm::Sha256, subpacket_config(sk, None)?);
+        if let Some(k) = signer {
+            let sk = k.signing_key()?;
+            builder.sign_with_subpackets(sk, k.password(), HashAlgorithm::Sha256, subpacket_config(sk, None)?);
         }
         let out = builder.to_vec(rng())?;
         Ok((out, session))
@@ -1036,11 +1153,11 @@ impl KeyRing {
         Ok((d.data, t))
     }
 
-    /// Encrypt `data` to the first key and produce an armored detached
-    /// signature over the plaintext with the same key (§15.4.5, type 3).
+    /// Encrypt `data` to the ring and produce an armored detached signature
+    /// over the plaintext with [`KeyRing::signing_key`] (§15.4.5, type 3).
     pub fn encrypt_sign_detached(&self, data: &[u8]) -> Result<(String, String)> {
         let msg = self.encrypt_armored(data, false)?;
-        let sig = armor_signature(&self.first()?.sign_detached(data)?)?;
+        let sig = armor_signature(&self.signing_key()?.sign_detached(data)?)?;
         Ok((msg, sig))
     }
 
@@ -1194,6 +1311,56 @@ pub fn verify_detached_ctx(
         }
     }
     Err(Error::Pgp("signature verification failed".into()))
+}
+
+/// Whether any signature in `sig` (binary or armored) names one of `keys`
+/// (primary key or subkey) as its issuer, by key ID or fingerprint. The
+/// signature is not verified: this only attributes it.
+pub fn signed_by_any(sig: &[u8], keys: &[SignedPublicKey]) -> bool {
+    let Ok(bin) = to_binary(sig) else {
+        return false;
+    };
+    let ids: Vec<(pgp::types::KeyId, pgp::types::Fingerprint)> = keys
+        .iter()
+        .flat_map(|k| {
+            std::iter::once((k.primary_key.legacy_key_id(), k.primary_key.fingerprint()))
+                .chain(k.public_subkeys.iter().map(|s| (s.key.legacy_key_id(), s.key.fingerprint())))
+        })
+        .collect();
+    let Ok(sigs) = DetachedSignature::from_bytes_many(&bin[..]) else {
+        return false;
+    };
+    sigs.flatten().any(|d| {
+        d.signature.issuer_key_id().iter().any(|i| ids.iter().any(|(k, _)| k == *i))
+            || d.signature.issuer_fingerprint().iter().any(|f| ids.iter().any(|(_, g)| g == *f))
+    })
+}
+
+/// Whether a message (binary or armored) has a key packet addressed to one
+/// of `keys` (primary key or subkey), or to a wildcard recipient. Nothing
+/// is decrypted.
+pub fn encrypted_to_any(data: &[u8], keys: &[SignedPublicKey]) -> bool {
+    let Ok(bin) = to_binary(data) else {
+        return false;
+    };
+    let ids: Vec<(pgp::types::KeyId, pgp::types::Fingerprint)> = keys
+        .iter()
+        .flat_map(|k| {
+            std::iter::once((k.primary_key.legacy_key_id(), k.primary_key.fingerprint()))
+                .chain(k.public_subkeys.iter().map(|s| (s.key.legacy_key_id(), s.key.fingerprint())))
+        })
+        .collect();
+    pgp::packet::PacketParser::new(BufReader::new(&bin[..]))
+        .flatten()
+        .filter_map(|p| match p {
+            pgp::packet::Packet::PublicKeyEncryptedSessionKey(k) => Some(k),
+            _ => None,
+        })
+        .any(|k| match (k.id(), k.fingerprint()) {
+            (Ok(id), _) => id.is_wildcard() || ids.iter().any(|(i, _)| i == id),
+            (_, Ok(Some(fp))) => ids.iter().any(|(_, f)| f == fp),
+            _ => true,
+        })
 }
 
 /// Concatenate binary signature packets and armor them as one block

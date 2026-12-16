@@ -222,6 +222,34 @@ pub async fn accept_invitation(
     .map(|_| ())
 }
 
+/// Passwordless organisations, after a new primary user key: re-encrypt
+/// the organisation token's session key to `new_primary` (the data packet
+/// unchanged), sign the token with it and `PUT …/keys/activate`
+/// (§17.6.2 post-quantum opt-in, §D.8.3). `user_ring` decrypts the token.
+pub async fn reactivate_for_user_key(
+    api: &ApiClient,
+    k: &OrganizationKeys,
+    user_ring: &KeyRing,
+    new_primary: &UnlockedKey,
+    notation: &str,
+) -> Result<()> {
+    if !k.is_passwordless() {
+        return Ok(());
+    }
+    let token = k
+        .token
+        .as_deref()
+        .ok_or_else(|| Error::NotAllowed("no access to the organisation key".into()))?;
+    let (pkesk, plain) = crypto::reencrypt_session_key(user_ring, token.as_bytes(), &new_primary.public_key())?;
+    let signature = crypto::armor_signature(&new_primary.sign_detached_ctx(&plain, false, Some(&ctx(notation)))?)?;
+    get_json(
+        api,
+        Request::put("/core/v4/organizations/keys/activate").json(json!({"TokenKeyPacket": b64(pkesk), "Signature": signature})),
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Legacy organisations: store the key re-protected with the
 /// administrator's own key passphrase.
 pub async fn activate_legacy(api: &ApiClient, org: &OrgKey, own_passphrase: &[u8]) -> Result<()> {

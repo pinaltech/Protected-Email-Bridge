@@ -91,7 +91,7 @@ impl Draft {
 
 /// The public-key attachment of the sender address's primary key.
 pub fn public_key_attachment(address_email: &str, ring: &KeyRing) -> Result<DraftAttachment> {
-    let key = ring.first()?.public_key();
+    let key = ring.signing_key()?.public_key();
     let armored = crypto::armored_public_key(&key)?;
     let fp = crypto::fingerprint_hex(&key);
     let name = format!(
@@ -371,7 +371,7 @@ pub async fn remote_save(session: &MobileSession, local_id: &str) -> Result<()> 
         return Ok(());
     };
     let ring = session.address_ring(&draft.address_id)?;
-    let body = ring.encrypt_armored(draft.body.as_bytes(), true)?;
+    let body = ring.encrypt_to_self_armored(draft.body.as_bytes(), true)?;
     let payload = DraftPayload {
         subject: draft.subject.clone(),
         unread: 0,

@@ -454,6 +454,30 @@ impl Fake {
                     "SignatureEmail": ar["SignatureEmail"], "XAttr": ar["XAttr"],
                     "Thumbnails": ar["Thumbnails"], "Blocks": blocks}}))
             }
+            ("POST", ["drive", "volumes", _, "revisions", "thumbnails"]) => {
+                let ids: Vec<String> = serde_json::from_value(body["RevisionIDs"].clone()).unwrap();
+                assert!(ids.len() <= 150);
+                let kind = body["Type"].clone();
+                let (mut out, mut errors) = (Vec::new(), Vec::new());
+                for id in ids {
+                    let thumb = self.links.values().find_map(|l| {
+                        let ar = &l["File"]["ActiveRevision"];
+                        (ar["ID"].as_str() == Some(&id) || ar["RevisionID"].as_str() == Some(&id))
+                            .then(|| ar["Thumbnails"].as_array().cloned().unwrap_or_default())?
+                            .into_iter()
+                            .find(|t| t["Type"] == kind)
+                    });
+                    match thumb.and_then(|t| t["ThumbnailID"].as_str().map(str::to_string)) {
+                        Some(sid) => {
+                            let t = self.id("D");
+                            self.pending_uploads.insert(t.clone(), (sid, None, None));
+                            out.push(json!({"RevisionID": id, "BareURL": format!("{}/storage/down", self.base), "Token": t}));
+                        }
+                        None => errors.push(json!({"RevisionID": id, "Error": "no thumbnail", "Code": 2501})),
+                    }
+                }
+                ok(json!({"Thumbnails": out, "Errors": errors}))
+            }
             ("POST", ["drive", "volumes", _, "thumbnails"]) => {
                 let ids: Vec<String> = serde_json::from_value(body["ThumbnailIDs"].clone()).unwrap();
                 let mut out = Vec::new();
@@ -620,13 +644,13 @@ impl Fake {
 }
 
 /// 256-octet little-endian.
-fn le256(n: &num_bigint::BigUint) -> Vec<u8> {
+pub(crate) fn le256(n: &num_bigint::BigUint) -> Vec<u8> {
     let mut v = n.to_bytes_le();
     v.resize(256, 0);
     v
 }
 
-const E1_MODULUS: &str = concat!(
+pub(crate) const E1_MODULUS: &str = concat!(
     "W2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7Pk",
     "Nvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJ",
     "Z/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA",
@@ -769,6 +793,8 @@ async fn end_to_end_tree_upload_download_share() {
     assert_eq!(rep.manifest, Verification::Valid);
     assert_eq!(rep.sha1_matches, Some(true));
     assert_eq!(c.thumbnail("V1", &up.link_id, 1).await.unwrap(), b"tiny jpeg".to_vec());
+    // No HD thumbnail: code 2501 is a normal "no thumbnail" answer.
+    assert!(matches!(c.thumbnail("V1", &up.link_id, 2).await, Err(crate::error::Error::NotFound(_))));
 
     // Rename and move re-use the session keys (§20.10).
     c.rename("V1", &up.link_id, "renamed.bin", None, false).await.unwrap();

@@ -2,8 +2,8 @@
 //! [`super::fork`]): path aliases, the extended info and auth exchange
 //! (claimed addresses, single-sign-on completion), token-based sessions,
 //! the session inventory, persisted session secrets, the anti-abuse
-//! payload, third-party application authorisation and the cookie-based
-//! session transport.
+//! payload, third-party application authorisation, the cookie-based
+//! session transport and ephemeral sessions.
 
 use std::future::Future;
 
@@ -32,7 +32,7 @@ use crate::util::{b64, b64_decode, random_alnum, random_bytes};
 
 /// The authentication endpoints and their `/core/v4/auth` aliases:
 /// (method, canonical path, alias).
-pub const AUTH_PATH_ALIASES: [(&str, &str, &str); 7] = [
+pub const AUTH_PATH_ALIASES: [(&str, &str, &str); 8] = [
     ("POST", "/auth/v4/info", "/core/v4/auth/info"),
     ("POST", "/auth/v4", "/core/v4/auth"),
     ("POST", "/auth/v4/2fa", "/core/v4/auth/2fa"),
@@ -40,6 +40,7 @@ pub const AUTH_PATH_ALIASES: [(&str, &str, &str); 7] = [
     ("GET", "/auth/v4/modulus", "/core/v4/auth/modulus"),
     ("POST", "/auth/v4/jwt", "/core/v4/auth/jwt"),
     ("GET", "/auth/v4/scopes", "/core/v4/auth/scopes"),
+    ("POST", "/auth/v4/cookies", "/core/v4/auth/cookies"),
 ];
 
 /// The alias of a canonical authentication path, if it has one.
@@ -158,6 +159,31 @@ pub struct RefreshResponse {
     pub refresh_token: String,
 }
 
+/// Options of an auth request (§17.19.2): `POST /auth/v4`,
+/// `POST /auth/v4/mnemonic` and `POST /core/v4/member/reset`. In a flow
+/// that only hands a session to another application (a desktop hand-off
+/// or an independent fork), every session-creating request asks for an
+/// ephemeral session; the caller revokes it (`DELETE /auth/v4`) once the
+/// other application has its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuthOptions {
+    /// Ask for an ephemeral session (§17.19.12): one that only hands off to
+    /// another client. The Service ends it 30 minutes after creation; it
+    /// must not be persisted or shown as a user login.
+    pub ephemeral: bool,
+}
+
+impl AuthOptions {
+    pub const EPHEMERAL: Self = Self { ephemeral: true };
+
+    /// Add the option fields to an auth body. `Ephemeral` is sent only as 1.
+    pub fn apply(&self, body: &mut Map<String, Value>) {
+        if self.ephemeral {
+            body.insert("Ephemeral".into(), json!(1));
+        }
+    }
+}
+
 /// `ClaimedAddresses` of an info response (SRP or SSO form).
 pub fn claimed_addresses(info: &Value) -> Vec<String> {
     info.get("ClaimedAddresses")
@@ -227,6 +253,18 @@ pub async fn claimed_address_fallback(
     password: &[u8],
     previous: Error,
 ) -> Result<AuthResponseExt> {
+    claimed_address_fallback_with(api, username, claimed_address_ids, password, previous, AuthOptions::default()).await
+}
+
+/// [`claimed_address_fallback`] with auth options.
+pub async fn claimed_address_fallback_with(
+    api: &ApiClient,
+    username: &str,
+    claimed_address_ids: &[String],
+    password: &[u8],
+    previous: Error,
+    opts: AuthOptions,
+) -> Result<AuthResponseExt> {
     let mut last = previous;
     for id in claimed_address_ids {
         let info = match info(api, username, Some(id)).await {
@@ -241,6 +279,7 @@ pub async fn claimed_address_fallback(
         body.insert("Username".into(), json!(username));
         body.insert("ClaimedAddressID".into(), json!(id));
         body.insert("PersistentCookies".into(), json!(0));
+        opts.apply(&mut body);
         let req = authenticating(api, Request::post("/auth/v4").json(Value::Object(body))).await;
         match get_json(api, req).await {
             Ok(v) => {
@@ -290,15 +329,27 @@ pub async fn complete_sso(
     handback: &SsoHandback,
     persistent: bool,
 ) -> Result<AuthResponseExt> {
+    complete_sso_with(api, handback, persistent, AuthOptions::default()).await
+}
+
+/// [`complete_sso`] with auth options (an ephemeral hand-off session,
+/// §17.19.12).
+pub async fn complete_sso_with(
+    api: &ApiClient,
+    handback: &SsoHandback,
+    persistent: bool,
+    opts: AuthOptions,
+) -> Result<AuthResponseExt> {
+    let mut body = Map::new();
+    body.insert("SSOResponseToken".into(), json!(handback.response_token));
+    body.insert("PersistentCookies".into(), json!(u8::from(persistent)));
+    opts.apply(&mut body);
     let v = get_json(
         api,
         Request::post("/auth/v4")
             .unauthenticated()
             .header("x-pm-uid", handback.uid.clone())
-            .json(json!({
-                "SSOResponseToken": handback.response_token,
-                "PersistentCookies": u8::from(persistent),
-            })),
+            .json(Value::Object(body)),
     )
     .await?;
     let mut r: AuthResponseExt = serde_json::from_value(v)?;
@@ -703,7 +754,7 @@ pub fn derive_offline_key(key_password: &[u8], salt: &[u8]) -> Result<Zeroizing<
 }
 
 /// The local record of a persisted session. It holds no secret by itself:
-/// the blob is useless without the Service-held client key (§20 item 52).
+/// the blob is useless without the Service-held client key (§22 item 52).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedSession {
     pub uid: String,
@@ -877,7 +928,7 @@ where
 // §17.19.11 Cookie-based session transport
 // ---------------------------------------------------------------------------
 
-/// `POST /core/v4/auth/cookies` for `tokens`: the Service answers with
+/// `POST /auth/v4/cookies` for `tokens`: the Service answers with
 /// cookies carrying the credentials (kept by the client's cookie jar).
 /// Later requests carry `x-pm-uid` and the cookies only.
 pub async fn exchange_for_cookies(api: &ApiClient, tokens: &SessionTokens, persistent: bool) -> Result<()> {
@@ -890,7 +941,7 @@ pub async fn exchange_for_cookies(api: &ApiClient, tokens: &SessionTokens, persi
         "Persistent": u8::from(persistent),
         "State": random_alnum(limits::COOKIE_STATE_CHARS),
     });
-    get_json(api, with_session(Request::post("/core/v4/auth/cookies"), tokens).json(body))
+    get_json(api, with_session(Request::post("/auth/v4/cookies"), tokens).json(body))
         .await
         .map(|_| ())
 }
@@ -1106,7 +1157,7 @@ mod tests {
         assert_eq!(anon.local_id, Some(2));
         let seen = stub.seen.lock().unwrap().clone();
         let c = &seen[0];
-        assert_eq!(c.path, "/core/v4/auth/cookies");
+        assert_eq!(c.path, "/auth/v4/cookies");
         assert_eq!(c.header("authorization"), Some("Bearer at"));
         assert_eq!(c.body["Persistent"], 1);
         assert_eq!(c.body["State"].as_str().unwrap().len(), 24);

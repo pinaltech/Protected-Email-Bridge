@@ -29,6 +29,26 @@ pub fn normalise(text: &str) -> String {
         .join("\n")
 }
 
+/// Remove `UID` lines (and their folded continuations) from the decrypted
+/// text of a type-1 or type-3 card: the UID belongs in the signed card, and
+/// a stray copy would break merging (§15.4.5).
+pub fn strip_uid(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut skipping = false;
+    for line in text.split_inclusive('\n') {
+        if skipping && line.starts_with([' ', '\t']) {
+            continue;
+        }
+        let up = line.trim_start().to_ascii_uppercase();
+        let name = up.split([':', ';']).next().unwrap_or_default();
+        skipping = name == "UID" || name.rsplit_once('.').is_some_and(|(_, n)| n == "UID");
+        if !skipping {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Read a card (§15.4.5 table). Decryption keys are the unlocked User key
 /// ring; verification keys are its public halves.
 pub fn read(card: &Card, user_ring: &KeyRing) -> Result<CardText> {
@@ -46,7 +66,7 @@ pub fn read(card: &Card, user_ring: &KeyRing) -> Result<CardText> {
         card_type::ENCRYPTED => {
             let d = user_ring.decrypt(card.data.as_bytes())?;
             Ok(CardText {
-                text: String::from_utf8_lossy(&d.data).into_owned(),
+                text: strip_uid(&String::from_utf8_lossy(&d.data)),
                 signed_at: None,
             })
         }
@@ -64,7 +84,7 @@ pub fn read(card: &Card, user_ring: &KeyRing) -> Result<CardText> {
             let (plain, t) =
                 user_ring.decrypt_verify_detached(card.data.as_bytes(), s.as_bytes())?;
             Ok(CardText {
-                text: String::from_utf8_lossy(&plain).into_owned(),
+                text: strip_uid(&String::from_utf8_lossy(&plain)),
                 signed_at: t,
             })
         }
@@ -124,5 +144,11 @@ mod tests {
         let other = ring();
         assert!(read(&e, &other).is_err());
         assert_eq!(normalise("a \r\nb\t\n"), "a\nb\n");
+        assert_eq!(
+            strip_uid("BEGIN:VCARD\r\nUID:abc\r\n def\r\nitem1.uid;X=1:z\r\nTEL:1\r\nEND:VCARD\r\n"),
+            "BEGIN:VCARD\r\nTEL:1\r\nEND:VCARD\r\n"
+        );
+        let e = encrypted_signed("BEGIN:VCARD\r\nUID:x\r\nNOTE:n\r\nEND:VCARD\r\n", &r).unwrap();
+        assert!(!read(&e, &r).unwrap().text.contains("UID"));
     }
 }

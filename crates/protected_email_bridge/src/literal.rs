@@ -442,16 +442,41 @@ Content-Description: OpenPGP encrypted message\r\n\r\n"
     Ok(out)
 }
 
-/// The build-failure placeholder literal (§11.8.5).
+/// HTML escaping of `<`, `>`, `&`, `'` and `"`, as the reference Gateway
+/// applies to the placeholder text.
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '\'' => out.push_str("&#39;"),
+            '"' => out.push_str("&#34;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The build-failure placeholder literal (§11.8.5): dated in RFC 822 form
+/// (`DD Mon YY HH:MM TZ`, UTC), with the subject and error HTML-escaped.
+/// The message ID is recorded as failed either way; a Gateway MAY instead
+/// omit the message from IMAP.
 pub fn build_failure_placeholder(m: &MessageMetadata, error: &str) -> Vec<u8> {
     let text = format!(
         "Failed to build message: \nSubject:   {}\nError:     {}\nMessageID: {}\n",
-        m.subject, error, m.id
+        html_escape(&m.subject),
+        html_escape(error),
+        m.id
     );
+    let date = chrono::DateTime::from_timestamp(m.time, 0)
+        .unwrap_or_default()
+        .format("%d %b %y %H:%M UTC")
+        .to_string();
     let mut out = format!(
-        "Date: {}\r\nSubject: Message failed to build\r\nContent-Type: text/plain\r\n\
-Content-Transfer-Encoding: base64\r\n\r\n",
-        rfc1123z_ts(m.time)
+        "Date: {date}\r\nSubject: Message failed to build\r\nContent-Type: text/plain\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n"
     )
     .into_bytes();
     out.extend_from_slice(b64_wrapped(text.as_bytes()).as_bytes());
@@ -480,6 +505,22 @@ pub fn decrypt_and_build(
 mod tests {
     use super::*;
     use crate::api::types::{Addr, ParsedHeaders};
+
+    #[test]
+    fn placeholder_escapes_and_dates() {
+        let m = MessageMetadata {
+            id: "m1".into(),
+            subject: "<b>Hi</b> & \"you\"".into(),
+            time: 1_765_810_800,
+            ..Default::default()
+        };
+        let lit = String::from_utf8(build_failure_placeholder(&m, "bad 'part'")).unwrap();
+        assert!(lit.starts_with("Date: 15 Dec 25 15:00 UTC\r\n"));
+        let body = lit.split("\r\n\r\n").nth(1).unwrap().replace("\r\n", "");
+        let text = String::from_utf8(b64_decode(&body).unwrap()).unwrap();
+        assert!(text.contains("Subject:   &lt;b&gt;Hi&lt;/b&gt; &amp; &#34;you&#34;"));
+        assert!(text.contains("Error:     bad &#39;part&#39;"));
+    }
 
     fn sample() -> Message {
         let mut m = Message::default();

@@ -29,12 +29,15 @@ pub mod signature_type {
 /// Preferences read from the signed contact card group.
 #[derive(Debug, Clone)]
 pub struct ContactSettings {
+    /// Absent or empty: the account default (`DraftMIMEType`).
     pub mime_type: Option<String>,
     pub scheme: Option<String>,
     pub sign: Option<bool>,
     pub encrypt: Option<bool>,
     pub encrypt_untrusted: bool,
     pub keys: Vec<SignedPublicKey>,
+    /// `X-PM-TLS`: opportunistic TLS for external delivery (informative).
+    pub tls: Option<bool>,
 }
 
 impl Default for ContactSettings {
@@ -46,6 +49,7 @@ impl Default for ContactSettings {
             encrypt: None,
             encrypt_untrusted: true,
             keys: Vec::new(),
+            tls: None,
         }
     }
 }
@@ -102,7 +106,8 @@ pub fn parse_vcard_settings(vcard: &str, email: &str) -> Option<ContactSettings>
         let _ = g;
         match n.as_str() {
             "X-PM-SCHEME" => s.scheme = Some(v.trim().to_ascii_lowercase()),
-            "X-PM-MIMETYPE" => s.mime_type = Some(v.trim().to_ascii_lowercase()),
+            "X-PM-MIMETYPE" => s.mime_type = Some(v.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()),
+            "X-PM-TLS" => s.tls = parse_bool(v),
             "X-PM-SIGN" => s.sign = parse_bool(v),
             "X-PM-ENCRYPT" => s.encrypt = parse_bool(v),
             "X-PM-ENCRYPT-UNTRUSTED" => s.encrypt_untrusted = parse_bool(v).unwrap_or(true),

@@ -499,7 +499,7 @@ impl CalendarClient {
         encrypt_comment(
             text,
             shared,
-            ring.first()?,
+            ring.signing_key()?,
             &self.ctx(&context::rsvp_comment(uid)),
         )
     }

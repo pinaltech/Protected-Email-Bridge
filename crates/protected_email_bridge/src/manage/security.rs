@@ -313,7 +313,8 @@ pub async fn disable_two_factor(m: &Manager, persist: bool) -> Result<()> {
 }
 
 /// Registration options of a security key (`CrossPlatform` = 1 for a
-/// roaming authenticator, §17.4.4).
+/// roaming authenticator, §17.4.4). A client MUST NOT offer registration
+/// beyond `2FA.MaxRegisteredKeys` (`TwoFactorSetting::may_register_key`).
 pub async fn security_key_options(api: &ApiClient, cross_platform: bool) -> Result<Value> {
     get_json(
         api,

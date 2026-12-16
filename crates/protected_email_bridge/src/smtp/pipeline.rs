@@ -185,7 +185,7 @@ async fn send(
     // Steps 9–10.
     let settings = ctx.mail_settings().await?;
     let ring = ctx.keyring(&sender.id)?;
-    let first = ring.first()?;
+    let first = ring.signing_key()?;
 
     // Steps 11–13.
     let mut root = parsed.root;
@@ -439,7 +439,7 @@ pub async fn upload_attachment(
     a: &OutAttachment,
     ring: &KeyRing,
 ) -> crate::Result<(String, SessionKey)> {
-    let first = ring.first()?;
+    let first = ring.signing_key()?;
     let signature = first.sign_detached(&a.data)?;
     let (bin, _) = ring.encrypt(&a.data, false, &a.name)?;
     let (key_packets, data_packet) = crypto::split_message(&bin)?;

@@ -227,6 +227,10 @@ pub struct HumanVerificationChallenge {
     pub description: String,
     /// `Details.Title`, if any (§17.28.3).
     pub title: String,
+    /// `Details.SessionVerificationDestinations`: where the sign-in
+    /// approval prompt was sent, for the `session-notification` method
+    /// (§17.28.3).
+    pub session_verification_destinations: Vec<String>,
 }
 
 impl HumanVerificationChallenge {
@@ -249,6 +253,11 @@ impl HumanVerificationChallenge {
             expires_at: d.get("ExpiresAt").and_then(Value::as_i64).unwrap_or(0),
             description: s("Description"),
             title: s("Title"),
+            session_verification_destinations: d
+                .get("SessionVerificationDestinations")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
         })
     }
 }

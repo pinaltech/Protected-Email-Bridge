@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::util::{b64, b64_decode, random_bytes};
 
 /// Unlock the calendar key of a bootstrap with the member's Address key
-/// ring (§15.5.3). The passphrase signature MUST verify (§20 item 14).
+/// ring (§15.5.3). The passphrase signature MUST verify (§22 item 14).
 pub fn unlock_calendar_key(bootstrap: &Bootstrap, member_ring: &KeyRing) -> Result<UnlockedKey> {
     let key = bootstrap
         .keys
@@ -47,7 +47,7 @@ pub fn create_calendar_key(address_ring: &KeyRing) -> Result<NewCalendarKey> {
     let passphrase = Zeroizing::new(b64(random_bytes(limits::CALENDAR_PASSPHRASE_OCTETS)));
     let private_key = crypto::generate_key(limits::CALENDAR_KEY_USER_ID, passphrase.as_bytes())?;
     let signature =
-        crypto::armor_signature(&address_ring.first()?.sign_detached(passphrase.as_bytes())?)?;
+        crypto::armor_signature(&address_ring.signing_key()?.sign_detached(passphrase.as_bytes())?)?;
     let enc = address_ring.encrypt_armored(passphrase.as_bytes(), false)?;
     Ok(NewCalendarKey {
         private_key,
@@ -133,7 +133,7 @@ pub fn encrypt_event(
     author: &str,
 ) -> Result<EncryptedEvent> {
     let sk = SessionKey::generate();
-    let signer = signing_ring.first()?;
+    let signer = signing_ring.signing_key()?;
     let mut out = Vec::new();
     for (kind, text) in parts {
         let signature = if *kind == part_type::SIGNED || *kind == part_type::ENCRYPTED_SIGNED {

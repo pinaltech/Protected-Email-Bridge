@@ -190,8 +190,24 @@ pub struct OrganizationSettings {
     pub extra: Map<String, Value>,
 }
 
-/// Settings that `PUT /core/v4/organizations/settings` does not accept.
-pub const READ_ONLY_SETTINGS: [&str; 4] = ["LogoID", "LogAuth", "HighSecurity", "OrganizationPolicy"];
+impl OrganizationSettings {
+    /// `ShowName`: show the organisation name (and logo) as branding.
+    pub fn show_name(&self) -> bool {
+        self.extra.get("ShowName").is_some_and(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1))
+    }
+
+    /// `AdminOptionalForPasswordChange`: members may change their password
+    /// without an administrator.
+    pub fn admin_optional_for_password_change(&self) -> bool {
+        self.extra.get("AdminOptionalForPasswordChange").is_some_and(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1))
+    }
+}
+
+/// Settings that `PUT /core/v4/organizations/settings` does not accept
+/// (`AdminOptionalForPasswordChange` has its own endpoint,
+/// [`set_admin_optional_for_password_change`]).
+pub const READ_ONLY_SETTINGS: [&str; 5] =
+    ["LogoID", "LogAuth", "HighSecurity", "OrganizationPolicy", "AdminOptionalForPasswordChange"];
 
 pub async fn organization(api: &ApiClient) -> Result<Organization> {
     field(&get_json(api, Request::get("/core/v4/organizations")).await?, "Organization")
@@ -218,6 +234,16 @@ pub async fn update_settings(api: &ApiClient, changes: &Map<String, Value>) -> R
 
 async fn unit(api: &ApiClient, req: Request) -> Result<()> {
     get_json(api, req).await.map(|_| ())
+}
+
+/// `PUT /core/v4/organizations/settings/admin-optional-for-password-change`.
+pub async fn set_admin_optional_for_password_change(api: &ApiClient, optional: bool) -> Result<()> {
+    unit(
+        api,
+        Request::put("/core/v4/organizations/settings/admin-optional-for-password-change")
+            .json(json!({ "AdminOptionalForPasswordChange": optional })),
+    )
+    .await
 }
 
 pub async fn set_name(api: &ApiClient, name: &str) -> Result<()> {

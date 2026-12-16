@@ -27,6 +27,8 @@
 //! * [`ancillary`] — settings, entitlements, activity ping, onboarding,
 //!   recently accessed items, abuse reports, maintenance procedures and
 //!   organisation volumes (§20.21–§20.24).
+//! * [`search`] — the endpoints of encrypted, server-stored search extracts
+//!   and the extraction queue (§20.26).
 //!
 //! A [`DriveClient`] holds the endpoint client, the account session (for
 //! addresses, Address keys and public-key lookups; absent for anonymous
@@ -43,6 +45,7 @@ pub mod events;
 pub mod links;
 pub mod model;
 pub mod photos;
+pub mod search;
 pub mod sharing;
 pub mod transport;
 pub mod tree;
@@ -81,10 +84,21 @@ pub mod codes {
     pub const INVALID_REQUIREMENTS: i64 = 2000;
     pub const INVALID_VALUE: i64 = 2001;
     pub const SHARE_NOT_EMPTY: i64 = 2005;
+    /// The inviter's email is not the context share's membership address.
+    pub const INVITER_MISMATCH: i64 = 2008;
     pub const NOT_ENOUGH_PERMISSIONS: i64 = 2011;
+    /// A search extract decodes to fewer than 28 octets.
+    pub const PAYLOAD_TOO_SHORT: i64 = 2023;
+    /// A search extract, client UID or node-key wrapping is too large.
+    pub const PAYLOAD_TOO_LARGE: i64 = 2024;
     pub const INVALID_SRP: i64 = 2026;
     pub const FEATURE_DISABLED: i64 = 2028;
+    /// Also: crypto version 2 (`/drive/v3/…`) disabled.
     pub const TEMPORARILY_DISABLED: i64 = 2032;
+    pub const INVALID_ID: i64 = 2061;
+    /// A search extractor version that is not semver.
+    pub const INVALID_VERSION: i64 = 5002;
+    pub const INVALID_HUMAN_VERIFICATION: i64 = 12087;
     pub const ALREADY_EXISTS: i64 = 2500;
     pub const DOES_NOT_EXIST: i64 = 2501;
     pub const INCOMPATIBLE_STATE: i64 = 2511;
@@ -95,11 +109,14 @@ pub mod codes {
     pub const VOLUME_QUOTA_EXCEEDED: i64 = 200100;
     pub const DEVICE_QUOTA_EXCEEDED: i64 = 200101;
     pub const ALREADY_MEMBER: i64 = 200201;
+    pub const GROUP_SHARING_UNAVAILABLE: i64 = 200202;
     pub const FOLDER_FULL: i64 = 200300;
     pub const TOO_DEEP: i64 = 200301;
     pub const ALBUM_FOREIGN_PHOTOS: i64 = 200302;
     pub const MAIN_PHOTO_IN_ALBUM: i64 = 200303;
+    /// The client is outdated, or an invitation key packet is invalid.
     pub const CLIENT_OUTDATED: i64 = 200501;
+    pub const INVALID_SIGNATURE: i64 = 200502;
     pub const INVITATION_QUOTA: i64 = 200600;
     pub const SHARE_QUOTA: i64 = 200601;
     pub const JOINED_SHARES_QUOTA: i64 = 200602;
@@ -515,4 +532,4 @@ impl DriveClient {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

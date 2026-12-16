@@ -180,7 +180,26 @@ impl VaultClient {
         token_key: &SymKey,
         share_id: &str,
     ) -> Result<String> {
+        self.grant_vault_as(pat_id, token_key, share_id, role::READ).await
+    }
+
+    /// Grant a token access to a vault with `share_role` [`role::READ`] or
+    /// [`role::WRITE`] (§18.15 step 4). Only vaults the user can write to
+    /// may be granted; the manager role is never offered.
+    pub async fn grant_vault_as(
+        &self,
+        pat_id: &str,
+        token_key: &SymKey,
+        share_id: &str,
+        share_role: &str,
+    ) -> Result<String> {
+        if share_role != role::READ && share_role != role::WRITE {
+            return Err(Error::Invalid(format!("access tokens get read or write access, not role {share_role}")));
+        }
         let share = self.open_share(share_id)?;
+        if !share.share.can_write() {
+            return Err(Error::NotAllowed("only vaults the user can write to may be granted".into()));
+        }
         let keys: Vec<Value> = share
             .keys
             .iter()
@@ -189,7 +208,7 @@ impl VaultClient {
         let v = get_json(
             &self.api,
             Request::post(crate::util::api_path!("/pass/v1/personal-access-token/{}/access", pat_id)).json(json!({
-                "ShareID": share_id, "TargetType": target::VAULT, "ShareRoleID": role::READ, "Keys": keys,
+                "ShareID": share_id, "TargetType": target::VAULT, "ShareRoleID": share_role, "Keys": keys,
             })),
         )
         .await?;

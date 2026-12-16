@@ -2,7 +2,7 @@
 //! address, the subscription, price checks, payment tokens, subscribing
 //! and renewal, payment methods, invoices, transactions and credits, and
 //! entitlements. Amounts are integers in the currency's minor unit.
-//! Raw card data never reaches this API client (§20 item 54).
+//! Raw card data never reaches this API client (§22 item 54).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -562,6 +562,36 @@ pub async fn subscribe_for(
     billing_address: &BillingAddress,
     product: Option<&str>,
 ) -> Result<Value> {
+    let opts = SubscribeOptions {
+        start_trial,
+        product: product.map(str::to_string),
+        auto_renew: None,
+    };
+    subscribe_with(api, req, checked, payment_token, billing_address, &opts).await
+}
+
+/// Options of `POST /payments/v5/subscription`.
+#[derive(Debug, Clone, Default)]
+pub struct SubscribeOptions {
+    pub start_trial: bool,
+    /// The `x-pm-product` header naming the product the checkout is
+    /// attributed to.
+    pub product: Option<String>,
+    /// `AutoRenew`: `Some(false)` creates a subscription that does not
+    /// renew at the end of its period; `None` leaves the field out.
+    pub auto_renew: Option<bool>,
+}
+
+/// [`subscribe`] with every option.
+pub async fn subscribe_with(
+    api: &ApiClient,
+    req: &CheckRequest,
+    checked: &CheckResult,
+    payment_token: Option<&str>,
+    billing_address: &BillingAddress,
+    opts: &SubscribeOptions,
+) -> Result<Value> {
+    let (start_trial, product) = (opts.start_trial, opts.product.as_deref());
     let mut b = json!({
         "Plans": req.plans, "Currency": req.currency, "Cycle": req.cycle, "Amount": checked.amount,
         "BillingAddress": billing_address,
@@ -581,6 +611,9 @@ pub async fn subscribe_for(
     }
     if let Some(p) = &req.provisioning_token {
         b["ProvisioningToken"] = json!(p);
+    }
+    if let Some(a) = opts.auto_renew {
+        b["AutoRenew"] = json!(u8::from(a));
     }
     let mut r = Request::post("/payments/v5/subscription").json(b);
     if let Some(p) = product {

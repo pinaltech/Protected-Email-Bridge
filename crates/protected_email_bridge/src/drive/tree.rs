@@ -773,8 +773,10 @@ impl DriveClient {
                     crypt::verify_content_key(&ks, &sk, packet, d.content_key_packet_signature());
                 let own_volume = self.main_root_cached().is_some_and(|r| r.volume_id == vol)
                     || self.photo_root_cached().is_some_and(|r| r.volume_id == vol);
+                // Not for nodes reached through a public link.
                 if cv == Verification::Invalid
                     && own_volume
+                    && self.link.is_none()
                     && created < limits::CONTENT_KEY_ADDRESS_RETRY_BEFORE
                 {
                     let all = self.all_own_address_keys();
@@ -816,35 +818,37 @@ impl DriveClient {
             }));
         }
 
-        // Membership signatures (§20.8.2 step 5).
+        // Membership signatures (§20.8.2 step 5). Both are optional: an
+        // absent one is reported as unsigned, without verification and
+        // without failing the node.
         if let Some(m) = &d.membership
             && !m.member_share_passphrase_key_packet.is_empty()
             && let Ok(packet) = b64_decode(&m.member_share_passphrase_key_packet)
         {
+            let present = |s: &str| (!s.trim().is_empty()).then(|| b64_decode(s).ok()).flatten();
+            v.membership_inviter = Some(match present(&m.inviter_share_passphrase_key_packet_signature) {
+                None => Verification::Unsigned,
+                Some(sig) => {
+                    let inviter = self
+                        .verification_keys(&m.inviter_email)
+                        .await
+                        .map(|k| (*k).clone())
+                        .unwrap_or_default();
+                    verify(&inviter, &packet, Some(&sig), self.required(context::SHARE_MEMBER_INVITER))
+                }
+            });
+            if let Ok(ring) = self.address_ring(&m.address_id)
+                && let Ok(sk) = ring.decrypt_session_key(&packet)
             {
-                let inviter = self
-                    .verification_keys(&m.inviter_email)
-                    .await
-                    .map(|k| (*k).clone())
-                    .unwrap_or_default();
-                let sig = b64_decode(&m.inviter_share_passphrase_key_packet_signature).ok();
-                v.membership_inviter = Some(verify(
-                    &inviter,
-                    &packet,
-                    sig.as_deref(),
-                    self.required(context::SHARE_MEMBER_INVITER),
-                ));
-                if let Ok(ring) = self.address_ring(&m.address_id)
-                    && let Ok(sk) = ring.decrypt_session_key(&packet)
-                {
-                    let sig = b64_decode(&m.invitee_share_passphrase_session_key_signature).ok();
-                    v.membership_member = Some(verify(
+                v.membership_member = Some(match present(&m.invitee_share_passphrase_session_key_signature) {
+                    None => Verification::Unsigned,
+                    Some(sig) => verify(
                         &ring.public_keys(),
                         &sk.key,
-                        sig.as_deref(),
+                        Some(&sig),
                         self.required(context::SHARE_MEMBER_MEMBER),
-                    ));
-                }
+                    ),
+                });
             }
         }
 
@@ -1021,9 +1025,9 @@ impl DriveClient {
         let hash = match (&n.details.link.parent_link_id, is_root) {
             (Some(p), false) => {
                 let parent = self.node(vol, p).await?;
-                crypt::lookup_hash(parent.hash_key()?, new_name)
+                Some(crypt::lookup_hash(parent.hash_key()?, new_name))
             }
-            _ => String::new(),
+            _ => None,
         };
         let r = self
             .api
@@ -1034,7 +1038,7 @@ impl DriveClient {
                     name,
                     hash,
                     name_signature_email: signer.email(),
-                    original_hash: n.details.link.name_hash.clone(),
+                    original_hash: n.details.link.name_hash.clone().filter(|_| !is_root),
                     mime_type: mime_type.map(str::to_string),
                 },
             )
@@ -1133,32 +1137,44 @@ impl DriveClient {
         let t = self.node(vol, target).await?;
         let signer = self.signer_for(vol, target).await?;
         let mut entries = Vec::new();
-        let mut adopt = false;
         for l in links {
             let n = self.node(vol, l).await?;
             if n.is_root() {
                 return Err(Error::NotAllowed("volume roots cannot be moved".into()));
             }
-            let e = self.prepare_move(&n, &t, &signer)?;
-            adopt |= e.node_passphrase_signature.is_some();
-            entries.push(e);
+            entries.push(self.prepare_move(&n, &t, &signer)?);
         }
-        let r = self
-            .api
-            .move_multiple(
-                vol,
-                &MoveMultiple {
-                    parent_link_id: target.to_string(),
-                    name_signature_email: signer.email(),
-                    signature_email: if adopt { signer.email() } else { None },
-                    links: entries,
-                },
-            )
-            .await;
+        // At most 150 links per request.
+        let mut all = MultiStatus::default();
+        let mut result = Ok(());
+        while !entries.is_empty() {
+            let rest = entries.split_off(entries.len().min(limits::MOVE_MULTIPLE_BATCH));
+            let batch = std::mem::replace(&mut entries, rest);
+            let adopt = batch.iter().any(|e| e.node_passphrase_signature.is_some());
+            match self
+                .api
+                .move_multiple(
+                    vol,
+                    &MoveMultiple {
+                        parent_link_id: target.to_string(),
+                        name_signature_email: signer.email(),
+                        signature_email: if adopt { signer.email() } else { None },
+                        links: batch,
+                    },
+                )
+                .await
+            {
+                Ok(r) => all.responses.extend(r.responses),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
         for l in links {
             self.invalidate_node(vol, l);
         }
-        r
+        result.map(|()| all)
     }
 
     /// Copy a node into `target` (possibly in another volume), optionally

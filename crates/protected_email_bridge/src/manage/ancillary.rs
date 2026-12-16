@@ -12,9 +12,10 @@ use crate::mobile::get_json;
 
 /// `PUT /core/v4/users/check` *(anonymous)*: validate a sign-up
 /// verification token (`token_type` one of `email`, `sms`, `invite`,
-/// `coupon`, `payment`; `kind` 1 mail client, 2 VPN client).
+/// `coupon`, `payment`, `session-notification`; `kind` 1 mail client, 2
+/// VPN client).
 pub async fn check_signup_token(api: &ApiClient, token: &str, token_type: &str, kind: i64) -> Result<()> {
-    if !["email", "sms", "invite", "coupon", "payment"].contains(&token_type) {
+    if !["email", "sms", "invite", "coupon", "payment", "session-notification"].contains(&token_type) {
         return Err(Error::Invalid(format!("unknown token type {token_type}")));
     }
     get_json(
@@ -88,7 +89,9 @@ pub async fn update_external_news(api: &ApiClient, changes: &Value) -> Result<Va
     .await
 }
 
-/// A problem report.
+/// A problem report (`report` holds the fields of §17.26, including the
+/// optional `AIAgentConsent`: the user agrees that an automated support
+/// assistant may process the report).
 pub async fn bug_report(api: &ApiClient, report: &Value, attachments: &[FormPart], consented: bool) -> Result<Value> {
     if !consented {
         return Err(Error::NotAllowed("the user has not consented to sending the report".into()));

@@ -691,6 +691,110 @@ impl KeyManager {
         Ok(())
     }
 
+    /// The post-quantum opt-in (§17.6.2), steps 2–4. Refused while an
+    /// emergency or recovery-contact access is in progress. Sets
+    /// `Flags.SupportPgpV6Keys` = 1 and adds a v6 user key as primary
+    /// (protected with `salted_passphrase`, keeping the `password` scope),
+    /// then — failures ignored and reported in `ignored` — re-wraps the
+    /// address-key tokens to it (v3 PKESKs, data packets unchanged),
+    /// re-activates a passwordless organisation key, registers a new
+    /// recovery secret and builds a new recovery file, and re-grants the
+    /// outgoing delegated accesses. Finally a v6 key is added to every
+    /// address that has none, continuing after a failure.
+    ///
+    /// Step 1 (warning about [`forwardings_broken_by_v6`]) comes before, and
+    /// step 5 after: if a recovery phrase is set, either re-encrypt it for
+    /// all user keys (`recovery::set_recovery_phrase` with `reactivate`) or
+    /// generate a new one. The caller SHOULD pause the core change log while
+    /// this runs, and re-read the addresses afterwards.
+    pub async fn enable_post_quantum(
+        &self,
+        salted_passphrase: &[u8],
+        ctx: &PostQuantumContext<'_>,
+        addresses: &[Address],
+        legacy_passphrase: &[u8],
+    ) -> Result<PostQuantumOptIn> {
+        use super::delegated;
+        let api = &self.m.api;
+        let (outgoing, incoming) = (delegated::outgoing(api).await?, delegated::incoming(api).await?);
+        if delegated::key_changes_blocked(&outgoing, &incoming) {
+            return Err(Error::NotAllowed("an emergency or recovery-contact access is in progress".into()));
+        }
+        let mut out = PostQuantumOptIn::default();
+        let mut flags = serde_json::Map::new();
+        flags.insert("SupportPgpV6Keys".into(), json!(1));
+        super::security::change_setting(&self.m, &super::security::SettingChange::Flags { flags, persist: true })
+            .await?;
+        let mut user_keys: Vec<(String, UnlockedKey)> =
+            ctx.user_keys.iter().map(|(id, k)| (id.clone(), k.duplicate())).collect();
+        let old_ring = KeyRing::new(user_keys.iter().map(|(_, k)| k.duplicate()).collect());
+        let new_key = if user_keys.iter().any(|(_, k)| k.version() == 6) {
+            None
+        } else {
+            let armored = keyops::generate_key(&user_key_user_id(), salted_passphrase, 6, self.m.cfg.v6_profile)?;
+            let unlocked = UnlockedKey::unlock(&armored, salted_passphrase)?;
+            keyops::check_encrypt_decrypt(&unlocked)?;
+            let id = crate::mobile::account::settings::add_user_key_with(api, &armored, true, true).await?;
+            user_keys.insert(0, (id.clone(), unlocked.duplicate()));
+            out.user_key_id = Some(id);
+            Some(unlocked)
+        };
+        let ring = KeyRing::new(user_keys.iter().map(|(_, k)| k.duplicate()).collect());
+        if let Some(new) = &new_key {
+            let entries = rewrap_entries_lenient(addresses, &ring);
+            out.rewrapped_tokens = entries.len();
+            if !entries.is_empty()
+                && let Err(e) = self
+                    .m
+                    .send_unit(Request::put("/core/v4/keys/tokens").json(json!({"AddressKeyTokens": entries})))
+                    .await
+            {
+                out.ignored.push(("address-key tokens", e));
+            }
+            if let Some(org) = ctx.org_keys
+                && let Err(e) =
+                    super::org::keys::reactivate_for_user_key(api, org, &old_ring, new, self.notation()).await
+            {
+                out.ignored.push(("organisation key", e));
+            }
+            if ctx.recovery_file {
+                let r = async {
+                    let (secret, sig) = super::recovery::new_recovery_secret(&ring)?;
+                    super::recovery::register_recovery_secret(&self.m, &secret, &sig, true).await?;
+                    let file = super::recovery::build_recovery_file(&ring, &secret)?;
+                    Ok::<_, Error>((secret, file))
+                }
+                .await;
+                match r {
+                    Ok(f) => out.recovery_file = Some(f),
+                    Err(e) => out.ignored.push(("recovery file", e)),
+                }
+            }
+            if let Some((address_id, key)) = ctx.grant_source {
+                let source = delegated::GrantSource { address_id, key, user_keys: &user_keys };
+                match delegated::refresh_all(self, ctx.kt, &source).await {
+                    Ok(n) => out.delegated_refreshed = n,
+                    Err(e) => out.ignored.push(("delegated access", e)),
+                }
+            }
+        }
+        for a in addresses {
+            if a.keys.iter().any(|k| {
+                k.active
+                    && crypto::parse_secret_key(k.private_key.as_bytes())
+                        .is_ok_and(|s| keyops::key_version(&s.to_public_key()) == 6)
+            }) {
+                continue;
+            }
+            let current = active_keys(a, &ring, legacy_passphrase);
+            match self.create_address_key(a, &current, &ring, 6, None, None).await {
+                Ok(id) => out.created.push((a.id.clone(), id)),
+                Err(e) => out.failed.push((a.id.clone(), e)),
+            }
+        }
+        Ok(out)
+    }
+
     /// Token re-wrapping after a user-key rotation (§17.6.6): for each
     /// token-based address key whose token the new primary user key cannot
     /// decrypt, encrypt the token's session key to the new primary key and
@@ -987,6 +1091,90 @@ pub fn reprotect_unlocked(k: &UnlockedKey, passphrase: &[u8]) -> Result<String> 
 pub(crate) fn key_passphrase_of(k: &UnlockedKey) -> Zeroizing<Vec<u8>> {
     let p = k.password();
     Zeroizing::new(p.read().to_vec())
+}
+
+/// Active end-to-end encrypted outgoing forwardings (internal-encrypted,
+/// neither outdated nor rejected) that stop working once v6 keys are
+/// enabled: the user MUST be warned first (§17.6.2 post-quantum opt-in
+/// step 1).
+pub fn forwardings_broken_by_v6(
+    outgoing: &[super::forwarding::OutgoingForwarding],
+) -> Vec<&super::forwarding::OutgoingForwarding> {
+    use super::forwarding::{forwarding_state as st, forwarding_type as ty};
+    outgoing
+        .iter()
+        .filter(|f| f.kind == ty::INTERNAL_ENCRYPTED && f.state != st::OUTDATED && f.state != st::REJECTED)
+        .collect()
+}
+
+/// What the post-quantum opt-in needs besides the addresses (§17.6.2).
+pub struct PostQuantumContext<'a> {
+    /// Every unlocked user key with its ID.
+    pub user_keys: &'a [(String, UnlockedKey)],
+    /// The organisation keys, re-activated for the new key in a
+    /// passwordless organisation.
+    pub org_keys: Option<&'a crate::mobile::org::OrganizationKeys>,
+    /// A recovery file is enabled: register a new recovery secret and
+    /// return a new file covering the new key, for the caller to store.
+    pub recovery_file: bool,
+    /// The primary address and its first unlocked key, to refresh the
+    /// outgoing delegated-access grants for the new key.
+    pub grant_source: Option<(&'a str, &'a UnlockedKey)>,
+    pub kt: Option<&'a super::kt::KtClient>,
+}
+
+/// The outcome of [`KeyManager::enable_post_quantum`].
+#[derive(Default)]
+pub struct PostQuantumOptIn {
+    /// The new v6 user key, `None` when the user already had one.
+    pub user_key_id: Option<String>,
+    /// Address-key tokens re-wrapped for the new primary user key.
+    pub rewrapped_tokens: usize,
+    /// Addresses that received a v6 key, by address ID.
+    pub created: Vec<(String, String)>,
+    /// Addresses whose v6 key creation failed; a retry with the re-read
+    /// addresses creates only these.
+    pub failed: Vec<(String, Error)>,
+    /// The new recovery secret and recovery file (armored), when one is
+    /// enabled; the caller stores the file.
+    pub recovery_file: Option<(Zeroizing<String>, String)>,
+    /// Outgoing delegated accesses re-granted.
+    pub delegated_refreshed: usize,
+    /// Steps whose failure is ignored (token re-wrap, organisation key,
+    /// recovery file, delegated access), with the error.
+    pub ignored: Vec<(&'static str, Error)>,
+}
+
+impl std::fmt::Debug for PostQuantumOptIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostQuantumOptIn")
+            .field("user_key_id", &self.user_key_id)
+            .field("rewrapped_tokens", &self.rewrapped_tokens)
+            .field("created", &self.created)
+            .field("failed", &self.failed)
+            .field("recovery_file", &self.recovery_file.is_some())
+            .field("delegated_refreshed", &self.delegated_refreshed)
+            .field("ignored", &self.ignored)
+            .finish()
+    }
+}
+
+/// The re-wrap entries of [`rewrap_entries`], skipping tokens that fail.
+fn rewrap_entries_lenient(addresses: &[Address], user_ring: &KeyRing) -> Vec<Value> {
+    let Ok(primary) = user_ring.first() else {
+        return Vec::new();
+    };
+    let primary_only = KeyRing::new(vec![primary.duplicate()]);
+    addresses
+        .iter()
+        .flat_map(|a| &a.keys)
+        .filter(|k| is_token_based(k) && primary_only.decrypt(k.token.as_bytes()).is_err())
+        .filter_map(|k| {
+            let (pkesk, token) = crypto::reencrypt_session_key(user_ring, k.token.as_bytes(), &primary.public_key()).ok()?;
+            let sig = crypto::armor_signature(&primary.sign_detached(&token).ok()?).ok()?;
+            Some(json!({"AddressKeyID": k.id, "KeyPacket": b64(&pkesk), "Signature": sig}))
+        })
+        .collect()
 }
 
 /// Whether a key needs the legacy key-format upgrade (`Version` < 3,

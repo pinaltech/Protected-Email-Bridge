@@ -1,7 +1,8 @@
 //! Core change-log collections for account entities (§17.27): a
 //! [`Subscriber`] of the core event source that keeps the organisation,
 //! members, domains, SSO configurations, groups, invitations, delegated
-//! accesses, devices, payment state and entitlements current.
+//! accesses, devices, payment state, entitlements and pending sign-in
+//! approvals current.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -26,7 +27,7 @@ pub enum Fetch {
 }
 
 /// A collection of §17.27: (event field, local model name, fetch rule).
-pub const COLLECTIONS: [(&str, &str, Fetch); 17] = [
+pub const COLLECTIONS: [(&str, &str, Fetch); 18] = [
     ("Organizations", "organization", Fetch::Model { path: "/core/v4/organizations" }),
     ("OrganizationSettings", "organization_settings", Fetch::Model { path: "/core/v4/organizations/settings" }),
     ("Members", "members", Fetch::Object { path: "/core/v4/members/{ID}", field: "Member" }),
@@ -44,6 +45,8 @@ pub const COLLECTIONS: [(&str, &str, Fetch); 17] = [
     ("PaymentsMethods", "payment_methods", Fetch::Object { path: "/payments/v5/methods/{ID}", field: "PaymentMethod" }),
     ("Invoices", "invoices", Fetch::Model { path: "/payments/v5/invoices" }),
     ("OrganizationEntitlements", "entitlements", Fetch::Model { path: "/core/v5/entitlements" }),
+    // Any entry means "re-fetch the pending sign-in approvals" (§17.28.3).
+    ("SessionVerification", "session_verifications", Fetch::Model { path: "/account/v1/session-verifications" }),
 ];
 
 /// `MemberEntitlements` re-fetches the same model as

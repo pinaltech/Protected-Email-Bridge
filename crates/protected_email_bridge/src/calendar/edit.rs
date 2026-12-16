@@ -1447,7 +1447,7 @@ impl CalendarClient {
                     &e.vevent,
                     occ.local,
                     &self.mcfg().ical_prodid,
-                    ring.first()?,
+                    ring.signing_key()?,
                 )?;
                 api::attendee_delete_single_edit(self.api(), &cal, &e.event.id, &part).await?;
             } else {
@@ -1516,7 +1516,7 @@ impl CalendarClient {
                 w.cancelled_occurrence_content = vec![Part {
                     kind: part_type::SIGNED,
                     signature: Some(crate::crypto::armor_signature(
-                        &ring.first()?.sign_detached(text.as_bytes())?,
+                        &ring.signing_key()?.sign_detached(text.as_bytes())?,
                     )?),
                     data: text,
                     author: String::new(),

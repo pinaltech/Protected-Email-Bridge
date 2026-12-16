@@ -38,11 +38,14 @@ pub mod label_id {
     pub const CATEGORY_PRIMARY: &str = "24";
     pub const CATEGORY_NEWSLETTERS: &str = "25";
     pub const CATEGORY_TRANSACTIONS: &str = "26";
+    /// Messages held under organisation retention policies: unmodifiable,
+    /// excluded from all other folders.
+    pub const SOFT_DELETED: &str = "40";
 
     /// Every system label ID.
     pub const SYSTEM: &[&str] = &[
         "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "12", "13", "14", "15", "16", "17",
-        "20", "21", "22", "23", "24", "25", "26",
+        "20", "21", "22", "23", "24", "25", "26", "40",
     ];
     /// System exclusive locations (plus every label of type 3).
     pub const EXCLUSIVE: &[&str] = &["0", "3", "4", "6", "7", "8", "9", "12", "16"];
@@ -52,14 +55,20 @@ pub mod label_id {
     pub const NON_REMOVABLE: &[&str] = &[
         "1", "2", "5", "13", "20", "21", "22", "23", "24", "25", "26",
     ];
-    /// Categories (mutually exclusive).
+    /// Categories (mutually exclusive); 23 is deprecated.
     pub const CATEGORIES: &[&str] = &["20", "21", "22", "23", "24", "25", "26"];
+    /// The six active categories: the only move targets that recategorise
+    /// and the only labels that accept the seen marker.
+    pub const ACTIVE_CATEGORIES: &[&str] = &["20", "21", "22", "24", "25", "26"];
 
     pub fn is_system(id: &str) -> bool {
         SYSTEM.contains(&id)
     }
     pub fn is_category(id: &str) -> bool {
         CATEGORIES.contains(&id)
+    }
+    pub fn is_active_category(id: &str) -> bool {
+        ACTIVE_CATEGORIES.contains(&id)
     }
 }
 
@@ -234,13 +243,35 @@ pub struct Conversation {
     pub attachment_info: Map<String, Value>,
     #[serde(default, deserialize_with = "null_default")]
     pub attachments_metadata: Vec<AttachmentMetadata>,
-    /// Only in filtered listings (§16.7.6).
+    /// Contextual values of filtered listings (§16.7.6); absent on
+    /// single-conversation retrieval.
     #[serde(
         default,
         deserialize_with = "flex_opt_i64",
         skip_serializing_if = "Option::is_none"
     )]
     pub context_time: Option<i64>,
+    #[serde(default, deserialize_with = "flex_opt_i64", skip_serializing_if = "Option::is_none")]
+    pub context_num_unread: Option<i64>,
+    #[serde(default, deserialize_with = "flex_opt_i64", skip_serializing_if = "Option::is_none")]
+    pub context_num_messages: Option<i64>,
+    #[serde(default, deserialize_with = "flex_opt_i64", skip_serializing_if = "Option::is_none")]
+    pub context_num_attachments: Option<i64>,
+    #[serde(default, deserialize_with = "flex_opt_i64", skip_serializing_if = "Option::is_none")]
+    pub context_expiration_time: Option<i64>,
+    /// The latest message's time.
+    #[serde(default, deserialize_with = "flex_opt_i64", skip_serializing_if = "Option::is_none")]
+    pub time: Option<i64>,
+    /// The active category label.
+    #[serde(rename = "CategoryID", default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    /// Expiring under an organisation retention rule.
+    #[serde(default, deserialize_with = "flex_bool", skip_serializing_if = "std::ops::Not::not")]
+    pub expiring_by_retention: bool,
+    /// Classified as a third-party registration (sign-up, verification,
+    /// one-time code).
+    #[serde(default, deserialize_with = "flex_bool", skip_serializing_if = "std::ops::Not::not")]
+    pub is_third_party_registration: bool,
 }
 
 impl Conversation {
@@ -290,7 +321,11 @@ pub mod message_flag {
     pub const AUTO_FORWARDEE: u64 = 1 << 35;
     pub const PASSWORD_REPLY: u64 = 1 << 36;
     pub const DISPLAY_SNOOZE_REMINDER: u64 = 1 << 37;
-    /// Bit 21 MUST be ignored by this profile.
+    /// Scheduled to expire under an organisation retention policy.
+    pub const EXPIRING_BY_RETENTION: u64 = 1 << 38;
+    pub const THIRD_PARTY_REGISTRATION: u64 = 1 << 40;
+    /// Bit 21 MUST be ignored by this profile (web clients read it as
+    /// "unsubscribable", the Gateway as "alias").
     pub const IGNORED: u64 = 1 << 21;
 }
 
@@ -466,8 +501,17 @@ pub struct Message {
     pub password_hint: Option<String>,
     #[serde(default, deserialize_with = "flex_bool", skip_serializing_if = "std::ops::Not::not")]
     pub right_to_left: bool,
-    #[serde(rename = "EORecipient", default, skip_serializing_if = "Option::is_none")]
-    pub eo_recipient: Option<String>,
+    #[serde(rename = "EORecipient", default, deserialize_with = "eo_recipient", skip_serializing_if = "Option::is_none")]
+    pub eo_recipient: Option<Recipient>,
+}
+
+/// `EORecipient`: a Recipient object; older servers sent the address.
+fn eo_recipient<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Recipient>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(a) if !a.is_empty() => Some(Recipient::new("", &a)),
+        v @ Value::Object(_) => serde_json::from_value(v).ok(),
+        _ => None,
+    })
 }
 
 impl Message {

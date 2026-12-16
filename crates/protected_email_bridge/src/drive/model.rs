@@ -1095,6 +1095,7 @@ pub struct Invitation {
     pub key_packet_signature: String,
     #[serde(deserialize_with = "flex_i64")]
     pub create_time: i64,
+    /// No longer served; 0 when absent.
     #[serde(deserialize_with = "flex_i64")]
     pub state: i64,
 }

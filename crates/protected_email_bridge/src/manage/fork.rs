@@ -12,7 +12,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::session::{
-    AAD_FORK, BlobVersion, SessionSecret, decrypt_blob, encrypt_blob, exchange_for_cookies,
+    AAD_FORK, AuthOptions, BlobVersion, SessionSecret, decrypt_blob, encrypt_blob, exchange_for_cookies,
     path_segment, revoke_child_session,
 };
 use crate::api::client::Request;
@@ -386,8 +386,24 @@ pub async fn pull(
     fork_secret: Option<&ForkSecret>,
     with_session: bool,
 ) -> Result<Option<PulledFork>> {
+    pull_with(api, selector, child_app_version, fork_secret, with_session, AuthOptions::default()).await
+}
+
+/// [`pull`] with auth options: an ephemeral pull adds `?Ephemeral=1`
+/// (§17.19.12), for a child that only hands the session on.
+pub async fn pull_with(
+    api: &ApiClient,
+    selector: &str,
+    child_app_version: &str,
+    fork_secret: Option<&ForkSecret>,
+    with_session: bool,
+    opts: AuthOptions,
+) -> Result<Option<PulledFork>> {
     let mut req = Request::get(format!("/auth/v4/sessions/forks/{}", path_segment(selector)))
         .app_version(child_app_version);
+    if opts.ephemeral {
+        req = req.query("Ephemeral", 1);
+    }
     if !with_session {
         req = req.unauthenticated();
     }

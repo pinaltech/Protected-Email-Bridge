@@ -481,7 +481,9 @@ impl ImapBackend {
         if expunge_source {
             let msgs = self.msg_ids(src, &res.src_uids);
             let ids: Vec<String> = msgs.iter().map(|(_, id)| id.clone()).collect();
-            self.ctx.client.unlabel_messages(src, &ids).await?;
+            if self.unlabels(src_kind) {
+                self.ctx.client.unlabel_messages(src, &ids).await?;
+            }
             expunged = self.write(|s| {
                 msgs.iter()
                     .filter_map(|(_, id)| {
@@ -494,6 +496,13 @@ impl ImapBackend {
             });
         }
         Ok((res, expunged))
+    }
+
+    /// Whether removing messages from a mailbox of `kind` sends an unlabel:
+    /// always, except for folders and system mailboxes when exclusive-folder
+    /// moves are handled by the Service.
+    fn unlabels(&self, kind: Option<i64>) -> bool {
+        !self.ctx.settings.exclusive_folder_moves || kind == Some(label_type::LABEL)
     }
 
     // ---- EXPUNGE (§11.10.3) -----------------------------------------------------
@@ -522,7 +531,9 @@ impl ImapBackend {
         }
         if mailbox != RECOVERY_ID {
             let ids: Vec<String> = msgs.iter().map(|(_, id)| id.clone()).collect();
-            self.ctx.client.unlabel_messages(mailbox, &ids).await?;
+            if self.unlabels(self.label_kind(mailbox)) {
+                self.ctx.client.unlabel_messages(mailbox, &ids).await?;
+            }
             if mailbox == label_id::TRASH || mailbox == label_id::DRAFTS {
                 self.permanently_delete_orphans(mailbox, &ids).await?;
             }

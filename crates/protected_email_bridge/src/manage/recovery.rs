@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 use super::keys::{AddressKey, build_skl, generate_address_key};
 use super::scopes::{Manager, srp_fields};
+use super::session::AuthOptions;
 use crate::api::ApiClient;
 use crate::api::SessionTokens;
 use crate::api::auth::AuthResponse;
@@ -123,6 +124,20 @@ pub struct ResetContext {
     pub two_factor: Value,
     #[serde(default)]
     pub delegated_accesses: Value,
+    /// The recovery methods still usable now that the code is verified:
+    /// `email`, `sms`, `login`, `mnemonic`, `admin`. Optional.
+    #[serde(default)]
+    pub methods: Option<Vec<String>>,
+}
+
+impl ResetContext {
+    /// An organisation administrator with
+    /// `account.user.approve_password_reset` can restore access for this
+    /// managed account; the client SHOULD offer that before a key-replacing
+    /// reset (§17.5.2).
+    pub fn admin_can_restore(&self) -> bool {
+        self.methods.as_ref().is_some_and(|m| m.iter().any(|x| x == "admin"))
+    }
 }
 
 /// Step 2: `GET /core/v4/reset/{Username}/{Code}`. HTTP 422 with code 2001
@@ -144,7 +159,7 @@ pub async fn reset_context(api: &ApiClient, username: &str, code: &str) -> Resul
 /// key with a token and signed key list for every address, and an SRP
 /// verifier for the new password; `POST /core/v4/keys/reset` consumes the
 /// code. Returns the new salted key passphrase. Data encrypted to the old
-/// keys stays unreadable until they are reactivated (§20 item 33).
+/// keys stays unreadable until they are reactivated (§22 item 33).
 pub async fn reset_password(
     api: &ApiClient,
     username: &str,
@@ -341,7 +356,9 @@ pub(crate) fn phrase_body(
 /// (P) `PUT /core/v4/settings/mnemonic`: register the phrase with every
 /// unlocked user key protected by the phrase key passphrase and an SRP
 /// verifier for *P*. With `reactivate`, `PUT
-/// /core/v4/settings/mnemonic/reactivate` replaces an outdated copy.
+/// /core/v4/settings/mnemonic/reactivate` replaces an outdated copy (for
+/// example after a v6 user key was added, §17.6.1). Both keep the
+/// `password` scope.
 pub async fn set_recovery_phrase(
     m: &Manager,
     phrase: &RecoveryPhrase,
@@ -350,10 +367,10 @@ pub async fn set_recovery_phrase(
 ) -> Result<()> {
     let auth = serde_json::to_value(srp_auth_for(&m.api, phrase.secret().as_bytes()).await?)?;
     let mut body = phrase_body(phrase, user_keys, auth)?;
+    body["PersistPasswordScope"] = json!(true);
     let path = if reactivate {
         "/core/v4/settings/mnemonic/reactivate"
     } else {
-        body["PersistPasswordScope"] = json!(true);
         "/core/v4/settings/mnemonic"
     };
     m.send_unit(Request::put(path).json(body)).await
@@ -416,6 +433,7 @@ async fn phrase_srp(
     phrase: &RecoveryPhrase,
     path: &str,
     persistent: bool,
+    opts: AuthOptions,
 ) -> Result<AuthResponse> {
     // Anonymous for the sign-in; on the existing session for the
     // re-authentication (where `Username` may also be omitted).
@@ -427,6 +445,7 @@ async fn phrase_srp(
     let (mut fields, m2) = srp_fields(api, &info, username, phrase.secret().as_bytes())?;
     fields.insert("Username".into(), json!(username));
     fields.insert("PersistentCookies".into(), json!(u8::from(persistent)));
+    opts.apply(&mut fields);
     let mut req = Request::post(path).json(Value::Object(fields));
     if path == "/auth/v4/mnemonic" {
         req = req.unauthenticated();
@@ -453,12 +472,26 @@ pub async fn sign_in_with_phrase(
     persistent_cookies: bool,
     new_password: &[u8],
 ) -> Result<PhraseSignIn> {
+    sign_in_with_phrase_with(api, username, phrase, persistent_cookies, new_password, AuthOptions::default()).await
+}
+
+/// [`sign_in_with_phrase`] with auth options, for example an ephemeral
+/// hand-off session (§17.19.12).
+pub async fn sign_in_with_phrase_with(
+    api: &ApiClient,
+    username: &str,
+    phrase: &RecoveryPhrase,
+    persistent_cookies: bool,
+    new_password: &[u8],
+    opts: AuthOptions,
+) -> Result<PhraseSignIn> {
     let auth = phrase_srp(
         api,
         username,
         phrase,
         "/auth/v4/mnemonic",
         persistent_cookies,
+        opts,
     )
     .await?;
     api.set_tokens(SessionTokens {
@@ -515,6 +548,7 @@ pub async fn reauth_with_phrase(
         phrase,
         "/auth/v4/mnemonic/reauth",
         persistent_cookies,
+        AuthOptions::default(),
     )
     .await
     .map(|_| ())

@@ -195,6 +195,9 @@ pub mod label_id {
     pub const OUTBOX: &str = "9";
     pub const STARRED: &str = "10";
     pub const ALL_SCHEDULED: &str = "12";
+    /// Messages held under organisation retention policies: unmodifiable,
+    /// never a Mailbox.
+    pub const SOFT_DELETED: &str = "40";
 
     /// System labels exposed over IMAP.
     pub const EXPOSED_SYSTEM: &[&str] = &[

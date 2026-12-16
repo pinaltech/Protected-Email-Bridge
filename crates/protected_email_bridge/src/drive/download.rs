@@ -236,9 +236,53 @@ impl DriveClient {
         Ok((buf, r))
     }
 
-    /// Download and decrypt thumbnails (§20.13.6): `(link, thumbnail IDs)`
-    /// pairs of one volume, ≤ 30 IDs per request. Per-ID failures are
-    /// skipped; a failed download is retried once.
+    /// Download and decrypt the thumbnails of type `kind` of revisions
+    /// (§20.13.6): `(link, revision ID)` pairs of one volume, normally each
+    /// file's active revision, ≤ 150 revisions per request. Revisions
+    /// without such a thumbnail (code 2501) and other per-revision failures
+    /// are skipped; a failed download is retried once. Returns `(revision
+    /// ID, thumbnail)` pairs.
+    pub async fn revision_thumbnails(
+        &self,
+        vol: &str,
+        wanted: &[(String, String)],
+        kind: i64,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for chunk in wanted.chunks(limits::REVISION_THUMBNAIL_BATCH) {
+            let mut ids: Vec<String> = chunk.iter().map(|(_, r)| r.clone()).collect();
+            ids.sort();
+            ids.dedup();
+            let urls = self.api.revision_thumbnails(vol, &ids, kind).await?;
+            let jobs = urls.thumbnails.iter().filter_map(|u| {
+                let (link, _) = chunk.iter().find(|(_, r)| *r == u.revision_id)?;
+                Some(async move {
+                    let n = self.node(vol, link).await?;
+                    let ck = n
+                        .keys()?
+                        .content_key
+                        .clone()
+                        .ok_or_else(|| Error::Crypto("the content key is unavailable".into()))?;
+                    let data = match self.api.transport.storage_get(&u.bare_url, &u.token).await {
+                        Ok(d) => d,
+                        Err(_) => self.api.transport.storage_get(&u.bare_url, &u.token).await?,
+                    };
+                    Ok::<_, Error>((u.revision_id.clone(), crypt::decrypt_content(&ck, &data)?))
+                })
+            });
+            let results: Vec<Result<(String, Vec<u8>)>> = futures::stream::iter(jobs)
+                .buffer_unordered(limits::THUMBNAIL_DOWNLOADS)
+                .collect()
+                .await;
+            out.extend(results.into_iter().flatten());
+        }
+        Ok(out)
+    }
+
+    /// Deprecated form of [`DriveClient::revision_thumbnails`] addressed by
+    /// thumbnail ID: `(link, thumbnail IDs)` pairs of one volume, ≤ 30 IDs
+    /// per request. Per-ID failures are skipped; a failed download is
+    /// retried once.
     pub async fn thumbnails(
         &self,
         vol: &str,
@@ -280,17 +324,18 @@ impl DriveClient {
     /// The thumbnail of `type` of a file's active revision.
     pub async fn thumbnail(&self, vol: &str, link: &str, kind: i64) -> Result<Vec<u8>> {
         let n = self.node(vol, link).await?;
-        let t = n
+        let rev = n
             .details
             .active_revision()
-            .and_then(|r| r.thumbnails.iter().find(|t| t.kind == kind))
-            .ok_or_else(|| Error::NotFound(format!("thumbnail type {kind}")))?;
-        self.thumbnails(vol, &[(link.to_string(), t.thumbnail_id.clone())])
+            .map(|r| r.revision_id.clone())
+            .filter(|r| !r.is_empty())
+            .ok_or_else(|| Error::NotFound("active revision".into()))?;
+        self.revision_thumbnails(vol, &[(link.to_string(), rev)], kind)
             .await?
             .into_iter()
             .next()
             .map(|(_, d)| d)
-            .ok_or_else(|| Error::NotFound("thumbnail".into()))
+            .ok_or_else(|| Error::NotFound(format!("thumbnail type {kind}")))
     }
 
     /// The malware check of §20.13.7 for lower-case hex SHA-1 digests:

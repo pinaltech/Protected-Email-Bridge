@@ -172,12 +172,23 @@ pub async fn add_user_key(
     armored_private_key: &str,
     primary: bool,
 ) -> Result<String> {
-    let v = get_json(
-        api,
-        Request::post("/core/v4/keys/user")
-            .json(json!({"PrivateKey": armored_private_key, "Primary": u8::from(primary)})),
-    )
-    .await?;
+    add_user_key_with(api, armored_private_key, primary, false).await
+}
+
+/// [`add_user_key`]; `persist_password_scope` keeps the `password` scope
+/// for a follow-up call that needs it (§16.4.15), such as re-encrypting
+/// the recovery phrase.
+pub async fn add_user_key_with(
+    api: &ApiClient,
+    armored_private_key: &str,
+    primary: bool,
+    persist_password_scope: bool,
+) -> Result<String> {
+    let mut body = json!({"PrivateKey": armored_private_key, "Primary": u8::from(primary)});
+    if persist_password_scope {
+        body["PersistPasswordScope"] = json!(true);
+    }
+    let v = get_json(api, Request::post("/core/v4/keys/user").json(body)).await?;
     Ok(v.get("KeyID")
         .and_then(Value::as_str)
         .unwrap_or_default()

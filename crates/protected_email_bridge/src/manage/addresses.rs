@@ -52,6 +52,11 @@ pub struct NewAddress {
     pub display_name: Option<String>,
     pub signature: Option<String>,
     pub member_id: Option<String>,
+    /// `UpdateSsoLogin` (administrators, for another single-sign-on member
+    /// of an organisation without directory provisioning): instead of
+    /// adding an address, change that member's SSO email (login name,
+    /// identity-provider name identifier and address) to `local@domain`.
+    pub update_sso_login: bool,
 }
 
 /// `POST /core/v4/addresses`. The caller then creates a key
@@ -68,6 +73,9 @@ pub async fn create(api: &ApiClient, a: &NewAddress) -> Result<Address> {
     }
     if let Some(m) = &a.member_id {
         body.insert("MemberID".into(), json!(m));
+    }
+    if a.update_sso_login {
+        body.insert("UpdateSsoLogin".into(), json!(true));
     }
     let v = get_json(
         api,
@@ -161,23 +169,53 @@ pub async fn rename_external(
     .map(|_| ())
 }
 
-/// `PUT /core/v4/addresses/{id}/type` with the list of the active keys.
+/// `PUT /core/v4/addresses/{id}/type`: converts between custom-domain (3)
+/// and external (5) addresses. For an address with keys, the signed key
+/// list of `active` is recomputed with the flags of the new type
+/// ([`flags_for_type`]) and published after success; an address without
+/// keys (`HasKeys` = 0) is converted without one.
 pub async fn set_type(
     km: &KeyManager,
     address: &Address,
     kind: i64,
     active: &[super::keys::AddressKey],
 ) -> Result<()> {
-    let skl = super::keys::build_skl(active, &km.m.cfg.sig_context_notation)?;
+    let skl = if address.has_keys || !active.is_empty() {
+        let mut keys: Vec<super::keys::AddressKey> = active.iter().map(super::keys::AddressKey::duplicate).collect();
+        for k in &mut keys {
+            k.flags = flags_for_type(k.flags, kind);
+        }
+        super::keys::build_skl(&keys, &km.m.cfg.sig_context_notation)?
+    } else {
+        None
+    };
+    let mut body = json!({"Type": kind});
+    if let Some(l) = &skl {
+        body["SignedKeyList"] = serde_json::to_value(l)?;
+    }
     km.m.send_unit(
-        Request::put(crate::util::api_path!("/core/v4/addresses/{}/type", address.id))
-            .json(json!({"Type": kind, "SignedKeyList": skl})),
+        Request::put(crate::util::api_path!("/core/v4/addresses/{}/type", address.id)).json(body),
     )
     .await?;
+    if skl.is_none() {
+        return Ok(());
+    }
     if let Some(h) = &km.hook {
         h.published(&address.id, &address.email, skl.as_ref());
     }
     Ok(())
+}
+
+/// Key flags after converting an address to `kind` (§17.8, §D.5): an
+/// external address (5) gets flags 4 and 8 (not for mail encryption,
+/// signatures not expected); a custom-domain address (3) has them cleared.
+pub fn flags_for_type(flags: i64, kind: i64) -> i64 {
+    use super::keys::key_flags::{NO_ENCRYPT, NO_SIGNATURES_EXPECTED};
+    match kind {
+        crate::api::types::address_type::EXTERNAL => flags | NO_ENCRYPT | NO_SIGNATURES_EXPECTED,
+        crate::api::types::address_type::CUSTOM => flags & !(NO_ENCRYPT | NO_SIGNATURES_EXPECTED),
+        _ => flags,
+    }
 }
 
 /// One answer of the canonical-address endpoint.

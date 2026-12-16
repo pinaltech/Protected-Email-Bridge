@@ -373,7 +373,7 @@ impl CalendarClient {
         let blob = crypt::encrypt(
             &split,
             &keys.primary_public()?,
-            ring.first()?,
+            ring.signing_key()?,
             o.mode,
             o.attendee_move,
         )?;

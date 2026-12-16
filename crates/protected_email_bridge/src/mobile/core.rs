@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use super::events::{ChangeRef, FetchCache};
 use super::session::MobileSession;
-use super::wire::{extra_flag, flex_bool, flex_i64, null_string};
+use super::wire::{extra_flag, flex_bool, flex_i64, flex_opt_i64, null_string};
 use super::{field, get_json, is_not_found};
 use crate::api::ApiClient;
 use crate::api::client::Request;
@@ -348,6 +348,24 @@ pub struct TwoFactorSetting {
     pub expiration_time: i64,
     #[serde(default, deserialize_with = "null_default")]
     pub registered_keys: Vec<RegisteredKey>,
+    /// The number of security keys the account may register (§17.4.4).
+    #[serde(default, deserialize_with = "flex_opt_i64")]
+    pub max_registered_keys: Option<i64>,
+}
+
+impl TwoFactorSetting {
+    /// Whether another security key may be registered: not beyond
+    /// `MaxRegisteredKeys` (§17.4.4). Without the field, no limit is known.
+    pub fn may_register_key(&self) -> bool {
+        self.max_registered_keys
+            .is_none_or(|m| (self.registered_keys.len() as i64) < m)
+    }
+
+    /// More than four keys are registered: each is another way into the
+    /// account, so the client SHOULD warn (§17.4.4).
+    pub fn warn_many_keys(&self) -> bool {
+        self.registered_keys.len() > 4
+    }
 }
 
 /// `HighSecurity` user setting.
