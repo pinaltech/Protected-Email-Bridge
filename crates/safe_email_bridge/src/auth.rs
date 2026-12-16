@@ -244,8 +244,12 @@ impl PendingSession {
     /// group key, reads rollouts and, after a bcrypt login, migrates to Argon2id (§8.8).
     pub async fn finish(self, password: Option<&str>) -> Result<Session> {
         let session = Session::initialise(self.rest, &self.user_id, self.passphrase_key, self.access_key).await?;
-        if let Login::External { salt, .. } = &self.login {
-            session.check_external_salt(salt)?;
+        if let Login::External { salt, .. } = &self.login
+            && let Err(e) = session.check_external_salt(salt)
+        {
+            // An outdated link: the session made for it is ended, not left open.
+            let _ = session.logout(None).await;
+            return Err(e);
         }
         if self.kdf == KdfType::Bcrypt
             && let (Some(pw), Login::Internal { .. }) = (password, &self.login)
@@ -592,6 +596,39 @@ mod tests {
         stub.on(Method::Get, "/rest/sys/user/U", move |_| HttpResponse::new(200, serde_json::to_vec(&user).unwrap()));
         stub.on(Method::Get, "/rest/sys/rolloutservice", |_| HttpResponse::new(200, r#"{"2608":"0","2609":[{"2605":"r","2606":"5"}]}"#));
         ugk
+    }
+
+    /// An external mailbox whose password changed since the link was made:
+    /// refused (471), and the session made for the attempt is ended.
+    #[tokio::test]
+    async fn outdated_external_links_end_their_session() {
+        let stub = StubHttp::new();
+        let link = ExternalLink { user_id: "EXTUSER00000".into(), salt: SALT.to_vec(), kdf: KdfType::Argon2id };
+        let pk = passphrase_key(link.kdf, "pw", &link.salt).unwrap();
+        let av = auth_verifier(&pk);
+        let ugk = AesKey::generate();
+        // The mailbox's current salt is another one.
+        let user = json!({"86": "EXTUSER00000", "91": b64(Sha256::digest(av)), "2132": "1",
+            "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [],
+            "98": [{"79": "e", "80": b64(Sha256::digest([6u8; 16]))}]});
+        let token = b64url([7u8; 20]);
+        stub.on(Method::Post, "/rest/sys/sessionservice", move |_| {
+            HttpResponse::new(200, serde_json::to_vec(&json!({"1220": "0", "1221": token, "1222": [], "1223": ["EXTUSER00000"]})).unwrap())
+        });
+        stub.on(Method::Get, "/rest/sys/user/EXTUSER00000", move |_| HttpResponse::new(200, serde_json::to_vec(&user).unwrap()));
+        stub.on(Method::Get, "/rest/sys/rolloutservice", |_| HttpResponse::new(200, r#"{"2608":"0","2609":[]}"#));
+        let deleted = Arc::new(Mutex::new(0));
+        let d2 = deleted.clone();
+        stub.on_prefix(Method::Delete, "/rest/sys/session/", move |_| {
+            *d2.lock().unwrap() += 1;
+            HttpResponse::new(200, "")
+        });
+        let rest = rest(&stub);
+        let pending = login_external(rest.clone(), &link, "pw", "c", false).await.unwrap();
+        let refused = pending.finish(None).await.err().unwrap();
+        assert_eq!(refused.status(), Some(471));
+        assert_eq!(*deleted.lock().unwrap(), 1, "the session is deleted");
+        assert!(rest.access_token().is_none());
     }
 
     #[tokio::test]

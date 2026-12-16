@@ -341,6 +341,14 @@ impl MailClient<'_> {
         if let Some(t) = options.send_at {
             b.set_number(1809, t);
         }
+        // The server's notification mail to external recipients names the sender in plaintext (§11.8).
+        if !keys_data.external.is_empty() {
+            let name = if mail.sender.name.trim().is_empty() { mail.sender.address.trim() } else { mail.sender.name.trim() };
+            if !name.is_empty() {
+                b.set_str(552, name);
+                params.set_str(1794, name);
+            }
+        }
         match &bucket_key {
             Some(bk) => {
                 let wrapped = wrap_key(bk, &sk);
@@ -457,7 +465,7 @@ mod tests {
         let draft = encrypt_instance(
             entities.models(),
             entities.models().require("tutanota", 97).unwrap(),
-            &Entity::new().with(99, json!(["ML", "DRAFT"])).with(105, "Secret").with(426, "1").with(587, "MG").with(102, b64(wrap_key(&mk, &sk))).with(1120, "0"),
+            &Entity::new().with(99, json!(["ML", "DRAFT"])).with(105, "Secret").with(426, "1").with(587, "MG").with(102, b64(wrap_key(&mk, &sk))).with(1120, "0").with(111, json!([{"93": "s", "94": "Alice", "95": "alice@example.org"}])),
             Some(&EncryptionKey::CbcSession(sk.clone())),
         )
         .unwrap();
@@ -496,5 +504,10 @@ mod tests {
         assert_eq!((body["553"].as_array().unwrap().len(), body["554"][0]["534"].as_str()), (1, Some("nobody@example.org")));
         assert!(body["1444"].is_null(), "an external recipient is not authenticated as internal sender");
         assert_eq!(body["1810"][0]["1798"][0]["599"], body["554"][0]["599"]);
+        assert_eq!((body["552"].as_str(), body["1810"][0]["1794"].as_str()), (Some("Alice"), Some("Alice")), "the notification names the sender");
+        // Internal recipients only: no plaintext sender name.
+        client.send_draft(&id, &details, &SendOptions::default()).await.unwrap();
+        let body = sent.lock().unwrap().clone();
+        assert!(body["552"].is_null() && body["1810"][0]["1794"].is_null());
     }
 }
