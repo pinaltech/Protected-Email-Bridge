@@ -1,7 +1,8 @@
 //! Drive (§15): files and folders (`files`, §15.1, §15.2) and public share
 //! links (§15.3): share keys, password protection, link format, creating,
 //! updating and deleting a share, opening one anonymously and downloading
-//! the shared file.
+//! the shared file. Links are written and read as Tuta's web app writes and
+//! reads them: each value form-encoded, base64url accepted.
 
 pub mod files;
 
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::crypto::kdf::{argon2id, drive_share_key, drive_share_salt};
-use crate::crypto::sym::{Legacy, encrypt_bytes, unwrap_key, wrap_key};
+use crate::crypto::sym::{Legacy, decrypt_bytes, encrypt_bytes, unwrap_key, wrap_key};
 use crate::crypto::{AesKey, random_array};
 use crate::encoding::{b64, b64_decode};
 use crate::entity::Entity;
@@ -61,17 +62,51 @@ pub fn create_share_secrets(file_group_key: &AesKey, file_session_key: &AesKey, 
     Ok(ShareSecrets { nonce, share_key, encrypted_file_session_key, password })
 }
 
-/// The link fragment: `shareKey=<B64(SHK)>`, or `shareKey=<B64(PWK(SHK))>&salt=<B64(SLT)>` with a password.
+/// What `application/x-www-form-urlencoded` leaves as it is (the URL
+/// standard's serializer, which Tuta's web app writes links with); a space,
+/// which base64 never holds, aside.
+const FORM: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'*').remove(b'-').remove(b'.').remove(b'_');
+
+fn form(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, FORM).to_string()
+}
+
+/// A link's value read back: percent-decoded, and base64url made base64 (as
+/// Tuta's web app reads them). A `+` stays one: base64 has no spaces.
+fn link_value(value: &str) -> Result<String> {
+    let decoded = percent_encoding::percent_decode_str(value).decode_utf8().map_err(|_| Error::malformed("share link value is not UTF-8"))?;
+    Ok(decoded.chars().map(|c| match c {
+        '-' => '+',
+        '_' => '/',
+        c => c,
+    }).collect())
+}
+
+/// Bytes from a link's base64 or base64url value, padded where it was left
+/// off (as Tuta's web app pads them).
+fn link_bytes(value: &str) -> Result<Vec<u8>> {
+    let mut text = link_value(value)?;
+    if matches!(text.len() % 4, 2 | 3) {
+        while text.len() % 4 != 0 {
+            text.push('=');
+        }
+    }
+    b64_decode(text)
+}
+
+/// The link fragment: `shareKey=<B64(SHK)>`, or `shareKey=<B64(PWK(SHK))>&salt=<B64(SLT)>` with a password,
+/// each value form-encoded.
 pub fn share_fragment(secrets: &ShareSecrets) -> String {
     match &secrets.password {
-        None => format!("shareKey={}", b64(secrets.share_key.as_bytes())),
-        Some(p) => format!("shareKey={}&salt={}", b64(wrap_key(&p.password_key, &secrets.share_key)), b64(p.salt)),
+        None => format!("shareKey={}", form(&b64(secrets.share_key.as_bytes()))),
+        Some(p) => format!("shareKey={}&salt={}", form(&b64(wrap_key(&p.password_key, &secrets.share_key))), form(&b64(p.salt))),
     }
 }
 
-/// `<base>/<share-id>?fileShareAccessToken=<token>#<fragment>` (§15.3).
+/// `<base>/<share-id>?fileShareAccessToken=<token>#<fragment>` (§15.3), the
+/// share ID and token form-encoded.
 pub fn share_link(base: &str, share_id: &str, access_token: &str, fragment: &str) -> String {
-    format!("{}/{share_id}?fileShareAccessToken={access_token}#{fragment}", base.trim_end_matches('/'))
+    format!("{}/{}?fileShareAccessToken={}#{fragment}", base.trim_end_matches('/'), form(share_id), form(access_token))
 }
 
 /// A parsed share link.
@@ -91,16 +126,17 @@ impl ShareLink {
         let access_token = query
             .split('&')
             .find_map(|p| p.strip_prefix("fileShareAccessToken="))
-            .ok_or_else(|| Error::malformed("share link without access token"))?
-            .to_string();
-        let share_id = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string();
+            .ok_or_else(|| Error::malformed("share link without access token"))?;
+        let access_token = link_value(access_token)?;
+        let share_id = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+        let share_id = percent_encoding::percent_decode_str(share_id).decode_utf8().map_err(|_| Error::malformed("share link ID is not UTF-8"))?.into_owned();
         let mut share_key = None;
         let mut salt = None;
         for p in fragment.split('&') {
             if let Some(v) = p.strip_prefix("shareKey=") {
-                share_key = Some(b64_decode(v)?);
+                share_key = Some(link_bytes(v)?);
             } else if let Some(v) = p.strip_prefix("salt=") {
-                salt = Some(b64_decode(v)?);
+                salt = Some(link_bytes(v)?);
             }
         }
         Ok(ShareLink { share_id, access_token, share_key: share_key.ok_or_else(|| Error::malformed("share link without share key"))?, salt })
@@ -171,6 +207,24 @@ pub fn share_secrets_of(share: &Entity, file_group_key: &AesKey, password: Optio
         None => None,
     };
     Ok(ShareSecrets { nonce, share_key, encrypted_file_session_key: share.bytes(163)?.unwrap_or_default(), password })
+}
+
+/// A share's link as its owner reads it back (§15.3, as Tuta's apps manage a
+/// share): the share key re-derived from the share record (drive#153), and
+/// for a protected share its password, decrypted from the owner-encrypted
+/// copy with the file group key of the recorded version. Returns the link
+/// and that password.
+pub fn owner_share_link(base: &str, share: &Entity, share_id: &str, file_group_key: &AesKey) -> Result<(String, Option<zeroize::Zeroizing<String>>)> {
+    let password = match share.bytes(164)?.filter(|b| !b.is_empty()) {
+        Some(encrypted) => {
+            let plain = zeroize::Zeroizing::new(decrypt_bytes(file_group_key, &encrypted, Legacy::Reject)?);
+            Some(zeroize::Zeroizing::new(String::from_utf8(plain.to_vec()).map_err(|_| Error::malformed("share password is not UTF-8"))?))
+        }
+        None => None,
+    };
+    let secrets = share_secrets_of(share, file_group_key, password.as_deref().map(String::as_str))?;
+    let token = share.str(160).ok_or_else(|| Error::malformed("share without access token"))?;
+    Ok((share_link(base, share_id, token, &share_fragment(&secrets)), password))
 }
 
 /// Updates a share (`PUT /rest/drive/drivefileshareservice`, §15.3): a new
@@ -251,5 +305,57 @@ mod tests {
         assert_eq!(shk, s.share_key);
         assert_eq!(verifier.unwrap(), b64(p.verifier));
         assert!(link.share_key(Some("wrong")).is_err());
+    }
+
+    /// Links read in Tuta's web app, which reads each value form-decoded, so a
+    /// raw `+` would become a space.
+    #[test]
+    fn links_are_form_encoded_as_tutas_web_app_reads_them() {
+        let fgk = AesKey::generate();
+        for _ in 0..64 {
+            let s = create_share_secrets(&fgk, &AesKey::generate(), None).unwrap();
+            let url = share_link("https://app.tuta.com/drivefile", "Sh-1_x", "a+b/c==", &share_fragment(&s));
+            let (_, fragment) = url.split_once('#').unwrap();
+            assert!(!fragment.contains(['+', '/']) && fragment.matches('=').count() == 1, "{fragment}");
+            assert!(url.contains("?fileShareAccessToken=a%2Bb%2Fc%3D%3D#"), "{url}");
+            let link = ShareLink::parse(&url).unwrap();
+            assert_eq!((link.share_id.as_str(), link.access_token.as_str()), ("Sh-1_x", "a+b/c=="));
+            assert_eq!(link.share_key(None).unwrap().0, s.share_key);
+        }
+        // Base64url and raw base64 (links made before this) are read too.
+        let s = create_share_secrets(&fgk, &AesKey::generate(), None).unwrap();
+        let key = b64(s.share_key.as_bytes());
+        let url_safe = key.replace('+', "-").replace('/', "_").trim_end_matches('=').to_string();
+        for fragment in [format!("shareKey={key}"), format!("shareKey={url_safe}")] {
+            let link = ShareLink::parse(&format!("https://x/drivefile/S?fileShareAccessToken=YWJj#{fragment}")).unwrap();
+            assert_eq!(link.share_key(None).unwrap().0, s.share_key);
+            assert_eq!(link.access_token, "YWJj");
+        }
+    }
+
+    /// The owner reads a share's link back from its record: the same link, and
+    /// for a protected share its password.
+    #[test]
+    fn owners_read_their_links_back() {
+        let fgk = AesKey::generate();
+        let fsk = AesKey::generate();
+        for password in [None, Some("open sesame")] {
+            let s = create_share_secrets(&fgk, &fsk, password).unwrap();
+            let mut record = Entity::new();
+            record.set_str(160, "TOKEN").set_bytes(163, &s.encrypted_file_session_key).set_bytes(166, &s.nonce).set_number(165, 0);
+            if let Some(p) = &s.password {
+                record.set_bytes(164, &p.owner_encrypted_password).set_bytes(161, &p.verifier);
+            }
+            let (url, read) = owner_share_link("https://x/drivefile", &record, "S1", &fgk).unwrap();
+            assert_eq!(read.as_deref().map(String::as_str), password);
+            let link = ShareLink::parse(&url).unwrap();
+            let (shk, _) = link.share_key(password).unwrap();
+            assert_eq!(shk, s.share_key);
+            // Without a password the link is the one first made; with one, its
+            // wrapped key differs (a fresh IV) and opens the same way.
+            if password.is_none() {
+                assert_eq!(url, share_link("https://x/drivefile", "S1", "TOKEN", &share_fragment(&s)));
+            }
+        }
     }
 }

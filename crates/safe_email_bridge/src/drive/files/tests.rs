@@ -385,6 +385,13 @@ async fn folders_files_and_shares() {
     assert_eq!(download_share(rest.clone(), &link, &shared, &fsk).await.unwrap(), b"hello drive");
     assert!(stub.requests().iter().any(|r| r.query("driveFileShareAccessToken").as_deref() == Some("ACCESS") && r.query("blobAccessToken").as_deref() == Some("SHARETOKEN")));
 
+    let info = drive.share_info("https://share.test", &file_id).await.unwrap().unwrap();
+    assert_eq!(info.password.as_deref().map(String::as_str), Some("pw"));
+    assert_eq!(info.expires_ms, None);
+    let read_back = ShareLink::parse(&info.link).unwrap();
+    assert_eq!(read_back.share_key(Some("pw")).unwrap().0, secrets.share_key);
+    assert!(drive.share_info("https://share.test", &replaced).await.unwrap().is_none());
+
     let updated = drive.update_share(&share, Some("new"), Some(1_800_000_000_000)).await.unwrap();
     let put = server.call("PUT /rest/drive/drivefileshareservice");
     assert_eq!((put["183"].clone(), put["185"].as_str()), (json!(["SH"]), Some("1800000000000")));

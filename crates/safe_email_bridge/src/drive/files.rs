@@ -169,6 +169,16 @@ fn rename_data(item: &DriveItem, encrypted_name: Option<Vec<u8>>) -> Entity {
     e
 }
 
+/// A shared file's share as its owner sees it ([`DriveClient::share_info`]).
+pub struct ShareInfo {
+    pub share: Entity,
+    pub link: String,
+    /// The share's password, where it has one.
+    pub password: Option<zeroize::Zeroizing<String>>,
+    /// When the link ends, where it does.
+    pub expires_ms: Option<i64>,
+}
+
 /// Drive operations for a logged-in session.
 pub struct DriveClient<'a> {
     pub entities: &'a EntityClient,
@@ -518,6 +528,20 @@ impl<'a> DriveClient<'a> {
         let owner = share.owner_group(&model).ok_or_else(|| Error::malformed("share without owner group"))?;
         let fgk = self.entities.keys().group_key(&owner, share.unsigned(165).unwrap_or(0)).await?;
         super::update_share(self.entities.rest(), share, &fgk, password, expiration_ms).await
+    }
+
+    /// A shared file's link and its share (drive#153), read back by its owner
+    /// as [`owner_share_link`](super::owner_share_link) says; `None` when the
+    /// file isn't shared.
+    pub async fn share_info(&self, base: &str, file: &IdTuple) -> Result<Option<ShareInfo>> {
+        let Some(share) = self.share_of(file).await? else { return Ok(None) };
+        let model = self.model(153)?;
+        let owner = share.owner_group(&model).ok_or_else(|| Error::malformed("share without owner group"))?;
+        let fgk = self.entities.keys().group_key(&owner, share.unsigned(165).unwrap_or(0)).await?;
+        let id = share.element_id(&model).ok_or_else(|| Error::malformed("share without ID"))?;
+        let (link, password) = super::owner_share_link(base, &share, &id, &fgk)?;
+        let expires_ms = share.str(162).and_then(|t| t.parse().ok());
+        Ok(Some(ShareInfo { share, link, password, expires_ms }))
     }
 
     /// Deletes a file's share (§15.3).
