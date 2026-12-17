@@ -85,6 +85,23 @@ async fn sessions_factors_aliases_and_counters() {
     manager.delete_second_factor(&id).await.unwrap();
     assert!(manager.second_factors().await.unwrap().is_empty());
 
+    let mut point = vec![0x04];
+    point.extend([7u8; 64]);
+    assert!(manager.add_webauthn("key", &[], "tuta.com", &point).await.is_err());
+    assert!(manager.add_webauthn("key", &[1, 2], "tuta.com", &point[1..]).await.is_err());
+    assert!(manager.add_webauthn("key", &[1, 2], " ", &point).await.is_err());
+    let key = manager.add_webauthn("key", &[1, 2, 3], "tuta.com", &point).await.unwrap();
+    let listed = manager.second_factors().await.unwrap();
+    assert_eq!(
+        (listed[0].kind, listed[0].name.as_str(), listed[0].id.clone(), listed[0].key_handle.clone(), listed[0].app_id.as_deref()),
+        (Some(SecondFactorType::WebAuthn), "key", key.clone(), Some(vec![1, 2, 3]), Some("tuta.com"))
+    );
+    let stored = factors.lock().unwrap()[key.element_id.as_str()].clone();
+    let device = &stored["1177"][0];
+    assert_eq!((device["1165"].as_str(), device["1167"].as_str(), device["1168"].as_str()), (Some("tuta.com"), Some("-1"), Some("0")));
+    assert_eq!(b64_decode(device["1166"].as_str().unwrap()).unwrap(), point);
+    manager.delete_second_factor(&key).await.unwrap();
+
     assert_eq!(manager.alias_counts("MG").await.unwrap(), AliasCounts { free: 3, total: 5, used: 2, enabled: 2 });
     assert_eq!(last(&aliases_get)["2097"], json!(["MG"]));
     manager.add_alias("MG", " New@Example.org ").await.unwrap();

@@ -40,6 +40,19 @@ pub struct SecondFactorInfo {
     pub id: IdTuple,
     pub kind: Option<SecondFactorType>,
     pub name: String,
+    /// A security key's credential ID (sys#1162 [1164]).
+    pub key_handle: Option<Vec<u8>>,
+    /// The relying party ID (WebAuthn) or AppID URL (U2F) it was registered for [1165].
+    pub app_id: Option<String>,
+}
+
+/// The longest credential ID taken for a security key (WebAuthn §5.8.3 allows 1023 bytes).
+pub const MAX_KEY_HANDLE: usize = 1023;
+
+/// A security key's public key as sys#1162 [1166] keeps it: an uncompressed
+/// P-256 point, `0x04 ‖ x ‖ y` (§8.4).
+pub fn is_p256_point(public_key: &[u8]) -> bool {
+    public_key.len() == 65 && public_key[0] == 0x04
 }
 
 /// Alias quota of a mail group (sys#692).
@@ -162,10 +175,13 @@ impl<'a> AccountManager<'a> {
         let model = self.sys(1169)?;
         let mut out = Vec::new();
         for e in self.rest().load_all(&model, &list).await? {
+            let key = e.aggregate(1177);
             out.push(SecondFactorInfo {
                 id: e.id_tuple(&model).ok_or_else(|| Error::malformed("second factor without ID"))?,
                 kind: e.unsigned(1175).and_then(SecondFactorType::from_number),
                 name: e.string(1176),
+                key_handle: key.as_ref().and_then(|k| k.bytes(1164).ok().flatten()).filter(|h| !h.is_empty()),
+                app_id: key.as_ref().and_then(|k| k.str(1165).map(str::to_string)).filter(|a| !a.is_empty()),
             });
         }
         Ok(out)
@@ -182,6 +198,30 @@ impl<'a> AccountManager<'a> {
         let model = self.sys(1169)?;
         let mut plain = Entity::new().with(1175, (SecondFactorType::Totp as u8).to_string()).with(1176, name);
         plain.set_bytes(1242, secret);
+        let id = self.entities.create(&model, Some(&list), plain, self.entities.keys().user_group_id()).await?.ok_or_else(|| Error::malformed("create returned no ID"))?;
+        Ok(IdTuple::new(list, id))
+    }
+
+    /// Registers a security key as a WebAuthn second factor (§8.4) with the
+    /// credential ID and public key its registration returned, for the relying
+    /// party `app_id`. The counter starts at -1, as Tuta's clients start it, so a
+    /// key that never counts (always 0) is accepted at its first sign-in.
+    pub async fn add_webauthn(&self, name: &str, key_handle: &[u8], app_id: &str, public_key: &[u8]) -> Result<IdTuple> {
+        if key_handle.is_empty() || key_handle.len() > MAX_KEY_HANDLE {
+            return Err(Error::invalid("a security key's credential ID has 1 to 1023 bytes"));
+        }
+        if !is_p256_point(public_key) {
+            return Err(Error::invalid("a security key's public key is an uncompressed P-256 point"));
+        }
+        if app_id.trim().is_empty() {
+            return Err(Error::invalid("a security key needs its relying party"));
+        }
+        let list = self.user_auth().await?.single_ref(1209).ok_or_else(|| Error::malformed("no second factors list"))?;
+        let model = self.sys(1169)?;
+        let mut device = Entity::new().with(1165, app_id.trim()).with(1167, "-1");
+        device.set_bytes(1164, key_handle).set_bytes(1166, public_key).set_bool(1168, false);
+        let mut plain = Entity::new().with(1175, (SecondFactorType::WebAuthn as u8).to_string()).with(1176, name);
+        plain.set_aggregates(1177, vec![device]);
         let id = self.entities.create(&model, Some(&list), plain, self.entities.keys().user_group_id()).await?.ok_or_else(|| Error::malformed("create returned no ID"))?;
         Ok(IdTuple::new(list, id))
     }
