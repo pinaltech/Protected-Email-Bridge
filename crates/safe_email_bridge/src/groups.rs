@@ -78,6 +78,25 @@ pub struct ReceivedInvitation {
     pub group_type: Option<GroupType>,
 }
 
+/// The most received invitations read in one request.
+pub const INVITATION_PAGE: usize = 100;
+
+/// A decrypted received invitation (sys#1602) read from its instance.
+fn invitation_of(model: &crate::model::TypeModel, e: &Entity) -> Result<ReceivedInvitation> {
+    Ok(ReceivedInvitation {
+        id: e.id_tuple(model).ok_or_else(|| Error::malformed("invitation without ID"))?,
+        shared_group: e.single_ref(1615).ok_or_else(|| Error::malformed("invitation without shared group"))?,
+        shared_group_key: AesKey::from_bytes(&e.bytes(1609)?.unwrap_or_default())?,
+        shared_group_key_version: e.unsigned(2280).unwrap_or(0),
+        shared_group_name: e.string(1610),
+        inviter_address: e.string(1611),
+        inviter_name: e.string(1612),
+        invitee_address: e.string(1613),
+        capability: e.unsigned(1614).and_then(ShareCapability::from_number),
+        group_type: e.unsigned(1868).and_then(GroupType::from_number),
+    })
+}
+
 /// A wrapped group-info session key and, if any, the wrapped instance key with its version.
 type WrappedGroupInfoKeys = (Vec<u8>, Option<(Vec<u8>, u64)>);
 
@@ -222,31 +241,72 @@ impl<'a> GroupClient<'a> {
 
     /// The user's pending invitations, from the user group root (sys#1618).
     pub async fn received_invitations(&self) -> Result<Vec<ReceivedInvitation>> {
-        let keys = self.entities.keys();
-        let root_model = self.entities.models().require("sys", 1618)?.clone();
-        let root = self.entities.rest().load_root(keys.user_group_id(), &root_model).await?;
-        let list = root.single_ref(1624).ok_or_else(|| Error::malformed("user group root without invitations"))?;
-        let model = self.entities.models().require("sys", 1602)?.clone();
+        let (model, list) = self.received_list().await?;
         let mut out = Vec::new();
         for d in self.entities.load_all(&model, &list).await? {
             if d.has_errors() {
                 return Err(Error::crypto(format!("received invitation: {}", d.errors.join("; "))));
             }
-            let e = d.entity;
-            out.push(ReceivedInvitation {
-                id: e.id_tuple(&model).ok_or_else(|| Error::malformed("invitation without ID"))?,
-                shared_group: e.single_ref(1615).ok_or_else(|| Error::malformed("invitation without shared group"))?,
-                shared_group_key: AesKey::from_bytes(&e.bytes(1609)?.unwrap_or_default())?,
-                shared_group_key_version: e.unsigned(2280).unwrap_or(0),
-                shared_group_name: e.string(1610),
-                inviter_address: e.string(1611),
-                inviter_name: e.string(1612),
-                invitee_address: e.string(1613),
-                capability: e.unsigned(1614).and_then(ShareCapability::from_number),
-                group_type: e.unsigned(1868).and_then(GroupType::from_number),
-            });
+            out.push(invitation_of(&model, &d.entity)?);
         }
         Ok(out)
+    }
+
+    /// The user's pending invitations, oldest first, reading at most `most`
+    /// of them in pages of at most [`INVITATION_PAGE`]. One that can't be
+    /// decrypted or lacks a part is left out rather than failing the rest.
+    pub async fn received_invitations_up_to(&self, most: usize) -> Result<Vec<ReceivedInvitation>> {
+        let (model, list) = self.received_list().await?;
+        let custom = model.system().id.and_then(|a| model.value(a)).is_some_and(|v| v.value_type == crate::model::ValueType::CustomId);
+        let mut start = if custom { crate::ids::CUSTOM_MIN_ID } else { crate::ids::GENERATED_MIN_ID }.to_string();
+        let (mut read, mut out) = (0, Vec::new());
+        while read < most {
+            let want = (most - read).min(INVITATION_PAGE);
+            let page = self.entities.rest().load_range(&model, &list, &start, want, false).await?;
+            read += page.len();
+            let last = page.last().and_then(|e| e.id_tuple(&model)).map(|t| t.element_id);
+            for wire in &page {
+                let Ok(d) = self.entities.decrypt(&model, wire).await else { continue };
+                if d.has_errors() {
+                    continue;
+                }
+                if let Ok(i) = invitation_of(&model, &d.entity) {
+                    out.push(i);
+                }
+            }
+            match last {
+                Some(id) if page.len() == want => start = id,
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Pending invitation `id`, read alone; `None` where it isn't in the
+    /// user's list (answered, taken back, or someone else's).
+    pub async fn received_invitation(&self, id: &IdTuple) -> Result<Option<ReceivedInvitation>> {
+        let (model, list) = self.received_list().await?;
+        if id.list_id != list {
+            return Ok(None);
+        }
+        let d = match self.entities.load(&model, Some(&list), &id.element_id).await {
+            Ok(d) => d,
+            Err(e) if matches!(e.status(), Some(404 | 410)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if d.has_errors() {
+            return Err(Error::crypto(format!("received invitation: {}", d.errors.join("; "))));
+        }
+        invitation_of(&model, &d.entity).map(Some)
+    }
+
+    /// The received-invitation type (sys#1602) and the user group root's list of them.
+    async fn received_list(&self) -> Result<(std::sync::Arc<crate::model::TypeModel>, String)> {
+        let keys = self.entities.keys();
+        let root_model = self.entities.models().require("sys", 1618)?.clone();
+        let root = self.entities.rest().load_root(keys.user_group_id(), &root_model).await?;
+        let list = root.single_ref(1624).ok_or_else(|| Error::malformed("user group root without invitations"))?;
+        Ok((self.entities.models().require("sys", 1602)?.clone(), list))
     }
 
     /// Accepts an invitation (§14.5): the shared group key is wrapped with the
@@ -476,5 +536,66 @@ mod tests {
         assert_eq!(unwrap_key(&f.ugk, &bytes(&body["1013"]), Legacy::Reject).unwrap(), shared_key);
         assert_eq!(unwrap_key(&shared_key, &bytes(&body["1014"]), Legacy::Reject).unwrap(), f.user_info_sk);
         assert_eq!((body["1419"].as_str(), body["1015"].clone()), (Some("4"), json!([["INV", "I1"]])));
+    }
+
+    /// A received invitation as the server keeps it, its session key
+    /// wrapped with `owner_key` (another than the user group key: one that
+    /// can't be decrypted).
+    fn received_wire(f: &Fixture, element: &str, owner_key: &AesKey) -> Value {
+        let models = f.entities.models().clone();
+        let inv_sk = AesKey::generate();
+        encrypt_instance(
+            &models,
+            models.require("sys", 1602).unwrap(),
+            &Entity::new()
+                .with(1604, json!(["INV", element]))
+                .with(1607, "UG")
+                .with(1608, b64(wrap_key(owner_key, &inv_sk)))
+                .with(1609, b64(AesKey::generate().as_bytes()))
+                .with(1610, "Team")
+                .with(1611, "carol@example.org")
+                .with(1612, "Carol")
+                .with(1613, "alice@example.org")
+                .with(1614, "2")
+                .with(1868, "9")
+                .with(2280, "0")
+                .with(1615, json!(["TEAM"])),
+            Some(&EncryptionKey::CbcSession(inv_sk)),
+        )
+        .unwrap()
+        .into_value()
+    }
+
+    #[tokio::test]
+    async fn received_invitations_are_read_bounded_one_or_all() {
+        let f = fixture();
+        let rid = root_instance_id("sys", 1618);
+        f.stub.on(Method::Get, &format!("/rest/sys/rootinstance/UG/{rid}"), |_| json_response(json!({"236": "UGR"})));
+        f.stub.on(Method::Get, "/rest/sys/usergrouproot/UGR", |_| json_response(json!({"1620": "UGR", "1624": ["INV"]})));
+        let good = received_wire(&f, "I1", &f.ugk);
+        let broken = received_wire(&f, "I2", &AesKey::generate());
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let c2 = counts.clone();
+        let (g2, b2) = (good.clone(), broken.clone());
+        f.stub.on(Method::Get, "/rest/sys/receivedgroupinvitation/INV", move |req| {
+            c2.lock().unwrap().push(req.query("count").unwrap());
+            json_response(json!([b2.clone(), g2.clone()]))
+        });
+        let groups = GroupClient::new(&f.entities);
+        assert!(groups.received_invitations().await.is_err(), "upstream's read fails on the broken one");
+        counts.lock().unwrap().clear();
+        let read = groups.received_invitations_up_to(5).await.unwrap();
+        assert_eq!(read.len(), 1, "the broken one left out");
+        assert_eq!((read[0].id.element_id.as_str(), read[0].capability), ("I1", Some(ShareCapability::Invite)));
+        assert_eq!(*counts.lock().unwrap(), ["5"], "a short page ends it");
+        counts.lock().unwrap().clear();
+        groups.received_invitations_up_to(500).await.unwrap();
+        assert_eq!(counts.lock().unwrap()[0], INVITATION_PAGE.to_string());
+
+        f.stub.on(Method::Get, "/rest/sys/receivedgroupinvitation/INV/I1", move |_| json_response(good.clone()));
+        let one = groups.received_invitation(&IdTuple::new("INV", "I1")).await.unwrap().unwrap();
+        assert_eq!(one.shared_group, "TEAM");
+        assert!(groups.received_invitation(&IdTuple::new("INV", "GONE")).await.unwrap().is_none(), "404");
+        assert!(groups.received_invitation(&IdTuple::new("OTHER", "I1")).await.unwrap().is_none(), "not the user's list");
     }
 }
