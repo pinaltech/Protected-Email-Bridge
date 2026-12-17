@@ -83,6 +83,42 @@ pub fn encrypt_chunks(session_key: &AesKey, data: &[u8]) -> Vec<Vec<u8>> {
     data.chunks(MAX_BLOB_LEN).map(|c| encrypt_bytes(session_key, c)).collect()
 }
 
+/// Where a streamed upload's plaintext comes from (§10.3): read a blob's worth
+/// at a time, so a large file is never held whole.
+pub trait UploadSource: Send {
+    /// How many bytes the source holds.
+    fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Up to `max` next bytes: fewer only at the end, none once all were read.
+    fn next_chunk(&mut self, max: usize) -> futures::future::BoxFuture<'_, std::io::Result<Vec<u8>>>;
+}
+
+/// Bytes in memory as an [`UploadSource`].
+pub struct BytesSource<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> BytesSource<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        BytesSource { data, at: 0 }
+    }
+}
+
+impl UploadSource for BytesSource<'_> {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+    fn next_chunk(&mut self, max: usize) -> futures::future::BoxFuture<'_, std::io::Result<Vec<u8>>> {
+        let end = self.data.len().min(self.at.saturating_add(max));
+        let out = self.data[self.at..end].to_vec();
+        self.at = end;
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
 /// The multi-blob upload body of §10.5.
 pub fn encode_multi_upload(blobs: &[Vec<u8>]) -> Result<Vec<u8>> {
     if blobs.len() > MAX_BLOBS_PER_UPLOAD {
@@ -224,13 +260,17 @@ impl BlobClient {
     async fn upload_chunks(&self, info: &BlobAccessInfo, chunks: &[Vec<u8>]) -> Result<Vec<String>> {
         let mut tokens = Vec::with_capacity(chunks.len());
         for chunk in chunks {
-            let resp = self
-                .with_servers(info, |server| self.blob_request(Method::Post, server, BLOB_SERVICE, &info.token).query("blobHash", blob_hash(chunk)).binary(chunk.clone()))
-                .await?;
-            let out = Entity::from_wire(serde_json::from_slice(&resp.body).map_err(|e| Error::malformed(format!("blob post out: {e}")))?)?;
-            tokens.push(out.str(127).ok_or_else(|| Error::malformed("no blob reference token"))?.to_string());
+            tokens.push(self.upload_chunk(info, chunk).await?);
         }
         Ok(tokens)
+    }
+
+    async fn upload_chunk(&self, info: &BlobAccessInfo, chunk: &[u8]) -> Result<String> {
+        let resp = self
+            .with_servers(info, |server| self.blob_request(Method::Post, server, BLOB_SERVICE, &info.token).query("blobHash", blob_hash(chunk)).binary(chunk.to_vec()))
+            .await?;
+        let out = Entity::from_wire(serde_json::from_slice(&resp.body).map_err(|e| Error::malformed(format!("blob post out: {e}")))?)?;
+        Ok(out.str(127).ok_or_else(|| Error::malformed("no blob reference token"))?.to_string())
     }
 
     /// Encrypts `data` with `session_key` and uploads it (§10.3, §10.4); returns one
@@ -245,6 +285,45 @@ impl BlobClient {
             }
             other => other,
         }
+    }
+
+    /// Encrypts and uploads `source` a blob at a time (§10.3, §10.4), holding one
+    /// blob of it in memory; returns one reference token per blob. On 403 the
+    /// write token is renewed and that blob sent again, as Tuta's own clients do.
+    /// A source that ends early or holds more than its length is an error.
+    pub async fn upload_from(&self, owner_group: &str, data_type: ArchiveDataType, session_key: &AesKey, source: &mut dyn UploadSource) -> Result<Vec<String>> {
+        let len = source.len();
+        let mut tokens = Vec::new();
+        let mut read: u64 = 0;
+        loop {
+            let want = (len - read).min(MAX_BLOB_LEN as u64) as usize;
+            let plain = source.next_chunk(want).await?;
+            if plain.len() > want {
+                return Err(Error::invalid("upload source gave more than asked"));
+            }
+            if plain.is_empty() && want > 0 {
+                return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "upload source ended early")));
+            }
+            read += plain.len() as u64;
+            let chunk = encrypt_bytes(session_key, &plain);
+            drop(plain);
+            let info = self.write_token(owner_group, data_type, false).await?;
+            let token = match self.upload_chunk(&info, &chunk).await {
+                Err(e) if e.status() == Some(403) => {
+                    let info = self.write_token(owner_group, data_type, true).await?;
+                    self.upload_chunk(&info, &chunk).await?
+                }
+                other => other?,
+            };
+            tokens.push(token);
+            if read == len {
+                break;
+            }
+        }
+        if !source.next_chunk(1).await?.is_empty() {
+            return Err(Error::invalid("upload source changed while it was uploaded"));
+        }
+        Ok(tokens)
     }
 
     /// Uploads several small, already encrypted blobs in one request (§10.5).

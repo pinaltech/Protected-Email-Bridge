@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{ShareSecrets, create_share};
-use crate::blob::{ArchiveDataType, BlobClient, BlobRef, reference_token_wrappers};
+use crate::blob::{ArchiveDataType, BlobClient, BlobRef, UploadSource, reference_token_wrappers};
 use crate::crypto::AesKey;
 use crate::crypto::sym::{encrypt_bytes, wrap_key};
 use crate::entities::EntityClient;
@@ -131,8 +131,18 @@ impl DriveFile {
     }
 }
 
+/// The longest name in bytes that still fits the service's 5000-byte value
+/// once encrypted (as Tuta's own clients check).
+pub const MAX_NAME_BYTES: usize = 4943;
+
 fn check_name(name: &str) -> Result<()> {
-    if name.trim().is_empty() { Err(Error::invalid("drive item names must not be empty")) } else { Ok(()) }
+    if name.trim().is_empty() {
+        Err(Error::invalid("drive item names must not be empty"))
+    } else if name.len() > MAX_NAME_BYTES {
+        Err(Error::invalid("drive item name too long"))
+    } else {
+        Ok(())
+    }
 }
 
 fn split(items: &[DriveItem]) -> (Vec<IdTuple>, Vec<IdTuple>) {
@@ -300,12 +310,26 @@ impl<'a> DriveClient<'a> {
         let file_group = self.file_group()?;
         let sk = AesKey::generate();
         let tokens = self.blobs.upload(&file_group, ArchiveDataType::DriveFile, &sk, data).await?;
+        self.post_uploaded(parent, name, mime_type, &file_group, &sk, &tokens).await
+    }
+
+    /// As [`upload`](Self::upload), the content read from `source` a blob at a
+    /// time rather than held whole.
+    pub async fn upload_from(&self, parent: &IdTuple, name: &str, mime_type: &str, source: &mut dyn UploadSource) -> Result<IdTuple> {
+        check_name(name)?;
+        let file_group = self.file_group()?;
+        let sk = AesKey::generate();
+        let tokens = self.blobs.upload_from(&file_group, ArchiveDataType::DriveFile, &sk, source).await?;
+        self.post_uploaded(parent, name, mime_type, &file_group, &sk, &tokens).await
+    }
+
+    async fn post_uploaded(&self, parent: &IdTuple, name: &str, mime_type: &str, file_group: &str, sk: &AesKey, tokens: &[String]) -> Result<IdTuple> {
         let ta_model = self.model(136)?;
         let mut ta = Entity::new().with(141, name).with(142, mime_type);
-        let key = self.entities.session_key_mode(&ta_model, &mut ta, &file_group, &sk).await?;
+        let key = self.entities.session_key_mode(&ta_model, &mut ta, file_group, sk).await?;
         let ta = encrypt_instance(self.entities.models(), &ta_model, &ta, Some(&key))?;
         let mut uploaded = Entity::new();
-        uploaded.set_aggregates(60, reference_token_wrappers(&tokens)).set_aggregates(149, vec![ta]);
+        uploaded.set_aggregates(60, reference_token_wrappers(tokens)).set_aggregates(149, vec![ta]);
         let mut post = Entity::new();
         post.set_ref_tuples(69, std::slice::from_ref(parent)).set_aggregates(70, vec![uploaded]);
         let out = self.call(Method::Post, "driveitemservice", 67, Some(71), post).await?.ok_or_else(|| Error::malformed("empty upload response"))?;

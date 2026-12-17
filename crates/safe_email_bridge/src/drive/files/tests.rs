@@ -35,6 +35,8 @@ struct Server {
     /// Uploaded blobs by reference token.
     blobs: Mutex<Vec<Vec<u8>>>,
     share: Mutex<Option<Value>>,
+    /// Blob uploads refused with 403 before one is taken.
+    refuse_blobs: Mutex<usize>,
     /// Service bodies by `METHOD path`.
     calls: Mutex<Vec<(String, Value)>>,
 }
@@ -92,6 +94,12 @@ fn routes(stub: &StubHttp, server: &Arc<Server>, models: &Arc<crate::model::Type
     });
     let s = server.clone();
     stub.on(Method::Post, "/rest/storage/blobservice", move |req| {
+        let mut refuse = s.refuse_blobs.lock().unwrap();
+        if *refuse > 0 {
+            *refuse -= 1;
+            return HttpResponse::new(403, "");
+        }
+        drop(refuse);
         let mut blobs = s.blobs.lock().unwrap();
         blobs.push(req.body.clone().unwrap());
         json_response(json!({"126": "0", "127": format!("T{}", blobs.len() - 1)}))
@@ -215,6 +223,84 @@ fn routes(stub: &StubHttp, server: &Arc<Server>, models: &Arc<crate::model::Type
         assert_eq!(req.header("driveFileShareAccessToken"), Some("ACCESS"));
         json_response(json!({"204": "0", "205": [{"195": "i", "196": "SHARETOKEN", "197": "99999999999999", "198": "1", "199": [{"192": "s", "193": "https://blob.test/"}]}]}))
     });
+}
+
+/// Gives its bytes in pieces of at most `piece`, recording what was asked.
+struct Pieces {
+    data: Vec<u8>,
+    at: usize,
+    piece: usize,
+    len: u64,
+    asked: Vec<usize>,
+}
+
+impl crate::blob::UploadSource for Pieces {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn next_chunk(&mut self, max: usize) -> futures::future::BoxFuture<'_, std::io::Result<Vec<u8>>> {
+        self.asked.push(max);
+        // Reads that return less than asked are put together into one blob.
+        let mut out = Vec::new();
+        while out.len() < max && self.at < self.data.len() {
+            let end = self.data.len().min(self.at + self.piece.min(max - out.len()));
+            out.extend_from_slice(&self.data[self.at..end]);
+            self.at = end;
+        }
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+#[tokio::test]
+async fn files_are_uploaded_a_blob_at_a_time() {
+    let stub = StubHttp::new();
+    let server = Arc::new(Server::default());
+    let (pk, ugk, fgk) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("FG", &wrap_key(&ugk, &fgk), 0, 0, 7)]})).unwrap();
+    let rest = rest(&stub);
+    let models = rest.models().clone();
+    let entities = EntityClient::new(Arc::new(KeyChain::new(rest.clone(), &user, &pk).unwrap()));
+    let blobs = BlobClient::new(rest.clone());
+    let sk = AesKey::generate();
+    let plain = Entity::new().with(2, json!(["FL", "ROOT"])).with(5, "FG").with(6, b64(wrap_key(&fgk, &sk))).with(8, "1").with(38, json!(["ROOTREFS"]));
+    let wire = encrypt_instance(&models, models.require("drive", 0).unwrap(), &plain, Some(&EncryptionKey::CbcSession(sk))).unwrap();
+    server.folders.lock().unwrap().insert("ROOT".into(), wire.into_value());
+    routes(&stub, &server, &models);
+    let drive = DriveClient::new(&entities, &blobs);
+    let root = IdTuple::new("FL", "ROOT");
+
+    let data: Vec<u8> = (0..crate::blob::MAX_BLOB_LEN + 1000).map(|i| (i % 251) as u8).collect();
+    let mut source = Pieces { len: data.len() as u64, data: data.clone(), at: 0, piece: 3 * 1024 * 1024, asked: Vec::new() };
+    let id = drive.upload_from(&root, "big.bin", "application/octet-stream", &mut source).await.unwrap();
+    assert_eq!(source.asked, [crate::blob::MAX_BLOB_LEN, 1000, 1]);
+    assert_eq!(server.blobs.lock().unwrap().len(), 2);
+    let file = drive.file(&id).await.unwrap();
+    assert_eq!((file.name.as_str(), file.blobs.len()), ("big.bin", 2));
+    assert_eq!(drive.download(&file).await.unwrap(), data);
+
+    // A refused blob is sent again with a fresh write token; nothing before it is.
+    *server.refuse_blobs.lock().unwrap() = 1;
+    let writes = || stub.requests().iter().filter(|r| r.path() == "/rest/storage/blobaccesstokenservice" && body(r)["80"].as_array().is_some_and(|w| !w.is_empty())).count();
+    let before = writes();
+    let mut retried = Pieces { len: 5, data: b"hello".to_vec(), at: 0, piece: 5, asked: Vec::new() };
+    let id = drive.upload_from(&root, "r.txt", "text/plain", &mut retried).await.unwrap();
+    assert_eq!(drive.download(&drive.file(&id).await.unwrap()).await.unwrap(), b"hello");
+    assert_eq!(writes(), before + 1, "a fresh write token after the 403");
+    assert_eq!(server.blobs.lock().unwrap().len(), 3, "only the refused blob sent again");
+
+    let mut empty = Pieces { len: 0, data: Vec::new(), at: 0, piece: 1, asked: Vec::new() };
+    let id = drive.upload_from(&root, "e.txt", "text/plain", &mut empty).await.unwrap();
+    assert_eq!(drive.file(&id).await.unwrap().blobs.len(), 1);
+
+    let mut short = Pieces { len: 10, data: b"abc".to_vec(), at: 0, piece: 3, asked: Vec::new() };
+    assert!(drive.upload_from(&root, "s.txt", "text/plain", &mut short).await.is_err());
+    let mut long = Pieces { len: 2, data: b"abc".to_vec(), at: 0, piece: 3, asked: Vec::new() };
+    assert!(drive.upload_from(&root, "l.txt", "text/plain", &mut long).await.is_err());
+    let mut bytes = crate::blob::BytesSource::new(b"in memory");
+    let id = drive.upload_from(&root, "m.txt", "text/plain", &mut bytes).await.unwrap();
+    assert_eq!(drive.download(&drive.file(&id).await.unwrap()).await.unwrap(), b"in memory");
+    let long_name = "n".repeat(MAX_NAME_BYTES + 1);
+    assert!(drive.upload_from(&root, &long_name, "text/plain", &mut crate::blob::BytesSource::new(b"")).await.is_err());
 }
 
 #[tokio::test]
