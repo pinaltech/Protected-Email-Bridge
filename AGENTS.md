@@ -18,7 +18,7 @@ Each crate's spec, README and tests sit in its directory. Paths below are relati
 
 ## protected_email_bridge
 
-Stub-Service integration tests are `src/mobile/tests.rs`, `src/calendar/tests.rs`, `src/drive/tests.rs`, `src/meet/tests.rs`; OpenPGP round-trips are `tests/crypto_roundtrip.rs`.
+Stub-Service integration tests are `src/mobile/tests.rs`, `src/calendar/tests.rs`, `src/drive/tests.rs`, `src/meet/tests.rs`; OpenPGP round-trips are `tests/crypto_roundtrip.rs`, keys and messages of older rPGP versions `tests/openpgp_vectors.rs`.
 
 One module per profile: `api` (transport, endpoints, pinning, `observe`), `srp`/`auth`, `keys`/`crypto`/`keyops`, `imap`, `smtp`, `sync`, `account`/`gateway`, `push`, `mobile`, `manage`, `pass`, `calendar`, `drive`, `meet`. Shared helpers in `util.rs`, `mime/`, `literal.rs`.
 
@@ -36,6 +36,8 @@ The tree isn't rustfmt-formatted. Don't run `cargo fmt`; match the surrounding s
 ## Don't
 
 - Raise `rust-version` (1.98) or change the `rand08` alias (rPGP 0.22 needs rand 0.8's traits).
+- Regenerate the stored-data vectors (`tests/testdata/openpgp_0_22.json`, `src/crypto/testdata/ml_kem1024_0_2.json`) with a newer version: they check that it still opens what older ones wrote.
+- Hand out a rewritten secret key without `crypto::armored_secret_key` or `secret_key_binary`, which read it back first (rpgp#987).
 - Drop the `[profile.dev.package.*]` opt-levels (root `Cargo.toml`; Cargo ignores profiles in members): Argon2 and 4 MiB file blocks are unusably slow without them.
 - Break `protected_email_bridge`'s public API without saying so: Picacho calls it directly (`pass`, `drive`, `api::observe`, `push`…).
 - Use the local clock for data signatures: use `crypto::signature_time` (Service-synchronised).

@@ -620,6 +620,32 @@ pub fn generate_key_with(user_id: &str, passphrase: &[u8], aead: bool) -> Result
         .build()
         .map_err(|e| Error::Pgp(format!("key parameters: {e}")))?
         .generate(rng())?;
+    armored_secret_key(&key, passphrase)
+}
+
+/// Serialise a secret key and read the result back with `passphrase`, so a
+/// key that wouldn't open again never replaces one that does: rPGP 0.23.0
+/// writes unreadable RSA keys for primes that don't fill whole 64-bit words
+/// (rpgp#987).
+pub(crate) fn secret_key_binary(key: &SignedSecretKey, passphrase: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let refused = || Error::Pgp("the secret key would not open again as written; it was not changed".into());
+    let bin = Zeroizing::new(key.to_bytes()?);
+    let written = SignedSecretKey::from_bytes(&bin[..]).map_err(|_| refused())?;
+    if written.to_public_key() != key.to_public_key() {
+        return Err(refused());
+    }
+    let password = pw(passphrase);
+    let mut unlocked = vec![written.primary_key.unlock(&password, |_, _| Ok(()))];
+    unlocked.extend(written.secret_subkeys.iter().map(|sk| sk.key.unlock(&password, |_, _| Ok(()))));
+    if unlocked.iter().any(|u| !matches!(u, Ok(Ok(())))) {
+        return Err(refused());
+    }
+    Ok(bin)
+}
+
+/// [`secret_key_binary`], armored.
+pub(crate) fn armored_secret_key(key: &SignedSecretKey, passphrase: &[u8]) -> Result<String> {
+    secret_key_binary(key, passphrase)?;
     Ok(key.to_armored_string(Default::default())?)
 }
 
@@ -643,7 +669,8 @@ pub fn prefers_aead(key: &SignedPublicKey) -> bool {
 }
 
 /// Re-protect an armored secret key: unlock it with `old` and lock it with
-/// `new` (password change, §16.4.7).
+/// `new` (password change, §16.4.7). Fails rather than return a key that
+/// `new` doesn't open.
 pub fn reprotect_key(armored: &str, old: &[u8], new: &[u8]) -> Result<String> {
     let mut key = parse_secret_key(armored.as_bytes())?;
     key.primary_key
@@ -654,7 +681,7 @@ pub fn reprotect_key(armored: &str, old: &[u8], new: &[u8]) -> Result<String> {
         sk.key.remove_password(&pw(old)).map_err(|_| Error::KeyUnlock)?;
         sk.key.set_password(rng(), &pw(new))?;
     }
-    Ok(key.to_armored_string(Default::default())?)
+    armored_secret_key(&key, new)
 }
 
 /// Lowercase hex SHA-256 fingerprints of the primary key and of every

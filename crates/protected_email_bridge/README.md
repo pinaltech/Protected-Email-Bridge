@@ -258,8 +258,8 @@ drive.poll(&mut sub).await?;                                               // in
   write (`MeetEncryptedTitle`), as the Service synchronises the record.
 * **Post-quantum keys.** The Gateway keeps the first-key rule for drafts,
   attachments, imports and sent copies (§17.6.2): the reference Gateway
-  cannot use v6 keys. Whether rPGP accepts the v3 PKESKs to the composite
-  ML-KEM subkey that the opt-in's token re-wrap produces has not been
+  cannot use v6 keys. The opt-in's token re-wrap produces v3 PKESKs to the
+  composite ML-KEM subkey: rPGP reads them, other clients have not been
   tested. In the recipient key order, "trusted" means pinned; Key
   Transparency results are per address, not per key.
 * **Deployment constants** (`MEET_*`, `CALENDAR_CONF_SEPARATOR`,
@@ -319,6 +319,9 @@ guest creates an instant meeting; another guest gets the link grant through
 a real SRP exchange, reads the encrypted name, joins and sees the encrypted
 display names, and the password never reaches the Service).
 `tests/crypto_roundtrip.rs` runs real OpenPGP round-trips
-with generated Ed25519/Curve25519 keys. Nothing has
+with generated Ed25519/Curve25519 keys. `tests/openpgp_vectors.rs` opens
+keys, messages, signatures and a forwarding written with rPGP 0.22 (RSA,
+Curve25519, P-256, v6 and ML-KEM keys, all throwaway) and writes the keys
+back unchanged. Nothing has
 been run against a live Service, because that needs the deployment
 constants.

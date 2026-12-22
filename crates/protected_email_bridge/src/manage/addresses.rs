@@ -7,7 +7,7 @@ use super::keys::{KeyManager, address_user_id, key_passphrase_of};
 use crate::api::ApiClient;
 use crate::api::client::Request;
 use crate::config::limits::manage as limits;
-use crate::crypto::UnlockedKey;
+use crate::crypto::{self, UnlockedKey};
 use crate::error::Result;
 use crate::keyops;
 use crate::mobile::core::Address;
@@ -126,9 +126,9 @@ pub async fn deletion_allowed(api: &ApiClient) -> Result<bool> {
 pub fn renamed_keys(keys: &[(String, UnlockedKey)], new_email: &str) -> Result<Vec<Value>> {
     keys.iter()
         .map(|(id, k)| {
-            let re =
-                keyops::reformat_key(&k.key, &key_passphrase_of(k), &address_user_id(new_email))?;
-            Ok(json!({"ID": id, "PrivateKey": re.to_armored_string(Default::default())?}))
+            let pass = key_passphrase_of(k);
+            let re = keyops::reformat_key(&k.key, &pass, &address_user_id(new_email))?;
+            Ok(json!({"ID": id, "PrivateKey": crypto::armored_secret_key(&re, &pass)?}))
         })
         .collect()
 }

@@ -139,7 +139,7 @@ fn copied_subpackets(old: Option<&pgp::packet::Signature>) -> Vec<Subpacket> {
 pub fn reformat(armored: &str, passphrase: &[u8], user_id: &str) -> Result<String> {
     let key = crypto::parse_secret_key(armored.as_bytes())?;
     let out = reformat_key(&key, passphrase, user_id)?;
-    Ok(out.to_armored_string(Default::default())?)
+    crypto::armored_secret_key(&out, passphrase)
 }
 
 /// [`reformat`] on a parsed key.
@@ -247,7 +247,7 @@ pub fn generate_key(
         .build()
         .map_err(|e| Error::Pgp(format!("key parameters: {e}")))?
         .generate(rng())?;
-    Ok(key.to_armored_string(Default::default())?)
+    crypto::armored_secret_key(&key, passphrase)
 }
 
 /// Serialise an unlocked key in binary without passphrase protection
@@ -259,7 +259,7 @@ pub fn unprotected_binary(key: &UnlockedKey) -> Result<Zeroizing<Vec<u8>>> {
     for sk in &mut k.secret_subkeys {
         sk.key.remove_password(&p)?;
     }
-    Ok(Zeroizing::new(k.to_bytes()?))
+    crypto::secret_key_binary(&k, b"")
 }
 
 /// Split concatenated binary secret keys (§17.5.6 "Restoring").
@@ -272,7 +272,8 @@ pub fn split_secret_keys(data: &[u8]) -> Result<Vec<SignedSecretKey>> {
 }
 
 /// Protect an unprotected (or re-protect an unlocked) secret key with
-/// `passphrase` and return it armored.
+/// `passphrase` and return it armored. Fails rather than return a key that
+/// `passphrase` doesn't open.
 pub fn protect(key: &SignedSecretKey, current: &[u8], passphrase: &[u8]) -> Result<String> {
     let mut k = key.clone();
     let cur = pw(current);
@@ -285,7 +286,7 @@ pub fn protect(key: &SignedSecretKey, current: &[u8], passphrase: &[u8]) -> Resu
         sk.key.remove_password(&cur).map_err(|_| Error::KeyUnlock)?;
         sk.key.set_password(rng(), &new)?;
     }
-    Ok(k.to_armored_string(Default::default())?)
+    crypto::armored_secret_key(&k, passphrase)
 }
 
 /// One proxy instance of an encrypted forwarding (§17.12.4).

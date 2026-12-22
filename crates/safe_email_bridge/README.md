@@ -163,7 +163,8 @@ cargo clippy --all-targets --locked -p safe_email_bridge --features aws-lc -- -D
 ```
 
 Unit tests sit next to the code (test vectors from RFC 6238, RFC 7748, RFC 8032
-and MurmurHash3; layout checks for every ciphertext version). Stub-service tests
+and MurmurHash3; an ML-KEM-1024 key pair, ciphertext and hybrid message
+written with ml-kem 0.2; layout checks for every ciphertext version). Stub-service tests
 (`rest::stub::StubHttp`, an in-process router) cover the REST client, key
 resolution, authentication, blobs, mailbox reading (`src/mail/tests.rs`),
 drafts and sending (`src/mail/send.rs`), conversations, groups and sharing,

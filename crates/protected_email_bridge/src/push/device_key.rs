@@ -14,7 +14,6 @@ use pgp::packet::{
     KeyFlags, Notation, PubKeyInner, PublicKey, PublicSubkey, SecretKey, SecretSubkey,
     SignatureConfig, SignatureType, Subpacket, SubpacketData, UserId,
 };
-use pgp::ser::Serialize as _;
 use pgp::types::{
     CompressionAlgorithm, EcdhPublicParams, KeyDetails, KeyVersion, PacketHeaderVersion, Password,
     PublicParams, SignedUser, Tag, Timestamp,
@@ -96,11 +95,8 @@ impl DeviceKey {
 
     /// B64 of the unlocked, unarmored transferable secret key (§14.2.2).
     pub fn to_storage(&self) -> Result<Zeroizing<String>> {
-        let bin = Zeroizing::new(
-            self.key
-                .to_bytes()
-                .map_err(|e| Error::Crypto(format!("device key serialisation: {e}")))?,
-        );
+        let bin = crypto::secret_key_binary(&self.key, b"")
+            .map_err(|e| Error::Crypto(format!("device key serialisation: {e}")))?;
         Ok(Zeroizing::new(b64(&*bin)))
     }
 
