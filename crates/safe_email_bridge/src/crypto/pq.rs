@@ -289,4 +289,55 @@ mod tests {
         let other = PqKeyPair::generate();
         assert!(hybrid_decrypt(&other, &msg).is_err());
     }
+
+    /// Written with ml-kem 0.2.3 (throwaway keys). Accounts hold keys and
+    /// mail of every earlier version: never regenerate it with a newer one.
+    fn stored(field: &str) -> Vec<u8> {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!("testdata/ml_kem1024_0_2.json")).unwrap();
+        hex::decode(vectors[field].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn stored_kem_keys_read_and_written_back_unchanged() {
+        let private = KemPrivateKey::decode(&stored("kem_private")).unwrap();
+        assert_eq!(*private.encode(), stored("kem_private"));
+        let public = KemPublicKey::decode(&stored("kem_public")).unwrap();
+        assert_eq!(public.encode(), stored("kem_public"));
+
+        let seed = stored("seed");
+        let (d, z): ([u8; 32], [u8; 32]) = (seed[..32].try_into().unwrap(), seed[32..].try_into().unwrap());
+        let (dk, ek) = MlKem1024::generate_deterministic(&B32::from(d), &B32::from(z));
+        assert_eq!(*KemPrivateKey(dk).encode(), stored("kem_private"));
+        assert_eq!(KemPublicKey(ek), public);
+
+        let pair = PqKeyPair::from_parts(&stored("x25519_private").try_into().unwrap(), private);
+        assert_eq!(pair.kem_public, public);
+    }
+
+    #[test]
+    fn stored_kem_ciphertext_opens() {
+        let private = KemPrivateKey::decode(&stored("kem_private")).unwrap();
+        let mut ciphertext = stored("kem_ciphertext");
+        assert_eq!(private.decapsulate(&ciphertext).unwrap()[..], stored("kem_shared_secret"));
+
+        let m: [u8; 32] = stored("encapsulation_randomness").try_into().unwrap();
+        let public = KemPublicKey::decode(&stored("kem_public")).unwrap();
+        let (ct, ss) = public.0.encapsulate_deterministic(&B32::from(m)).unwrap();
+        assert_eq!(ct[..], ciphertext);
+        assert_eq!(ss[..], stored("kem_shared_secret"));
+
+        // Implicit rejection: an altered ciphertext yields the secret derived from z.
+        ciphertext[0] ^= 1;
+        assert_eq!(private.decapsulate(&ciphertext).unwrap()[..], stored("rejection_secret"));
+        assert!(private.decapsulate(&ciphertext[1..]).is_err());
+    }
+
+    #[test]
+    fn stored_hybrid_message_opens() {
+        let private = KemPrivateKey::decode(&stored("kem_private")).unwrap();
+        let pair = PqKeyPair::from_parts(&stored("x25519_private").try_into().unwrap(), private);
+        let out = hybrid_decrypt(&pair, &stored("hybrid_message")).unwrap();
+        assert_eq!(*out.key, stored("hybrid_key"));
+        assert_eq!(out.sender_x25519[..], stored("sender_x25519_public"));
+    }
 }
