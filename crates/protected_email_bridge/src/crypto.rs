@@ -20,8 +20,8 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::util::b64;
 
-pub(crate) fn rng() -> rand08::rngs::ThreadRng {
-    rand08::thread_rng()
+pub(crate) fn rng() -> rand::rngs::ThreadRng {
+    rand::rng()
 }
 
 fn pw(bytes: &[u8]) -> Password {
@@ -238,10 +238,10 @@ impl EncTarget<'_> {
         let raw = RawSessionKey::from(sk.key.to_vec());
         Ok(match self {
             EncTarget::Subkey(k) => {
-                PublicKeyEncryptedSessionKey::from_session_key_v3(rng(), &raw, sk.algorithm, *k, false)?
+                PublicKeyEncryptedSessionKey::from_session_key_v3(&mut rng(), &raw, sk.algorithm, *k, false)?
             }
             EncTarget::Primary(k) => {
-                PublicKeyEncryptedSessionKey::from_session_key_v3(rng(), &raw, sk.algorithm, *k, false)?
+                PublicKeyEncryptedSessionKey::from_session_key_v3(&mut rng(), &raw, sk.algorithm, *k, false)?
             }
         })
     }
@@ -253,8 +253,8 @@ impl EncTarget<'_> {
     pub fn pkesk_v6(&self, sk: &SessionKey) -> Result<PublicKeyEncryptedSessionKey> {
         let raw = RawSessionKey::from(sk.key.to_vec());
         Ok(match self {
-            EncTarget::Subkey(k) => PublicKeyEncryptedSessionKey::from_session_key_v6(rng(), &raw, *k, false)?,
-            EncTarget::Primary(k) => PublicKeyEncryptedSessionKey::from_session_key_v6(rng(), &raw, *k, false)?,
+            EncTarget::Subkey(k) => PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng(), &raw, *k, false)?,
+            EncTarget::Primary(k) => PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng(), &raw, *k, false)?,
         })
     }
 }
@@ -392,7 +392,7 @@ impl SessionKey {
     pub fn encrypt_data_with(&self, data: &[u8], signer: Option<(&UnlockedKey, Option<&SigContext>)>) -> Result<Vec<u8>> {
         if self.aead {
             let mut builder = MessageBuilder::from_bytes("", data.to_vec()).seipd_v2(
-                rng(),
+                &mut rng(),
                 SymmetricKeyAlgorithm::AES256,
                 pgp::crypto::aead::AeadAlgorithm::Gcm,
                 pgp::crypto::aead::ChunkSize::default(),
@@ -402,15 +402,15 @@ impl SessionKey {
                 let sk = k.signing_key()?;
                 builder.sign_with_subpackets(sk, k.password(), HashAlgorithm::Sha256, subpacket_config(sk, ctx)?);
             }
-            return Ok(builder.to_vec(rng())?);
+            return Ok(builder.to_vec(&mut rng())?);
         }
-        let mut builder = MessageBuilder::from_bytes("", data.to_vec()).seipd_v1(rng(), self.algorithm);
+        let mut builder = MessageBuilder::from_bytes("", data.to_vec()).seipd_v1(&mut rng(), self.algorithm);
         builder.set_session_key(RawSessionKey::from(self.key.to_vec()))?;
         if let Some((k, ctx)) = signer {
             let sk = k.signing_key()?;
             builder.sign_with_subpackets(sk, k.password(), HashAlgorithm::Sha256, subpacket_config(sk, ctx)?);
         }
-        Ok(builder.to_vec(rng())?)
+        Ok(builder.to_vec(&mut rng())?)
     }
 
     /// Decrypt a bare symmetrically encrypted data packet (or a message
@@ -432,11 +432,11 @@ impl SessionKey {
         signer: &UnlockedKey,
         ctx: Option<&SigContext>,
     ) -> Result<Vec<u8>> {
-        let mut builder = MessageBuilder::from_bytes("", data.to_vec()).seipd_v1(rng(), self.algorithm);
+        let mut builder = MessageBuilder::from_bytes("", data.to_vec()).seipd_v1(&mut rng(), self.algorithm);
         builder.set_session_key(RawSessionKey::from(self.key.to_vec()))?;
         let sk = signer.signing_key()?;
         builder.sign_with_subpackets(sk, signer.password(), HashAlgorithm::Sha256, subpacket_config(sk, ctx)?);
-        Ok(builder.to_vec(rng())?)
+        Ok(builder.to_vec(&mut rng())?)
     }
 
     /// Encrypt `data` with this session key as a signed message whose
@@ -448,7 +448,7 @@ impl SessionKey {
         let literal = LiteralData::from_bytes("", data.to_vec().into())?;
         let mut inner = to_binary(signature_packets)?;
         literal.to_writer_with_header(&mut inner)?;
-        let edata = SymEncryptedProtectedData::encrypt_seipdv1(rng(), self.algorithm, &self.key, &inner)?;
+        let edata = SymEncryptedProtectedData::encrypt_seipdv1(&mut rng(), self.algorithm, &self.key, &inner)?;
         let mut out = Vec::new();
         edata.to_writer_with_header(&mut out)?;
         Ok(out)
@@ -480,7 +480,7 @@ impl SessionKey {
         let esk = pgp::packet::SymKeyEncryptedSessionKey::encrypt_v4(
             &pw(password),
             &RawSessionKey::from(self.key.to_vec()),
-            pgp::types::StringToKey::new_default(rng()),
+            pgp::types::StringToKey::new_default(&mut rng()),
             self.algorithm,
         )?;
         let mut out = Vec::new();
@@ -513,21 +513,21 @@ pub fn session_key_from_password(packets: &[u8], password: &[u8]) -> Result<Sess
 /// message.
 pub fn encrypt_to_public(data: &[u8], key: &SignedPublicKey) -> Result<Vec<u8>> {
     let mut builder = MessageBuilder::from_bytes("", data.to_vec())
-        .seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
+        .seipd_v1(&mut rng(), SymmetricKeyAlgorithm::AES256);
     match encryption_key(key)? {
-        EncTarget::Subkey(k) => builder.encrypt_to_key(rng(), k)?,
-        EncTarget::Primary(k) => builder.encrypt_to_key(rng(), k)?,
+        EncTarget::Subkey(k) => builder.encrypt_to_key(&mut rng(), k)?,
+        EncTarget::Primary(k) => builder.encrypt_to_key(&mut rng(), k)?,
     };
-    Ok(builder.to_vec(rng())?)
+    Ok(builder.to_vec(&mut rng())?)
 }
 
 /// Encrypt `data` with a password (symmetric message, armored), e.g. the
 /// `EncToken` of password-protected mail (§16.10.6).
 pub fn encrypt_with_password_armored(data: &[u8], password: &[u8]) -> Result<String> {
     let mut builder = MessageBuilder::from_bytes("", data.to_vec())
-        .seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
-    builder.encrypt_with_password(pgp::types::StringToKey::new_default(rng()), &pw(password))?;
-    let bin = builder.to_vec(rng())?;
+        .seipd_v1(&mut rng(), SymmetricKeyAlgorithm::AES256);
+    builder.encrypt_with_password(pgp::types::StringToKey::new_default(&mut rng()), &pw(password))?;
+    let bin = builder.to_vec(&mut rng())?;
     armor_message(&bin, None)
 }
 
@@ -540,11 +540,11 @@ pub fn encrypt_with_password_signed(
     ctx: Option<&SigContext>,
 ) -> Result<Vec<u8>> {
     let mut builder = MessageBuilder::from_bytes("", data.to_vec())
-        .seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
-    builder.encrypt_with_password(pgp::types::StringToKey::new_default(rng()), &pw(password))?;
+        .seipd_v1(&mut rng(), SymmetricKeyAlgorithm::AES256);
+    builder.encrypt_with_password(pgp::types::StringToKey::new_default(&mut rng()), &pw(password))?;
     let sk = signer.signing_key()?;
     builder.sign_with_subpackets(sk, signer.password(), HashAlgorithm::Sha256, subpacket_config(sk, ctx)?);
-    Ok(builder.to_vec(rng())?)
+    Ok(builder.to_vec(&mut rng())?)
 }
 
 /// Decrypt a password-encrypted message and extract its first embedded
@@ -619,7 +619,7 @@ pub fn generate_key_with(user_id: &str, passphrase: &[u8], aead: bool) -> Result
     let key = params
         .build()
         .map_err(|e| Error::Pgp(format!("key parameters: {e}")))?
-        .generate(rng())?;
+        .generate(&mut rng())?;
     armored_secret_key(&key, passphrase)
 }
 
@@ -676,10 +676,10 @@ pub fn reprotect_key(armored: &str, old: &[u8], new: &[u8]) -> Result<String> {
     key.primary_key
         .remove_password(&pw(old))
         .map_err(|_| Error::KeyUnlock)?;
-    key.primary_key.set_password(rng(), &pw(new))?;
+    key.primary_key.set_password(&mut rng(), &pw(new))?;
     for sk in &mut key.secret_subkeys {
         sk.key.remove_password(&pw(old)).map_err(|_| Error::KeyUnlock)?;
-        sk.key.set_password(rng(), &pw(new))?;
+        sk.key.set_password(&mut rng(), &pw(new))?;
     }
     armored_secret_key(&key, new)
 }
@@ -1112,7 +1112,7 @@ impl KeyRing {
             };
             let mut out = session.encrypt_to(&to.public_key())?;
             let mut builder = MessageBuilder::from_bytes(filename.to_string(), data.to_vec()).seipd_v2(
-                rng(),
+                &mut rng(),
                 SymmetricKeyAlgorithm::AES256,
                 pgp::crypto::aead::AeadAlgorithm::Gcm,
                 pgp::crypto::aead::ChunkSize::default(),
@@ -1122,14 +1122,14 @@ impl KeyRing {
                 let sk = k.signing_key()?;
                 builder.sign_with_subpackets(sk, k.password(), HashAlgorithm::Sha256, subpacket_config(sk, None)?);
             }
-            out.extend(builder.to_vec(rng())?);
+            out.extend(builder.to_vec(&mut rng())?);
             return Ok((out, session));
         }
         let mut builder = MessageBuilder::from_bytes(filename.to_string(), data.to_vec())
-            .seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
+            .seipd_v1(&mut rng(), SymmetricKeyAlgorithm::AES256);
         match to.encryption_key()? {
-            EncTarget::Subkey(k) => builder.encrypt_to_key(rng(), k)?,
-            EncTarget::Primary(k) => builder.encrypt_to_key(rng(), k)?,
+            EncTarget::Subkey(k) => builder.encrypt_to_key(&mut rng(), k)?,
+            EncTarget::Primary(k) => builder.encrypt_to_key(&mut rng(), k)?,
         };
         let session = SessionKey {
             algorithm: SymmetricKeyAlgorithm::AES256,
@@ -1140,7 +1140,7 @@ impl KeyRing {
             let sk = k.signing_key()?;
             builder.sign_with_subpackets(sk, k.password(), HashAlgorithm::Sha256, subpacket_config(sk, None)?);
         }
-        let out = builder.to_vec(rng())?;
+        let out = builder.to_vec(&mut rng())?;
         Ok((out, session))
     }
 
@@ -1282,7 +1282,7 @@ impl UnlockedKey {
         let cfg = subpacket_config(key, ctx)?;
         let sig = if text {
             DetachedSignature::sign_text_data_with_subpackets(
-                rng(),
+                &mut rng(),
                 &SigningKeyRef(key),
                 &self.password(),
                 HashAlgorithm::Sha256,
@@ -1291,7 +1291,7 @@ impl UnlockedKey {
             )?
         } else {
             DetachedSignature::sign_binary_data_with_subpackets(
-                rng(),
+                &mut rng(),
                 &SigningKeyRef(key),
                 &self.password(),
                 HashAlgorithm::Sha256,
@@ -1417,18 +1417,18 @@ pub fn encrypt_sign_many(
         return Err(Error::Pgp("no recipient".into()));
     }
     let mut builder = MessageBuilder::from_bytes("", data.to_vec())
-        .seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
+        .seipd_v1(&mut rng(), SymmetricKeyAlgorithm::AES256);
     for key in to {
         match encryption_key(key)? {
-            EncTarget::Subkey(k) => builder.encrypt_to_key(rng(), k)?,
-            EncTarget::Primary(k) => builder.encrypt_to_key(rng(), k)?,
+            EncTarget::Subkey(k) => builder.encrypt_to_key(&mut rng(), k)?,
+            EncTarget::Primary(k) => builder.encrypt_to_key(&mut rng(), k)?,
         };
     }
     if let Some((k, ctx)) = signer {
         let sk = k.signing_key()?;
         builder.sign_with_subpackets(sk, k.password(), HashAlgorithm::Sha256, subpacket_config(sk, ctx)?);
     }
-    Ok(builder.to_vec(rng())?)
+    Ok(builder.to_vec(&mut rng())?)
 }
 
 /// Encrypt `data` to `to` as a signed message whose signature packets are
@@ -1447,7 +1447,7 @@ pub fn encrypt_with_signatures(
     literal.to_writer_with_header(&mut inner)?;
     let sk = SessionKey::generate();
     let mut out = sk.encrypt_to(to)?;
-    let edata = SymEncryptedProtectedData::encrypt_seipdv1(rng(), sk.algorithm, &sk.key, &inner)?;
+    let edata = SymEncryptedProtectedData::encrypt_seipdv1(&mut rng(), sk.algorithm, &sk.key, &inner)?;
     edata.to_writer_with_header(&mut out)?;
     Ok(out)
 }

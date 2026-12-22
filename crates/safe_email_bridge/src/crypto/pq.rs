@@ -2,8 +2,8 @@
 //! post-quantum key encapsulation, protocol version 2 (§7.8.5).
 
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use ml_kem::kem::Decapsulate;
-use ml_kem::{B32, EncapsulateDeterministic, EncodedSizeUser, KemCore, MlKem1024};
+use ml_kem::ml_kem_1024::{DecapsulationKey, EncapsulationKey};
+use ml_kem::{B32, Decapsulate, KeyExport, Seed};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -11,9 +11,6 @@ use super::sym::{Legacy, decrypt_bytes, encrypt_bytes};
 use super::{AesKey, kdf::hkdf_sha256, random_array};
 use crate::encoding::{decode_byte_arrays, encode_byte_arrays};
 use crate::{Error, Result};
-
-type DecapsulationKey = <MlKem1024 as KemCore>::DecapsulationKey;
-type EncapsulationKey = <MlKem1024 as KemCore>::EncapsulationKey;
 
 const T_LEN: usize = 1536;
 const RHO_LEN: usize = 32;
@@ -66,7 +63,7 @@ pub struct KemPublicKey(EncapsulationKey);
 impl KemPublicKey {
     /// Wire encoding `[t (1536), ρ (32)]` (§7.8.3).
     pub fn encode(&self) -> Vec<u8> {
-        let ek = self.0.as_bytes();
+        let ek = self.0.to_bytes();
         encode_byte_arrays(&[&ek[..T_LEN], &ek[T_LEN..]]).expect("short arrays")
     }
 
@@ -80,22 +77,35 @@ impl KemPublicKey {
 
     /// The standard 1568-byte encapsulation key `t ‖ ρ`, as used in key MACs (§7.9.4).
     pub fn raw(&self) -> Vec<u8> {
-        self.0.as_bytes().to_vec()
+        self.0.to_bytes().to_vec()
     }
 
     pub fn from_raw(raw: &[u8]) -> Result<Self> {
         let enc = raw.try_into().map_err(|_| Error::crypto("ML-KEM encapsulation key must be 1568 bytes"))?;
-        Ok(KemPublicKey(EncapsulationKey::from_bytes(enc)))
+        EncapsulationKey::new(enc).map(KemPublicKey).map_err(|_| Error::crypto("invalid ML-KEM encapsulation key"))
     }
 
-    fn encapsulate(&self) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+    fn encapsulate(&self) -> (Vec<u8>, Zeroizing<[u8; 32]>) {
         let mut m = random_array::<32>();
-        let (ct, ss) = self.0.encapsulate_deterministic(&B32::from(m)).map_err(|_| Error::crypto("ML-KEM encapsulation"))?;
+        let (ct, ss) = self.0.encapsulate_deterministic(&B32::from(m));
         m.zeroize();
         let mut shared = Zeroizing::new([0u8; 32]);
         shared.copy_from_slice(&ss);
-        Ok((ct.to_vec(), shared))
+        (ct.to_vec(), shared)
     }
+}
+
+#[expect(deprecated, reason = "§7.8.3 stores the expanded decapsulation key; ml-kem prefers seeds, which can't be recovered from it")]
+fn expanded_bytes(key: &DecapsulationKey) -> Zeroizing<Vec<u8>> {
+    let expanded = Zeroizing::new(ml_kem::ExpandedKeyEncoding::to_expanded_bytes(key));
+    Zeroizing::new(expanded.to_vec())
+}
+
+/// Fails if H(ek) doesn't match or t is out of range (FIPS 203 §7.2, §7.3).
+#[expect(deprecated, reason = "§7.8.3 stores the expanded decapsulation key; ml-kem prefers seeds, which can't be recovered from it")]
+fn from_expanded_bytes(expanded: &[u8]) -> Result<DecapsulationKey> {
+    let enc = expanded.try_into().map_err(|_| Error::crypto("ML-KEM decapsulation key must be 3168 bytes"))?;
+    DecapsulationKey::from_expanded(enc).map_err(|_| Error::crypto("invalid ML-KEM decapsulation key"))
 }
 
 /// An ML-KEM-1024 decapsulation (private) key.
@@ -105,7 +115,7 @@ impl KemPrivateKey {
     /// Wire encoding `[s, H(ek), z, t, ρ]`, a re-ordering of the standard
     /// decapsulation key `s ‖ t ‖ ρ ‖ H(ek) ‖ z` (§7.8.3).
     pub fn encode(&self) -> Zeroizing<Vec<u8>> {
-        let dk = Zeroizing::new(self.0.as_bytes().to_vec());
+        let dk = expanded_bytes(&self.0);
         let s = &dk[..T_LEN];
         let t = &dk[T_LEN..T_LEN * 2];
         let rho = &dk[T_LEN * 2..T_LEN * 2 + RHO_LEN];
@@ -124,13 +134,16 @@ impl KemPrivateKey {
         for i in [0, 3, 4, 1, 2] {
             dk.extend_from_slice(&parts[i]);
         }
-        let enc = dk.as_slice().try_into().expect("3168 bytes");
-        Ok(KemPrivateKey(DecapsulationKey::from_bytes(enc)))
+        from_expanded_bytes(&dk).map(KemPrivateKey)
+    }
+
+    fn public_key(&self) -> KemPublicKey {
+        KemPublicKey(self.0.encapsulation_key().clone())
     }
 
     fn decapsulate(&self, ct: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
         let ct = ct.try_into().map_err(|_| Error::crypto("ML-KEM ciphertext must be 1568 bytes"))?;
-        let ss = self.0.decapsulate(ct).map_err(|_| Error::crypto("ML-KEM decapsulation"))?;
+        let ss = self.0.decapsulate(ct);
         let mut shared = Zeroizing::new([0u8; 32]);
         shared.copy_from_slice(&ss);
         Ok(shared)
@@ -153,18 +166,16 @@ pub struct PqKeyPair {
 
 impl PqKeyPair {
     pub fn generate() -> Self {
-        let mut d = random_array::<32>();
-        let mut z = random_array::<32>();
-        let (dk, ek) = MlKem1024::generate_deterministic(&B32::from(d), &B32::from(z));
-        d.zeroize();
-        z.zeroize();
-        PqKeyPair { x25519: X25519KeyPair::generate(), kem_private: KemPrivateKey(dk), kem_public: KemPublicKey(ek) }
+        let mut seed = random_array::<64>();
+        let kem_private = KemPrivateKey(DecapsulationKey::from_seed(Seed::from(seed)));
+        seed.zeroize();
+        let kem_public = kem_private.public_key();
+        PqKeyPair { x25519: X25519KeyPair::generate(), kem_private, kem_public }
     }
 
     /// Rebuilds a key pair from its decoded parts; the ML-KEM public key is part of the private encoding.
     pub fn from_parts(x25519_private: &[u8; 32], kem_private: KemPrivateKey) -> Self {
-        let dk = Zeroizing::new(kem_private.0.as_bytes().to_vec());
-        let kem_public = KemPublicKey::from_raw(&dk[T_LEN..T_LEN + EK_LEN]).expect("1568 bytes");
+        let kem_public = kem_private.public_key();
         PqKeyPair { x25519: X25519KeyPair::from_private(x25519_private), kem_private, kem_public }
     }
 
@@ -202,7 +213,7 @@ pub fn hybrid_encrypt(sender: &X25519KeyPair, recipient: &PqPublicKeys, key: &[u
     let ephemeral = X25519KeyPair::generate();
     let ss_eph = x25519(&ephemeral.private, &recipient.x25519)?;
     let ss_auth = x25519(&sender.private, &recipient.x25519)?;
-    let (kem_ct, ss_kem) = recipient.kem.encapsulate()?;
+    let (kem_ct, ss_kem) = recipient.kem.encapsulate();
     let kek = hybrid_kek(&sender.public, &ephemeral.public, recipient, &kem_ct, [&ss_eph, &ss_auth, &ss_kem]);
     let wrapped = encrypt_bytes(&kek, key);
     encode_byte_arrays(&[&sender.public[..], &ephemeral.public[..], &kem_ct, &wrapped])
@@ -304,11 +315,10 @@ mod tests {
         let public = KemPublicKey::decode(&stored("kem_public")).unwrap();
         assert_eq!(public.encode(), stored("kem_public"));
 
-        let seed = stored("seed");
-        let (d, z): ([u8; 32], [u8; 32]) = (seed[..32].try_into().unwrap(), seed[32..].try_into().unwrap());
-        let (dk, ek) = MlKem1024::generate_deterministic(&B32::from(d), &B32::from(z));
-        assert_eq!(*KemPrivateKey(dk).encode(), stored("kem_private"));
-        assert_eq!(KemPublicKey(ek), public);
+        let seed: [u8; 64] = stored("seed").try_into().unwrap();
+        let from_seed = KemPrivateKey(DecapsulationKey::from_seed(Seed::from(seed)));
+        assert_eq!(*from_seed.encode(), stored("kem_private"));
+        assert_eq!(from_seed.public_key(), public);
 
         let pair = PqKeyPair::from_parts(&stored("x25519_private").try_into().unwrap(), private);
         assert_eq!(pair.kem_public, public);
@@ -322,7 +332,7 @@ mod tests {
 
         let m: [u8; 32] = stored("encapsulation_randomness").try_into().unwrap();
         let public = KemPublicKey::decode(&stored("kem_public")).unwrap();
-        let (ct, ss) = public.0.encapsulate_deterministic(&B32::from(m)).unwrap();
+        let (ct, ss) = public.0.encapsulate_deterministic(&B32::from(m));
         assert_eq!(ct[..], ciphertext);
         assert_eq!(ss[..], stored("kem_shared_secret"));
 
@@ -330,6 +340,28 @@ mod tests {
         ciphertext[0] ^= 1;
         assert_eq!(private.decapsulate(&ciphertext).unwrap()[..], stored("rejection_secret"));
         assert!(private.decapsulate(&ciphertext[1..]).is_err());
+    }
+
+    #[test]
+    fn inconsistent_kem_keys_are_refused() {
+        // 0xfff: a coefficient of t above the modulus.
+        let mut public = stored("kem_public");
+        public[2..4].fill(0xff);
+        assert!(KemPublicKey::decode(&public).is_err());
+
+        let (s, h) = (2, 2 + T_LEN + 2);
+        let z = h + 32 + 2;
+        let t = z + 32 + 2;
+        let rho = t + T_LEN + 2;
+        for at in [h, t, rho] {
+            let mut private = stored("kem_private");
+            private[at] ^= 1;
+            assert!(KemPrivateKey::decode(&private).is_err(), "altered at {at}");
+        }
+        let private = stored("kem_private");
+        for len in [0, s, h, z, t, rho, private.len() - 1] {
+            assert!(KemPrivateKey::decode(&private[..len]).is_err(), "cut at {len}");
+        }
     }
 
     #[test]

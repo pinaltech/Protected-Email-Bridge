@@ -32,7 +32,7 @@ fn gen_key(uid: &str, pass: &str) -> String {
     let key = params
         .build()
         .unwrap()
-        .generate(rand08::thread_rng())
+        .generate(&mut rand::rng())
         .unwrap();
     key.to_armored_string(Default::default()).unwrap()
 }

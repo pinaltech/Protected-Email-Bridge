@@ -35,17 +35,14 @@ imbl = { version = "7.1.0", features = ["serde"] }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 mail-parser = "1.0.6"
 md-5 = "0.11.0"
-ml-kem = { version = "0.2.3", features = ["deterministic"] }
+ml-kem = { version = "0.3.8", features = ["hazmat", "zeroize"] }
 num-bigint = "0.5.1"
 num-integer = "0.1.47"
 num-traits = "0.2.19"
 percent-encoding = "2.3.2"
-pgp = { version = "0.22.1", features = ["draft-wussler-openpgp-forwarding", "pqc"] }
+pgp = { version = "0.23.0", features = ["draft-wussler-openpgp-forwarding", "pqc"] }
 quoted_printable = "0.5.2"
 rand = "0.10.5"
-# rPGP 0.22 is built against the rand 0.8 trait family; this alias is only
-# used to feed RNGs into OpenPGP operations.
-rand08 = { package = "rand", version = "0.8.6" }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 # rcgen and tokio-rustls on the ring provider, for safe_email_bridge's listeners.
 rcgen-ring = { package = "rcgen", version = "0.14.12", default-features = false, features = ["ring", "pem"] }
@@ -67,7 +64,7 @@ sha2 = "0.11.3"
 smallvec = "1"
 subtle = "2.6.1"
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 tokio-rustls = "0.26.6"
 tokio-rustls-ring = { package = "tokio-rustls", version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }

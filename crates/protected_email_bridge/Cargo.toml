@@ -35,9 +35,6 @@ percent-encoding.workspace = true
 pgp.workspace = true
 quoted_printable.workspace = true
 rand.workspace = true
-# rPGP 0.22 is built against the rand 0.8 trait family; this alias is only
-# used to feed RNGs into OpenPGP operations.
-rand08.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

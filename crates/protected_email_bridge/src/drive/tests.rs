@@ -708,7 +708,7 @@ async fn setup() -> (DriveClient, Arc<Mutex<Fake>>, Arc<crate::config::Deploymen
     let mk = crypto::generate_key("modulus", b"m").unwrap();
     let msk = crypto::parse_secret_key(mk.as_bytes()).unwrap();
     let signed = pgp::composed::CleartextSignedMessage::sign(
-        rand08::thread_rng(),
+        &mut rand::rng(),
         E1_MODULUS,
         &msk.primary_key,
         &pgp::types::Password::from(&b"m"[..]),

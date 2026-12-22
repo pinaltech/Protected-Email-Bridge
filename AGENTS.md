@@ -35,7 +35,7 @@ The tree isn't rustfmt-formatted. Don't run `cargo fmt`; match the surrounding s
 
 ## Don't
 
-- Raise `rust-version` (1.98) or change the `rand08` alias (rPGP 0.22 needs rand 0.8's traits).
+- Raise `rust-version` (1.98).
 - Regenerate the stored-data vectors (`tests/testdata/openpgp_0_22.json`, `src/crypto/testdata/ml_kem1024_0_2.json`) with a newer version: they check that it still opens what older ones wrote.
 - Hand out a rewritten secret key without `crypto::armored_secret_key` or `secret_key_binary`, which read it back first (rpgp#987).
 - Drop the `[profile.dev.package.*]` opt-levels (root `Cargo.toml`; Cargo ignores profiles in members): Argon2 and 4 MiB file blocks are unusably slow without them.

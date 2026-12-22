@@ -138,7 +138,7 @@ async fn guest_creates_and_another_guest_joins() {
     let mk = crypto::generate_key("modulus", b"m").unwrap();
     let msk = crypto::parse_secret_key(mk.as_bytes()).unwrap();
     fake.lock().unwrap().signed_modulus =
-        pgp::composed::CleartextSignedMessage::sign(rand08::thread_rng(), E1_MODULUS, &msk.primary_key, &pgp::types::Password::from(&b"m"[..]))
+        pgp::composed::CleartextSignedMessage::sign(&mut rand::rng(), E1_MODULUS, &msk.primary_key, &pgp::types::Password::from(&b"m"[..]))
             .unwrap()
             .to_armored_string(Default::default())
             .unwrap();

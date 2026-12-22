@@ -58,7 +58,7 @@ pub fn encrypt_message(
         return Err(Error::Pgp("no recipient".into()));
     }
     let mut builder = MessageBuilder::from_bytes("", data.to_vec())
-        .seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
+        .seipd_v1(&mut rng(), SymmetricKeyAlgorithm::AES256);
     if let Some(sk) = session_key {
         if sk.key.len() != SymmetricKeyAlgorithm::AES256.key_size() {
             return Err(Error::Pgp("session key is not an AES-256 key".into()));
@@ -67,8 +67,8 @@ pub fn encrypt_message(
     }
     for key in to {
         match crypto::encryption_key(key)? {
-            EncTarget::Subkey(k) => builder.encrypt_to_key(rng(), k)?,
-            EncTarget::Primary(k) => builder.encrypt_to_key(rng(), k)?,
+            EncTarget::Subkey(k) => builder.encrypt_to_key(&mut rng(), k)?,
+            EncTarget::Primary(k) => builder.encrypt_to_key(&mut rng(), k)?,
         };
     }
     if compress {
@@ -88,7 +88,7 @@ pub fn encrypt_message(
             subpacket_config(sk, ctx)?,
         );
     }
-    Ok((builder.to_vec(rng())?, used))
+    Ok((builder.to_vec(&mut rng())?, used))
 }
 
 /// [`encrypt_message`], armored.
@@ -504,13 +504,13 @@ pub fn encrypt_block(
     let enc_signature = if with_enc_signature {
         let sig = signer.sign_detached(plain)?;
         let mut b =
-            MessageBuilder::from_bytes("", sig).seipd_v1(rng(), SymmetricKeyAlgorithm::AES256);
+            MessageBuilder::from_bytes("", sig).seipd_v1(&mut rng(), SymmetricKeyAlgorithm::AES256);
         b.set_session_key(RawSessionKey::from(content_key.key.to_vec()))?;
         match crypto::encryption_key(node)? {
-            EncTarget::Subkey(k) => b.encrypt_to_key(rng(), k)?,
-            EncTarget::Primary(k) => b.encrypt_to_key(rng(), k)?,
+            EncTarget::Subkey(k) => b.encrypt_to_key(&mut rng(), k)?,
+            EncTarget::Primary(k) => b.encrypt_to_key(&mut rng(), k)?,
         };
-        Some(armor_message(&b.to_vec(rng())?, None)?)
+        Some(armor_message(&b.to_vec(&mut rng())?, None)?)
     } else {
         None
     };

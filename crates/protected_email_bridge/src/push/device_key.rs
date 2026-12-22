@@ -15,10 +15,10 @@ use pgp::packet::{
     SignatureConfig, SignatureType, Subpacket, SubpacketData, UserId,
 };
 use pgp::types::{
-    CompressionAlgorithm, EcdhPublicParams, KeyDetails, KeyVersion, PacketHeaderVersion, Password,
-    PublicParams, SignedUser, Tag, Timestamp,
+    CompressionAlgorithm, KeyDetails, KeyVersion, PacketHeaderVersion, Password, PublicParams,
+    SignedUser, Tag, Timestamp,
 };
-use rand08::{CryptoRng, Rng};
+use rand::CryptoRng;
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, KeyRing, UnlockedKey};
@@ -88,7 +88,7 @@ impl DeviceKey {
     /// Generate a fresh device key as §14.2.1 lays it out, without a
     /// passphrase.
     pub fn generate() -> Result<Self> {
-        let key = generate_key(rand08::thread_rng())
+        let key = generate_key(&mut rand::rng())
             .map_err(|e| Error::Crypto(format!("device key generation: {e}")))?;
         Ok(Self { key })
     }
@@ -137,10 +137,10 @@ const SALT_NOTATION: &[u8] = b"salt@notations.openpgpjs.org";
 /// The device key of §14.2.1: an Ed25519 primary key certifying the
 /// placeholder user ID, and a Curve25519 ECDH encryption subkey whose KDF
 /// uses SHA-512 and AES-256.
-fn generate_key<R: Rng + CryptoRng>(mut rng: R) -> pgp::errors::Result<SignedSecretKey> {
+fn generate_key<R: CryptoRng>(rng: &mut R) -> pgp::errors::Result<SignedSecretKey> {
     let created = Timestamp::now();
 
-    let (public_params, secret_params) = KeyType::Ed25519Legacy.generate(&mut rng)?;
+    let (public_params, secret_params) = KeyType::Ed25519Legacy.generate(rng)?;
     let primary_public = PublicKey::from_inner(PubKeyInner::new(
         KeyVersion::V4,
         PublicKeyAlgorithm::EdDSALegacy,
@@ -151,24 +151,18 @@ fn generate_key<R: Rng + CryptoRng>(mut rng: R) -> pgp::errors::Result<SignedSec
     let primary = SecretKey::new(primary_public.clone(), secret_params)?;
 
     let (public_params, secret_params) =
-        KeyType::ECDH(ECCCurve::Curve25519Legacy).generate(&mut rng)?;
-    let PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy {
-        p, ecdh_kdf_type, ..
-    }) = public_params
-    else {
-        unreachable!("a Curve25519 ECDH key has Curve25519 parameters");
+        KeyType::ECDH(ECCCurve::Curve25519Legacy).generate(rng)?;
+    let PublicParams::ECDH(mut ecdh) = public_params else {
+        unreachable!("an ECDH key has ECDH parameters");
     };
+    ecdh.hash = HashAlgorithm::Sha512;
+    ecdh.alg_sym = SymmetricKeyAlgorithm::AES256;
     let subkey_public = PublicSubkey::from_inner(PubKeyInner::new(
         KeyVersion::V4,
         PublicKeyAlgorithm::ECDH,
         created,
         None,
-        PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy {
-            p,
-            hash: HashAlgorithm::Sha512,
-            alg_sym: SymmetricKeyAlgorithm::AES256,
-            ecdh_kdf_type,
-        }),
+        PublicParams::ECDH(ecdh),
     )?)?;
     let subkey = SecretSubkey::new(subkey_public.clone(), secret_params)?;
 
@@ -185,7 +179,7 @@ fn generate_key<R: Rng + CryptoRng>(mut rng: R) -> pgp::errors::Result<SignedSec
             vec![SymmetricKeyAlgorithm::AES256, SymmetricKeyAlgorithm::AES128].into(),
         ))?,
         Subpacket::regular(SubpacketData::IssuerKeyId(primary.legacy_key_id()))?,
-        salt_notation(&mut rng)?,
+        salt_notation(rng)?,
         Subpacket::regular(SubpacketData::PreferredHashAlgorithms(
             vec![HashAlgorithm::Sha512, HashAlgorithm::Sha256].into(),
         ))?,
@@ -216,7 +210,7 @@ fn generate_key<R: Rng + CryptoRng>(mut rng: R) -> pgp::errors::Result<SignedSec
     binding.hashed_subpackets = vec![
         Subpacket::critical(SubpacketData::SignatureCreationTime(created))?,
         Subpacket::regular(SubpacketData::IssuerKeyId(primary.legacy_key_id()))?,
-        salt_notation(&mut rng)?,
+        salt_notation(rng)?,
         Subpacket::critical(SubpacketData::KeyFlags(flags))?,
         Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))?,
     ];
@@ -245,7 +239,7 @@ fn self_signature(typ: SignatureType, primary: &SecretKey) -> SignatureConfig {
 }
 
 /// A salt notation as long as the signature hash's salt (§14.2.1).
-fn salt_notation<R: Rng + CryptoRng>(rng: &mut R) -> pgp::errors::Result<Subpacket> {
+fn salt_notation<R: CryptoRng>(rng: &mut R) -> pgp::errors::Result<Subpacket> {
     let mut salt = vec![0u8; SIGNATURE_HASH.salt_len().unwrap_or(16)];
     rng.fill_bytes(&mut salt);
     Subpacket::regular(SubpacketData::Notation(Notation {
@@ -308,12 +302,12 @@ pub(crate) mod tests {
 
     fn encrypt_to(pk: &SignedPublicKey, plain: &[u8]) -> String {
         let mut b = MessageBuilder::from_bytes("", plain.to_vec())
-            .seipd_v1(rand08::thread_rng(), SymmetricKeyAlgorithm::AES256);
+            .seipd_v1(&mut rand::rng(), SymmetricKeyAlgorithm::AES256);
         match crypto::encryption_key(pk).unwrap() {
-            crypto::EncTarget::Subkey(k) => b.encrypt_to_key(rand08::thread_rng(), k).unwrap(),
-            crypto::EncTarget::Primary(k) => b.encrypt_to_key(rand08::thread_rng(), k).unwrap(),
+            crypto::EncTarget::Subkey(k) => b.encrypt_to_key(&mut rand::rng(), k).unwrap(),
+            crypto::EncTarget::Primary(k) => b.encrypt_to_key(&mut rand::rng(), k).unwrap(),
         };
-        b.to_armored_string(rand08::thread_rng(), Default::default())
+        b.to_armored_string(&mut rand::rng(), Default::default())
             .unwrap()
     }
 
@@ -354,9 +348,10 @@ pub(crate) mod tests {
             ]
         );
         match pk.public_subkeys[0].key.public_params() {
-            PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy { hash, alg_sym, .. }) => {
-                assert_eq!(*hash, HashAlgorithm::Sha512);
-                assert_eq!(*alg_sym, SymmetricKeyAlgorithm::AES256);
+            PublicParams::ECDH(ecdh) => {
+                assert_eq!(ecdh.curve_params.curve(), ECCCurve::Curve25519Legacy);
+                assert_eq!(ecdh.hash, HashAlgorithm::Sha512);
+                assert_eq!(ecdh.alg_sym, SymmetricKeyAlgorithm::AES256);
             }
             other => panic!("unexpected subkey: {other:?}"),
         }

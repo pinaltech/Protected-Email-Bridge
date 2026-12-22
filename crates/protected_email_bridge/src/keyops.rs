@@ -12,8 +12,8 @@ use pgp::packet::{
 };
 use pgp::ser::Serialize;
 use pgp::types::{
-    EcdhKdfType, EcdhPublicParams, KeyDetails, KeyVersion, Password, PublicParams, SignedUser, Tag,
-    Timestamp,
+    EcdhKdfType, EcdhPublicParams, EcdhPublicParamsCurve, KeyDetails, KeyVersion, Password,
+    PublicParams, SignedUser, Tag, Timestamp,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -22,8 +22,8 @@ use crate::config::V6KeyProfile;
 use crate::crypto::{self, UnlockedKey};
 use crate::error::{Error, Result};
 
-fn rng() -> rand08::rngs::ThreadRng {
-    rand08::thread_rng()
+fn rng() -> rand::rngs::ThreadRng {
+    rand::rng()
 }
 
 fn pw(b: &[u8]) -> Password {
@@ -158,7 +158,7 @@ pub fn reformat_key(
         .flat_map(|u| u.signatures.iter())
         .next();
     let uid = pgp::packet::UserId::from_str(Default::default(), user_id)?;
-    let mut cfg = SignatureConfig::from_key(rng(), primary, SignatureType::CertPositive)?;
+    let mut cfg = SignatureConfig::from_key(&mut rng(), primary, SignatureType::CertPositive)?;
     let mut hashed = vec![
         Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))?,
         Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))?,
@@ -176,7 +176,7 @@ pub fn reformat_key(
 
     let mut subkeys = Vec::new();
     for sk in &key.secret_subkeys {
-        let mut cfg = SignatureConfig::from_key(rng(), primary, SignatureType::SubkeyBinding)?;
+        let mut cfg = SignatureConfig::from_key(&mut rng(), primary, SignatureType::SubkeyBinding)?;
         let mut hashed = vec![
             Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))?,
             Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))?,
@@ -246,7 +246,7 @@ pub fn generate_key(
     let key = params
         .build()
         .map_err(|e| Error::Pgp(format!("key parameters: {e}")))?
-        .generate(rng())?;
+        .generate(&mut rng())?;
     crypto::armored_secret_key(&key, passphrase)
 }
 
@@ -281,10 +281,10 @@ pub fn protect(key: &SignedSecretKey, current: &[u8], passphrase: &[u8]) -> Resu
     k.primary_key
         .remove_password(&cur)
         .map_err(|_| Error::KeyUnlock)?;
-    k.primary_key.set_password(rng(), &new)?;
+    k.primary_key.set_password(&mut rng(), &new)?;
     for sk in &mut k.secret_subkeys {
         sk.key.remove_password(&cur).map_err(|_| Error::KeyUnlock)?;
-        sk.key.set_password(rng(), &new)?;
+        sk.key.set_password(&mut rng(), &new)?;
     }
     crypto::armored_secret_key(&k, passphrase)
 }
@@ -329,7 +329,10 @@ pub fn generate_forwardee_key(
         .filter(|s| {
             matches!(
                 s.key.public_key().public_params(),
-                PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy { .. })
+                PublicParams::ECDH(EcdhPublicParams {
+                    curve_params: EcdhPublicParamsCurve::Curve25519Legacy { .. },
+                    ..
+                })
             )
         })
         .collect();
@@ -361,7 +364,7 @@ pub fn generate_forwardee_key(
     let generated = params
         .build()
         .map_err(|e| Error::Pgp(format!("key parameters: {e}")))?
-        .generate(rng())?;
+        .generate(&mut rng())?;
 
     let none = pw(b"");
     let primary = &generated.primary_key;
@@ -374,31 +377,24 @@ pub fn generate_forwardee_key(
             .as_bytes()
             .try_into()
             .map_err(|_| Error::Pgp("unexpected fingerprint length".into()))?;
-        let PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy {
-            p, hash, alg_sym, ..
-        }) = gsk.key.public_key().public_params().clone()
-        else {
+        let PublicParams::ECDH(mut ecdh) = gsk.key.public_key().public_params().clone() else {
             return Err(Error::Pgp("unexpected forwardee subkey type".into()));
+        };
+        ecdh.ecdh_kdf_type = EcdhKdfType::Replaced {
+            replacement_fingerprint: replacement,
         };
         let inner = PubKeyInner::new(
             KeyVersion::V4,
             PublicKeyAlgorithm::ECDH,
             gsk.key.created_at(),
             None,
-            PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy {
-                p,
-                hash,
-                alg_sym,
-                ecdh_kdf_type: EcdhKdfType::Replaced {
-                    replacement_fingerprint: replacement,
-                },
-            }),
+            PublicParams::ECDH(ecdh),
         )?;
         let public = PublicSubkey::from_inner(inner)?;
         let secret = SecretSubkey::new(public.clone(), gsk.key.secret_params().clone())?;
         let mut flags = pgp::packet::KeyFlags::default();
         flags.set_draft_decrypt_forwarded(true);
-        let sig = public.sign(rng(), primary, primary.public_key(), &none, flags, None)?;
+        let sig = public.sign(&mut rng(), primary, primary.public_key(), &none, flags, None)?;
         let k = fsk
             .key
             .generate_proxy_parameter(&secret, &forwarder.password(), &none)?;
