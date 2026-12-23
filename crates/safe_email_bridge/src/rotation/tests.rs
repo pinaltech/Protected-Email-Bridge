@@ -9,7 +9,6 @@ use super::*;
 use crate::crypto::kdf::{KdfType, passphrase_key};
 use crate::encoding::{b64, b64_decode};
 use crate::entity::codec::{EncryptionKey, encrypt_instance};
-use crate::ids::root_instance_id;
 use crate::keys::tests::{membership_json, rest};
 use crate::rest::http::HttpResponse;
 use crate::rest::stub::{Store, StubHttp, crud, json_response, last, record};
@@ -52,10 +51,7 @@ fn party(user: &str, user_group: &str, pk: &AesKey, ugk: &AesKey, pair: &PqKeyPa
     let user_entity = Entity::from_wire(user_json.clone()).unwrap();
     let users = crud(&stub, &models, "sys", 84, None);
     users.lock().unwrap().insert(user.into(), user_json);
-    let rid = root_instance_id("sys", 1618);
-    let ug = user_group.to_string();
-    stub.on(Method::Get, &format!("/rest/sys/rootinstance/{ug}/{rid}"), |_| json_response(json!({"236": "UGR"})));
-    stub.on(Method::Get, "/rest/sys/usergrouproot/UGR", |_| json_response(json!({"1620": "UGR", "1624": ["INV"], "2294": [{"2292": "k", "2293": ["KR"]}], "2383": [{"2381": "u", "2382": ["GKU"]}]})));
+    stub.on(Method::Get, &format!("/rest/sys/usergrouproot/{user_group}"), |_| json_response(json!({"1620": "X", "1624": ["INV"], "2294": [{"2292": "k", "2293": ["KR"]}], "2383": [{"2381": "u", "2382": ["GKU"]}]})));
     let entities = EntityClient::new(Arc::new(KeyChain::new(rest, &user_entity, pk).unwrap()));
     Party { stub, entities, groups, rotations }
 }
@@ -235,6 +231,19 @@ async fn multi_admin_rotation_reaches_the_other_admin() {
     let o_posted = record(&o.stub, Method::Post, "/rest/sys/usergroupkeyrotationservice", Value::Null);
     // The other admin's chain holds its user group key at version 3.
     o.entities.keys().set_user_group_key(VersionedKey::new(3, ougk.clone()));
+    // A MAC made with a version that is neither the receiver's nor the rotating admin's is refused; the latter's is what the reference client sends.
+    for (version, accepted) in [(2, false), (0, true)] {
+        let mut reference = element["2534"][0].clone();
+        let salt = rotation_salt::new_admin_key("AG", "OUG", version, 1);
+        let tag = key_mac_tag(&ougk, key_mac_domain::NEW_ADMIN_SYM_KEY_AS_USER, &salt, new_agk.as_bytes());
+        let mac = reference.as_object_mut().unwrap().values_mut().find_map(|v| v.get_mut(0).filter(|m| m.get("2481").is_some())).unwrap();
+        mac["2481"] = json!(b64(tag));
+        o.rotations.lock().unwrap().get_mut("OUG").unwrap()["2528"] = json!([reference]);
+        let result = KeyRotation::new(&o.entities, Some(&opk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await;
+        assert_eq!(result.is_ok_and(|r| r.rotated == ["OUG"]), accepted, "version {version}");
+        o.entities.keys().set_user_group_key(VersionedKey::new(3, ougk.clone()));
+    }
+    o.rotations.lock().unwrap().get_mut("OUG").unwrap()["2528"] = json!([element["2534"][0].clone()]);
     let o_report = KeyRotation::new(&o.entities, Some(&opk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap();
     assert_eq!(o_report.rotated, vec!["OUG".to_string()]);
     let o_data = last(&o_posted)["2473"][0].clone();
@@ -341,6 +350,8 @@ async fn instance_keys_and_distribution() {
     let (mk0, mk1) = (AesKey::generate(), AesKey::generate());
     let former = json!([{"2257": crate::ids::key_version_id(1), "2261": b64(wrap_key(&mk, &mk1)), "2262": "2"}, {"2257": crate::ids::key_version_id(0), "2261": b64(wrap_key(&mk1, &mk0)), "2262": "1"}]);
     p.stub.on(Method::Get, "/rest/sys/groupkey/FKMG", move |_| json_response(former.clone()));
+    // Another customer's group with a public key: the user cannot reach its group key.
+    p.groups.lock().unwrap().insert("FOREIGN".into(), json!({"7": "FOREIGN", "2271": "0", "13": [encrypt_pq_key_pair(&PqKeyPair::generate(), &AesKey::generate()).into_value()]}));
     let nonce = [7u8; 32];
     let info_sk = AesKey::generate();
     let info_wrapped = b64(wrap_key(&mk, &info_sk));
@@ -348,7 +359,7 @@ async fn instance_keys_and_distribution() {
     p.stub.on(Method::Get, "/rest/sys/instancekey/IKL", |_| json_response(json!([{"2835": ["IKL", "k"], "2839": "", "2840": "1"}])));
     p.stub.on(Method::Get, "/rest/sys/permission/PERMS", |req| {
         assert_eq!(req.query("permissionParentInstanceReference").as_deref(), Some("sys/14/GIL/I1"));
-        json_response(json!([{"134": ["PERMS", "P1"], "1002": "OTHER", "2880": "1"}, {"134": ["PERMS", "P2"], "1002": "OTHER", "2880": "2"}]))
+        json_response(json!([{"134": ["PERMS", "P1"], "1002": "OTHER", "2880": "1"}, {"134": ["PERMS", "P2"], "1002": "OTHER", "2880": "2"}, {"134": ["PERMS", "P3"], "1002": "FOREIGN", "2880": "1"}]))
     });
     p.stub.on(Method::Get, "/rest/sys/instancekeypermissionservice", |req| {
         let q: Value = serde_json::from_str(&req.query("_body").unwrap()).unwrap();
@@ -366,7 +377,8 @@ async fn instance_keys_and_distribution() {
     assert_eq!((former[0]["2856"].as_str(), former[0]["2855"].as_str()), (Some("1"), Some("2")));
     assert_eq!(unwrap_key(&ik2, &bytes(&former[0]["2854"]), Legacy::Reject).unwrap(), ik1);
     let perms = data["2866"].as_array().unwrap();
-    assert_eq!(perms.len(), 1, "permissions already at version 2 are skipped");
+    assert_eq!(perms.len(), 1, "permissions already at version 2 and of unreachable groups are skipped");
+    assert_eq!(perms[0]["2851"], json!([]), "never encrypted to a public key");
     assert_eq!((perms[0]["2846"].clone(), perms[0]["2850"].as_str(), perms[0]["2847"].as_str()), (json!([["PERMS", "P1"]]), Some("2"), Some("0")));
     assert_eq!(unwrap_key(&ok, &bytes(&perms[0]["2849"]), Legacy::Reject).unwrap(), ik2);
     assert_eq!(unwrap_key(&ok, &bytes(&perms[0]["2848"]), Legacy::Reject).unwrap(), info_sk);

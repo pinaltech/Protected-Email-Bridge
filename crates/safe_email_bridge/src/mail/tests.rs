@@ -8,7 +8,7 @@ use super::*;
 use crate::crypto::sym::wrap_key;
 use crate::encoding::b64;
 use crate::entity::codec::EncryptionKey;
-use crate::ids::{generated_id, root_instance_id};
+use crate::ids::generated_id;
 use crate::keys::KeyChain;
 use crate::keys::tests::{membership_json, rest};
 use crate::rest::http::HttpResponse;
@@ -35,9 +35,7 @@ async fn reads_folder_mails_details_and_changes_state() {
     let ns = "tutanota";
     let enc = |type_id: u64, plain: Entity, sk: &AesKey| encrypt_instance(&models, models.require(ns, type_id).unwrap(), &plain, Some(&EncryptionKey::CbcSession(sk.clone()))).unwrap().into_value();
 
-    let rid = root_instance_id(ns, 693);
-    stub.on(Method::Get, &format!("/rest/sys/rootinstance/MG/{rid}"), |_| json_response(json!({"236": "GR"})));
-    stub.on(Method::Get, "/rest/tutanota/mailboxgrouproot/GR", |_| json_response(json!({"695": "GR", "699": ["MB"]})));
+    stub.on(Method::Get, "/rest/tutanota/mailboxgrouproot/MG", |_| json_response(json!({"695": "MG", "699": ["MB"]})));
     let mailbox_sk = AesKey::generate();
     let mailbox = enc(125, Entity::new().with(127, "MB").with(590, "MG").with(591, b64(wrap_key(&mk, &mailbox_sk))).with(443, json!([{"441": "r", "442": ["SETS"]}])), &mailbox_sk);
     stub.on(Method::Get, "/rest/tutanota/mailbox/MB", move |_| json_response(mailbox.clone()));

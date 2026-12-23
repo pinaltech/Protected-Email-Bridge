@@ -1,8 +1,11 @@
-//! The IMAP client for migrating from another provider (§12.4): implicit
+//! Where a migration reads from (§12.4): the interface its sources share, and
+//! the IMAP client for migrating from another provider: implicit
 //! TLS or STARTTLS, LOGIN or `AUTHENTICATE XOAUTH2`, LIST with special-use
 //! attributes, read-only EXAMINE, the present UIDs in batches of 2,500
 //! sequence numbers, and messages by UID in batches of 125.
 
+use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::Arc;
 
 use rustls_ring as rustls;
@@ -32,12 +35,83 @@ pub enum Security {
     StartTls,
 }
 
+/// A provider's folders and messages, over IMAP ([`ImapSource`]), the Gmail API
+/// or Microsoft Graph ([`api`](super::api)). Messages go by the provider's ID.
+pub trait MailSource: Send {
+    /// Messages per fetch.
+    const BATCH: usize;
+
+    /// Opens a folder read-only: its messages, and which of those imported
+    /// before (`last`) changed since.
+    fn open(&mut self, folder: &SourceMailbox, last: &LastRun) -> impl Future<Output = Result<Opened>> + Send;
+
+    /// The messages with these IDs of the opened folder, at most [`BATCH`](Self::BATCH).
+    fn fetch_batch(&mut self, ids: &[String]) -> impl Future<Output = Result<Fetched>> + Send;
+
+    /// Which of these messages, missing from the opened folder's IDs, really
+    /// left it: a listing read in pages can miss one while others change.
+    fn vanished(&mut self, folder: &SourceMailbox, ids: Vec<String>) -> impl Future<Output = Result<Vec<String>>> + Send;
+}
+
+/// What earlier runs over a folder left behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LastRun {
+    pub uid_validity: Option<u64>,
+    pub highest_mod_seq: Option<u64>,
+    /// The messages imported so far.
+    pub known: Vec<String>,
+}
+
+/// A folder as [`MailSource::open`] found it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Opened {
+    pub examined: Examined,
+    /// The IDs of the messages in it.
+    pub present: Vec<String>,
+    /// The present flags of known messages: of those changed since the last
+    /// run, or of all where the provider cannot tell.
+    pub changes: Vec<SourceChange>,
+}
+
+/// A known message's flags and labels now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceChange {
+    pub id: String,
+    pub flags: Vec<String>,
+    pub labels: Vec<String>,
+    /// When it changed, on the scale of [`Examined::highest_mod_seq`].
+    pub mod_seq: Option<u64>,
+}
+
+/// What a fetch brought.
+#[derive(Debug, Default)]
+pub struct Fetched {
+    pub messages: Vec<SourceMessage>,
+    /// Messages the provider does not hand out: ID and why.
+    pub failed: Vec<(String, String)>,
+    /// An error that concerns more than one message; the rest was not fetched.
+    pub stopped: Option<Error>,
+}
+
+/// The folders whose messages to migrate from a provider: with labels in place of
+/// folders (Gmail) only "all mail", otherwise all. `None` when that one is not offered
+/// ([`MigrationStatus::AllMailNotAvailable`](super::MigrationStatus::AllMailNotAvailable), §12.4).
+pub fn folders_to_migrate(folders: Vec<SourceMailbox>, label_based: bool) -> Option<Vec<SourceMailbox>> {
+    if !label_based {
+        return Some(folders.into_iter().filter(|f| f.selectable).collect());
+    }
+    let all = folders.into_iter().find(|f| f.selectable && f.special_use.as_deref() == Some("\\All"))?;
+    Some(vec![all])
+}
+
 /// A mailbox at the provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceMailbox {
     /// The decoded name (modified UTF-7 undone).
     pub name: String,
-    /// The name as the server spells it, for commands.
+    /// What its folder sync state calls it (§12.4.1): the path, or a REST API's label or folder ID.
+    pub source_id: String,
+    /// The name as the server spells it, for commands; the folder's ID for a REST API.
     pub wire_name: String,
     pub delimiter: Option<char>,
     /// RFC 6154 special use (`\Sent`, `\All`…), if any.
@@ -45,7 +119,8 @@ pub struct SourceMailbox {
     pub selectable: bool,
 }
 
-/// What EXAMINE reported.
+/// What EXAMINE reported. For `highest_mod_seq` the REST APIs have a counterpart:
+/// Gmail's history ID, and the latest modification (ms) in a Graph folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Examined {
     pub exists: u32,
@@ -57,12 +132,14 @@ pub struct Examined {
 /// One fetched message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceMessage {
-    pub uid: u32,
+    /// The provider's ID: the UID over IMAP.
+    pub id: String,
+    pub uid: Option<u32>,
+    /// IMAP flags, or their equivalents.
     pub flags: Vec<String>,
-    /// Unix seconds.
-    pub internal_date: Option<i64>,
+    pub received_ms: Option<i64>,
     pub mod_seq: Option<u64>,
-    /// Gmail's labels (`X-GM-LABELS`), where the server has them.
+    /// Gmail's labels: `X-GM-LABELS`, or their IDs in the Gmail API.
     pub labels: Vec<String>,
     pub raw: Vec<u8>,
 }
@@ -72,6 +149,7 @@ pub struct ImapSource {
     stream: BufReader<Box<dyn Stream>>,
     tag: u32,
     capabilities: Vec<String>,
+    qresync: bool,
 }
 
 impl ImapSource {
@@ -82,14 +160,14 @@ impl ImapSource {
         let tcp = transport.tcp(&account.host, account.port).await.map_err(|e| Error::Connection(format!("{}: {e}", account.host)))?;
         let watch = transport.observer.clone().map(Watch::new);
         let mut source = match security {
-            Security::ImplicitTls => ImapSource { stream: BufReader::new(tls(tcp, account, watch.as_ref()).await?), tag: 0, capabilities: Vec::new() },
+            Security::ImplicitTls => ImapSource { stream: BufReader::new(tls(tcp, account, watch.as_ref()).await?), tag: 0, capabilities: Vec::new(), qresync: false },
             Security::StartTls => {
-                let mut plain = ImapSource { stream: BufReader::new(Box::new(tcp)), tag: 0, capabilities: Vec::new() };
+                let mut plain = ImapSource { stream: BufReader::new(Box::new(tcp)), tag: 0, capabilities: Vec::new(), qresync: false };
                 plain.greeting().await?;
                 plain.command("STARTTLS").await?;
                 let tcp = plain.stream.into_inner();
                 // The plain stream is a boxed TcpStream; TLS goes over it as is.
-                ImapSource { stream: BufReader::new(tls(tcp, account, watch.as_ref()).await?), tag: plain.tag, capabilities: Vec::new() }
+                ImapSource { stream: BufReader::new(tls(tcp, account, watch.as_ref()).await?), tag: plain.tag, capabilities: Vec::new(), qresync: false }
             }
         };
         if security == Security::ImplicitTls {
@@ -101,7 +179,7 @@ impl ImapSource {
 
     /// Over an already connected stream (tests, or a caller's own transport).
     pub async fn over<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(stream: S) -> Result<Self> {
-        let mut s = ImapSource { stream: BufReader::new(Box::new(stream)), tag: 0, capabilities: Vec::new() };
+        let mut s = ImapSource { stream: BufReader::new(Box::new(stream)), tag: 0, capabilities: Vec::new(), qresync: false };
         s.greeting().await?;
         s.refresh_capabilities().await?;
         Ok(s)
@@ -142,7 +220,7 @@ impl ImapSource {
                     return Ok(untagged);
                 }
                 return Err(if text.to_ascii_uppercase().contains("AUTHENTICATIONFAILED") || command.starts_with("LOGIN") || command.starts_with("AUTHENTICATE") {
-                    Error::Status(crate::StatusError::new(401))
+                    Error::Provider(crate::StatusError::new(401))
                 } else {
                     Error::invalid(format!("the server refused {}: {text}", command.split(' ').next().unwrap_or_default()))
                 });
@@ -177,6 +255,18 @@ impl ImapSource {
         self.refresh_capabilities().await
     }
 
+    /// Reads later folders with QRESYNC (RFC 7162) instead of listing every UID,
+    /// where the server offers it; returns whether it does. Call it after
+    /// signing in and before a folder is opened. Of use only to runs that take
+    /// later changes over ([`LaterChanges::Apply`](super::run::LaterChanges::Apply)).
+    pub async fn enable_qresync(&mut self) -> Result<bool> {
+        if self.has_capability("QRESYNC") {
+            let enabled = self.command("ENABLE QRESYNC").await?;
+            self.qresync = enabled.iter().any(|t| atom(t, 1).is_some_and(|a| a.eq_ignore_ascii_case("ENABLED")) && t[2..].iter().filter_map(Token::as_atom).any(|a| a.eq_ignore_ascii_case("QRESYNC")));
+        }
+        Ok(self.qresync)
+    }
+
     /// Every mailbox with its special use (LIST, plus SPECIAL-USE where offered).
     pub async fn list(&mut self) -> Result<Vec<SourceMailbox>> {
         let cmd = if self.has_capability("SPECIAL-USE") { "LIST \"\" \"*\" RETURN (SPECIAL-USE)" } else { "LIST \"\" \"*\"" };
@@ -194,7 +284,7 @@ impl ImapSource {
             let name = utf7_decode(&wire_name).unwrap_or_else(|_| wire_name.clone());
             let special_use = attrs.iter().find_map(|a| super::stored_special_use(a)).map(str::to_string).or_else(|| name.eq_ignore_ascii_case("INBOX").then(|| "\\Inbox".to_string()));
             let selectable = !attrs.iter().any(|a| a.eq_ignore_ascii_case("\\Noselect") || a.eq_ignore_ascii_case("\\NonExistent"));
-            out.push(SourceMailbox { name, wire_name, delimiter, special_use, selectable });
+            out.push(SourceMailbox { source_id: name.clone(), name, wire_name, delimiter, special_use, selectable });
         }
         Ok(out)
     }
@@ -240,6 +330,40 @@ impl ImapSource {
         Ok(out)
     }
 
+    fn change_items(&self) -> String {
+        let labels = if self.has_capability("X-GM-EXT-1") { " X-GM-LABELS" } else { "" };
+        let modseq = if self.has_capability("CONDSTORE") { " MODSEQ" } else { "" };
+        format!("(UID FLAGS{modseq}{labels})")
+    }
+
+    /// Flags changed after `mod_seq`, and with QRESYNC the UIDs gone since then
+    /// (as the server's ranges, which may name UIDs never seen).
+    async fn changed_since(&mut self, mod_seq: u64) -> Result<(Vec<SourceChange>, Vec<SequenceSet>)> {
+        let vanished = if self.qresync { " VANISHED" } else { "" };
+        let command = format!("UID FETCH 1:* {} (CHANGEDSINCE {mod_seq}{vanished})", self.change_items());
+        let (mut changes, mut gone) = (Vec::new(), Vec::new());
+        for t in self.command(&command).await? {
+            if atom(&t, 1).is_some_and(|a| a.eq_ignore_ascii_case("VANISHED")) {
+                if let Some(set) = t.last().and_then(Token::as_atom) {
+                    gone.push(SequenceSet::parse(set, u32::MAX)?);
+                }
+            } else {
+                changes.extend(change(&t));
+            }
+        }
+        Ok((changes, gone))
+    }
+
+    /// The flags of these UIDs, `UID_BATCH` a command.
+    async fn flags(&mut self, uids: &[u32]) -> Result<Vec<SourceChange>> {
+        let mut out = Vec::new();
+        for chunk in uids.chunks(UID_BATCH) {
+            let command = format!("UID FETCH {} {}", SequenceSet::render(chunk), self.change_items());
+            out.extend(self.command(&command).await?.iter().filter_map(|t| change(t)));
+        }
+        Ok(out)
+    }
+
     /// The messages with these UIDs, `FETCH_BATCH` a command, consecutive UIDs as ranges.
     pub async fn fetch(&mut self, uids: &[u32]) -> Result<Vec<SourceMessage>> {
         let mut sorted = uids.to_vec();
@@ -252,20 +376,14 @@ impl ImapSource {
             let set = SequenceSet::render(chunk);
             for t in self.command(&format!("UID FETCH {set} (UID RFC822 FLAGS INTERNALDATE RFC822.SIZE{modseq}{labels})")).await? {
                 let Some(items) = fetch_items(&t) else { continue };
-                let Some(uid) = item(items, "UID").and_then(Token::as_astring).and_then(|u| u.parse().ok()) else { continue };
-                let list = |name| match item(items, name) {
-                    Some(Token::List(l)) => l.iter().filter_map(Token::as_astring).collect(),
-                    _ => Vec::new(),
-                };
+                let Some(uid) = item(items, "UID").and_then(Token::as_astring).and_then(|u| u.parse::<u32>().ok()) else { continue };
                 out.push(SourceMessage {
-                    uid,
-                    flags: list("FLAGS"),
-                    internal_date: item(items, "INTERNALDATE").and_then(Token::as_astring).and_then(|d| parse_date_time(&d)),
-                    mod_seq: match item(items, "MODSEQ") {
-                        Some(Token::List(l)) => l.first().and_then(Token::as_astring).and_then(|v| v.parse().ok()),
-                        _ => None,
-                    },
-                    labels: list("X-GM-LABELS"),
+                    id: uid.to_string(),
+                    uid: Some(uid),
+                    flags: names(items, "FLAGS"),
+                    received_ms: item(items, "INTERNALDATE").and_then(Token::as_astring).and_then(|d| parse_date_time(&d)).map(|s| s * 1000),
+                    mod_seq: mod_seq(items),
+                    labels: gmail_labels(items),
                     raw: item(items, "RFC822").and_then(Token::as_bytes).map(<[u8]>::to_vec).unwrap_or_default(),
                 });
             }
@@ -279,8 +397,75 @@ impl ImapSource {
     }
 }
 
+impl MailSource for ImapSource {
+    const BATCH: usize = FETCH_BATCH;
+
+    async fn open(&mut self, folder: &SourceMailbox, last: &LastRun) -> Result<Opened> {
+        let examined = self.examine(folder).await?;
+        // After a changed UIDVALIDITY the known UIDs mean other messages.
+        let same = last.uid_validity.is_none() || last.uid_validity == examined.uid_validity;
+        let known: BTreeSet<u32> = last.known.iter().filter(|_| same).filter_map(|i| i.parse().ok()).collect();
+        let since = last.highest_mod_seq.filter(|_| !known.is_empty() && examined.highest_mod_seq.is_some());
+        let mut changes = Vec::new();
+        let mut uids = None;
+        if let Some(since) = since {
+            let (changed, gone) = self.changed_since(since).await?;
+            if self.qresync {
+                let mut present: BTreeSet<u32> = known.iter().copied().filter(|u| !gone.iter().any(|s| s.contains(*u))).collect();
+                present.extend(changed.iter().filter_map(|c| c.id.parse::<u32>().ok()));
+                // Messages an earlier run failed to import do not show up
+                // again: the full list finds them.
+                uids = (present.len() == examined.exists as usize).then(|| present.into_iter().collect::<Vec<_>>());
+            }
+            changes = changed;
+        }
+        let uids = match uids {
+            Some(u) => u,
+            None => self.uids(examined.exists).await?,
+        };
+        if since.is_none() {
+            let here: Vec<u32> = uids.iter().copied().filter(|u| known.contains(u)).collect();
+            changes = self.flags(&here).await?;
+        }
+        Ok(Opened { examined, present: uids.iter().map(u32::to_string).collect(), changes })
+    }
+
+    async fn fetch_batch(&mut self, ids: &[String]) -> Result<Fetched> {
+        let uids: Vec<u32> = ids.iter().filter_map(|i| i.parse().ok()).collect();
+        Ok(Fetched { messages: self.fetch(&uids).await?, ..Default::default() })
+    }
+
+    /// All with a UID; another source's IDs say nothing about this one.
+    async fn vanished(&mut self, _: &SourceMailbox, ids: Vec<String>) -> Result<Vec<String>> {
+        Ok(ids.into_iter().filter(|i| i.parse::<u32>().is_ok()).collect())
+    }
+}
+
 fn atom(t: &[Token], i: usize) -> Option<&str> {
     t.get(i).and_then(Token::as_atom)
+}
+
+fn names(items: &[Token], name: &str) -> Vec<String> {
+    match item(items, name) {
+        Some(Token::List(l)) => l.iter().filter_map(Token::as_astring).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn gmail_labels(items: &[Token]) -> Vec<String> {
+    names(items, "X-GM-LABELS").into_iter().map(|l| utf7_decode(&l).unwrap_or(l)).collect()
+}
+
+fn mod_seq(items: &[Token]) -> Option<u64> {
+    names(items, "MODSEQ").first().and_then(|v| v.parse().ok())
+}
+
+/// A FETCH response with flags.
+fn change(t: &[Token]) -> Option<SourceChange> {
+    let items = fetch_items(t)?;
+    item(items, "FLAGS")?;
+    let uid = item(items, "UID").and_then(Token::as_astring).and_then(|u| u.parse::<u32>().ok())?;
+    Some(SourceChange { id: uid.to_string(), flags: names(items, "FLAGS"), labels: gmail_labels(items), mod_seq: mod_seq(items) })
 }
 
 /// The data items of `* n FETCH (...)`.
@@ -370,5 +555,97 @@ impl rustls::client::danger::ServerCertVerifier for AccountVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncBufReadExt;
+
+    use super::*;
+
+    /// A source over a server that answers by `reply`, and the commands it got.
+    async fn source(capabilities: &'static str, reply: impl Fn(&str) -> String + Send + 'static) -> (ImapSource, Arc<std::sync::Mutex<Vec<String>>>) {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let (rd, mut wr) = tokio::io::split(server);
+            let mut lines = BufReader::new(rd).lines();
+            wr.write_all(b"* OK ready\r\n").await.unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let (tag, command) = line.split_once(' ').unwrap();
+                let untagged = match command.split(' ').next().unwrap() {
+                    "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 {capabilities}\r\n"),
+                    "ENABLE" => "* ENABLED QRESYNC\r\n".into(),
+                    _ => reply(command),
+                };
+                log.lock().unwrap().push(command.to_string());
+                wr.write_all(format!("{untagged}{tag} OK done\r\n").as_bytes()).await.unwrap();
+            }
+        });
+        (ImapSource::over(client).await.unwrap(), seen)
+    }
+
+    fn inbox() -> SourceMailbox {
+        SourceMailbox { name: "INBOX".into(), source_id: "INBOX".into(), wire_name: "INBOX".into(), delimiter: None, special_use: None, selectable: true }
+    }
+
+    fn last(mod_seq: Option<u64>) -> LastRun {
+        LastRun { uid_validity: Some(7), highest_mod_seq: mod_seq, known: ["1", "2", "3", "4"].map(String::from).to_vec() }
+    }
+
+    fn examined(exists: u32) -> String {
+        format!("* {exists} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [HIGHESTMODSEQ 99] ok\r\n")
+    }
+
+    #[tokio::test]
+    async fn condstore_tells_what_changed() {
+        let (mut s, seen) = source("CONDSTORE", |c| match c {
+            c if c.starts_with("EXAMINE") => examined(4),
+            "UID FETCH 1:* (UID FLAGS MODSEQ) (CHANGEDSINCE 50)" => "* 2 FETCH (UID 2 FLAGS (\\Seen) MODSEQ (60))\r\n".into(),
+            "FETCH 1:4 (UID)" => "* 1 FETCH (UID 1)\r\n* 2 FETCH (UID 2)\r\n* 3 FETCH (UID 3)\r\n* 4 FETCH (UID 5)\r\n".into(),
+            c => panic!("{c}"),
+        })
+        .await;
+        assert!(!s.enable_qresync().await.unwrap());
+        let o = s.open(&inbox(), &last(Some(50))).await.unwrap();
+        assert_eq!(o.present, ["1", "2", "3", "5"]);
+        assert_eq!(o.changes, [SourceChange { id: "2".into(), flags: vec!["\\Seen".into()], labels: vec![], mod_seq: Some(60) }]);
+        assert!(!seen.lock().unwrap().iter().any(|c| c.starts_with("ENABLE")));
+    }
+
+    #[tokio::test]
+    async fn qresync_replaces_the_uid_listing() {
+        // The second time a message is there that neither run heard of: one that failed to import.
+        for exists in [3, 4] {
+            let (mut s, seen) = source("CONDSTORE QRESYNC", move |c| match c {
+                c if c.starts_with("EXAMINE") => examined(exists),
+                "UID FETCH 1:* (UID FLAGS MODSEQ) (CHANGEDSINCE 50 VANISHED)" => "* VANISHED (EARLIER) 1,3:4000000000\r\n* 2 FETCH (UID 2 FLAGS () MODSEQ (60))\r\n* 3 FETCH (UID 8 FLAGS () MODSEQ (70))\r\n* 4 FETCH (UID 9 FLAGS () MODSEQ (71))\r\n".into(),
+                "FETCH 1:4 (UID)" => "* 1 FETCH (UID 2)\r\n* 2 FETCH (UID 6)\r\n* 3 FETCH (UID 8)\r\n* 4 FETCH (UID 9)\r\n".into(),
+                c => panic!("{c}"),
+            })
+            .await;
+            assert!(s.enable_qresync().await.unwrap());
+            let o = s.open(&inbox(), &last(Some(50))).await.unwrap();
+            assert_eq!(o.present, if exists == 3 { vec!["2", "8", "9"] } else { vec!["2", "6", "8", "9"] });
+            assert_eq!(seen.lock().unwrap().iter().any(|c| c == "FETCH 1:4 (UID)"), exists == 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_condstore_all_known_flags_are_read() {
+        let reply = |c: &str| match c {
+            c if c.starts_with("EXAMINE") => "* 2 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n".into(),
+            "FETCH 1:2 (UID)" => "* 1 FETCH (UID 2)\r\n* 2 FETCH (UID 9)\r\n".into(),
+            "UID FETCH 2 (UID FLAGS X-GM-LABELS)" => "* 1 FETCH (UID 2 FLAGS (\\Answered) X-GM-LABELS (\"\\\\Starred\" \"caf&AOk-\"))\r\n".to_string(),
+            c => panic!("{c}"),
+        };
+        let (mut s, _) = source("X-GM-EXT-1", reply).await;
+        let o = s.open(&inbox(), &last(None)).await.unwrap();
+        assert_eq!(o.changes, [SourceChange { id: "2".into(), flags: vec!["\\Answered".into()], labels: vec!["\\Starred".into(), "café".into()], mod_seq: None }]);
+        // Another UIDVALIDITY: the known UIDs are other messages.
+        let o = s.open(&inbox(), &LastRun { uid_validity: Some(6), ..last(None) }).await.unwrap();
+        assert_eq!((o.present, o.changes), (vec!["2".to_string(), "9".to_string()], vec![]));
     }
 }

@@ -26,7 +26,7 @@ const MAIL_SET_ENTRY: u64 = 1450;
 /// Keeps one account's IMAP state in step with the service.
 pub struct Synchroniser {
     ctx: Arc<AccountContext>,
-    leader: AtomicBool,
+    pub(crate) leader: AtomicBool,
 }
 
 impl Synchroniser {
@@ -39,12 +39,36 @@ impl Synchroniser {
         self.leader.load(Ordering::Relaxed)
     }
 
+    /// Migrates the legacy inbox rules when the login's rollouts ask for it
+    /// (rollout 6), as the leader (§9.5) and only when this client applies rules.
+    async fn migrate_inbox_rules(&self) {
+        if !self.is_leader() || !self.ctx.settings.process_inbox || !self.ctx.rules_to_migrate.load(Ordering::Relaxed) {
+            return;
+        }
+        let migrate = async {
+            for m in self.ctx.mailboxes() {
+                if self.ctx.owns_mail_group(&m.mail_group).await? {
+                    return self.ctx.mail().migrate_inbox_rules(&m.mailbox, "Deleted folder").await;
+                }
+            }
+            Ok(0)
+        };
+        match migrate.await {
+            Ok(n) => {
+                self.ctx.rules_to_migrate.store(false, Ordering::Relaxed);
+                debug!("{n} inbox rules migrated");
+            }
+            Err(e) => warn!("inbox rule migration: {e}"),
+        }
+    }
+
     /// Processes every mailbox's inbox (§11.11). Failures are logged per mailbox,
     /// so one mailbox cannot stall the others.
     pub async fn process_inboxes(&self) {
         if !self.ctx.settings.process_inbox {
             return;
         }
+        self.migrate_inbox_rules().await;
         let system_sender = self.ctx.settings.system_sender_address.as_deref();
         for mbx in self.ctx.mailboxes() {
             let client = self.ctx.mail();
@@ -275,7 +299,10 @@ impl Synchroniser {
                         }
                     }
                     // Scheduled rotations wait for the missed batches (§7.10.1, §8.5).
-                    Ok(Some((EventMessage::InitialSyncDone, _))) => self.ctx.run_scheduled_rotation().await,
+                    Ok(Some((EventMessage::InitialSyncDone, _))) => {
+                        self.ctx.run_scheduled_rotation().await;
+                        self.migrate_inbox_rules().await;
+                    }
                     Ok(Some((other, _))) => debug!("event channel: {other:?}"),
                     Ok(None) => break,
                     Err(e) => {

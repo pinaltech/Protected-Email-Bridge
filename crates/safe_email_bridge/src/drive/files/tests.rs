@@ -12,7 +12,6 @@ use crate::crypto::sym::{Legacy, decrypt_bytes};
 use crate::drive::{ShareLink, download_share, open_share, share_fragment, share_link};
 use crate::encoding::{b64, b64ext};
 use crate::entity::codec::EncryptionKey;
-use crate::ids::root_instance_id;
 use crate::keys::KeyChain;
 use crate::keys::tests::{membership_json, rest};
 use crate::rest::http::{HttpRequest, HttpResponse};
@@ -84,10 +83,8 @@ fn load_from(map: &Mutex<BTreeMap<String, Value>>, req: &HttpRequest) -> HttpRes
 }
 
 fn routes(stub: &StubHttp, server: &Arc<Server>, models: &Arc<crate::model::TypeModels>) {
-    let rid = root_instance_id("drive", 45);
-    stub.on(Method::Get, &format!("/rest/sys/rootinstance/FG/{rid}"), |_| json_response(json!({"236": "DGR"})));
-    stub.on(Method::Get, "/rest/drive/drivegrouproot/DGR", |_| {
-        json_response(json!({"47": "DGR", "53": [["FL", "ROOT"]], "54": [["FL", "TRASH"]], "51": [{"40": "b", "41": ["FILES"]}], "52": [{"43": "b", "44": ["FL"]}]}))
+    stub.on(Method::Get, "/rest/drive/drivegrouproot/FG", |_| {
+        json_response(json!({"47": "FG", "53": [["FL", "ROOT"]], "54": [["FL", "TRASH"]], "51": [{"40": "b", "41": ["FILES"]}], "52": [{"43": "b", "44": ["FL"]}]}))
     });
     stub.on(Method::Post, "/rest/storage/blobaccesstokenservice", |_| {
         json_response(json!({"82": "0", "161": [{"158": "i", "159": "BLOBTOKEN", "192": "99999999999999", "209": "1", "160": [{"155": "s", "156": "https://blob.test"}]}]}))

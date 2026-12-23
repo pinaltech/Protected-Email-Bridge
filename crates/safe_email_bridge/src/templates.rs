@@ -161,7 +161,6 @@ mod tests {
     use super::*;
     use crate::crypto::AesKey;
     use crate::crypto::sym::wrap_key;
-    use crate::ids::root_instance_id;
     use crate::keys::KeyChain;
     use crate::keys::tests::{membership_json, rest};
     use crate::rest::http::Method;
@@ -175,9 +174,7 @@ mod tests {
         let rest = rest(&stub);
         let models = rest.models().clone();
         let entities = EntityClient::new(Arc::new(KeyChain::new(rest, &user, &pk).unwrap()));
-        let rid = root_instance_id("tutanota", 1181);
-        stub.on(Method::Get, &format!("/rest/sys/rootinstance/TG/{rid}"), |_| json_response(json!({"236": "TR"})));
-        stub.on(Method::Get, "/rest/tutanota/templategrouproot/TR", |_| json_response(json!({"1183": "TR", "1188": ["TL"], "1189": ["KL"]})));
+        stub.on(Method::Get, "/rest/tutanota/templategrouproot/TG", |_| json_response(json!({"1183": "TG", "1188": ["TL"], "1189": ["KL"]})));
         let templates = crud(&stub, &models, "tutanota", 1158, Some("TL"));
         crud(&stub, &models, "tutanota", 1171, Some("KL"));
         let client = TemplateClient::new(&entities);

@@ -147,7 +147,7 @@ pub async fn recipient_key_data(entities: &EntityClient, mail_group: &str, bucke
     let keys = entities.keys();
     let external_sender = is_external_user(entities);
     let sender_group = keys.user_group_id().to_string();
-    let (sender_version, sender_pair) = match keys.current_key_pair(&sender_group).await {
+    let (mut sender_version, mut sender_pair) = match keys.current_key_pair(&sender_group).await {
         Ok((v, p)) => (v, Some(p)),
         Err(_) if external_sender => (0, None),
         Err(e) => return Err(e),
@@ -169,6 +169,10 @@ pub async fn recipient_key_data(entities: &EntityClient, mail_group: &str, bucke
                 out.all_hybrid = false;
             }
             Some((version, public)) => {
+                if public.is_pq() && sender_pair.as_ref().is_some_and(|p| p.x25519().is_none()) {
+                    let (v, p) = keys.signing_key_pair(&sender_group).await?;
+                    (sender_version, sender_pair) = (v, Some(p));
+                }
                 let (ct, protocol) = public.encrypt_key(bucket_key, sender_pair.as_ref().and_then(|p| p.x25519()))?;
                 out.all_hybrid &= protocol == CryptoProtocol::Hybrid;
                 let mut e = Entity::new().with(529, address.clone()).with(531, version.to_string()).with(1352, (protocol as u8).to_string());
@@ -494,7 +498,9 @@ mod tests {
         assert!(matches!(client.send_draft(&id, &unknown, &SendOptions::default()).await, Err(Error::Recipients(r)) if r == vec!["nobody@example.org".to_string()]));
 
         // With a password the same recipient gets a password-protected external mailbox (§11.10).
-        stub.on(Method::Get, "/rest/sys/grouproot/UG", |_| HttpResponse::new(200, r#"{"112":"UG","116":["EGI"],"117":["EUR"]}"#));
+        let rid = crate::ids::root_instance_id("sys", 110);
+        stub.on(Method::Get, &format!("/rest/sys/rootinstance/UG/{rid}"), |_| HttpResponse::new(200, r#"{"236":"GR"}"#));
+        stub.on(Method::Get, "/rest/sys/grouproot/GR", |_| HttpResponse::new(200, r#"{"112":"GR","116":["EGI"],"117":["EUR"]}"#));
         stub.on_prefix(Method::Get, "/rest/sys/externaluserreference/EUR/", |_| HttpResponse::new(404, ""));
         stub.on(Method::Post, "/rest/tutanota/externaluserservice", |_| HttpResponse::new(200, ""));
         let mixed = MailDetails { to: vec![details.to[0].clone(), super::super::MailAddress { address: "nobody@example.org".into(), ..Default::default() }], ..Default::default() };

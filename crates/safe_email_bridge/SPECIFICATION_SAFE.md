@@ -170,7 +170,7 @@ All REST requests are made to `<api-origin>/rest/<namespace>/<resource-or-servic
 | `{M}` | Mail, contacts, calendars, templates, mail-account properties, import/migration | 119 |
 | `storage` | Blob archives, blob tokens, blob references | 17 |
 | `drive` | File system (folders, files, sharing) | 6 |
-| `monitor` | Counters, error reports | 43 |
+| `monitor` | Counters, error reports | 44 (same types and attributes as 43) |
 | `usage` | Opt-in usage tests | 5 |
 | `accounting` | Customer account postings | 9 |
 | `base` | Schema distribution and generic post-return | 2 |
@@ -503,7 +503,7 @@ Blob element instances (currently only *mail details blob*, `{M}`#1298) are not 
 
 ### 5.7 Root Instances
 
-Per-group singleton instances (e.g. a mailbox group root, a calendar group root, the mail-account properties) are located through *root instance* records (sys type 231):
+Some per-group singleton instances are located through *root instance* records (sys type 231). These are the mail-account properties (`{M}`#216), the group root (sys#110) and the contact list (`{M}`#153), all three for the **user** group:
 
 ```
 root-id     = B64URL( uint8(len(ns)) ‖ ASCII(ns) ‖ 0x00 ‖ int-be(type-id) )
@@ -512,7 +512,9 @@ GET /rest/sys/rootinstance/{group-id}/{root-id}   → root instance; its "refere
 GET /rest/<ns>/<resource>/{reference}           → the singleton
 ```
 
-Where no root instance record exists (404), a group root is the element whose ID is the group ID: `GET /rest/<ns>/<resource>/{group-id}`.
+The leading `0x00` is always present, so type 231 has two zero octets before `0xE7`. This form reproduces the root ID that the schema (§6.3) lists for every type; a fixed 16-bit type ID does not. Examples: `sys` 84 → `A3N5cwBU`, `sys` 231 → `A3N5cwAA5w`, `{M}` 693 → `CHR1dGFub3RhAAK1`.
+
+**Typed group roots are not located this way.** Their element ID **is** the group ID, and they are loaded directly: `GET /rest/<ns>/<resource>/{group-id}`. This applies to the mailbox, calendar, contact-list, template, drive, user, user-settings and customer group roots, in this order (`{M}`#693, `{M}`#947, `{M}`#1333, `{M}`#1181, drive#45, sys#1618, `{M}`#972, sys#3018).
 
 ---
 
@@ -879,6 +881,8 @@ Otherwise find a permission of type *public* (0) or *external* (5) and the corre
 
 If the user is **not** a member of the owner group and the type has a "former instance keys" association, a symmetric permission MAY carry "symmetric encrypted instance key" [2879] (wrapped with the permission owner group key of version [2251]) and "instance key version" [2880]. The client unwraps it and, if the ciphertext header requests an older version, walks the former-instance-key list (sys "instance key" records, same chaining as §7.2.4). The instance key is then used directly in §7.5.3 (skipping the group-key step).
 
+Only permissions of type *symmetric* (1) or *public-symmetric* (2) (Appendix A.3) whose owner group the user is a member of are considered; the first such permission is used. An instance key is never read from a *public* (0) permission. If the permission used does not carry both the wrapped instance key and version [2251], no instance key is available this way. If the permission's instance key version is lower than the one requested, decryption fails.
+
 #### 7.7.6 Encrypted Service Responses
 
 If a DTO response carries "owner public encrypted session key" and "public crypto protocol version", decrypt the session key with the *current* key pair of the response's owner group (no sender authentication).
@@ -1205,7 +1209,7 @@ When the admin group has several members, the new AGK is distributed through per
       * symmetric key MAC = (tagging group A, tagged key version *a+1*, tagging key version = current AGK version, tag).
 3. `POST /rest/sys/admingroupkeyrotationservice`. The server then gives every other admin a type-0 rotation carrying their distribution element and distribution key pair, which they process with §7.10.3 "as admin".
 
-> **Interoperability note (the "receiving-user key version" in step 2.4).** The receiver verifies this MAC using *its own* current UGK version (§7.10.3 "as admin", step 4). The reference client, however, puts the **rotating** admin's own current UGK version into the binding when computing it. The two only agree when both admins' user group keys have the same version. A new sender SHOULD use the receiving admin's UGK version, which always verifies. A new receiver should expect reference senders to fail verification whenever the versions differ.
+> **Interoperability note (the "receiving-user key version" in step 2.4).** The two sides of the reference client disagree. As **receiver** it verifies with *its own* current UGK version (§7.10.3 "as admin", step 4). As **sender** it puts the **rotating** admin's current UGK version into the binding, although the MAC key itself is the receiving admin's UGK. They agree only when both admins' user group keys have the same version. A new sender MUST use the **receiving** admin's UGK version: reference receivers always accept that. A new receiver will see reference senders fail whenever the versions differ. It MAY then verify once more with the rotating admin's version, which is the sender key version *n* minus 1. The MAC key is unchanged, so this does not weaken the check.
 
 #### 7.10.6 Team and Customer Groups (types 2 and 4)
 
@@ -1268,9 +1272,9 @@ Instances of types that carry a "former instance keys" association (currently gr
 3. **Former instance keys** [2865]. Let *m* be the "symmetric key version" of the newest existing former-instance-key record: range-read the instance's former-instance-key list in reverse from the maximum ID with count 1; *m* = 0 if the list is empty. For each `i` from *c−1* down to *m*, emit (sys#2852): instance key version *i*, `IK_{i+1}(IK_i)`, symmetric key version *i+1*. Each `IK_i` is derived from the owner group key of version *i*.
 4. **Permissions** [2866]. Load *all* permissions of the instance with query parameter `permissionParentInstanceReference=<namespace>/<type-id>/<list-id>/<element-id>` (omit the list ID for elements). Skip permissions whose instance key version [2880] already equals *c*. The permission's owner group is its owner group attribute, or else the permission's element ID. Obtain that group's current key: via membership or the admin-encrypted key, or, for group infos of external users or mailboxes, via the external-user chain (§11.10). Then emit an *instance key permission data* (sys#2844):
    * **Symmetric**, if the key was obtained: sharing permission [2846]; symmetric encrypted instance key [2849] = `GK_owner(IK_c)` and symmetric key version [2847]; instance key version [2850] = *c*; symmetric encrypted session key [2848] = `GK_owner(SK)` (no version field; same version as [2847]).
-   * **Asymmetric**, otherwise: generate `BK`; [2849] = `BK(IK_c)`; [2848] = `BK(SK)`; [2847] null; public encrypted key data [2851] = `BK` encrypted to the permission owner group's public key (identifier type `1`), with the **instance's owner group** as sender.
+   * **Otherwise, skip the permission.** A client MUST NOT encrypt the instance key to the permission owner group's public key instead. The server could add a permission for a group whose key pair it controls and so obtain the instance key. With the symmetric form this is prevented, because the client reaches the owner group's key only through its own chain of symmetric encryptions.
 
-   If the owner group's key cannot be obtained at all, skip the permission.
+   The public encrypted key data [2851] is therefore always null in new submissions. Earlier clients filled it, with `BK` encrypted to the group's public key, [2849] = `BK(IK_c)`, [2848] = `BK(SK)` and [2847] null. Readers do not take instance keys from public permissions (§7.7.5).
 
 Submit all instances in one `POST /rest/sys/instancekeypermissionservice` (sys#2867) with rotation type [2869] (7, 8, or null).
 
@@ -1570,7 +1574,7 @@ For group *G*, run by a member of G or an administrator:
    * identity key pair [2601] (sys#2575): identity key version `0`; encrypting key version; private key = `v1(encrypting key, raw Ed25519 private key bytes)`; public key; public-key MAC = MAC with purpose *public identity key* (§7.9.4), trusted key `GK`, binding (G, GK version, 0), tagging group G, tagged key version `0`, tagging key version = GK version;
    * signatures [2602]: one public-key signature (§7.9.2) over G's **current** key pair, plus one over **each former** key pair (§7.2.4).
 
-   A group with an RSA-only key pair MUST first be given an X25519 key pair, making it an RSA+X25519 pair, before signing.
+   A group with an RSA-only key pair MUST first be given an X25519 key pair, making it an RSA+X25519 pair, before signing: `PUT /rest/sys/publickeyservice` with (sys#2150) the X25519 public key [2152], the private key encrypted (v1) with the group's current key [2153] and the group [2154]. There is no response body. The key version does not change. Then reload the group and sign the reloaded key pair. An RSA-only sender does the same before it first sends with the hybrid protocol (§7.8).
 
 Rollouts `0` and `1` (Appendix A.17) ask clients to do this for existing users and shared mailboxes. The shared-mailbox case requires an administrator.
 
@@ -1766,7 +1770,7 @@ mail group ──root──▶ mailbox group root ({M}#693)
                        └─ expanded inbox rules list ({M}#2003)
 ```
 
-The mailbox group root is located via root instance (§5.7) with group = mail group ID. The *mail-account properties* (`{M}properties`, {M}#216) are a root instance of the **user** group.
+The mailbox group root is loaded directly; its element ID is the mail group ID (§5.7). The *mail-account properties* (`{M}properties`, {M}#216) are a root instance of the **user** group.
 
 ### 11.2 Mail Sets (Folders and Labels)
 
@@ -1938,7 +1942,7 @@ On receipt the server stores the mail with a bucket key and sets "process needed
 2. Evaluates **inbox rules** in the order given by the mailbox properties' rule order [2020]. *Expanded inbox rules* ({M}#2003) have a name, enabled flag, conditions (all must match) and actions:
    * Condition types (Appendix A.30) with value semantics: address conditions match if any relevant address (lower-cased) equals the value, or—if the value is a bare domain name—its domain equals the value, or—if the value has the form `/pattern/flags`—the ECMAScript regular expression matches. FROM also considers the different-envelope-sender. Contains conditions (subject, headers) match on substring or regular expression. Attachment conditions test presence of attachments.
    * Action types (Appendix A.31): move to folder, apply label, mark read, exclude from spam filter.
-   Legacy *inbox rules* ({M}#573) on the mail-account properties use a single (type, value, target folder).
+   Legacy *inbox rules* ({M}#573) on the mail-account properties use a single (type, value, target folder). Rollout `6` migrates them (§11.11.2).
 3. Decides whether to run the client-side spam classifier and computes the feature vectors (§11.11.1). The vectors are always computed and uploaded, even when no prediction is made.
 4. Calls `POST /rest/{M}/processinboxservice` ({M}#1764) with the mail group and up to 50 *process inbox data* per call ({M}#1756): mail ID, target folder, classifier type, the feature vectors encrypted (v1) with a fresh session key that is wrapped with the current mail group key, and the instance session keys of the mail (from step 1). Clients MAY additionally upload training data (`populateclientspamtrainingdataservice`) and classification results (`clientclassifierresultservice`).
 
@@ -1975,16 +1979,34 @@ If the rule changes the target, the classifier type becomes `21`.
 1. Text = trim(`subject + "\n" + bodyText`), or a single space if that is empty.
 2. Pre-process:
    1. strip HTML to text;
-   2. replace dates with ` TDATE `;
+   2. replace dates with ` TDATE ` (exact patterns below);
    3. replace URLs `(https?|ftp)://host/...` with ` TURL<host> `;
    4. replace e-mail addresses with ` TEMAIL `;
-   5. replace Bitcoin addresses with ` TBITCOIN `;
+   5. replace Bitcoin addresses with ` TBITCOIN ` (exact pattern below);
    6. replace 16-digit card numbers with ` TCREDITCARD `;
    7. replace other digit runs with ` TNUMBER `;
    8. replace runs of `!@#$%^&*()[]<>+\`_=\{}"':;?/,-.~` with ` TSPECIALCHAR `;
    9. collapse whitespace before newlines.
 
    If pre-processing fails, use `""`.
+
+   **Exact patterns.** Digits (*d*) are ASCII `0-9`. A *boundary* is a change between an ASCII word character (letter, digit, `_`) and anything else, or an end of the text. Each pattern replaces all its matches before the next one runs.
+
+   * *Dates*, five patterns in this order, each with a boundary at both ends. No calendar check is made:
+
+     | # | Form | Extra condition |
+     |---|---|---|
+     | 1 | 1–2 *d*, `-`, 1–2 *d*, `-`, 2 or 4 *d* | no `-` directly before or after |
+     | 2 | 1–2 *d*, `.`, 1–2 *d*, `.`, 2 or 4 *d* | no `.` directly before or after |
+     | 3 | 1–2 *d*, `/`, 1–2 *d*, `/`, 2 or 4 *d* | — |
+     | 4 | 4 *d*, `/`, 1–2 *d*, `/`, 1–2 *d* | — |
+     | 5 | 4 *d*, `-`, 1–2 *d*, `-`, 1–2 *d* | no `-` directly before or after |
+
+   * *URLs*: the scheme in lower case and `://`; then the host, one or more word characters, `.` or `-`; then optionally `/` and everything up to the next white space. A port or a query directly after the host is not part of the match. The special-character step then also applies to the inserted host.
+   * *E-mail addresses*: only when surrounded by white space or the ends of the text. Optional `mailto:`; one or more word characters, `.`, `+` or `-`; `@`; one or more labels of ASCII letters, digits and `-`, each followed by `.`; at least two ASCII letters.
+   * *Bitcoin addresses*: `1` or `3`, then 25–34 characters from the digits `1-9` and the ASCII letters except capital `I`, capital `O` and small `l`; a boundary at both ends. Addresses that start with `bc1` do not match.
+   * *Card numbers*: four groups of 4 *d*, with at most one white-space character or `-` between groups; a boundary at both ends.
+   * *Other digit runs*: one or more *d* with a boundary at both ends, so digits inside a word stay.
 3. Append `"\n" + sender + "\n" + to + "\n" + cc + "\n" + bcc + "\n" + authToken`. Each address list is `"<name> <address>"` joined by spaces. The auth token is `TAUTHENTICATED`, `THARDFAIL`, `TSOFTFAIL`, `TINVALIDMAILFROM`, `TMISSINGMAILFROM` or empty, for mail auth status 0–4.
 4. **Tokenise**: split on whitespace and on `. , : ; ! ? & " < > - + = ( ) [ ] { } / \ ^ _ \` ~ | @`. Strip leading and trailing apostrophes, lower-case, and drop empty tokens.
 5. **Hash**: bucket = `FarmHash-Fingerprint64(UTF8(token)) mod 2048`. This is the function behind TensorFlow's "string to hash bucket fast" operation.
@@ -2011,6 +2033,22 @@ Missing records are created with `POST /rest/{M}/populateclientspamtrainingdatas
 *(Informative)* Reference model: dense 16 ReLU → 16 ReLU → 16 ReLU → 1 sigmoid, trained with Adam and binary cross-entropy, 16 epochs (8 for incremental updates) at batch size 32, on at most 1000 recent records per class. Decision threshold = `clamp(0.65 − 0.1·log10(10·ham/spam), 0.55, 0.75)`.
 
 `POST /rest/{M}/clientclassifierresultservice` (mails, prediction-made flag) is defined but not used by the reference client.
+
+#### 11.11.2 Migrating Legacy Inbox Rules (Rollout 6)
+
+Requires the mailbox group root of the user's own mailbox to have an expanded inbox rule list [2019]; without it, legacy rules stay in use. If the mail-account properties [578] hold legacy rules:
+
+1. Make sure that the mailbox properties exist; the server rejects rules otherwise.
+2. For each legacy rule, **in list order**, create one expanded rule in list [2018], with the mail group as owner group:
+   * name: `<value> -> <display name of the target folder>`. If the folder no longer exists, a localised "deleted folder" text takes the place of its name;
+   * one condition with the legacy type and value (the type numbers are the same, Appendix A.30);
+   * action *move* (0) with the target folder, or a null value if the folder no longer exists; and action *exclude from spam filter* (3) if the legacy rule had that flag;
+   * enabled, unless the folder no longer exists.
+
+   The server appends each new rule to the rule order [2020], so creating them one after the other keeps the order. The client does not write the order itself.
+3. Update the mail-account properties with an **empty** legacy rule list.
+
+There is no completion message. Rollouts are never acknowledged: each runs once per login for as long as the server lists it, and this one does nothing when the legacy list is empty. The legacy list is emptied only at the end, so an interrupted migration creates duplicates when it is repeated. A client SHOULD therefore first look for rules that it has already created.
 
 ### 11.12 Phishing Markers
 
@@ -2130,12 +2168,36 @@ A client importing from an external IMAP server MUST behave as follows.
 
 1. `EXAMINE`/`SELECT` read-only; record `UIDVALIDITY`, `UIDNEXT`, `EXISTS`, and `HIGHESTMODSEQ` if offered.
 2. If **QRESYNC** (RFC 7162) is enabled in the configuration and the server reports `HIGHESTMODSEQ`, enable QRESYNC and fetch `1:*` with `CHANGEDSINCE`/`VANISHED` semantics; `VANISHED` responses produce delete events.
-3. Otherwise compute differences manually: `FETCH <seq-range> (UID)` in batches of **2 500** sequence numbers to collect present UIDs; UIDs not previously imported → create; previously imported → update; previously imported and no longer present → delete.
+3. Otherwise compute differences manually: `FETCH <seq-range> (UID)` in batches of **2 500** sequence numbers to collect present UIDs; UIDs not previously imported → create; previously imported → update; previously imported and no longer present → delete. See *One-way import* below for what these events do.
 4. Fetch messages by **UID set** (ranges coalesced: consecutive UIDs become `a:b`) in batches of **125** messages with items `UID RFC822 (full source) FLAGS INTERNALDATE RFC822.SIZE` and labels where supported.
-5. Map flags and placement: absence of `\Seen` → unread; `\Answered` → reply type REPLY, `$Forwarded` → FORWARD, both → REPLY_FORWARD; mailbox special-use (or, for label-based providers, the label) `\Sent` → state SENT, `\Drafts` → state DRAFT, otherwise RECEIVED; provider labels (including special labels such as Important/Starred) → local labels created per source folder.
-6. Persist progress (last fetched sequence number, imported UID ↔ mail ID map, UIDVALIDITY). A changed UIDVALIDITY invalidates the map for that mailbox.
+5. Map flags and placement: absence of `\Seen` → unread; `\Answered` → reply type REPLY, `$Forwarded` → FORWARD, both → REPLY_FORWARD; mailbox special-use (or, for label-based providers, the label) `\Sent` → state SENT, `\Drafts` → state DRAFT, otherwise RECEIVED; provider labels (including special labels such as Important/Starred) → local labels (*Label-based providers* below).
+6. Persist progress (last fetched sequence number, imported UID ↔ mail ID map, UIDVALIDITY). A changed UIDVALIDITY invalidates the map for that mailbox. The reference client does not import again: it sets the migration to *error* (Appendix A.37) and its folders to *cancelled*.
 
-**Alternative APIs**: for providers offering REST mail APIs (Gmail API, Microsoft Graph), the same logic applies using provider message IDs instead of UIDs (batches of 25 and 20 respectively), with provider rate limits honoured.
+**One-way import.** Each source message is imported once. The reference client acts only on *create* events and ignores *update* and *delete* events for messages: later changes at the source to read state, reply type, labels or folder are not taken over, and a message deleted there stays. Local changes therefore always win. A source **mailbox** that has disappeared is different: its folder sync state is deleted (`DELETE /rest/{M}/mailboxmigrationfolderservice`).
+
+**Label-based providers.** The user names a root import label.
+
+* The all-mail mailbox becomes one top-level **folder** with the same name as the root label. All imported mails go there.
+* Every other source mailbox or label becomes a **label** below the root label, one local label per source label. This includes the system labels Inbox, Sent, Drafts, Important and Starred. The local label has the name that the provider reports, not a name of the client's own, and a random colour. Nested labels (`Parent/Child`) are nested below the longest existing prefix.
+* Each gets a folder sync state with its source ID and special use, registered with *should sync* = false, because its mails arrive through the all-mail mailbox.
+* A mail gets the labels whose folder sync state matches: by label ID with the Gmail API; over IMAP by special use, then by path. Unmatched provider labels (such as the Gmail inbox tabs) are ignored.
+* Spam, trash and chats are not imported with the Gmail API.
+
+**Alternative APIs**: for providers offering REST mail APIs (Gmail API, Microsoft Graph), the same logic applies using provider message IDs instead of UIDs (batches of 25 and 20 respectively), with provider rate limits honoured. The provider's quota is shared by all migrations running against it, so a client divides its request rate by the number of concurrent connections to that provider. Provider errors map as follows:
+
+| Provider response | Gmail API | Microsoft Graph |
+|---|---|---|
+| 401 | Authentication failed | Authentication failed |
+| 403 with reason `rateLimitExceeded`, `userRateLimitExceeded` or `dailyLimitExceeded` | Postpone | — |
+| other 403 | Authentication failed | Authentication failed |
+| 400, 404 | Permanent error | Permanent error |
+| 429, 503, 504 | Postpone | Postpone |
+| 500, 502 | Postpone | Unknown error |
+| message containing `Invalid token lifetime`, with any other status | Unknown error | Authentication failed |
+
+The Gmail reason is `error.errors[0].reason` in the JSON body. This mapping applies after retries: throttled responses (429, and 403 with one of the two *rate* limit reasons), 500, 502, 503, 504 and connection failures are first retried, with at most 8 attempts, waiting as `Retry-After` or, for Google, a `Retry after <time>` in the error message says, else with exponential back-off from 1 s, never more than 2 min. The *daily* limit is not retried.
+
+"Authentication failed" at the start of a run ends it and needs a new token or sign-in. In the middle of a run it usually means that the access token has expired: the client postpones by 15 min and refreshes the token when it continues. Every other failure that remains after the retries, permanent and unknown errors included, postpones the migration by 60 s.
 
 **Server-delegated migration**: `POST /rest/{M}/imapservice` ({M}#1944) registers an IMAP account for server-side migration with an encrypted configuration ({M}#1866: host, port, username, password, TLS flag, certificate data, legacy OAuth token, all encrypted with a session key wrapped by the mail group key), the root import folder and sync label; `POST /rest/{M}/imapfolderservice` registers each source folder (encrypted path, special-use, should-sync, target mail set); `PUT /rest/{M}/imapservice` changes account/folder status (Appendix A.37/A.38) or postponement; `DELETE` removes them. Progress is visible in *mailbox migration sync state* records. User-level migrations are tracked via `POST/PUT/DELETE /rest/{M}/mailboxmigrationservice` and folder states via `mailboxmigrationfolderservice`.
 
@@ -2193,6 +2255,10 @@ Messages from IMAP, provider APIs or local files (`.eml`, mbox) are parsed clien
 * Message-ID, In-Reply-To, References, IMAP UID, target labels, and migration source ID / MODSEQ.
 
 Each record is encrypted in **instance-key mode** (AEAD) with the current mail group key (§6.2) before serialisation.
+
+When the records exceed the size limit, they are split over several requests. A request MUST contain at least one record; an empty list is never sent. The size is estimated as the sum of the serialised record lengths, and a request is closed before the record that would bring it to the limit. The limit applies to the whole request body, in which each record is a JSON string with its escapes, so clients SHOULD measure the final body. A single record that exceeds the limit by itself cannot be split and MUST NOT be sent: the server would answer 413. The client SHOULD skip it, report the message as not imported, and go on with the others. (The reference client puts it in a request of its own, which its transport layer then refuses before sending. It treats that as an unknown error, postpones the whole migration by 60 s and meets the same message again. This is not worth copying.)
+
+Attachments without a file name get one from their media type, for example `image.png`, `calendar.ics`, `message.eml` for `message/rfc822`, or `unknown.txt`.
 
 **Attachment deduplication** (migration imports). The mailbox keeps a list of *deduplicated imported attachments* (`{M}`#1883, list from mailbox [1963]). Each record holds an encrypted attachment hash [1892] and a reference [1893] to the stored file. Before uploading an attachment, the importer:
 
@@ -2259,7 +2325,7 @@ Per-user calendar presentation settings (colour, display name override, external
 
 ### 13.2 Calendar Group Root
 
-Located via root instance of the calendar group ({M}#947): **short events** list [954], **long events** list [955], and a *UID index* list [1103].
+Loaded directly, with the calendar group ID as element ID (§5.7) ({M}#947): **short events** list [954], **long events** list [955], and a *UID index* list [1103].
 
 ### 13.3 Event Identifiers
 
@@ -2288,6 +2354,15 @@ The UID index list contains *calendar event UID index* entries ({M}#1093) with c
 * In-place updates use PATCH and MUST preserve ID, owner-encrypted session key, owner key version, KDF nonce, permissions, UID and hashed UID. Changes that would alter the event's element ID or list (start time moved, short↔long) MUST be performed as delete + create with the same UID.
 * On update, the user's own alarm references are removed from the event and recreated (§17.4); alarm references of other users of a shared calendar MUST be preserved.
 * After creating the event, create alarms (§17.4).
+
+#### 13.6.1 Expanding Repeat Rules
+
+Stored repeat rules can hold invalid values, for example from old imports. Every client that expands them MUST:
+
+* treat an interval that is not a positive integer as `1`;
+* ignore an end count that is not a positive integer, and an end date that is not a positive, representable timestamp, as if the rule had no end;
+* evaluate weekday, month-day and month rules in the **time zone of the repeat rule** (for all-day events, in the zone used for all-day dates), not in UTC. Otherwise events near midnight land on the wrong weekday;
+* stop when a step does not move the date forward, and after a fixed number of steps (reference: 36 525, one hundred years of days).
 
 ### 13.7 Invitations (iTIP over Mail)
 
@@ -2324,7 +2399,15 @@ END:VCALENDAR
 * Text values escape `\`, `;`, `,` and newlines per RFC 5545 §3.3.11. Double quotes are removed from CN values.
 * PARTSTAT mapping: NEEDS-ACTION, ACCEPTED, DECLINED, TENTATIVE.
 
-Import parses VEVENT with the properties above plus DURATION, HOURLY/MINUTELY/SECONDLY frequencies (rejected or approximated), TZID parameters, and VALARM triggers. **VTODO, VJOURNAL and VFREEBUSY components are not supported** and MUST be ignored.
+Import parses VEVENT with the properties above plus DURATION, HOURLY/MINUTELY/SECONDLY frequencies (rejected or approximated), TZID parameters, and VALARM triggers. Rules for imported values:
+
+* **Errors** are contained as far as possible. A malformed date, DURATION, RRULE or SEQUENCE rejects **that event** only; the other events are imported and the number of failed ones is reported per file. A malformed VALARM trigger drops **all alarms of that event** but keeps the event. An attendee or organiser without a valid address is ignored. Only a file whose structure cannot be read (no `BEGIN:VCALENDAR`, a component without an end) is rejected as a whole.
+* **Dates** must match `YYYYMMDD`, optionally followed by `T` or `THHMMSS[Z]`, in full. Trailing characters and impossible dates are errors.
+* **DURATION / relative TRIGGER**: an optional sign, `P`, then number–unit pairs. `W`, `D`, `H` and `S` are accepted in any position, with or without `T`. `M` is accepted only directly after `T` or an `H` component, since it could otherwise mean months. `Y` is an error, as is a missing or oversized number. Seconds are ignored.
+* **Alarms** are stored with a single unit, the smallest non-zero one of the duration: `-P1DT2H` → `26H`. A duration of zero → `0M`. A trigger after the start is kept as a negative value (§17.4). An absolute trigger (UTC) is converted to whole minutes, rounded.
+* **RRULE**: if both UNTIL and COUNT are present, UNTIL wins. A COUNT that is not a positive integer is dropped (the event repeats forever). An INTERVAL that is not a positive integer becomes `1`.
+
+**VTODO, VJOURNAL and VFREEBUSY components are not supported** and MUST be ignored.
 
 ### 13.9 Birthday Calendar
 
@@ -2336,7 +2419,7 @@ Clients MAY render a virtual calendar from contacts' birthdays; such events are 
 
 ### 14.1 Contact List
 
-The contact group's root instance is a *contact list* ({M}#153) with a contacts list [160] and an optional photos file list. Contacts are created with `POST /rest/{M}/contact/{contacts-list-id}` (bulk import per §5.3).
+The user's own contacts are in a *contact list* ({M}#153), a root instance (§5.7) of the **user** group, with a contacts list [160] and an optional photos file list. Contacts are created with `POST /rest/{M}/contact/{contacts-list-id}` (bulk import per §5.3).
 
 ### 14.2 Contact Instance
 
@@ -2366,7 +2449,13 @@ END:VCARD
 
 Lines are folded at 75 octets; values escape `\`, `,`, `;`, newline.
 
-**Import** accepts vCard 2.1/3.0/4.0 with properties FN, N, NICKNAME, BDAY, ADR, EMAIL, TEL (types HOME, WORK, CELL, FAX), URL, ORG, TITLE, ROLE, NOTE, IMPP, RELATED, PRONOUNS, LANG, PHOTO; unknown properties are ignored.
+**Import** accepts vCard 2.1/3.0/4.0 with properties FN, N, NICKNAME, BDAY, ADR, EMAIL, TEL (types HOME, WORK, CELL, FAX), URL (types HOME, WORK), ORG, TITLE, ROLE, NOTE, ANNIVERSARY, IMPP, RELATED, PRONOUNS. Property names are case-insensitive. Further rules:
+
+* **Grouped properties** (`ITEM<n>.<property>`): ADR, EMAIL, TEL and URL are read like ungrouped ones. A label property of the same group (`ITEM<n>.X-ABLABEL`) turns the entry into the *custom* type with the label as its custom type name (Appendix A.45).
+* **Dates** (BDAY, ANNIVERSARY) are accepted as `YYYY-MM-DD` (a time part is ignored), `YYYYMMDD`, `--MMDD` and `--MM-DD`. The year `1111` means *no year*. ANNIVERSARY becomes a custom date of type *anniversary*.
+* **Several NOTE** properties are joined with line breaks.
+* **Nothing is lost silently.** Lines that cannot be imported (`X-` properties, unknown properties, unreadable dates, labels without an entry) are appended verbatim to the contact's comment under an explanatory line. Only VERSION, UID and PHOTO are dropped without a note (for PHOTO see §14.2).
+* **LANG** is read only as a *parameter* of PRONOUNS (`PRONOUNS;LANG=en:…`), where it gives the language of the pronouns. A `LANG` *property* has no contact field and goes to the comment like any unknown property.
 
 ### 14.5 Group Sharing (Calendars, Contact Lists, Templates)
 
@@ -2402,8 +2491,6 @@ Names MUST be non-empty and are length-limited by the client.
 | Operation | Request |
 |---|---|
 | Upload file | Encrypt & upload chunks (archive data type *drive file* (4), owner = file group); then `POST /rest/drive/driveitemservice` (drive#67): parent folder and *uploaded file* (drive#55) with reference tokens and a file transfer aggregate (drive#136 → drive#14: session key wrapped with file group key, name, MIME type). Session-key mode. Returns file ID. |
-
-**Key rule for Drive.** Drive files and folders are **always session-key instances**, regardless of the account's encryption scheme (§7.5.1). Every create, rename and copy carries an owner-encrypted session key and owner key version, and the KDF nonce is null. Under the AEAD scheme the values are cipher version 3 (session-key AEAD, KDC `drive/14` or `drive/0`); under the AES-CBC scheme they are version 1. Renames re-use the item's existing session key; copy and move encrypt new names with `v1(itemSK, name)`. The session key is mandatory because share links (§15.3) and copies need it.
 | Create folder | `POST /rest/drive/drivefolderservice` (drive#84) with folder transfer aggregate (drive#123 → drive#0: wrapped session key, name, parent). |
 | Rename | `PUT /rest/drive/driveitemservice` (drive#74) with file or folder ID and a name transfer aggregate re-using the item's existing session key/version/nonce. |
 | Move | `PUT /rest/drive/drivefolderservice` (drive#97): items (each file or folder, optional new encrypted name `v1(item-SK, name)`) and destination; ≤ 50 per call, same source list. Moving into trash or into own descendant is invalid. |
@@ -2411,6 +2498,8 @@ Names MUST be non-empty and are length-limited by the client.
 | Move to trash / restore | `DELETE /rest/drive/drivefolderservice` (drive#101): files, folders, restore flag; ≤ 50 per call. |
 | Delete from trash | `DELETE /rest/drive/driveitemservice` (drive#79) → operation ID. |
 | Download | Read token for archive data type 4 and the file instance; download per §10.6. |
+
+**Key rule for Drive.** Drive files and folders are **always session-key instances**, regardless of the account's encryption scheme (§7.5.1). Every create, rename and copy carries an owner-encrypted session key and owner key version, and the KDF nonce is null. Under the AEAD scheme the values are cipher version 3 (session-key AEAD, KDC `drive/14` or `drive/0`); under the AES-CBC scheme they are version 1. Renames re-use the item's existing session key; copy and move encrypt new names with `v1(itemSK, name)`. The session key is mandatory because share links (§15.3) and copies need it.
 
 ### 15.3 Public Share Links
 
@@ -2447,7 +2536,7 @@ The fragment never reaches the server.
 
 ### 16.1 Templates and Knowledge Base
 
-A *template group* (type 10) is created with `POST /rest/{M}/templategroupservice` (user-area-group pattern) and deleted with `DELETE`. Its root ({M}#1181) holds:
+A *template group* (type 10) is created with `POST /rest/{M}/templategroupservice` (user-area-group pattern) and deleted with `DELETE`. Its root ({M}#1181), loaded directly with the template group ID as element ID (§5.7), holds:
 
 * **E-mail templates** ({M}#1158): encrypted title, encrypted shortcut tag, and per-language contents (language code + text, HTML allowed).
 * **Knowledge-base entries** ({M}#1171): encrypted title, encrypted description (rich text) and keywords.
@@ -2518,15 +2607,15 @@ Creation (after saving an event): `POST /rest/sys/alarmservice` (sys#1576) in se
 * a *notification* transfer aggregate: a fresh notification session key *NSK* wrapped with the user group key, and alarm notifications (sys#1564 shape): operation CREATE, encrypted summary, event start, event end, alarm info (alarm identifier — random, trigger string, event reference), repeat rule copy, user ID, and **notification session keys**: for every non-disabled push identifier of the user, `push-identifier-SK(NSK)`;
 * *user alarm info* transfer aggregates (one per alarm): owner group, own session key wrapped with the user group key, alarm info. These become *user alarm info* records (sys#1541) in the user's alarm list (user record [1552]).
 
-The alarm service returns **no body**. The client never writes alarm references [946] onto the event itself. The **server** creates the user alarm info records and links them into the referenced event's alarm-info list, using the alarm info's event reference (list ID + element ID). Clients discover their alarms by reading the alarm list and grouping entries by event reference, not by reading the event. When updating an event (§13.6), the client removes its *own* references from the event (identified by list ID = its alarm list) and re-posts alarms. The server deletes the orphaned alarm infos and sends DELETE alarm notifications. This server behaviour is inferred from what the client does and does not do.
+The alarm service returns **no body**. The client never writes alarm references [946] onto the event itself. The **server** creates the user alarm info records and links them into the referenced event's alarm-info list, using the alarm info's event reference (list ID + element ID). Clients discover their alarms by reading the alarm list and grouping entries by event reference, not by reading the event. When updating an event (§13.6), the client removes its *own* references from the event (identified by list ID = its alarm list) and re-posts alarms. The server deletes the orphaned alarm infos and sends DELETE alarm notifications. The reference client relies on the server for this clean-up and never deletes alarm infos itself, but the server's behaviour has not been observed directly. The two steps are not atomic: if posting the new alarms fails, the event is left without alarms of this user.
 
-**Trigger format**: `(-?\d+)(M|H|D|W)` — minutes, hours, days or weeks **before** the event start (e.g. `15M`, `1D`).
+**Trigger format**: `(-?\d+)(M|H|D|W)` — minutes, hours, days or weeks **before** the event start (e.g. `15M`, `1D`). A negative value is a reminder **after** the start (`-15M` = 15 minutes later). Readers MUST accept negative values.
 
 The server stores the notification and delivers it to devices (§17.3). A device decrypts *NSK* with its push identifier session key, then decrypts the alarm notification **as an aggregate of a notification instance** (KDC of the notification type, path `1714/<aggregate-id>/…`). Operation DELETE removes the alarm by identifier.
 
 **New device.** When a device registers a push identifier, the server does not replay existing alarms. The client on that device schedules them **locally**: it loads its alarm list and the referenced events, builds alarm notifications, encrypts them with a fresh notification session key wrapped with its own push identifier session key, and hands them to its local scheduler. Nothing is sent to the server. Later changes arrive through §17.3.
 
-Repeating alarms expand occurrences locally from the repeat rule (time zone aware) honouring excluded dates and advanced rules.
+Repeating alarms expand occurrences locally from the repeat rule (time zone aware) honouring excluded dates and advanced rules, with the safeguards of §13.6.1.
 
 ---
 
@@ -2580,6 +2669,8 @@ Repeating alarms expand occurrences locally from the repeat rule (time zone awar
   * date null.
 
   Failures are precondition errors (412) whose `Precondition` header carries a reason such as `unsubscribe.too_many_users`. The reasons are listed in Appendix A.68.
+
+  A change between a free and a paid plan moves the *customer info* to another list, so its ID changes. A client that waits for the new plan reads the customer and then the customer info, both past the cache. If the customer info returns 404, the move may have happened between the two requests: reload the customer and, if its customer info reference [160] has changed, load the customer info once more from there. If the reference is unchanged, the 404 is a real error.
 * **Renewal and cancellation**: `POST /rest/sys/renewalpreferenceservice`, `/rest/sys/customeraccountterminationservice` (sys#2015: termination date, null = end of the current period; optional survey data; the UI offers the options of Appendix A.69), `/rest/sys/subscriptionrevocationservice`.
 * **App-store subscriptions**: `GET /rest/sys/appstoresubscriptionservice` for subscriptions bought through Apple or Google (provider Appendix A.64).
 
@@ -2805,7 +2896,7 @@ Identity-key verification methods: `0` text fingerprint, `1` QR code. QR results
 | 3 | Rotate other group keys |
 | 4 | Apply pending group-key updates |
 | 5 | Switch attribute encryption to AEAD |
-| 6 | Migrate legacy inbox rules to expanded inbox rules |
+| 6 | Migrate legacy inbox rules to expanded inbox rules (§11.11.2). Mail clients only: a calendar-only or drive-only client MUST leave this rollout pending |
 | 7 | Share instance keys |
 
 ### A.18 Group Key Rotation Types
@@ -11318,7 +11409,7 @@ Kind: Data-transfer object (service payload) · Encrypted: no
 |---|---|---|---|---|
 | 205 | blob access info | embedded | drive#194 Blob Server Access Info | 1 |
 
-### C.5 Namespace `monitor` (schema version 43)
+### C.5 Namespace `monitor` (schema version 44)
 
 
 #### monitor#12 — Read Counter Data

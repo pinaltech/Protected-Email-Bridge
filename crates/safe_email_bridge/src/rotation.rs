@@ -29,7 +29,7 @@ use crate::keys::pairs::{AsymmetricKeyPair, CryptoProtocol, KeyIdentifier, Publi
 use crate::keys::{GroupType, KeyChain, group_attr, pub_enc, rotation_salt, user_attr};
 use crate::rest::RestClient;
 use crate::rest::http::Method;
-use crate::{Error, Result};
+use crate::{Error, ErrorAction, Result};
 
 /// Group key rotation types (Appendix A.18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -340,8 +340,14 @@ impl<'a> KeyRotation<'a> {
                 self.authenticate_sender(&distributed, sender_x25519).await?;
                 let mac = distributed.aggregate(pub_enc::KEY_MAC).ok_or_else(|| Error::crypto("distributed admin key without key MAC"))?;
                 let new_admin_version = mac.unsigned(2480).unwrap_or(0);
-                let salt = rotation_salt::new_admin_key(&admin, &user_group, current.version, new_admin_version);
-                if !verify_key_mac(&current.key, key_mac_domain::NEW_ADMIN_SYM_KEY_AS_USER, &salt, new_admin_key.as_bytes(), &mac.bytes(2481)?.unwrap_or_default()) {
+                let tag = mac.bytes(2481)?.unwrap_or_default();
+                let verifies = |user_key_version| {
+                    let salt = rotation_salt::new_admin_key(&admin, &user_group, user_key_version, new_admin_version);
+                    verify_key_mac(&current.key, key_mac_domain::NEW_ADMIN_SYM_KEY_AS_USER, &salt, new_admin_key.as_bytes(), &tag)
+                };
+                // The reference client's senders bind their own user group key version (§7.10.5).
+                let sender_version = distributed.unsigned(pub_enc::SENDER_KEY_VERSION).and_then(|n| n.checked_sub(1));
+                if !verifies(current.version) && !sender_version.is_some_and(verifies) {
                     return Err(Error::crypto("key MAC of the distributed admin group key does not verify"));
                 }
                 data.set_bytes(2359, &wrap_key(&new_admin_key, &material.key)).set_bytes(2550, &wrap_key(&material.key, &new_admin_key)).set_number(2360, new_admin_version as i64);
@@ -534,7 +540,7 @@ impl<'a> KeyRotation<'a> {
         let me = self.keys().user_id().to_string();
         let user_group = self.keys().user_group_id().to_string();
         let memberships = vec![membership_update(&me, &self.keys().user_group_key(), &material.key)];
-        let (sender_version, sender_pair) = self.keys().current_key_pair(&user_group).await?;
+        let (sender_version, sender_pair) = self.keys().signing_key_pair(&user_group).await?;
         let sender = sender_pair.x25519().ok_or_else(|| Error::MissingKey("user X25519 key pair".into()))?;
         let info_model = self.entities.models().require("sys", 14)?.clone();
         let mut updates = Vec::new();
@@ -752,8 +758,8 @@ impl<'a> KeyRotation<'a> {
 
     /// Shares new instance keys after an owner group rotated (§7.10.9): the
     /// instances the server names, each with its former instance keys and its
-    /// permissions re-keyed symmetrically or, without access to the
-    /// permission owner's key, asymmetrically. `candidates` are instance
+    /// permissions re-keyed symmetrically; permissions of groups whose key the
+    /// user cannot reach are skipped. `candidates` are instance
     /// references to check before an invitation (with `rotation_type` `None`).
     pub async fn share_instance_keys(&self, rotation_type: Option<RotationType>, candidates: &[Entity]) -> Result<usize> {
         let mut get = Entity::new();
@@ -823,29 +829,23 @@ impl<'a> KeyRotation<'a> {
                 }
                 let Some(id) = p.id_tuple(&permission_model) else { continue };
                 let owner_group = p.str(1002).filter(|g| !g.is_empty()).map(str::to_string).unwrap_or_else(|| id.element_id.clone());
+                let gk = match self.keys().current_group_key(&owner_group).await {
+                    Ok(gk) => gk,
+                    Err(e) if matches!(e.action(), ErrorAction::Offline | ErrorAction::RetryLater | ErrorAction::SignInAgain) => return Err(e),
+                    // Not encrypted to the group's public key instead: the server could add a
+                    // permission for a group of its own and so obtain the instance key (§7.10.9).
+                    Err(e) => {
+                        tracing::debug!("instance key not shared with {owner_group}: {e}");
+                        continue;
+                    }
+                };
                 let mut e = Entity::new();
                 e.set_ref_tuples(2846, std::slice::from_ref(&id)).set_number(2850, current.version as i64);
-                match self.keys().current_group_key(&owner_group).await {
-                    Ok(gk) => {
-                        e.set_bytes(2849, &wrap_key(&gk.key, &ik)).set_number(2847, gk.version as i64).set_aggregates(2851, Vec::new());
-                        match &session_key {
-                            Some(sk) => e.set_bytes(2848, &wrap_key(&gk.key, sk)),
-                            None => e.set_null(2848),
-                        };
-                    }
-                    Err(_) => {
-                        let Some((version, keys, _)) = lookup_public_keys(self.rest(), &owner_group, KeyIdentifier::GroupId, None).await? else { continue };
-                        let (sender_version, sender_pair) = self.keys().current_key_pair(&owner).await?;
-                        let bucket_key = AesKey::generate();
-                        let (ciphertext, protocol) = keys.encrypt_key(&bucket_key, sender_pair.x25519())?;
-                        e.set_bytes(2849, &wrap_key(&bucket_key, &ik)).set_null(2847);
-                        match &session_key {
-                            Some(sk) => e.set_bytes(2848, &wrap_key(&bucket_key, sk)),
-                            None => e.set_null(2848),
-                        };
-                        e.set_aggregates(2851, vec![pub_enc_data(&owner_group, KeyIdentifier::GroupId, version, &ciphertext, protocol, &owner, sender_version, None)]);
-                    }
-                }
+                e.set_bytes(2849, &wrap_key(&gk.key, &ik)).set_number(2847, gk.version as i64).set_aggregates(2851, Vec::new());
+                match &session_key {
+                    Some(sk) => e.set_bytes(2848, &wrap_key(&gk.key, sk)),
+                    None => e.set_null(2848),
+                };
                 permissions.push(e);
             }
         }

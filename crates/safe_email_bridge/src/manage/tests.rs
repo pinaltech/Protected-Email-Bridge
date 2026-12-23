@@ -257,8 +257,32 @@ async fn mailbox_settings_and_inbox_rules() {
     assert_eq!(stored[0].rule.actions, vec![(ActionType::Move, Some(IdTuple::new("SETS", "W")))]);
     client.update_inbox_rule(&stored[0], &InboxRule { enabled: false, ..stored[0].rule.clone() }).await.unwrap();
     assert!(!client.inbox_rules(&with).await.unwrap()[0].rule.enabled);
+
+    // Rollout 6.
+    let sets = [("W", "Work", "0"), ("I", "", "1")].map(|(id, name, kind)| {
+        let sk = AesKey::generate();
+        let plain = Entity::new().with(431, json!(["SETS", id])).with(435, name).with(436, kind).with(589, "MG").with(434, b64(wrap_key(&f.mk, &sk))).with(1399, "0");
+        encrypt_instance(&models, models.require("tutanota", 429).unwrap(), &plain, Some(&EncryptionKey::CbcSession(sk))).unwrap().into_value()
+    });
+    f.stub.on(Method::Get, "/rest/tutanota/mailset/SETS", move |_| json_response(json!(sets)));
+    let legacy = |kind: &str, value: &str, target: &str, exclude| crate::mail::settings::LegacyInboxRule { kind: kind.into(), value: value.into(), target: Some(IdTuple::new("SETS", target)), exclude_from_spam: exclude };
+    let mut p = client.account_properties().await.unwrap();
+    p.inbox_rules.extend([legacy("4", "Invoice", "I", true), legacy("99", "x", "W", false), legacy("1", "x@example.org", "GONE", false)]);
+    client.save_account_properties(&p).await.unwrap();
+    let mail_only = mailbox(json!({"695": "MG", "699": ["MB"], "1203": ["N0"]}));
+    assert_eq!(client.migrate_inbox_rules(&mail_only, "Deleted folder").await.unwrap(), 0, "no list for expanded rules yet");
+    // An interrupted run had created the first one.
+    let first = InboxRule { id: None, name: "boss@example.org -> Work".into(), enabled: true, conditions: vec![(ConditionType::FromEquals, "boss@example.org".into())], actions: vec![(ActionType::Move, Some(IdTuple::new("SETS", "W")))] };
+    client.create_inbox_rule(&with, &first).await.unwrap();
+    assert_eq!(client.migrate_inbox_rules(&with, "Deleted folder").await.unwrap(), 3);
+    assert_eq!(client.account_properties().await.unwrap().inbox_rules, [legacy("99", "x", "W", false)], "a type this client does not know stays");
+    let stored: Vec<InboxRule> = client.inbox_rules(&with).await.unwrap().into_iter().map(|r| r.rule).collect();
+    assert_eq!(stored.iter().map(|r| (r.name.as_str(), r.enabled)).collect::<Vec<_>>(), [("second", false), ("first", true), ("boss@example.org -> Work", true), ("Invoice -> Inbox", true), ("x@example.org -> Deleted folder", false)]);
+    assert_eq!(stored[3].actions, [(ActionType::Move, Some(IdTuple::new("SETS", "I"))), (ActionType::ExcludeFromSpamFilter, None)]);
+    assert_eq!(stored[4].actions, [(ActionType::Move, None)]);
+
     client.delete_inbox_rule(&a).await.unwrap();
-    assert_eq!(rules.lock().unwrap().len(), 1);
+    assert_eq!(rules.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -448,9 +472,7 @@ async fn signatures() {
     client.delete_custom_signature(&id).await.unwrap();
     assert!(client.custom_signatures().await.unwrap().is_empty());
 
-    let rid = root_instance_id("sys", 3018);
-    f.stub.on(Method::Get, &format!("/rest/sys/rootinstance/CG/{rid}"), |_| json_response(json!({"236": "CGR"})));
-    f.stub.on(Method::Get, "/rest/sys/customergrouproot/CGR", |_| json_response(json!({"3020": "CGR", "3024": null})));
+    f.stub.on(Method::Get, "/rest/sys/customergrouproot/CG", |_| json_response(json!({"3020": "CG", "3024": null})));
     assert_eq!(client.company_signature_template().await.unwrap(), None);
     let posted = record(&f.stub, Method::Post, "/rest/sys/companyemailsignaturemanagementservice", json!({"3013": "0", "3014": ["T1"]}));
     client.set_company_signature_template("{name}, {role}").await.unwrap();
@@ -458,7 +480,7 @@ async fn signatures() {
     assert_eq!(ta["3008"], "{name}, {role}");
     let tsk = unwrap_key(&ck, &b64_decode(ta["3005"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
     let template = encrypt_instance(&models, models.require("sys", 2993).unwrap(), &Entity::new().with(2995, "T1").with(2998, "CG").with(2999, ta["3005"].clone()).with(3002, "{name}, {role}"), Some(&EncryptionKey::CbcSession(tsk))).unwrap().into_value();
-    f.stub.on(Method::Get, "/rest/sys/customergrouproot/CGR", |_| json_response(json!({"3020": "CGR", "3024": ["T1"]})));
+    f.stub.on(Method::Get, "/rest/sys/customergrouproot/CG", |_| json_response(json!({"3020": "CG", "3024": ["T1"]})));
     f.stub.on(Method::Get, "/rest/sys/companyemailsignaturetemplate/T1", move |_| json_response(template.clone()));
     assert_eq!(client.company_signature_template().await.unwrap().as_deref(), Some("{name}, {role}"));
     assert_eq!(client.signature(true, None).await.unwrap().map(|r| r.html), Some("Alice, CTO".into()), "replies use the company signature");

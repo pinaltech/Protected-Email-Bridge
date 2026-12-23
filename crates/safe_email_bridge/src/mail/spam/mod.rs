@@ -31,12 +31,27 @@ fn re(s: &str) -> Regex {
     Regex::new(s).expect("valid pattern")
 }
 
-static DATE: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})\b"));
-static URL: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(?:https?|ftp)://([^\s/?#:]+)[^\s]*"));
-static EMAIL: LazyLock<Regex> = LazyLock::new(|| re(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"));
-static BITCOIN: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:bc1[a-z0-9]{25,39}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b"));
-static CARD: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:\d{4}[ -]?){3}\d{4}\b"));
-static NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"\d+"));
+/// ECMAScript's white space, which differs from Rust's `\s`.
+const WS: &str = r"\t\n\x0B\x0C\r \u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
+
+/// The date patterns in their order, with the character that must not stand next to a match.
+static DATES: LazyLock<[(Regex, Option<char>); 5]> = LazyLock::new(|| {
+    let date = |body: &str| re(&format!(r"(?-u:\b){body}(?-u:\b)"));
+    [
+        (date(r"[0-9]{1,2}-[0-9]{1,2}-(?:[0-9]{4}|[0-9]{2})"), Some('-')),
+        (date(r"[0-9]{1,2}\.[0-9]{1,2}\.(?:[0-9]{4}|[0-9]{2})"), Some('.')),
+        (date(r"[0-9]{1,2}/[0-9]{1,2}/(?:[0-9]{4}|[0-9]{2})"), None),
+        (date(r"[0-9]{4}/[0-9]{1,2}/[0-9]{1,2}"), None),
+        (date(r"[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}"), Some('-')),
+    ]
+});
+static URL: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?:https?|ftp)://([A-Za-z0-9_.\-]+)(?:/[^{WS}]*)?")));
+/// Between white space, so matched word by word.
+static WORD: LazyLock<Regex> = LazyLock::new(|| re(&format!("[^{WS}]+")));
+static EMAIL: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:mailto:)?[A-Za-z0-9_.+\-]+@(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}$"));
+static BITCOIN: LazyLock<Regex> = LazyLock::new(|| re(r"(?-u:\b)[13][1-9A-HJ-NP-Za-km-z]{25,34}(?-u:\b)"));
+static CARD: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?-u:\b)[0-9]{{4}}(?:[{WS}\-]?[0-9]{{4}}){{3}}(?-u:\b)")));
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"(?-u:\b)[0-9]+(?-u:\b)"));
 static SPECIAL: LazyLock<Regex> = LazyLock::new(|| re(r#"[!@#$%^&*()\[\]<>+`_=\\{}"':;?/,\-.~]+"#));
 static SPACE_BEFORE_NEWLINE: LazyLock<Regex> = LazyLock::new(|| re(r"[ \t\r]+\n"));
 
@@ -73,12 +88,30 @@ pub fn html_to_text(html: &str) -> String {
     decode_entities(&out)
 }
 
+/// Replaces the matches of `pattern` that have no `beside` directly before or after.
+fn replace_unless_beside(text: &str, pattern: &Regex, beside: Option<char>, by: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut copied, mut at) = (0, 0);
+    while let Some(m) = pattern.find_at(text, at) {
+        if beside.is_some_and(|c| text[..m.start()].ends_with(c) || text[m.end()..].starts_with(c)) {
+            // Another match may start inside this one. A match starts with an ASCII digit.
+            at = m.start() + 1;
+            continue;
+        }
+        out.push_str(&text[copied..m.start()]);
+        out.push_str(by);
+        (copied, at) = (m.end(), m.end());
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// Pre-processing (§11.11.1 step 2) of `subject + "\n" + body`.
 pub fn preprocess(text: &str, is_html: bool) -> String {
     let text = if is_html { html_to_text(text) } else { text.to_string() };
-    let t = DATE.replace_all(&text, " TDATE ");
+    let t = DATES.iter().fold(text, |t, (pattern, beside)| replace_unless_beside(&t, pattern, *beside, " TDATE "));
     let t = URL.replace_all(&t, " TURL$1 ");
-    let t = EMAIL.replace_all(&t, " TEMAIL ");
+    let t = WORD.replace_all(&t, |c: &regex::Captures| if EMAIL.is_match(&c[0]) { " TEMAIL ".to_string() } else { c[0].to_string() });
     let t = BITCOIN.replace_all(&t, " TBITCOIN ");
     let t = CARD.replace_all(&t, " TCREDITCARD ");
     let t = NUMBER.replace_all(&t, " TNUMBER ");

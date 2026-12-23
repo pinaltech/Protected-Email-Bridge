@@ -425,7 +425,7 @@ impl<'a> AccountManager<'a> {
         let sys = crate::register::system_keys(rest).await?;
         let public = sys.public_keys();
         let keys = self.entities.keys();
-        let (_, own) = keys.current_key_pair(keys.user_group_id()).await?;
+        let (_, own) = keys.signing_key_pair(keys.user_group_id()).await?;
         let sk = crate::crypto::AesKey::generate();
         let (encrypted, protocol) = public.encrypt_key(&sk, own.x25519())?;
         let mut b = Entity::new().with(1151, normalise_domain(domain));

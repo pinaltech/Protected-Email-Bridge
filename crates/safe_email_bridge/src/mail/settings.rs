@@ -1,10 +1,12 @@
 //! Mailbox settings (§11.14): mail-account properties (default sender,
 //! plaintext and confidentiality defaults, signature types, legacy inbox
 //! rules), sender names per address, the out-of-office notification, and
-//! expanded inbox rules with their order (§11.11).
+//! expanded inbox rules with their order (§11.11) and the migration of the
+//! legacy ones to them (rollout 6).
 
-use super::rules::InboxRule;
-use super::{Mailbox, MailClient};
+use super::rules::{ActionType, ConditionType, InboxRule};
+use super::{MailSet, Mailbox, MailClient};
+use crate::imap::mailbox::system_name;
 use crate::entity::Entity;
 use crate::ids::IdTuple;
 use crate::{Error, Result};
@@ -17,6 +19,28 @@ pub struct LegacyInboxRule {
     pub value: String,
     pub target: Option<IdTuple>,
     pub exclude_from_spam: bool,
+}
+
+/// The rollout that asks for [`MailClient::migrate_inbox_rules`] (Appendix A.17).
+pub const ROLLOUT_INBOX_RULES: u64 = 6;
+
+impl LegacyInboxRule {
+    /// The same rule as an expanded one (§11.11.2); disabled and without a
+    /// target when its folder is gone. `None` for an unknown condition type.
+    fn expanded(&self, sets: &[MailSet], deleted_folder: &str) -> Option<InboxRule> {
+        let kind = self.kind.parse().ok().and_then(ConditionType::from_number)?;
+        let folder = self.target.as_ref().and_then(|t| sets.iter().find(|s| s.id == *t));
+        let folder_name = folder.map_or(deleted_folder, |f| match f.kind.map(system_name) {
+            Some("INBOX") => "Inbox",
+            Some(name) if !name.is_empty() => name,
+            _ => &f.name,
+        });
+        let mut actions = vec![(ActionType::Move, folder.map(|f| f.id.clone()))];
+        if self.exclude_from_spam {
+            actions.push((ActionType::ExcludeFromSpamFilter, None));
+        }
+        Some(InboxRule { id: None, name: format!("{} -> {folder_name}", self.value), enabled: folder.is_some(), conditions: vec![(kind, self.value.clone())], actions })
+    }
 }
 
 /// The mail-account properties ({M}#216), decrypted.
@@ -232,12 +256,59 @@ impl MailClient<'_> {
         self.entities.rest().delete(&*self.model(2003)?, Some(&id.list_id), &id.element_id).await
     }
 
-    /// Sets the evaluation order of the expanded inbox rules (mailbox properties [2020]).
+    /// Sets the evaluation order of the expanded inbox rules (mailbox
+    /// properties [2020]), creating the mailbox properties when missing.
     pub async fn set_inbox_rule_order(&self, mailbox: &Mailbox, order: &[IdTuple]) -> Result<()> {
         let model = self.model(1195)?;
-        let wire = self.mailbox_properties(mailbox).await?.ok_or_else(|| Error::NotFound("mailbox properties".into()))?;
+        let order = order.iter().map(|id| Entity::new().with(2317, id.list_id.clone()).with(2318, id.element_id.clone())).collect();
+        let Some(wire) = self.mailbox_properties(mailbox).await? else {
+            let mut plain = Entity::new().with(1202, "0");
+            plain.set_aggregates(2020, order);
+            return self.entities.create(&model, None, plain, &mailbox.mail_group).await.map(|_| ());
+        };
         let mut e = self.entities.decrypt(&model, &wire).await?.entity;
-        e.set_aggregates(2020, order.iter().map(|id| Entity::new().with(2317, id.list_id.clone()).with(2318, id.element_id.clone())).collect());
+        e.set_aggregates(2020, order);
         self.entities.update(&model, &wire, &e).await
+    }
+
+    /// Migrates the legacy inbox rules to expanded ones (§11.11.2), for
+    /// [`ROLLOUT_INBOX_RULES`]. `mailbox` is the user's own; rules whose folder
+    /// is gone are named after `deleted_folder`, a localised text. The service
+    /// appends each new rule to the rule order. Rules an interrupted run
+    /// created already are not created again. Returns how many were migrated:
+    /// none while the mailbox has no list for them. Only for mail clients:
+    /// calendar-only and drive-only ones leave the rollout pending.
+    pub async fn migrate_inbox_rules(&self, mailbox: &Mailbox, deleted_folder: &str) -> Result<usize> {
+        let mut props = self.account_properties().await?;
+        if props.inbox_rules.is_empty() || mailbox.group_root.aggregate(2019).is_none() {
+            return Ok(0);
+        }
+        if self.mailbox_properties(mailbox).await?.is_none() {
+            // The service rejects rules without them.
+            self.entities.create(&*self.model(1195)?, None, Entity::new().with(1202, "0"), &mailbox.mail_group).await?;
+        }
+        let sets = self.mail_sets(mailbox).await?;
+        let mut existing: Vec<InboxRule> = self.inbox_rules(mailbox).await?.into_iter().map(|r| InboxRule { id: None, ..r.rule }).collect();
+        let mut migrated = 0;
+        let mut unknown = Vec::new();
+        for legacy in std::mem::take(&mut props.inbox_rules) {
+            let Some(rule) = legacy.expanded(&sets, deleted_folder) else {
+                unknown.push(legacy);
+                continue;
+            };
+            migrated += 1;
+            match existing.iter().position(|r| *r == rule) {
+                // Each stands for one legacy rule, should there be equal ones.
+                Some(i) => {
+                    existing.remove(i);
+                }
+                None => {
+                    self.create_inbox_rule(mailbox, &rule).await?;
+                }
+            }
+        }
+        props.inbox_rules = unknown;
+        self.save_account_properties(&props).await?;
+        Ok(migrated)
     }
 }

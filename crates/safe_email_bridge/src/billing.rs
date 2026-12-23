@@ -376,9 +376,22 @@ impl<'a> BillingClient<'a> {
         })
     }
 
+    /// The customer info. A switch between a free and a paid plan moves it, so
+    /// after a 404 the customer is reloaded and a changed reference followed once (§18.2).
     pub async fn customer_info(&self, customer: &CustomerView) -> Result<CustomerInfoView> {
-        let id = customer.customer_info.clone().ok_or_else(|| Error::NotFound("customer info".into()))?;
-        let e = self.entities.rest().load(&*self.model(148)?, Some(&id.list_id), &id.element_id).await?;
+        let missing = || Error::NotFound("customer info".into());
+        let model = self.model(148)?;
+        let id = customer.customer_info.clone().ok_or_else(missing)?;
+        let e = match self.entities.rest().load(&model, Some(&id.list_id), &id.element_id).await {
+            Err(e) if e.status() == Some(404) => {
+                let moved = self.customer().await?.customer_info.ok_or_else(missing)?;
+                if moved == id {
+                    return Err(e);
+                }
+                self.entities.rest().load(&model, Some(&moved.list_id), &moved.element_id).await?
+            }
+            other => other?,
+        };
         Ok(CustomerInfoView {
             plan: e.unsigned(2098).unwrap_or(0),
             included_storage: e.unsigned(1068).unwrap_or(0),

@@ -39,7 +39,8 @@
 //!   (§11, §12.6)
 //! * [`manage`]: sessions, second factors, aliases, the primary address, account deletion, password resets, counters
 //!   (§8, §11.14, §18)
-//! * [`migration`]: server-delegated mailbox migration from another provider over IMAP
+//! * [`migration`]: mailbox migration from another provider, server-delegated or client-driven over IMAP,
+//!   the Gmail API and Microsoft Graph (§12.4)
 //! * [`mime`]: a byte-preserving MIME model, encodings and the message fingerprint
 //! * [`model`]: type models, the built-in Appendix C catalogue and the server schema document (§4.1, §6.3, App. C)
 //! * [`register`]: account registration and the key material of new users

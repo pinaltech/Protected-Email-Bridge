@@ -213,11 +213,24 @@ fn ext_for(mime: &str) -> Option<&'static str> {
         "image/png" => ".png",
         "image/jpeg" => ".jpg",
         "image/gif" => ".gif",
+        "image/webp" => ".webp",
         "application/pdf" => ".pdf",
         "application/zip" => ".zip",
         "application/pgp-keys" => ".asc",
         _ => return None,
     })
+}
+
+/// The name of an attachment sent without one, from its media type (§12.5).
+fn default_name(mime: &str) -> String {
+    match mime {
+        "message/rfc822" => "message.eml".into(),
+        "text/calendar" => "calendar.ics".into(),
+        _ => {
+            let stem = if mime.starts_with("image/") { "image" } else { "unknown" };
+            format!("{stem}{}", ext_for(mime).unwrap_or(".bin"))
+        }
+    }
 }
 
 /// Rule 6: collect attachments (tree walk; first matching rule wins).
@@ -241,15 +254,7 @@ fn collect_attachments(p: &Part, out: &mut Vec<OutAttachment>) {
         .and_then(|d| d.param("filename").map(str::to_string))
         .or_else(|| ct.param("name").map(str::to_string))
         .map(|n| decode_rfc2047(&n))
-        .unwrap_or_else(|| {
-            if ct.value == "message/rfc822" {
-                "message.eml".into()
-            } else if let Some(ext) = ext_for(&ct.value) {
-                format!("attachment{ext}")
-            } else {
-                "attachment.bin".into()
-            }
-        });
+        .unwrap_or_else(|| default_name(&ct.value));
     let content_id = match &disp {
         Some(d) if d.value == "inline" => p.content_id(),
         None => p.content_id(),
@@ -523,6 +528,15 @@ mod tests {
         assert_eq!(m.attachments[0].name, "x.pdf");
         assert_eq!(m.attachments[0].data, b"hi");
         assert_eq!(m.attachments[0].mime_type, "application/pdf");
+    }
+
+    #[test]
+    fn unnamed_attachments() {
+        let names = [("image/png", "image.png"), ("text/calendar", "calendar.ics"), ("message/rfc822", "message.eml"), ("text/plain", "unknown.txt"), ("application/x-foo", "unknown.bin")];
+        for (mime, name) in names {
+            let raw = format!("From: a@x.org\r\nTo: b@y.org\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: {mime}\r\nContent-Disposition: attachment\r\n\r\nx\r\n--b--\r\n");
+            assert_eq!(parse_message(raw.as_bytes(), true).unwrap().attachments[0].name, name);
+        }
     }
 
     #[test]

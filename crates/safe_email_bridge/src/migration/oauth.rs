@@ -113,7 +113,7 @@ pub struct Endpoints {
 /// RFC 3986 unreserved characters stay as they are.
 const FORM: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
-fn form(pairs: &[(&str, &str)]) -> String {
+pub(super) fn form(pairs: &[(&str, &str)]) -> String {
     let enc = |s: &str| percent_encoding::utf8_percent_encode(s, FORM).to_string();
     pairs.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&")
 }
@@ -161,6 +161,10 @@ async fn token_request(http: &dyn HttpClient, endpoint: &str, params: &[(&str, &
         })
         .await?;
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+    if resp.status == 429 || resp.status >= 500 {
+        let Error::Status(s) = crate::rest::status_error(&resp) else { unreachable!() };
+        return Err(Error::Provider(s));
+    }
     if !(200..300).contains(&resp.status) {
         let reason = v["error"].as_str().unwrap_or("refused");
         return Err(Error::invalid(format!("the token endpoint answered {} ({reason})", resp.status)));

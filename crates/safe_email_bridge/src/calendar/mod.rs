@@ -46,6 +46,19 @@ pub enum RepeatEnd {
     Until(i64),
 }
 
+impl RepeatEnd {
+    /// Stored rules can hold an end count of 0 or an end date that is not a
+    /// positive, representable time: such a series has no end (§13.6.1).
+    fn valid(self) -> Self {
+        const YEAR_10000_MS: i64 = 253_402_300_800_000;
+        match self {
+            RepeatEnd::Count(0) => RepeatEnd::Never,
+            RepeatEnd::Until(t) if !(1..YEAR_10000_MS).contains(&t) => RepeatEnd::Never,
+            end => end,
+        }
+    }
+}
+
 /// Advanced rule types (Appendix A.44).
 pub const ADVANCED_RULE_NAMES: [&str; 9] = ["BYMINUTE", "BYHOUR", "BYDAY", "BYMONTHDAY", "BYYEARDAY", "BYWEEKNO", "BYMONTH", "BYSETPOS", "WKST"];
 
@@ -118,7 +131,7 @@ pub enum TriggerUnit {
     Weeks,
 }
 
-/// An alarm trigger: `(-?\d+)(M|H|D|W)` before the event start (§17.4).
+/// An alarm trigger: `(-?\d+)(M|H|D|W)` before the event start, after it when negative (§17.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Trigger {
     pub amount: i64,
@@ -202,10 +215,10 @@ impl RepeatRule {
             Frequency::Monthly => "MONTHLY",
             Frequency::Annually => "YEARLY",
         };
-        let mut value = format!("FREQ={freq};INTERVAL={}", self.interval.max(1));
-        match self.end {
+        let mut value = format!("FREQ={freq};INTERVAL={}", self.interval.clamp(1, i64::MAX as u64));
+        match self.end.valid() {
             RepeatEnd::Never => {}
-            RepeatEnd::Count(n) => value.push_str(&format!(";COUNT={n}")),
+            RepeatEnd::Count(n) => value.push_str(&format!(";COUNT={}", n.min(i64::MAX as u64))),
             RepeatEnd::Until(t) => {
                 let until = chrono::DateTime::from_timestamp_millis(if all_day { t - DAY_MS } else { t - 1000 }).ok_or_else(|| Error::malformed("repeat end out of range"))?;
                 value.push_str(&if all_day { format!(";UNTIL={}", until.format("%Y%m%d")) } else { format!(";UNTIL={}", until.format("%Y%m%dT%H%M%SZ")) });
@@ -350,13 +363,14 @@ impl RepeatRule {
 
     fn from_entity(e: &Entity) -> Option<Self> {
         let end = match e.unsigned(929)? {
-            1 => RepeatEnd::Count(e.unsigned(930)?),
-            2 => RepeatEnd::Until(e.number(930)?),
+            1 => e.unsigned(930).map_or(RepeatEnd::Never, RepeatEnd::Count),
+            2 => e.number(930).map_or(RepeatEnd::Never, RepeatEnd::Until),
             _ => RepeatEnd::Never,
-        };
+        }
+        .valid();
         Some(RepeatRule {
             frequency: Frequency::from_number(e.unsigned(928)?)?,
-            interval: e.unsigned(931).unwrap_or(1),
+            interval: e.unsigned(931).unwrap_or(1).max(1),
             end,
             time_zone: e.string(932),
             excluded_dates: e.aggregates(1319).iter().filter_map(|d| d.number(2075)).collect(),
@@ -469,6 +483,7 @@ mod tests {
         assert_eq!(t.fire_at(1_000_000), 100_000);
         assert_eq!(Trigger::parse("1W").unwrap().offset_ms(), 7 * DAY_MS);
         assert_eq!(Trigger::parse("-2H").unwrap().as_wire(), "-2H");
+        assert_eq!(Trigger::parse("-15M").unwrap().fire_at(0), 15 * 60_000);
         assert!(Trigger::parse("5X").is_err());
     }
 
@@ -490,6 +505,33 @@ mod tests {
         assert_eq!(until.to_rrule(true).unwrap().to_value(), "FREQ=DAILY;UNTIL=20250107;INTERVAL=1");
         e.repeat_rule = Some(until);
         assert_eq!(occurrences(&e, start, start + 10 * DAY_MS, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn invalid_stored_repeat_rules() {
+        let start = 1_736_157_600_000;
+        let rule = |end_type: &str, end: &str, interval: &str| RepeatRule::from_entity(&Entity::new().with(928, "0").with(929, end_type).with(930, end).with(931, interval).with(932, "UTC")).unwrap();
+        for (end_type, end) in [("1", "0"), ("1", "-3"), ("1", "x"), ("2", "0"), ("2", "-5"), ("2", "9223372036854775807"), ("2", "")] {
+            assert_eq!(rule(end_type, end, "1").end, RepeatEnd::Never, "{end_type} {end:?}");
+        }
+        for interval in ["0", "-2", "x"] {
+            assert_eq!(rule("0", "", interval).interval, 1);
+        }
+        let mut e = CalendarEvent { start_ms: start, end_ms: start + 3_600_000, repeat_rule: Some(rule("1", "0", "0")), ..Default::default() };
+        assert_eq!(occurrences(&e, start, start + 5 * DAY_MS, 10).unwrap().len(), 5);
+        for frequency in [Frequency::Daily, Frequency::Weekly, Frequency::Monthly, Frequency::Annually] {
+            e.repeat_rule = Some(RepeatRule { frequency, interval: u64::MAX, ..rule("0", "", "1") });
+            assert_eq!(occurrences(&e, start, i64::MAX, 10).unwrap(), [(start, start + 3_600_000)]);
+        }
+    }
+
+    #[test]
+    fn weekdays_follow_the_rules_time_zone() {
+        // Tuesday 2025-01-07 00:30 in Zurich, still Monday in UTC.
+        let start = 1_736_206_200_000;
+        let rule = RepeatRule { frequency: Frequency::Weekly, interval: 1, end: RepeatEnd::Never, time_zone: "Europe/Zurich".into(), excluded_dates: vec![], advanced: vec![(2, "TU".into())] };
+        let e = CalendarEvent { start_ms: start, end_ms: start + 3_600_000, repeat_rule: Some(rule), ..Default::default() };
+        assert_eq!(occurrences(&e, start, start + 8 * DAY_MS, 10).unwrap().iter().map(|o| o.0).collect::<Vec<_>>(), [start, start + 7 * DAY_MS]);
     }
 
     #[test]

@@ -44,6 +44,20 @@ fn links_and_records() {
 }
 
 #[tokio::test]
+async fn a_moved_customer_info_is_followed_once() {
+    let f = fixture();
+    let list = Arc::new(std::sync::Mutex::new("FREE"));
+    let current = list.clone();
+    f.stub.on(Method::Get, "/rest/sys/customer/CUST", move |_| json_response(json!({"33": "CUST", "160": [[*current.lock().unwrap(), "CI"]]})));
+    f.stub.on(Method::Get, "/rest/sys/customerinfo/PAID/CI", |_| json_response(json!({"150": ["PAID", "CI"], "2098": "4"})));
+    let billing = BillingClient::new(&f.entities);
+    let customer = billing.customer().await.unwrap();
+    assert_eq!(billing.customer_info(&customer).await.unwrap_err().status(), Some(404), "an unchanged reference is a real error");
+    *list.lock().unwrap() = "PAID";
+    assert_eq!(billing.customer_info(&customer).await.unwrap().plan, 4);
+}
+
+#[tokio::test]
 async fn customer_accounting_and_payment_data() {
     let f = fixture();
     let models = f.entities.models().clone();

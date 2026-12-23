@@ -17,6 +17,8 @@ pub mod kind {
     pub const PHONE_MOBILE: u64 = 2;
     pub const PHONE_FAX: u64 = 3;
     pub const PHONE_OTHER: u64 = 4;
+    pub const PHONE_CUSTOM: u64 = 5;
+    pub const DATE_ANNIVERSARY: u64 = 0;
 }
 
 /// A typed contact field value.
@@ -269,23 +271,120 @@ fn kind_from_types(types: &str, phone: bool) -> u64 {
     }
 }
 
-/// Imports vCard 2.1, 3.0 and 4.0 (§14.4); unknown properties are ignored.
+/// `YYYY-MM-DD`, `YYYYMMDD`, `--MMDD` or `--MM-DD`, a time part ignored, as
+/// `YYYY-MM-DD` or `--MM-DD`; the year 1111 stands for none (§14.4).
+fn parse_date(value: &str) -> Option<String> {
+    let date = value.trim().split(['T', ' ']).next()?;
+    let (year, rest) = match date.strip_prefix("--") {
+        Some(rest) => (None, rest),
+        None => (Some(date.get(..4)?), date.get(4..)?),
+    };
+    let dashed = if year.is_some() { rest.strip_prefix('-') } else { Some(rest).filter(|r| r.contains('-')) };
+    let (month, day) = match dashed {
+        Some(rest) => rest.split_once('-')?,
+        None => (rest.get(..2)?, rest.get(2..)?),
+    };
+    if month.len() != 2 || day.len() != 2 || [year.unwrap_or_default(), month, day].iter().any(|s| s.bytes().any(|b| !b.is_ascii_digit())) {
+        return None;
+    }
+    let year = year.filter(|y| *y != "1111");
+    // Without a year, 29 February is a valid day.
+    chrono::NaiveDate::from_ymd_opt(year.unwrap_or("2000").parse().ok()?, month.parse().ok()?, day.parse().ok()?)?;
+    Some(format!("{}-{month}-{day}", year.unwrap_or("-")))
+}
+
+/// Precedes the lines of a vCard that have no place in a contact, in its comment.
+const UNIMPORTED: &str = "Not imported from the vCard:";
+
+/// A contact being read, with what is settled once the card is complete.
+#[derive(Default)]
+struct Card {
+    contact: Contact,
+    /// Lines without a place in the contact, verbatim.
+    unimported: Vec<String>,
+    /// Grouped entries (`ITEM1.EMAIL`): the group, the property and the entry's index.
+    grouped: Vec<(String, &'static str, usize)>,
+    /// `X-ABLABEL` lines: the group, the label and the line.
+    labels: Vec<(String, String, String)>,
+}
+
+impl Card {
+    fn add(&mut self, property: &'static str, group: &str, kind: u64, value: String) {
+        let list = self.list(property);
+        list.push(Field { kind, custom_type_name: String::new(), value });
+        let index = list.len() - 1;
+        if !group.is_empty() {
+            self.grouped.push((group.to_string(), property, index));
+        }
+    }
+
+    fn list(&mut self, property: &str) -> &mut Vec<Field> {
+        match property {
+            "ADR" => &mut self.contact.addresses,
+            "EMAIL" => &mut self.contact.mail_addresses,
+            "TEL" => &mut self.contact.phone_numbers,
+            _ => &mut self.contact.websites,
+        }
+    }
+
+    fn finish(mut self) -> Contact {
+        for (group, label, line) in std::mem::take(&mut self.labels) {
+            let entries: Vec<_> = self.grouped.iter().filter(|(g, ..)| *g == group).map(|(_, p, i)| (*p, *i)).collect();
+            if entries.is_empty() {
+                self.unimported.push(line);
+            }
+            for (property, index) in entries {
+                let field = &mut self.list(property)[index];
+                field.kind = if property == "TEL" { kind::PHONE_CUSTOM } else { kind::CUSTOM };
+                field.custom_type_name = label.clone();
+            }
+        }
+        if !self.unimported.is_empty() {
+            append_line(&mut self.contact.comment, UNIMPORTED);
+            append_line(&mut self.contact.comment, &self.unimported.join("\n"));
+        }
+        self.contact
+    }
+}
+
+fn append_line(text: &mut String, line: &str) {
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(line);
+}
+
+/// Imports vCard 2.1, 3.0 and 4.0 (§14.4). Lines a contact has no field for are
+/// kept in its comment; photos are dropped (§14.2).
 pub fn parse_vcards(text: &str) -> Vec<Contact> {
     let mut out = Vec::new();
-    let mut current: Option<Contact> = None;
+    let mut current: Option<Card> = None;
     for line in crate::calendar::ics::unfold(text) {
-        let Some((head, value)) = line.split_once(':') else { continue };
+        let Some((head, value)) = line.split_once(':') else {
+            if let Some(card) = current.as_mut() {
+                card.unimported.push(line);
+            }
+            continue;
+        };
         let mut parts = head.split(';');
-        let name = parts.next().unwrap_or_default().rsplit('.').next().unwrap_or_default().to_ascii_uppercase();
+        let name = parts.next().unwrap_or_default().trim().to_ascii_uppercase();
+        let (group, name) = name.rsplit_once('.').unwrap_or(("", &name));
         let params: Vec<&str> = parts.collect();
         let types = params.iter().map(|p| p.strip_prefix("TYPE=").or_else(|| p.strip_prefix("type=")).unwrap_or(p)).collect::<Vec<_>>().join(",");
-        match name.as_str() {
-            "BEGIN" if value.eq_ignore_ascii_case("VCARD") => current = Some(Contact::default()),
-            "END" if value.eq_ignore_ascii_case("VCARD") => out.extend(current.take()),
+        match name {
+            "BEGIN" if value.trim().eq_ignore_ascii_case("VCARD") => {
+                current = Some(Card::default());
+                continue;
+            }
+            "END" if value.trim().eq_ignore_ascii_case("VCARD") => {
+                out.extend(current.take().map(Card::finish));
+                continue;
+            }
             _ => {}
         }
-        let Some(c) = current.as_mut() else { continue };
-        match name.as_str() {
+        let Some(card) = current.as_mut().filter(|_| !value.trim().is_empty()) else { continue };
+        let c = &mut card.contact;
+        match name {
             "N" => {
                 let n = split_components(value);
                 let get = |i: usize| n.get(i).cloned().unwrap_or_default();
@@ -295,43 +394,42 @@ pub fn parse_vcards(text: &str) -> Vec<Contact> {
                 c.title = get(3);
                 c.name_suffix = get(4);
             }
-            "FN" if c.first_name.is_empty() && c.last_name.is_empty() => {
-                let full = unescape(value);
-                match full.rsplit_once(' ') {
-                    Some((first, last)) => {
-                        c.first_name = first.to_string();
-                        c.last_name = last.to_string();
+            "FN" => {
+                if c.first_name.is_empty() && c.last_name.is_empty() {
+                    let full = unescape(value);
+                    match full.rsplit_once(' ') {
+                        Some((first, last)) => {
+                            c.first_name = first.to_string();
+                            c.last_name = last.to_string();
+                        }
+                        None => c.first_name = full,
                     }
-                    None => c.first_name = full,
                 }
             }
-            "NICKNAME" => c.nickname = unescape(value),
-            "BDAY" => {
-                let v = value.trim();
-                let digits: String = v.chars().filter(|ch| ch.is_ascii_digit()).collect();
-                c.birthday = match (v.starts_with("--"), digits.len()) {
-                    (true, 4) => Some(format!("--{}-{}", &digits[..2], &digits[2..])),
-                    (false, n) if n >= 8 => Some(format!("{}-{}-{}", &digits[..4], &digits[4..6], &digits[6..8])),
-                    _ => None,
-                };
+            "NICKNAME" if c.nickname.is_empty() => c.nickname = unescape(value),
+            "BDAY" if c.birthday.is_none() && parse_date(value).is_some() => c.birthday = parse_date(value),
+            "ANNIVERSARY" if parse_date(value).is_some() => {
+                c.custom_dates.extend(parse_date(value).map(|value| Field { kind: kind::DATE_ANNIVERSARY, custom_type_name: String::new(), value }));
             }
             "ADR" => {
                 let parts: Vec<String> = split_components(value).into_iter().filter(|s| !s.is_empty()).collect();
-                c.addresses.push(Field { kind: kind_from_types(&types, false), custom_type_name: String::new(), value: parts.join("\n") });
+                card.add("ADR", group, kind_from_types(&types, false), parts.join("\n"));
             }
-            "EMAIL" => c.mail_addresses.push(Field { kind: kind_from_types(&types, false), custom_type_name: String::new(), value: unescape(value).trim().to_string() }),
-            "TEL" => c.phone_numbers.push(Field { kind: kind_from_types(&types, true), custom_type_name: String::new(), value: unescape(value).trim_start_matches("tel:").to_string() }),
-            "URL" => c.websites.push(Field { kind: kind::OTHER, custom_type_name: String::new(), value: unescape(value) }),
-            "ORG" => c.company = split_components(value).join(" ").trim().to_string(),
+            "EMAIL" => card.add("EMAIL", group, kind_from_types(&types, false), unescape(value).trim().to_string()),
+            "TEL" => card.add("TEL", group, kind_from_types(&types, true), unescape(value).trim_start_matches("tel:").to_string()),
+            "URL" => card.add("URL", group, kind_from_types(&types, false), unescape(value)),
+            "ORG" if c.company.is_empty() => c.company = split_components(value).join(" ").trim().to_string(),
             "TITLE" | "ROLE" if c.role.is_empty() => c.role = unescape(value),
-            "NOTE" => c.comment = unescape(value),
+            "NOTE" => append_line(&mut c.comment, &unescape(value)),
             "IMPP" => c.messenger_handles.push(Field { kind: kind::OTHER, custom_type_name: String::new(), value: unescape(value) }),
             "RELATED" => c.relationships.push(Field { kind: kind::OTHER, custom_type_name: String::new(), value: unescape(value) }),
             "PRONOUNS" => {
-                let lang = params.iter().find_map(|p| p.strip_prefix("LANGUAGE=").or_else(|| p.strip_prefix("language="))).unwrap_or_default();
+                let lang = params.iter().filter_map(|p| p.split_once('=')).find(|(k, _)| k.eq_ignore_ascii_case("LANG") || k.eq_ignore_ascii_case("LANGUAGE")).map(|(_, v)| v.trim_matches('"')).unwrap_or_default();
                 c.pronouns.push((lang.to_string(), unescape(value)));
             }
-            _ => {}
+            "X-ABLABEL" => card.labels.push((group.to_string(), unescape(value), line.clone())),
+            "VERSION" | "UID" | "PHOTO" => {}
+            _ => card.unimported.push(line.clone()),
         }
     }
     out
@@ -383,6 +481,31 @@ mod tests {
     }
 
     #[test]
+    fn groups_labels_and_dates() {
+        let c = parse_vcards("BEGIN:VCARD\r\nVERSION:3.0\r\nn:Doe;Jo\r\nitem1.EMAIL;type=WORK:jo@x.example\r\nitem1.X-ABLabel:Club\r\nITEM2.X-ABLABEL:Boat\r\nITEM2.TEL:+1\r\nitem3.URL;type=WORK:https://x.example\r\nURL;TYPE=HOME:https://y.example\r\nBDAY:1111-02-29\r\nANNIVERSARY:20150607\r\nEND:VCARD\r\n").remove(0);
+        assert_eq!(c.mail_addresses, [Field { kind: kind::CUSTOM, custom_type_name: "Club".into(), value: "jo@x.example".into() }]);
+        assert_eq!(c.phone_numbers, [Field { kind: kind::PHONE_CUSTOM, custom_type_name: "Boat".into(), value: "+1".into() }]);
+        assert_eq!(c.websites.iter().map(|w| w.kind).collect::<Vec<_>>(), [kind::WORK, kind::PRIVATE]);
+        assert_eq!(c.birthday.as_deref(), Some("--02-29"));
+        assert_eq!(c.custom_dates, [Field { kind: kind::DATE_ANNIVERSARY, custom_type_name: String::new(), value: "2015-06-07".into() }]);
+        assert_eq!(c.comment, "");
+
+        for (text, date) in [("1990-03-15T00:00:00Z", "1990-03-15"), ("19900315", "1990-03-15"), ("--0315", "--03-15"), ("--03-15", "--03-15")] {
+            assert_eq!(parse_date(text).as_deref(), Some(date), "{text}");
+        }
+        for bad in ["1990-3-15", "1990/03/15", "19900230", "1990-0315", "199003-15", "--1332", "1990", "around 1990", "é990-03-15", ""] {
+            assert_eq!(parse_date(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn lines_without_a_field_are_kept_in_the_comment() {
+        let c = parse_vcards("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:u1\r\nFN:A B\r\nNOTE:one\r\nNOTE:two\r\nBDAY:spring\r\nX-Foo;a=b:c\\,d\r\nLANG:fr\r\nitem9.X-ABLABEL:Lost\r\nPHOTO:data:image/png;base64,AA==\r\nTITLE:Boss\r\nROLE:Lead\r\nEND:VCARD\r\n").remove(0);
+        assert_eq!(c.comment, "one\ntwo\nNot imported from the vCard:\nBDAY:spring\nX-Foo;a=b:c\\,d\nLANG:fr\nROLE:Lead\nitem9.X-ABLABEL:Lost");
+        assert_eq!((c.role.as_str(), c.birthday), ("Boss", None));
+    }
+
+    #[test]
     fn entity_round_trip() {
         assert_eq!(Contact::from_entity(&sample().to_entity()), sample());
         let full = Contact {
@@ -396,8 +519,8 @@ mod tests {
             ..sample()
         };
         assert_eq!(Contact::from_entity(&full.to_entity()), full);
-        let v = parse_vcards("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:A B\r\nIMPP:xmpp:a@example.org\r\nRELATED;TYPE=friend:C\r\nPRONOUNS;LANGUAGE=en:they/them\r\nEND:VCARD\r\n");
+        let v = parse_vcards("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:A B\r\nIMPP:xmpp:a@example.org\r\nRELATED;TYPE=friend:C\r\nPRONOUNS;LANGUAGE=en:they/them\r\nPRONOUNS;LANG=de:sie\r\nEND:VCARD\r\n");
         assert_eq!((v[0].messenger_handles[0].value.as_str(), v[0].relationships[0].value.as_str()), ("xmpp:a@example.org", "C"));
-        assert_eq!(v[0].pronouns, vec![("en".to_string(), "they/them".to_string())]);
+        assert_eq!(v[0].pronouns, vec![("en".to_string(), "they/them".to_string()), ("de".to_string(), "sie".to_string())]);
     }
 }

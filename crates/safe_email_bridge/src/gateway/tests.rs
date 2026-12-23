@@ -697,3 +697,28 @@ async fn training_data_is_populated_for_recent_mail() {
     f.ctx.entities.rest().clock().observe_date_header("Wed, 15 Nov 2028 00:00:00 GMT");
     assert_eq!(f.ctx.mail().populate_training_data(&f.mbx.mailbox, &sets).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn only_the_leader_migrates_inbox_rules() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let f = fixture().await;
+    let resource = f.ctx.entities.models().require("tutanota", 216).unwrap().resource_name();
+    f.stub.on(Method::Get, &format!("/rest/tutanota/{resource}/UG"), |_| json_response(json!({"218": "UG", "578": []})));
+    let rid = crate::ids::root_instance_id("tutanota", 216);
+    f.stub.on(Method::Get, &format!("/rest/sys/rootinstance/UG/{rid}"), |_| json_response(json!({"236": "UG"})));
+    f.stub.on(Method::Get, "/rest/sys/group/MG", |_| json_response(json!({"7": "MG", "225": ["U"]})));
+    let asked = || f.stub.requests().iter().filter(|r| r.path().ends_with(&format!("{resource}/UG"))).count();
+    let sync = Synchroniser::new(f.ctx.clone());
+    f.ctx.schedule_rotation(RotationJob { passphrase_key: None, rollouts: vec![crate::mail::settings::ROLLOUT_INBOX_RULES] });
+    sync.leader.store(true, Relaxed);
+    sync.process_inboxes().await;
+    assert_eq!(asked(), 0, "the event channel has not synchronised yet");
+    f.ctx.run_scheduled_rotation().await;
+    sync.leader.store(false, Relaxed);
+    sync.process_inboxes().await;
+    assert_eq!(asked(), 0, "another client leads");
+    sync.leader.store(true, Relaxed);
+    sync.process_inboxes().await;
+    sync.process_inboxes().await;
+    assert_eq!(asked(), 1, "once per login");
+}

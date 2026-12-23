@@ -36,6 +36,9 @@ pub enum Error {
     /// A local I/O failure (listeners, the state store).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// The provider a mailbox is migrated from answered with an error (§12.4).
+    #[error("the mail provider: {0}")]
+    Provider(StatusError),
     /// A message could not be parsed as MIME.
     #[error("MIME error: {0}")]
     Mime(String),
@@ -85,6 +88,7 @@ impl Error {
                 StatusKind::LimitReached | StatusKind::InsufficientStorage => ErrorAction::LimitReached,
                 _ => ErrorAction::Fail,
             },
+            Error::Provider(s) if s.kind().is_retryable() => ErrorAction::RetryLater,
             Error::NotFound(_) => ErrorAction::Gone,
             Error::Limit(_) | Error::PayloadTooLarge { .. } => ErrorAction::LimitReached,
             _ => ErrorAction::Fail,
@@ -94,7 +98,7 @@ impl Error {
     /// Seconds the server asked to wait, when it said (§3.7).
     pub fn retry_after(&self) -> Option<u64> {
         match self {
-            Error::Status(s) => s.retry_after,
+            Error::Status(s) | Error::Provider(s) => s.retry_after,
             _ => None,
         }
     }

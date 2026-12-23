@@ -126,6 +126,8 @@ pub struct AccountContext {
     /// Long-running operations, fed by the synchroniser's event channel.
     pub operations: Arc<crate::events::OperationTracker>,
     rotation: Mutex<Option<RotationJob>>,
+    /// The login's rollouts ask for the inbox rule migration, and the event channel has synchronised.
+    pub(crate) rules_to_migrate: std::sync::atomic::AtomicBool,
 }
 
 impl AccountContext {
@@ -145,6 +147,7 @@ impl AccountContext {
             smtp_throttle: Mutex::new(FailureThrottle::default()),
             operations: Arc::new(crate::events::OperationTracker::default()),
             rotation: Mutex::new(None),
+            rules_to_migrate: Default::default(),
         })
     }
 
@@ -176,6 +179,7 @@ impl AccountContext {
     /// rotations stay pending on the server for the next login.
     pub async fn run_scheduled_rotation(&self) {
         let Some(job) = self.rotation.lock().unwrap().take() else { return };
+        self.rules_to_migrate.store(job.rollouts.contains(&crate::mail::settings::ROLLOUT_INBOX_RULES), std::sync::atomic::Ordering::Relaxed);
         match job.run(&self.entities).await {
             Ok(report) => {
                 if !report.rotated.is_empty() || !report.skipped.is_empty() || report.aborted {
@@ -242,7 +246,7 @@ impl AccountContext {
         Ok(())
     }
 
-    async fn owns_mail_group(&self, group: &str) -> Result<bool> {
+    pub(crate) async fn owns_mail_group(&self, group: &str) -> Result<bool> {
         let model = self.entities.models().require("sys", 5)?.clone();
         let wire = self.entities.rest().load(&model, None, group).await?;
         Ok(wire.single_ref(225).as_deref() == Some(self.entities.keys().user_id()))

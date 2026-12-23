@@ -59,10 +59,7 @@ impl KeyChain {
             .set_bytes(2579, &public)
             .set_bytes(2580, &encrypt_bytes(&encrypting.key, &identity.private_bytes()[..]))
             .set_aggregates(2581, vec![mac]);
-        let (current_version, current) = self.current_key_pair(group).await?;
-        if matches!(signed_key(&current.public_keys()), Some(SignedPublicKey::FormerRsa { .. })) {
-            return Err(Error::invalid("an RSA-only key pair needs an X25519 key pair before it can be signed (§8.11.5)"));
-        }
+        let (current_version, current) = self.signing_key_pair(group).await?;
         let mut signatures = Vec::new();
         for version in 0..=current_version {
             let key_pair = if version == current_version {
@@ -373,6 +370,38 @@ mod tests {
     use crate::keys::tests::{membership_json, rest};
     use crate::rest::http::HttpResponse;
     use crate::rest::stub::{StubHttp, json_response};
+
+    #[tokio::test]
+    async fn an_rsa_only_group_gets_an_x25519_key_before_signing() {
+        let stub = StubHttp::new();
+        let (pk, ugk) = (AesKey::generate(), AesKey::generate());
+        let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": []})).unwrap();
+        let private = crate::crypto::rsa::tests::test_private_key_bytes();
+        let rsa = crate::crypto::rsa::encode_public_key(&crate::crypto::rsa::decode_private_key(&private).unwrap().to_public_key());
+        let group = Arc::new(Mutex::new(json!({"7": "UG", "2271": "0", "13": [{"1": "k", "2": b64(&rsa), "3": b64(encrypt_bytes(&ugk, &private))}]})));
+        let g = group.clone();
+        stub.on(Method::Get, "/rest/sys/group/UG", move |_| json_response(g.lock().unwrap().clone()));
+        let g = group.clone();
+        stub.on(Method::Put, "/rest/sys/publickeyservice", move |req| {
+            let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+            assert_eq!(body["2154"], json!(["UG"]));
+            let mut g = g.lock().unwrap();
+            g["13"][0]["2144"] = body["2152"].clone();
+            g["13"][0]["2145"] = body["2153"].clone();
+            HttpResponse::new(200, "")
+        });
+        let posted = crate::rest::stub::record(&stub, Method::Post, "/rest/sys/identitykeyservice", Value::Null);
+        let chain = KeyChain::new(rest(&stub), &user, &pk).unwrap();
+        assert!(chain.current_key_pair("UG").await.unwrap().1.x25519().is_none());
+        let public = chain.create_identity_key("UG", "UG").await.unwrap();
+        let x25519 = chain.current_key_pair("UG").await.unwrap().1.x25519().unwrap().public;
+        assert_eq!(b64_decode(group.lock().unwrap()["13"][0]["2144"].as_str().unwrap()).unwrap(), x25519);
+        let signature = crate::rest::stub::last(&posted)["2602"][0].clone();
+        let signed = SignedPublicKey::RsaAndX25519 { x25519: &x25519, rsa_encoded: &rsa };
+        verify_public_key_signature(&public, &signed, 0, &b64_decode(signature["2584"].as_str().unwrap()).unwrap()).unwrap();
+        chain.signing_key_pair("UG").await.unwrap();
+        assert_eq!(stub.requests().iter().filter(|r| r.method == Method::Put).count(), 1);
+    }
 
     #[tokio::test]
     async fn identity_keys_sign_and_verify_recipients() {

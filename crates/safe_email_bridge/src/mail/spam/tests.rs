@@ -16,6 +16,32 @@ fn preprocessing_and_tokens() {
     assert!(t.starts_with(" \nBob bob@x.example\n\n\n\nTHARDFAIL"), "{t:?}");
 }
 
+const PATTERN_CASES: &[(&str, &str)] = &[
+    ("on 1-2-2024 or 01-02-24", "on  TDATE  or  TDATE "),
+    ("1-2-3-2024", " TNUMBER  TSPECIALCHAR  TNUMBER  TSPECIALCHAR  TNUMBER  TSPECIALCHAR  TNUMBER "),
+    ("9-01-02-2024-", " TNUMBER  TSPECIALCHAR  TNUMBER  TSPECIALCHAR  TNUMBER  TSPECIALCHAR  TNUMBER  TSPECIALCHAR "),
+    ("1.2.2024. 3.4.2024", " TNUMBER  TSPECIALCHAR  TNUMBER  TSPECIALCHAR  TNUMBER  TSPECIALCHAR   TDATE "),
+    ("x 1/2/2024/5", "x  TDATE  TSPECIALCHAR  TNUMBER "),
+    ("2024/1/2 2024-01-02 2024-01-02-", " TDATE   TDATE   TNUMBER  TSPECIALCHAR  TNUMBER  TSPECIALCHAR  TNUMBER  TSPECIALCHAR "),
+    ("12-34-567 1.2.123", " TNUMBER  TSPECIALCHAR  TNUMBER  TSPECIALCHAR  TNUMBER   TNUMBER  TSPECIALCHAR  TNUMBER  TSPECIALCHAR  TNUMBER "),
+    ("\u{e9}1.2.2024\u{e9} 2024-13-45", "\u{e9} TDATE \u{e9}  TDATE "),
+    ("http://a.b:80/x HTTP://c.d https://e.f?q=1 ftp://g_h.i/j k", " TURLa TSPECIALCHAR b  TSPECIALCHAR  TNUMBER  TSPECIALCHAR x HTTP TSPECIALCHAR c TSPECIALCHAR d  TURLe TSPECIALCHAR f  TSPECIALCHAR q TSPECIALCHAR  TNUMBER   TURLg TSPECIALCHAR h TSPECIALCHAR i  k"),
+    ("a@b.example, a@b.example mailto:c+d@e-f.example\u{a0}x@y.zz", "a TSPECIALCHAR b TSPECIALCHAR example TSPECIALCHAR   TEMAIL   TEMAIL \u{a0} TEMAIL "),
+    ("a@b_c.example \u{e9}@b.example a@b.c1", "a TSPECIALCHAR b TSPECIALCHAR c TSPECIALCHAR example \u{e9} TSPECIALCHAR b TSPECIALCHAR example a TSPECIALCHAR b TSPECIALCHAR c1"),
+    ("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2 bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq 1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN0", " TBITCOIN  bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq 1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN0"),
+    ("4111 1111-1111\u{a0}1111 4111  1111 1111 1111 41111111111111111", " TCREDITCARD   TNUMBER    TNUMBER   TNUMBER   TNUMBER   TNUMBER "),
+    ("abc123 12ab 7 \u{e9}8\u{e9} _9", "abc123 12ab  TNUMBER  \u{e9} TNUMBER \u{e9}  TSPECIALCHAR 9"),
+    ("a \t\nb", "a\nb"),
+];
+
+/// Expected values from the patterns as ECMAScript regular expressions, run in Node.
+#[test]
+fn preprocessing_patterns() {
+    for (text, expected) in PATTERN_CASES {
+        assert_eq!(preprocess(text, false), *expected, "{text:?}");
+    }
+}
+
 #[test]
 fn vectors_encode_and_decode() {
     assert_eq!(compress(&[0, 3, 0, 40]), [35, 0, 127, 0]);

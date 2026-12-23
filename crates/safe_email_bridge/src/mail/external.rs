@@ -51,7 +51,7 @@ async fn find_external_user(entities: &EntityClient, address: &str) -> Result<Op
     let rest = entities.rest();
     let keys = entities.keys();
     let root_model = entities.models().require("sys", 110)?.clone();
-    let root = rest.load(&root_model, None, keys.user_group_id()).await?;
+    let root = rest.load_root(keys.user_group_id(), &root_model).await?;
     let list = root.single_ref(117).ok_or_else(|| Error::malformed("group root without external user references"))?;
     let ref_model = entities.models().require("sys", 103)?.clone();
     let reference = match rest.load(&ref_model, Some(&list), &b64url(clean(address).as_bytes())).await {
@@ -176,7 +176,9 @@ mod tests {
         let (pk, ugk, mk) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
         let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, user_group_type)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 3, 0, 5)]})).unwrap();
         let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &user, &pk).unwrap()));
-        stub.on(Method::Get, "/rest/sys/grouproot/UG", |_| json_response(json!({"112": "UG", "116": ["EGI"], "117": ["EUR"]})));
+        let rid = crate::ids::root_instance_id("sys", 110);
+        stub.on(Method::Get, &format!("/rest/sys/rootinstance/UG/{rid}"), |_| json_response(json!({"236": "GR"})));
+        stub.on(Method::Get, "/rest/sys/grouproot/GR", |_| json_response(json!({"112": "GR", "116": ["EGI"], "117": ["EUR"]})));
         (stub, entities, ugk, mk)
     }
 

@@ -1,4 +1,4 @@
-//! The user's contacts (§14.1, §14.2): the contact list of the contact group,
+//! The user's contacts (§14.1, §14.2): the contact list of the user group,
 //! reading, creating (also from vCards, §14.4), updating and deleting
 //! contacts, and their birthdays as virtual calendar events (§13.9).
 
@@ -35,15 +35,15 @@ impl<'a> ContactClient<'a> {
         Ok(self.entities.models().require(self.entities.rest().mail_namespace(), type_id)?.clone())
     }
 
-    /// The user's contact group (type 6).
+    /// The user's contact group (type 6), which owns the contacts.
     pub fn contact_group(&self) -> Result<String> {
         self.entities.keys().membership_of_type(GroupType::Contact).map(|m| m.group).ok_or_else(|| Error::MissingKey("contact group membership".into()))
     }
 
-    /// The contacts list of the contact group's contact list ({M}#153).
+    /// The contacts list of the user group's contact list ({M}#153).
     pub async fn contacts_list(&self) -> Result<String> {
         let model = self.model(153)?;
-        let root = self.entities.rest().load_root(&self.contact_group()?, &model).await?;
+        let root = self.entities.rest().load_root(self.entities.keys().user_group_id(), &model).await?;
         root.single_ref(160).ok_or_else(|| Error::malformed("contact list without contacts"))
     }
 
@@ -123,7 +123,7 @@ mod tests {
         let models = rest.models().clone();
         let entities = EntityClient::new(Arc::new(KeyChain::new(rest, &user, &pk).unwrap()));
         let rid = root_instance_id("tutanota", 153);
-        stub.on(Method::Get, &format!("/rest/sys/rootinstance/CG/{rid}"), |_| json_response(json!({"236": "CL"})));
+        stub.on(Method::Get, &format!("/rest/sys/rootinstance/UG/{rid}"), |_| json_response(json!({"236": "CL"})));
         stub.on(Method::Get, "/rest/tutanota/contactlist/CL", |_| json_response(json!({"155": "CL", "160": ["CONTACTS"]})));
         let store = crud(&stub, &models, "tutanota", 64, Some("CONTACTS"));
         let client = ContactClient::new(&entities);

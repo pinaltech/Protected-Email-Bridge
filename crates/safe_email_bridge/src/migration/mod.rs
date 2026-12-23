@@ -1,8 +1,10 @@
-//! Server-delegated mailbox migration (§12.4): an IMAP account at another
+//! Mailbox migration (§12.4). Server-delegated: an IMAP account at another
 //! provider is registered with its encrypted configuration and source folders,
 //! the service imports from it, and the client follows and steers the
-//! progress through the migration sync states.
+//! progress through the migration sync states. Client-driven: `run` imports
+//! from a `source`, an IMAP server or one of the REST APIs in `api`.
 
+pub mod api;
 pub mod oauth;
 pub mod run;
 pub mod source;
@@ -31,6 +33,11 @@ pub enum Provider {
     /// Gmail, through the Gmail API.
     Google = 2,
 }
+
+/// How long a failure postpones a migration, unless the provider asks for longer (§12.4).
+const POSTPONE_MS: i64 = 60 * 1000;
+/// The same after a token was refused that had worked before, until a new one is there.
+const POSTPONE_TOKEN_MS: i64 = 15 * 60 * 1000;
 
 /// The special-use strings folder sync states store (§12.4.1), from an
 /// IMAP attribute or Gmail label; `None` for other attributes.
@@ -329,6 +336,25 @@ impl<'a> MigrationClient<'a> {
         self.call(Method::Put, "mailboxmigrationservice", 2247, None, body).await.map(|_| ())
     }
 
+    /// Records why a client-driven migration stopped (§12.4). A token refused
+    /// at the start of a run (`started` false: the provider has not answered
+    /// with success yet) sets "authentication error", for a new sign-in; one
+    /// refused later has expired, which postpones by 15 minutes. Every other
+    /// failure postpones by a minute, or as long as the provider asked. Returns
+    /// the status set, or `None` for an error that is not the provider's.
+    pub async fn record_failure(&self, migration: &IdTuple, error: &Error, started: bool) -> Result<Option<MigrationStatus>> {
+        let wait = match api::treatment(error) {
+            None => return Ok(None),
+            Some(api::Treatment::SignInAgain) if !started => None,
+            Some(api::Treatment::SignInAgain) => Some(POSTPONE_TOKEN_MS),
+            Some(_) => Some(error.retry_after().map_or(0, |s| i64::try_from(s).unwrap_or(i64::MAX).saturating_mul(1000)).max(POSTPONE_MS)),
+        };
+        let status = if wait.is_some() { MigrationStatus::Postponed } else { MigrationStatus::AuthenticationError };
+        let until = wait.map(|w| self.entities.rest().clock().now_ms().saturating_add(w));
+        self.set_client_status(migration, status, FolderSyncStatus::Paused, until).await?;
+        Ok(Some(status))
+    }
+
     /// Sets a folder sync state's status (PATCH, §12.4.1 step 5).
     pub async fn set_folder_status(&self, folder: &IdTuple, status: FolderSyncStatus) -> Result<()> {
         let model = self.model(1895)?;
@@ -495,6 +521,16 @@ mod tests {
         let put = record(&stub, Method::Put, "/rest/tutanota/mailboxmigrationservice", Value::Null);
         client.set_client_status(&migration, MigrationStatus::Finished, FolderSyncStatus::Finished, None).await.unwrap();
         assert_eq!(last(&put)["2250"], "3");
+
+        let failure = |status, retry_after| Error::Provider(crate::StatusError { retry_after, ..crate::StatusError::new(status) });
+        for (status, started, expected) in [(401, false, "5"), (403, false, "5"), (401, true, "2"), (400, false, "2"), (404, true, "2"), (500, true, "2"), (429, true, "2")] {
+            client.record_failure(&id, &failure(status, Some(5)), started).await.unwrap();
+            assert_eq!((last(&put)["2250"].as_str(), last(&put)["2251"].as_str(), last(&put)["2252"].as_array().map(Vec::len)), (Some(expected), Some("1"), Some(usize::from(expected == "2"))), "{status}");
+        }
+        assert_eq!(client.record_failure(&id, &Error::Connection("reset".into()), true).await.unwrap(), Some(MigrationStatus::Postponed));
+        let calls = put.lock().unwrap().len();
+        assert_eq!(client.record_failure(&id, &Error::Status(crate::StatusError::new(401)), false).await.unwrap(), None, "the service's own 401 says nothing about the provider");
+        assert_eq!(put.lock().unwrap().len(), calls);
 
         let deleted = record(&stub, Method::Delete, "/rest/tutanota/imapservice", Value::Null);
         client.delete_account(&id).await.unwrap();

@@ -109,7 +109,6 @@ mod tests {
     use crate::crypto::AesKey;
     use crate::crypto::sym::wrap_key;
     use crate::entity::patch::{apply_patches, parse_patch_list};
-    use crate::ids::root_instance_id;
     use crate::keys::KeyChain;
     use crate::keys::tests::{membership_json, rest};
     use crate::rest::http::{HttpResponse, Method};
@@ -130,9 +129,7 @@ mod tests {
         let entities = EntityClient::new(Arc::new(KeyChain::new(rest, &Entity::from_wire(initial).unwrap(), &pk).unwrap()));
         stub.on(Method::Post, "/rest/tutanota/contactlistgroupservice", |_| json_response(json!({"986": "0", "987": ["CLG"]})));
         stub.on(Method::Get, "/rest/sys/user/U", move |_| json_response(joined.clone()));
-        let rid = root_instance_id("tutanota", 1333);
-        stub.on(Method::Get, &format!("/rest/sys/rootinstance/CLG/{rid}"), |_| json_response(json!({"236": "CLR"})));
-        stub.on(Method::Get, "/rest/tutanota/contactlistgrouproot/CLR", |_| json_response(json!({"1335": "CLR", "1340": ["ENTRIES"]})));
+        stub.on(Method::Get, "/rest/tutanota/contactlistgrouproot/CLG", |_| json_response(json!({"1335": "CLG", "1340": ["ENTRIES"]})));
         let store: Arc<Mutex<BTreeMap<String, Value>>> = Arc::default();
         let s = store.clone();
         stub.on(Method::Post, "/rest/tutanota/contactlistentry/ENTRIES", move |req| {

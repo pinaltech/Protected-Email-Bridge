@@ -73,6 +73,8 @@ impl ImportMessage {
 pub struct Importer<'a> {
     pub entities: &'a EntityClient,
     pub blobs: &'a BlobClient,
+    /// A mail group's deduplicated attachments, as last read.
+    seen: tokio::sync::Mutex<Option<(String, HashMap<String, IdTuple>)>>,
 }
 
 struct RecordKey {
@@ -97,7 +99,7 @@ fn imported_address(a: &Addr) -> Entity {
 
 impl<'a> Importer<'a> {
     pub fn new(entities: &'a EntityClient, blobs: &'a BlobClient) -> Self {
-        Importer { entities, blobs }
+        Importer { entities, blobs, seen: Default::default() }
     }
 
     fn model(&self, type_id: u64) -> Result<Arc<TypeModel>> {
@@ -171,13 +173,17 @@ impl<'a> Importer<'a> {
 
         let file_model = self.model(2021)?;
         let dedup_model = self.model(2198)?;
-        let known = if p.attachments.is_empty() { Default::default() } else { self.imported_attachments(mail_group).await? };
         let mut attachments = Vec::new();
         for a in &p.attachments {
-            let hash = attachment_hash(&a.data);
-            if let Some((file, fsk)) = known.get(&hash) {
+            // File imports do not use deduplication (§12.5).
+            let hash = message.migration.is_some().then(|| attachment_hash(&a.data));
+            let known = match &hash {
+                Some(h) => self.imported_file(mail_group, h).await?,
+                None => None,
+            };
+            if let Some((file, fsk)) = known {
                 let mut att = Entity::new();
-                att.set_bytes(1526, &wrap_key(&current.key, fsk)).set_number(1527, current.version as i64).set_ref_tuples(1529, std::slice::from_ref(file));
+                att.set_bytes(1526, &wrap_key(&current.key, &fsk)).set_number(1527, current.version as i64).set_ref_tuples(1529, &[file]);
                 attachments.push(att);
                 continue;
             }
@@ -188,13 +194,16 @@ impl<'a> Importer<'a> {
             file.set_opt_str(2028, a.content_id.clone());
             file.set_bytes(2023, &wrapped).set_number(2024, current.version as i64);
             let file = encrypt_instance(&models, &file_model, &file, Some(&EncryptionKey::session(fsk, self.entities.aead())))?;
-            // The deduplication record lets later imports reference this file (§12.5).
-            let dsk = AesKey::generate();
-            let mut dedup = Entity::new().with(2203, hash);
-            dedup.set_bytes(2200, &wrap_key(&current.key, &dsk)).set_number(2201, current.version as i64);
-            let dedup = encrypt_instance(&models, &dedup_model, &dedup, Some(&EncryptionKey::session(dsk, self.entities.aead())))?;
             let mut new = Entity::new();
-            new.set_aggregates(1523, reference_token_wrappers(&tokens)).set_aggregates(2205, vec![file]).set_aggregates(2204, vec![dedup]);
+            new.set_aggregates(1523, reference_token_wrappers(&tokens)).set_aggregates(2205, vec![file]);
+            if let Some(hash) = hash {
+                // The deduplication record lets later imports reference this file (§12.5).
+                let dsk = AesKey::generate();
+                let mut dedup = Entity::new().with(2203, hash);
+                dedup.set_bytes(2200, &wrap_key(&current.key, &dsk)).set_number(2201, current.version as i64);
+                let dedup = encrypt_instance(&models, &dedup_model, &dedup, Some(&EncryptionKey::session(dsk, self.entities.aead())))?;
+                new.set_aggregates(2204, vec![dedup]);
+            }
             let mut att = Entity::new();
             att.set_bytes(1526, &wrapped).set_number(1527, current.version as i64).set_aggregates(1528, vec![new]);
             attachments.push(att);
@@ -215,41 +224,68 @@ impl<'a> Importer<'a> {
         self.entities.rest().dto(&ns, 2206, record)
     }
 
-    /// Attachments imported before, by content hash: the mailbox's deduplicated
-    /// imported attachments ({M}#1883) with each file's session key (§12.5).
-    pub async fn imported_attachments(&self, mail_group: &str) -> Result<HashMap<String, (IdTuple, AesKey)>> {
+    /// The file of an attachment imported before, with its session key. The
+    /// list is read again before a hash counts as new, for concurrent imports (§12.5).
+    async fn imported_file(&self, mail_group: &str, hash: &str) -> Result<Option<(IdTuple, AesKey)>> {
+        let model = self.model(13)?;
+        let mut seen = self.seen.lock().await;
+        let mut known = seen.take().filter(|(group, _)| group == mail_group).map(|(_, files)| files);
+        loop {
+            let fresh = known.is_none();
+            let mut files = match known.take() {
+                Some(f) => f,
+                None => self.imported_attachments(mail_group).await?,
+            };
+            let mut found = None;
+            if let Some(file) = files.get(hash).cloned() {
+                match self.entities.rest().load(&model, Some(&file.list_id), &file.element_id).await {
+                    Ok(wire) => found = self.entities.keys().resolve_keys(&model, &wire).await?.material.session_key.map(|sk| (file, sk)),
+                    Err(e) if e.status() == Some(404) => {
+                        files.remove(hash);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if found.is_some() || fresh {
+                *seen = Some((mail_group.to_string(), files));
+                return Ok(found);
+            }
+        }
+    }
+
+    /// Attachments imported before, by [`attachment_hash`]: the files of the
+    /// mailbox's deduplicated imported attachments ({M}#1883, §12.5).
+    pub async fn imported_attachments(&self, mail_group: &str) -> Result<HashMap<String, IdTuple>> {
         let root_model = self.model(693)?;
         let root = self.entities.rest().load_root(mail_group, &root_model).await?;
         let Some(mailbox) = root.single_ref(699) else { return Ok(HashMap::new()) };
         let mailbox = self.entities.rest().load(&*self.model(125)?, None, &mailbox).await?;
         let Some(list) = mailbox.single_ref(1963) else { return Ok(HashMap::new()) };
         let model = self.model(1883)?;
-        let file_model = self.model(13)?;
         let mut out = HashMap::new();
         for wire in self.entities.rest().load_all(&model, &list).await? {
             let d = self.entities.decrypt(&model, &wire).await?.entity;
             let Some(file) = d.single_ref_tuple(1893) else { continue };
-            let file_wire = match self.entities.rest().load(&file_model, Some(&file.list_id), &file.element_id).await {
-                Ok(f) => f,
-                Err(e) if e.status() == Some(404) => continue,
-                Err(e) => return Err(e),
-            };
-            if let Some(sk) = self.entities.keys().resolve_keys(&file_model, &file_wire).await?.material.session_key {
-                out.insert(d.string(1892), (file, sk));
+            // An unreadable hash is an empty string, which no digest decodes to.
+            if let Some(hash) = d.str(1892).filter(|h| !h.is_empty()) {
+                out.insert(hash.to_string(), file);
             }
         }
         Ok(out)
     }
 
-    /// Posts records against an import state (`POST importmailservice`, {M}#1570).
-    pub async fn post(&self, state: &IdTuple, records: Vec<Entity>) -> Result<()> {
+    /// Posts records against an import state (`POST importmailservice`, {M}#1570),
+    /// over several requests when they exceed the size limit. Returns the
+    /// positions of records too large for any request, which are left out.
+    pub async fn post(&self, state: &IdTuple, records: Vec<Entity>) -> Result<Vec<usize>> {
         self.post_to(1577, state, records).await
     }
 
     /// Posts migrated messages against a migration folder's sync state
     /// ({M}#1570 [1964], §12.4); give each message its [`MigrationSource`].
     /// The created mails appear in the folder state's imported mails list.
-    pub async fn post_migrated(&self, folder_state: &IdTuple, records: Vec<Entity>) -> Result<()> {
+    /// Returns the positions of records too large for any request, as [`post`](Self::post) does.
+    pub async fn post_migrated(&self, folder_state: &IdTuple, records: Vec<Entity>) -> Result<Vec<usize>> {
         self.post_to(1964, folder_state, records).await
     }
 
@@ -266,24 +302,25 @@ impl<'a> Importer<'a> {
         Ok(out)
     }
 
-    async fn post_to(&self, state_attr: u64, state: &IdTuple, records: Vec<Entity>) -> Result<()> {
+    /// The import request ({M}#1570) with these serialised records.
+    fn request(&self, state_attr: u64, state: &IdTuple, records: Vec<String>) -> Result<Entity> {
+        let mut body = Entity::new();
+        body.set_ref_tuples(state_attr, std::slice::from_ref(state)).set_aggregates(2216, records.into_iter().map(|json| Entity::new().with(730, json)).collect());
+        self.entities.rest().dto(self.entities.rest().mail_namespace(), 1570, body)
+    }
+
+    async fn post_to(&self, state_attr: u64, state: &IdTuple, records: Vec<Entity>) -> Result<Vec<usize>> {
         let rest = self.entities.rest();
         let ns = rest.mail_namespace().to_string();
-        let mut wrappers = Vec::new();
-        let mut size = 0;
-        for r in records {
-            let json = serde_json::to_string(&r.into_value()).expect("JSON serialises");
-            size += json.len();
-            wrappers.push(Entity::new().with(730, json));
+        let records = records.into_iter().map(|r| serde_json::to_string(&r.into_value()).expect("JSON serialises")).collect();
+        let empty = serialised_len(&self.request(state_attr, state, Vec::new())?);
+        let (batches, too_large) = request_batches(records, empty, IMPORT_REQUEST_CAP);
+        for batch in batches {
+            let body = self.request(state_attr, state, batch)?;
+            let req = rest.service_request(Method::Post, &ns, "importmailservice", Some(1570), Some(1579));
+            rest.service(req, Some(body)).await?;
         }
-        if size > IMPORT_REQUEST_CAP {
-            return Err(Error::Limit("message exceeds the import size limit".into()));
-        }
-        let mut body = Entity::new();
-        body.set_ref_tuples(state_attr, std::slice::from_ref(state)).set_aggregates(2216, wrappers);
-        let body = rest.dto(&ns, 1570, body)?;
-        let req = rest.service_request(Method::Post, &ns, "importmailservice", Some(1570), Some(1579));
-        rest.service(req, Some(body)).await.map(|_| ())
+        Ok(too_large)
     }
 
     /// The mails an import state produced, once the server processed them. Polls
@@ -323,15 +360,57 @@ impl<'a> Importer<'a> {
     pub async fn import_one(&self, mail_group: &str, folder: &IdTuple, folder_name: &str, labels: &[IdTuple], message: &ImportMessage, wait: Duration) -> Result<Option<IdTuple>> {
         let record = self.record(mail_group, message, labels).await?;
         let state = self.begin(mail_group, folder, folder_name, 1).await?;
-        self.post(&state, vec![record]).await?;
+        if !self.post(&state, vec![record]).await?.is_empty() {
+            return Err(Error::Limit("message exceeds the import size limit".into()));
+        }
         Ok(self.imported_mails(&state, 1, wait).await?.and_then(|m| m.into_iter().next()))
     }
 }
 
-/// The deduplication hash of attachment content: Base64 of its SHA-256 (§12.5
-/// names the field but not the hash; this is the gateway's choice).
+fn serialised_len(value: &impl serde::Serialize) -> usize {
+    serde_json::to_vec(value).expect("JSON serialises").len()
+}
+
+/// What a serialised record adds to a request: a JSON string with its escapes,
+/// in an aggregate with a 6-character ID, and a comma.
+pub(crate) fn record_len(json: &str) -> usize {
+    serialised_len(&json) + r#"{"729":"xxxxxx","730":},"#.len()
+}
+
+/// Splits serialised records into requests that stay below `cap` bytes, none of
+/// them without a record (§12.5); `empty` is the size of a request without any.
+/// Also returns the positions of the records that no request can hold.
+fn request_batches(records: Vec<String>, empty: usize, cap: usize) -> (Vec<Vec<String>>, Vec<usize>) {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut too_large = Vec::new();
+    let mut size = 0;
+    for (i, r) in records.into_iter().enumerate() {
+        let len = record_len(&r);
+        if empty + len >= cap {
+            too_large.push(i);
+            continue;
+        }
+        size += len;
+        match out.last_mut() {
+            Some(batch) if size < cap => batch.push(r),
+            _ => {
+                size = empty + len;
+                out.push(vec![r]);
+            }
+        }
+    }
+    (out, too_large)
+}
+
+/// The deduplication hash of attachment content (§12.5): its SHA-256 decoded as
+/// UTF-8 the way `TextDecoder` does it, with U+FFFD for invalid sequences and
+/// without a leading byte-order mark. Lossy, but what other clients compare.
 pub fn attachment_hash(data: &[u8]) -> String {
-    crate::encoding::b64(Sha256::digest(data))
+    decode_digest(&Sha256::digest(data))
+}
+
+fn decode_digest(digest: &[u8]) -> String {
+    encoding_rs::UTF_8.decode_with_bom_removal(digest).0.into_owned()
 }
 
 /// The calendar method of a message from its `text/calendar` part (Appendix A.26).
@@ -361,7 +440,6 @@ mod tests {
     use crate::crypto::sym::{Legacy, unwrap_key};
     use crate::encoding::{b64, b64_decode};
     use crate::entity::codec::{KeyMaterial, decrypt_instance};
-    use crate::ids::root_instance_id;
     use crate::keys::KeyChain;
     use crate::keys::tests::{membership_json, rest};
     use crate::rest::stub::{StubHttp, json_response, transfer_to_target};
@@ -375,9 +453,7 @@ mod tests {
         let models = rest.models().clone();
         let entities = EntityClient::new(Arc::new(KeyChain::new(rest.clone(), &user, &pk).unwrap()));
         let blobs = BlobClient::new(rest);
-        let rid = root_instance_id("tutanota", 693);
-        stub.on(Method::Get, &format!("/rest/sys/rootinstance/MG/{rid}"), |_| json_response(json!({"236": "GR"})));
-        stub.on(Method::Get, "/rest/tutanota/mailboxgrouproot/GR", |_| json_response(json!({"695": "GR", "699": ["MB"]})));
+        stub.on(Method::Get, "/rest/tutanota/mailboxgrouproot/MG", |_| json_response(json!({"695": "MG", "699": ["MB"]})));
         stub.on(Method::Get, "/rest/tutanota/mailbox/MB", |_| json_response(json!({"127": "MB", "1963": ["DEDUP"]})));
         let (dsk, fsk) = (AesKey::generate(), AesKey::generate());
         let enc = |type_id: u64, plain: Entity, sk: &AesKey| encrypt_instance(&models, models.require("tutanota", type_id).unwrap(), &plain, Some(&EncryptionKey::CbcSession(sk.clone()))).unwrap().into_value();
@@ -392,8 +468,12 @@ mod tests {
 
         let msg = b"Date: Tue, 14 Nov 2023 22:13:20 +0000\r\nFrom: c@example.net\r\nSubject: Two files\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: text/plain; name=a.txt\r\nContent-Disposition: attachment; filename=a.txt\r\n\r\nseen before\r\n--B\r\nContent-Type: text/plain; name=b.txt\r\nContent-Disposition: attachment; filename=b.txt\r\n\r\nbrand new\r\n--B--\r\n";
         let parsed = crate::smtp::parse::parse_message(msg, true).unwrap();
-        let message = ImportMessage::new(parsed, MailState::Received, true, 0, 1_700_000_000_000);
-        let record = Importer::new(&entities, &blobs).record("MG", &message, &[]).await.unwrap();
+        let mut message = ImportMessage::new(parsed, MailState::Received, true, 0, 1_700_000_000_000);
+        let importer = Importer::new(&entities, &blobs);
+        let plain = importer.record("MG", &message, &[]).await.unwrap();
+        assert!(plain.aggregates(2214).iter().all(|a| a.aggregate(1528).is_some_and(|n| n.aggregate(2204).is_none())), "file imports are not deduplicated");
+        message.migration = Some(MigrationSource { source_id: "1".into(), imap_uid: None, mod_seq: None });
+        let record = importer.record("MG", &message, &[]).await.unwrap();
         let atts = record.aggregates(2214);
         assert_eq!(atts.len(), 2);
         let (old, new) = if atts[0].single_ref_tuple(1529).is_some() { (&atts[0], &atts[1]) } else { (&atts[1], &atts[0]) };
@@ -405,6 +485,47 @@ mod tests {
         let sk = unwrap_key(&mk, &target.bytes(1889).unwrap().unwrap(), Legacy::Reject).unwrap();
         let d = decrypt_instance(&models, models.require("tutanota", 1883).unwrap(), &target, &KeyMaterial::session(sk));
         assert_eq!(d.entity.str(1892), Some(attachment_hash(b"brand new").as_str()));
+    }
+
+    #[test]
+    fn hashes_are_digests_decoded_as_utf8() {
+        // Expected values from Node's TextDecoder.
+        assert_eq!(decode_digest(b"\xef\xbb\xbfab"), "ab");
+        assert_eq!(decode_digest(b"a\xef\xbb\xbf"), "a\u{feff}");
+        assert_eq!(decode_digest(b"\xe2\x82A\xf0\x9f\x98\x80\xff\xc3\xa9\xed\xa0\x80\xf0\x9f"), "\u{fffd}A\u{1f600}\u{fffd}\u{e9}\u{fffd}\u{fffd}\u{fffd}\u{fffd}");
+        assert_eq!(attachment_hash(b"seen before"), "\u{fffd}\u{fffd}\u{7a9}\u{fffd}\u{fffd}X`\u{1d}\u{fffd}e\u{b0}B\"0\u{10}\u{fffd}>\u{fffd}\u{fffd}\u{fffd}D\u{fffd}\u{fffd}q\u{17}\u{5b2}\u{fffd}\u{fffd}\r");
+    }
+
+    #[tokio::test]
+    async fn requests_stay_below_the_limit_with_their_escapes() {
+        let stub = StubHttp::new();
+        let (pk, ugk) = (AesKey::generate(), AesKey::generate());
+        let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": []})).unwrap();
+        let rest = rest(&stub);
+        let entities = EntityClient::new(Arc::new(KeyChain::new(rest.clone(), &user, &pk).unwrap()));
+        let blobs = BlobClient::new(rest);
+        let importer = Importer::new(&entities, &blobs);
+        let state = IdTuple::new("S", "1");
+        let empty = serialised_len(&importer.request(1577, &state, Vec::new()).unwrap());
+        // Quotes double when a record becomes a string in the request.
+        let records: Vec<String> = [100, 300, 2000, 50, 50, 500].map(|n| "\"".repeat(n)).to_vec();
+        let cap = 1100;
+        let (batches, too_large) = request_batches(records.clone(), empty, cap);
+        assert_eq!(too_large, [2]);
+        assert_eq!(batches.iter().map(|b| b.iter().map(String::len).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec![100, 300, 50], vec![50], vec![500]]);
+        for b in batches {
+            let measured = serialised_len(&importer.request(1577, &state, b.clone()).unwrap());
+            let counted = empty + b.iter().map(|r| record_len(r)).sum::<usize>();
+            assert!(measured < cap && measured <= counted && counted <= measured + 1, "{measured} {counted}");
+        }
+        assert_eq!(request_batches(Vec::new(), empty, cap), (vec![], vec![]), "nothing is posted without records");
+
+        let huge = Entity::new().with(1, "\"".repeat(IMPORT_REQUEST_CAP / 4 + 1));
+        assert_eq!(importer.post(&state, vec![huge.clone()]).await.unwrap(), [0]);
+        assert!(stub.requests().is_empty());
+        let posted = crate::rest::stub::record(&stub, Method::Post, "/rest/tutanota/importmailservice", serde_json::Value::Null);
+        assert_eq!(importer.post(&state, vec![huge, Entity::new().with(1, "small")]).await.unwrap(), [0], "the others go on");
+        assert_eq!(crate::rest::stub::last(&posted)["2216"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]

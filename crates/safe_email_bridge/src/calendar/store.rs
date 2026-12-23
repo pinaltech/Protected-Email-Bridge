@@ -504,6 +504,10 @@ impl<'a> CalendarClient<'a> {
     pub async fn process_event_update(&self, root: &CalendarRoot, update: &EventUpdate, service_domain: &str) -> Result<Vec<InvitationOutcome>> {
         let text = self.event_update_file(update).await?;
         let parsed = ics::parse(&text)?;
+        // Keep the update when nothing in it could be read.
+        if let (true, Some(reason)) = (parsed.events.is_empty(), parsed.failed.first()) {
+            return Err(crate::Error::malformed(reason));
+        }
         let out = self.apply_invitation(root, &update.sender, &parsed, service_domain).await?;
         self.delete_event_update(update).await?;
         Ok(out)

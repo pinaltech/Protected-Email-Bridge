@@ -337,11 +337,21 @@ impl KeyChain {
         let permissions = self.load_permissions(&list).await?;
         let p = permissions
             .iter()
-            .find(|p| p.bytes(permission::SYMMETRIC_ENC_INSTANCE_KEY).ok().flatten().is_some_and(|b| !b.is_empty()) && self.is_member(&p.string(permission::OWNER_GROUP)))
-            .ok_or_else(|| Error::MissingKey("no permission carries an instance key".into()))?;
-        let gk = self.group_key(&p.string(permission::OWNER_GROUP), p.unsigned(permission::SYMMETRIC_KEY_VERSION).unwrap_or(0)).await?;
-        let mut key = unwrap_key(&gk, &p.bytes(permission::SYMMETRIC_ENC_INSTANCE_KEY)?.unwrap(), Legacy::Reject)?;
+            .find(|p| {
+                // Never a public permission: anyone, the server included, can encrypt to a public key.
+                let kind = p.unsigned(permission::TYPE);
+                (kind == Some(PermissionType::Symmetric as u64) || kind == Some(PermissionType::PublicSymmetric as u64)) && self.is_member(&p.string(permission::OWNER_GROUP))
+            })
+            .ok_or_else(|| Error::MissingKey("instance key: no symmetric permission".into()))?;
+        let (Some(wrapped), Some(key_version)) = (p.bytes(permission::SYMMETRIC_ENC_INSTANCE_KEY)?.filter(|b| !b.is_empty()), p.unsigned(permission::SYMMETRIC_KEY_VERSION)) else {
+            return Err(Error::MissingKey("the permission carries no instance key".into()));
+        };
+        let gk = self.group_key(&p.string(permission::OWNER_GROUP), key_version).await?;
+        let mut key = unwrap_key(&gk, &wrapped, Legacy::Reject)?;
         let current = p.unsigned(permission::INSTANCE_KEY_VERSION).unwrap_or(0);
+        if let Some(newest) = versions.last().filter(|v| **v > current) {
+            return Err(Error::MissingKey(format!("instance key {newest}: the permission carries version {current}")));
+        }
         let mut out = HashMap::from([(current, key.clone())]);
         let lowest = *versions.iter().next().unwrap_or(&current);
         if lowest < current {
@@ -470,6 +480,29 @@ mod tests {
         let plain = Entity::new().with(431, json!(["l", "e"])).with(432, "P").with(435, "Shared").with(436, "0").with(589, "OTHER");
         let wire = encrypt_instance(&models, set, &plain, Some(&EncryptionKey::CbcSession(sk.clone()))).unwrap();
         assert_eq!(chain.resolve_keys(set, &wire).await.unwrap().session_key(), Some(&sk));
+    }
+
+    #[tokio::test]
+    async fn instance_keys_only_from_symmetric_permissions() {
+        let (pk, ugk, mk, owner_key) = (AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+        let nonce = [5u8; 32];
+        let wrapped = b64(wrap_key(&mk, &crate::crypto::kdf::instance_key(&owner_key, &nonce)));
+        let resolve = async |permission: serde_json::Value, version: u64| {
+            let stub = StubHttp::new();
+            stub.on(Method::Get, "/rest/sys/permission/P", move |_| HttpResponse::new(200, serde_json::to_vec(&json!([permission])).unwrap()));
+            let chain = chain(&stub, &pk, &ugk, &mk);
+            let models = chain.rest().models().clone();
+            let set = models.require("tutanota", 429).unwrap();
+            let plain = Entity::new().with(431, json!(["l", "e"])).with(432, "P").with(435, "Shared").with(436, "0").with(589, "OTHER").with(1847, b64(nonce));
+            let wire = encrypt_instance(&models, set, &plain, Some(&EncryptionKey::instance(version, &owner_key, &nonce))).unwrap();
+            chain.resolve_keys(set, &wire).await.map(|keys| decrypt_instance(&models, set, &wire, &keys.material).entity.string(435))
+        };
+        let permission = |kind: &str, key_version: Option<&str>| json!({"134": ["P", "p1"], "137": kind, "1002": "MG", "2879": wrapped, "2880": "1", "2251": key_version});
+        assert_eq!(resolve(permission("1", Some("0")), 1).await.unwrap(), "Shared");
+        assert_eq!(resolve(permission("2", Some("0")), 1).await.unwrap(), "Shared", "public-symmetric");
+        assert!(matches!(resolve(permission("0", Some("0")), 1).await, Err(Error::MissingKey(_))), "a public permission");
+        assert!(matches!(resolve(permission("1", None), 1).await, Err(Error::MissingKey(_))), "no key version");
+        assert!(matches!(resolve(permission("1", Some("0")), 2).await, Err(Error::MissingKey(_))), "older than the version asked for");
     }
 
     #[tokio::test]

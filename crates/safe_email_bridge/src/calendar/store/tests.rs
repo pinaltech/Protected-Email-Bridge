@@ -11,7 +11,6 @@ use crate::calendar::{Attendee, AttendeeStatus};
 use crate::encoding::{b64, b64url_decode};
 use crate::entity::codec::EncryptionKey;
 use crate::entity::patch::{apply_patches, parse_patch_list};
-use crate::ids::root_instance_id;
 use crate::keys::KeyChain;
 use crate::keys::tests::{membership_json, rest};
 use crate::model::TypeModels;
@@ -69,9 +68,7 @@ fn fixture() -> Fixture {
     let models = rest.models().clone();
     let entities = EntityClient::new(Arc::new(KeyChain::new(rest.clone(), &Entity::from_wire(user.clone()).unwrap(), &pk).unwrap()));
     stub.on(Method::Get, "/rest/sys/user/U", move |_| json_response(user.clone()));
-    let rid = root_instance_id("tutanota", 947);
-    stub.on(Method::Get, &format!("/rest/sys/rootinstance/CAL/{rid}"), |_| json_response(json!({"236": "CROOT"})));
-    stub.on(Method::Get, "/rest/tutanota/calendargrouproot/CROOT", |_| json_response(json!({"949": "CROOT", "954": ["SHORT"], "955": ["LONG"], "1103": [{"1101": "i", "1102": ["UIDX"]}]})));
+    stub.on(Method::Get, "/rest/tutanota/calendargrouproot/CAL", |_| json_response(json!({"949": "CAL", "954": ["SHORT"], "955": ["LONG"], "1103": [{"1101": "i", "1102": ["UIDX"]}]})));
 
     let push_sk = AesKey::generate();
     let push = encrypt_instance(

@@ -721,19 +721,22 @@ impl RestClient {
         }
     }
 
-    /// Loads the singleton root instance of `group_id` for a type (§5.7).
+    /// Loads the singleton of `group_id` for a type (§5.7): typed group roots
+    /// under the group ID itself, the others through their root instance.
     pub async fn load_root(&self, group_id: &str, model: &TypeModel) -> Result<Entity> {
         if model.kind != TypeKind::Element {
             return Err(Error::invalid("root instances reference elements"));
         }
-        let root_model = self.models.require("sys", 231)?;
-        let root = match self.load(root_model, Some(group_id), &model.root_id).await {
-            Ok(root) => root,
-            // The Service keeps no root instance record for group roots
-            // (mailbox, calendar): their element ID is the group ID.
-            Err(e) if e.status() == Some(404) => return self.load(model, None, group_id).await.map_err(|_| e),
-            Err(e) => return Err(e),
+        let typed_root = match model.app.as_str() {
+            "sys" => matches!(model.id, 1618 | 3018),
+            "drive" => model.id == 45,
+            _ => matches!(model.id, 693 | 947 | 972 | 1181 | 1333),
         };
+        if typed_root {
+            return self.load(model, None, group_id).await;
+        }
+        let root_model = self.models.require("sys", 231)?;
+        let root = self.load(root_model, Some(group_id), &model.root_id).await?;
         let reference = root.str(236).ok_or_else(|| Error::malformed("root instance without reference"))?.to_string();
         self.load(model, None, &reference).await
     }
@@ -904,16 +907,16 @@ mod tests {
     #[tokio::test]
     async fn root_instances_and_patches() {
         let stub = StubHttp::new();
-        let rid = root_instance_id("tutanota", 693);
+        let rid = root_instance_id("tutanota", 216);
         stub.on(Method::Get, &format!("/rest/sys/rootinstance/G/{rid}"), |_| HttpResponse::new(200, r#"{"236":"ROOT"}"#));
-        stub.on(Method::Get, "/rest/tutanota/mailboxgrouproot/ROOT", |_| HttpResponse::new(200, r#"{"695":"ROOT"}"#));
+        stub.on(Method::Get, "/rest/tutanota/tutanotaproperties/ROOT", |_| HttpResponse::new(200, r#"{"218":"ROOT"}"#));
         stub.on(Method::Patch, "/rest/tutanota/mailset/L/E", |req| {
             let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
             assert_eq!(body["2616"][0]["2570"], "435");
             HttpResponse::new(200, "")
         });
         let c = client(&stub);
-        let root_model = c.models().require("tutanota", 693).unwrap().clone();
+        let root_model = c.models().require("tutanota", 216).unwrap().clone();
         c.load_root("G", &root_model).await.unwrap();
         let set = c.models().require("tutanota", 429).unwrap().clone();
         c.update(&set, Some("L"), "E", &[]).await.unwrap();
@@ -923,13 +926,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_roots_without_a_root_instance_load_by_group_id() {
+    async fn typed_group_roots_load_by_group_id() {
         let stub = StubHttp::new();
         stub.on(Method::Get, "/rest/tutanota/mailboxgrouproot/G", |_| HttpResponse::new(200, r#"{"695":"G"}"#));
         let c = client(&stub);
         let root_model = c.models().require("tutanota", 693).unwrap().clone();
         let root = c.load_root("G", &root_model).await.unwrap();
         assert_eq!(root.str(695), Some("G"));
+        assert!(stub.requests().iter().all(|r| !r.url.contains("rootinstance")));
         let other = c.models().require("tutanota", 125).unwrap().clone();
         let err = c.load_root("G", &other).await.unwrap_err();
         assert!(stub.requests().iter().any(|r| r.url.contains("/rest/sys/rootinstance/G/")));

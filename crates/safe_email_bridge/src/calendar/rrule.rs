@@ -8,6 +8,10 @@ use crate::{Error, Result};
 /// Expansion stops after this year, which bounds series without an end.
 pub const MAX_YEAR: i32 = 2100;
 
+/// Expansion stops after this many steps of the interval (§13.6.1): a hundred
+/// years of days.
+pub const MAX_STEPS: i64 = 36_525;
+
 /// `FREQ`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Freq {
@@ -216,7 +220,7 @@ impl RRule {
     }
 
     pub fn interval(&self) -> i64 {
-        self.interval.unwrap_or(1)
+        self.interval.unwrap_or(1).max(1)
     }
 
     /// Serialise in a stable order.
@@ -485,29 +489,30 @@ fn times(r: &RRule, start: NaiveTime, all_day: bool) -> Vec<NaiveTime> {
     out
 }
 
-/// The days of the `k`-th period.
+/// The days of the `k`-th period; `None` when it lies past the last year expanded.
 fn period_days(r: &RRule, start: NaiveDate, k: i64) -> Option<Vec<NaiveDate>> {
-    let step = r.interval() * k;
+    let step = r.interval().checked_mul(k)?;
     let days: Vec<NaiveDate> = match r.freq {
-        Freq::Daily => vec![start.checked_add_signed(Duration::days(step))?],
+        Freq::Daily => vec![start.checked_add_signed(Duration::try_days(step)?)?],
         Freq::Weekly => {
             let back = (start.weekday().num_days_from_monday() as i64
                 - r.week_start().num_days_from_monday() as i64
                 + 7)
                 % 7;
-            let ws = start - Duration::days(back) + Duration::weeks(step);
+            let ws = (start - Duration::days(back)).checked_add_signed(Duration::try_weeks(step)?).filter(|d| *d <= last_day())?;
             (0..7).map(|i| ws + Duration::days(i)).collect()
         }
         Freq::Monthly => {
-            let m0 = start.year() as i64 * 12 + start.month0() as i64 + step;
-            let (y, m) = (m0.div_euclid(12) as i32, (m0.rem_euclid(12) + 1) as u32);
+            let m0 = (start.year() as i64 * 12 + start.month0() as i64).checked_add(step)?;
+            let y = i32::try_from(m0.div_euclid(12)).ok().filter(|y| *y <= MAX_YEAR)?;
+            let m = (m0.rem_euclid(12) + 1) as u32;
             let first = NaiveDate::from_ymd_opt(y, m, 1)?;
             (0..days_in_month(y, m))
                 .map(|i| first + Duration::days(i as i64))
                 .collect()
         }
         Freq::Yearly => {
-            let y = start.year() + step as i32;
+            let y = i32::try_from(step).ok().and_then(|s| start.year().checked_add(s)).filter(|y| *y <= MAX_YEAR)?;
             let first = NaiveDate::from_ymd_opt(y, 1, 1)?;
             (0..days_in_year(y))
                 .map(|i| first + Duration::days(i as i64))
@@ -520,8 +525,8 @@ fn period_days(r: &RRule, start: NaiveDate, k: i64) -> Option<Vec<NaiveDate>> {
 
 /// Expands a rule (RFC 5545 §3.3.10). Occurrences before `DTSTART` are dropped;
 /// `exdates` (UTC seconds) are skipped and not numbered; expansion stops at
-/// `COUNT`, `UNTIL`, `end_utc` (exclusive), `max` occurrences or the
-/// representable date limit.
+/// `COUNT`, `UNTIL`, `end_utc` (exclusive), `max` occurrences, [`MAX_YEAR`] or
+/// [`MAX_STEPS`].
 pub fn expand(
     r: &RRule,
     start: &Start,
@@ -553,7 +558,7 @@ pub fn expand(
     let mut produced = 0i64;
     let mut number = 0usize;
     let limit = last_day();
-    for k in 0.. {
+    for k in 0..MAX_STEPS {
         let Some(days) = period_days(r, sd, k) else {
             break;
         };
@@ -701,6 +706,8 @@ mod tests {
             100,
         );
         assert_eq!(o.len(), 11);
+        let o = expand(&RRule::parse("FREQ=DAILY").unwrap(), &st(1950, 1, 1, 0, 0), &[], None, usize::MAX);
+        assert_eq!(o.len() as i64, MAX_STEPS);
         // Zoned expansion keeps local times across DST.
         let z = Start {
             local: st(2025, 3, 29, 9, 0).local,

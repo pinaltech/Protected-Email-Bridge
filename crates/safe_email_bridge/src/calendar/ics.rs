@@ -1,6 +1,6 @@
 //! iCalendar (RFC 5545) export and import of events (§13.7, §13.8).
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 
 use super::{ADVANCED_RULE_NAMES, Attendee, AttendeeStatus, CalendarEvent, Frequency, RepeatEnd, RepeatRule, Trigger, TriggerUnit};
@@ -112,7 +112,7 @@ fn rrule(rule: &RepeatRule, all_day: bool) -> String {
         Frequency::Annually => "YEARLY",
     };
     let mut s = format!("RRULE:FREQ={freq};INTERVAL={}", rule.interval.max(1));
-    match rule.end {
+    match rule.end.valid() {
         RepeatEnd::Never => {}
         RepeatEnd::Count(n) => s.push_str(&format!(";COUNT={n}")),
         RepeatEnd::Until(t) if all_day => s.push_str(&format!(";UNTIL={}", date_stamp(t - super::DAY_MS))),
@@ -238,107 +238,168 @@ pub(crate) fn unfold(text: &str) -> Vec<String> {
     out
 }
 
+/// Splits `YYYYMMDD`, optionally followed by `T` or `THHMMSS[Z]`, into the date
+/// and the time with whether it is UTC (§13.8).
+fn split_time(v: &str) -> Option<(NaiveDate, Option<(NaiveTime, bool)>)> {
+    let digits = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
+    let (d, t) = v.split_once('T').unwrap_or((v, ""));
+    if !digits(d, 8) {
+        return None;
+    }
+    let date = NaiveDate::from_ymd_opt(d[..4].parse().ok()?, d[4..6].parse().ok()?, d[6..].parse().ok()?)?;
+    if t.is_empty() {
+        return Some((date, None));
+    }
+    let (t, utc) = t.strip_suffix('Z').map_or((t, false), |t| (t, true));
+    if !digits(t, 6) {
+        return None;
+    }
+    // A leap second counts as the second before it (RFC 5545 §3.3.12).
+    let second: u32 = t[4..].parse().ok()?;
+    let time = NaiveTime::from_hms_opt(t[..2].parse().ok()?, t[2..4].parse().ok()?, if second == 60 { 59 } else { second })?;
+    Some((date, Some((time, utc))))
+}
+
 /// Parses a date or date-time value; returns `(ms, is_date)`.
 fn parse_time(p: &Property) -> Result<(i64, bool)> {
     let v = p.value.trim();
     let bad = || Error::malformed(format!("bad iCalendar time {v:?}"));
-    if p.param("VALUE").is_some_and(|x| x.eq_ignore_ascii_case("DATE")) || v.len() == 8 {
-        let d = NaiveDate::parse_from_str(v, "%Y%m%d").map_err(|_| bad())?;
-        return Ok((d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis(), true));
-    }
-    if let Some(utc_v) = v.strip_suffix('Z') {
-        let t = NaiveDateTime::parse_from_str(utc_v, "%Y%m%dT%H%M%S").map_err(|_| bad())?;
-        return Ok((t.and_utc().timestamp_millis(), false));
-    }
-    let t = NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S").map_err(|_| bad())?;
-    match p.param("TZID").and_then(|z| z.parse::<Tz>().ok()) {
+    let (date, time) = split_time(v).ok_or_else(bad)?;
+    let time = time.filter(|_| !p.param("VALUE").is_some_and(|x| x.eq_ignore_ascii_case("DATE")));
+    let Some((time, utc)) = time else {
+        return Ok((date.and_time(NaiveTime::MIN).and_utc().timestamp_millis(), true));
+    };
+    let t = date.and_time(time);
+    match p.param("TZID").and_then(|z| z.parse::<Tz>().ok()).filter(|_| !utc) {
         Some(tz) => Ok((tz.from_local_datetime(&t).earliest().ok_or_else(bad)?.timestamp_millis(), false)),
         // Floating times and unknown zones are taken as UTC.
         None => Ok((t.and_utc().timestamp_millis(), false)),
     }
 }
 
-/// Parses an RFC 5545 duration like `-PT15M`, `P1DT2H`, `P2W` into milliseconds.
-fn parse_duration(s: &str) -> Option<i64> {
-    let (neg, rest) = match s.trim().strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.trim().strip_prefix('+').unwrap_or(s.trim())),
+const MINUTE_MS: i64 = 60_000;
+
+fn unit_minutes(unit: TriggerUnit) -> i64 {
+    match unit {
+        TriggerUnit::Minutes => 1,
+        TriggerUnit::Hours => 60,
+        TriggerUnit::Days => 24 * 60,
+        TriggerUnit::Weeks => 7 * 24 * 60,
+    }
+}
+
+/// Parses a duration like `-PT15M`, `P1DT2H` or `P2W` (§13.8) into minutes and
+/// its smallest non-zero unit. Seconds are ignored.
+fn parse_duration(s: &str) -> Result<(i64, TriggerUnit)> {
+    // The range of an ECMAScript date, so that adding one to a time cannot overflow.
+    const MAX_MINUTES: i64 = 8_640_000_000_000_000 / MINUTE_MS;
+    let bad = || Error::malformed(format!("bad iCalendar duration {s:?}"));
+    let v = s.trim();
+    let (negative, v) = match v.strip_prefix('-') {
+        Some(v) => (true, v),
+        None => (false, v.strip_prefix('+').unwrap_or(v)),
     };
-    let rest = rest.strip_prefix('P')?;
-    let mut total = Duration::zero();
-    let mut num = String::new();
-    for c in rest.chars() {
-        match c {
-            '0'..='9' => num.push(c),
-            'T' => {}
-            'W' | 'D' | 'H' | 'M' | 'S' => {
-                let n: i64 = num.parse().ok()?;
-                num.clear();
-                total += match c {
-                    'W' => Duration::weeks(n),
-                    'D' => Duration::days(n),
-                    'H' => Duration::hours(n),
-                    'M' => Duration::minutes(n),
-                    _ => Duration::seconds(n),
-                };
-            }
-            _ => return None,
+    let mut rest = v.strip_prefix('P').ok_or_else(bad)?;
+    let (mut minutes, mut smallest) = (0i64, None);
+    let (mut any, mut seen_t, mut minutes_allowed) = (false, false, false);
+    loop {
+        if !seen_t && let Some(r) = rest.strip_prefix('T') {
+            (rest, seen_t, minutes_allowed) = (r, true, true);
+        }
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest.find(|c: char| !c.is_ascii_digit()).ok_or_else(bad)?;
+        let n = i64::from(rest[..end].parse::<u32>().map_err(|_| bad())?);
+        let unit = match rest.as_bytes()[end] {
+            b'W' => Some(TriggerUnit::Weeks),
+            b'D' => Some(TriggerUnit::Days),
+            b'H' => Some(TriggerUnit::Hours),
+            // Elsewhere it could mean months.
+            b'M' if minutes_allowed => Some(TriggerUnit::Minutes),
+            b'S' => None,
+            _ => return Err(bad()),
+        };
+        if let Some(unit) = unit.filter(|_| n > 0) {
+            minutes = Some(minutes + n * unit_minutes(unit)).filter(|m| *m <= MAX_MINUTES).ok_or_else(bad)?;
+            smallest = Some(smallest.filter(|s| unit_minutes(*s) < unit_minutes(unit)).unwrap_or(unit));
+        }
+        minutes_allowed = unit == Some(TriggerUnit::Hours);
+        any = true;
+        rest = &rest[end + 1..];
+    }
+    if !any {
+        return Err(bad());
+    }
+    Ok((if negative { -minutes } else { minutes }, smallest.unwrap_or(TriggerUnit::Minutes)))
+}
+
+/// A `TRIGGER`; an absolute one needs the event's start, which may follow it.
+enum AlarmTime {
+    Relative(Trigger),
+    Absolute(i64),
+}
+
+impl AlarmTime {
+    fn parse(p: &Property) -> Result<Self> {
+        if p.param("VALUE").is_some_and(|x| x.eq_ignore_ascii_case("DATE-TIME")) || p.value.trim().starts_with(|c: char| c.is_ascii_digit()) {
+            return Ok(AlarmTime::Absolute(parse_time(p)?.0));
+        }
+        let (minutes, unit) = parse_duration(&p.value)?;
+        Ok(AlarmTime::Relative(Trigger { amount: -minutes / unit_minutes(unit), unit }))
+    }
+
+    fn before(&self, start_ms: i64) -> Trigger {
+        match self {
+            AlarmTime::Relative(t) => *t,
+            AlarmTime::Absolute(t) => Trigger { amount: (start_ms - t + MINUTE_MS / 2).div_euclid(MINUTE_MS), unit: TriggerUnit::Minutes },
         }
     }
-    let ms = total.num_milliseconds();
-    Some(if neg { -ms } else { ms })
 }
 
-fn trigger_from_duration(ms_before_start: i64) -> Trigger {
-    let (amount, unit) = if ms_before_start % (7 * super::DAY_MS) == 0 && ms_before_start != 0 {
-        (ms_before_start / (7 * super::DAY_MS), TriggerUnit::Weeks)
-    } else if ms_before_start % super::DAY_MS == 0 && ms_before_start != 0 {
-        (ms_before_start / super::DAY_MS, TriggerUnit::Days)
-    } else if ms_before_start % 3_600_000 == 0 && ms_before_start != 0 {
-        (ms_before_start / 3_600_000, TriggerUnit::Hours)
-    } else {
-        (ms_before_start / 60_000, TriggerUnit::Minutes)
-    };
-    Trigger { amount, unit }
-}
-
-fn parse_rrule(value: &str, all_day: bool, time_zone: &str) -> Option<RepeatRule> {
-    let mut rule = RepeatRule { frequency: Frequency::Daily, interval: 1, end: RepeatEnd::Never, time_zone: time_zone.to_string(), excluded_dates: Vec::new(), advanced: Vec::new() };
-    let mut freq = None;
-    for part in value.split(';') {
-        let (k, v) = part.split_once('=')?;
+/// `None` for the frequencies the service does not have (HOURLY, MINUTELY and
+/// SECONDLY, §13.8): the event is kept without repeating.
+fn parse_rrule(value: &str, all_day: bool, time_zone: &str) -> Result<Option<RepeatRule>> {
+    let bad = || Error::malformed(format!("bad RRULE {value:?}"));
+    let positive = |v: &str| v.trim().parse::<u64>().ok().filter(|n| *n > 0);
+    let (mut frequency, mut interval, mut advanced) = (None, 1, Vec::new());
+    let (mut until, mut count) = (None, None);
+    for part in value.trim().split(';').filter(|p| !p.is_empty()) {
+        let (k, v) = part.split_once('=').ok_or_else(bad)?;
         match k.to_ascii_uppercase().as_str() {
             "FREQ" => {
-                freq = Some(match v.to_ascii_uppercase().as_str() {
+                frequency = Some(match v.to_ascii_uppercase().as_str() {
                     "DAILY" => Frequency::Daily,
                     "WEEKLY" => Frequency::Weekly,
                     "MONTHLY" => Frequency::Monthly,
                     "YEARLY" => Frequency::Annually,
-                    // HOURLY, MINUTELY and SECONDLY are not supported (§13.8).
-                    _ => return None,
+                    "HOURLY" | "MINUTELY" | "SECONDLY" => return Ok(None),
+                    _ => return Err(bad()),
                 })
             }
-            "INTERVAL" => rule.interval = v.parse().ok()?,
-            "COUNT" => rule.end = RepeatEnd::Count(v.parse().ok()?),
+            "INTERVAL" => interval = positive(v).unwrap_or(1),
+            "COUNT" => count = positive(v).map(RepeatEnd::Count),
             "UNTIL" => {
-                let (t, is_date) = parse_time(&Property { name: "UNTIL".into(), params: vec![], value: v.into() }).ok()?;
-                rule.end = RepeatEnd::Until(if is_date || all_day { t + super::DAY_MS } else { t + 1000 });
+                let (t, is_date) = parse_time(&Property { name: "UNTIL".into(), params: vec![], value: v.into() })?;
+                until = Some(RepeatEnd::Until(if is_date || all_day { t + super::DAY_MS } else { t + 1000 }));
             }
             other => {
                 if let Some(i) = ADVANCED_RULE_NAMES.iter().position(|n| *n == other) {
-                    rule.advanced.push((i as u64, v.to_string()));
+                    advanced.push((i as u64, v.to_string()));
                 }
             }
         }
     }
-    rule.frequency = freq?;
-    Some(rule)
+    let end = until.or(count).unwrap_or(RepeatEnd::Never);
+    Ok(Some(RepeatRule { frequency: frequency.ok_or_else(bad)?, interval, end, time_zone: time_zone.to_string(), excluded_dates: Vec::new(), advanced }))
 }
 
-fn parse_person(p: &Property) -> Attendee {
+/// `None` without a valid address.
+fn parse_person(p: &Property) -> Option<Attendee> {
     let address = p.value.trim().strip_prefix("mailto:").or_else(|| p.value.trim().strip_prefix("MAILTO:")).unwrap_or(p.value.trim()).to_string();
     let address = p.param("EMAIL").map(str::to_string).filter(|e| !e.is_empty()).unwrap_or(address);
-    Attendee { name: p.param("CN").unwrap_or_default().to_string(), address, status: AttendeeStatus::from_partstat(p.param("PARTSTAT").unwrap_or("NEEDS-ACTION")) }
+    let valid = !address.contains(char::is_whitespace) && address.split_once('@').is_some_and(|(user, domain)| !user.is_empty() && !domain.is_empty() && !domain.contains('@'));
+    valid.then(|| Attendee { name: p.param("CN").unwrap_or_default().to_string(), address, status: AttendeeStatus::from_partstat(p.param("PARTSTAT").unwrap_or("NEEDS-ACTION")) })
 }
 
 /// A parsed iCalendar object: its METHOD and VEVENTs.
@@ -346,98 +407,138 @@ fn parse_person(p: &Property) -> Attendee {
 pub struct ParsedCalendar {
     pub method: Option<String>,
     pub events: Vec<CalendarEvent>,
+    /// Why each unreadable event was left out.
+    pub failed: Vec<String>,
 }
 
-/// Parses VEVENTs with alarms, recurrence and participants (§13.8); VTODO,
-/// VJOURNAL and VFREEBUSY components are ignored.
-pub fn parse(text: &str) -> Result<ParsedCalendar> {
-    let mut out = ParsedCalendar::default();
-    let mut stack: Vec<String> = Vec::new();
-    let mut event: Option<CalendarEvent> = None;
-    let mut duration: Option<i64> = None;
-    let mut rrule_value: Option<String> = None;
-    let mut exdates: Vec<i64> = Vec::new();
-    let mut has_end = false;
-    for line in unfold(text) {
-        let Some(p) = parse_property(&line) else { continue };
-        match p.name.as_str() {
-            "BEGIN" => {
-                let comp = p.value.to_ascii_uppercase();
-                if comp == "VEVENT" && stack.last().is_some_and(|c| c == "VCALENDAR") {
-                    event = Some(CalendarEvent::default());
-                    duration = None;
-                    rrule_value = None;
-                    exdates.clear();
-                    has_end = false;
-                }
-                stack.push(comp);
-                continue;
-            }
-            "END" => {
-                let comp = stack.pop().unwrap_or_default();
-                if comp == "VEVENT"
-                    && let Some(mut e) = event.take()
-                {
-                    if !has_end {
-                        e.end_ms = e.start_ms + duration.unwrap_or(if e.all_day { super::DAY_MS } else { 0 });
-                    }
-                    let tz = e.start_time_zone.clone().unwrap_or_else(|| "UTC".into());
-                    e.repeat_rule = rrule_value.as_deref().and_then(|v| parse_rrule(v, e.all_day, &tz)).map(|mut r| {
-                        r.excluded_dates = exdates.clone();
-                        r
-                    });
-                    out.events.push(e);
-                }
-                continue;
-            }
-            _ => {}
-        }
-        let current = stack.last().map(String::as_str);
-        if current == Some("VCALENDAR") && p.name == "METHOD" {
-            out.method = Some(p.value.trim().to_ascii_uppercase());
-        }
-        let Some(e) = event.as_mut() else { continue };
-        if current == Some("VALARM") {
-            if p.name == "TRIGGER"
-                && let Some(ms) = parse_duration(&p.value)
-            {
-                e.alarms.push(trigger_from_duration(-ms));
-            }
-            continue;
-        }
-        if current != Some("VEVENT") {
-            continue;
-        }
+/// A VEVENT being read.
+#[derive(Default)]
+struct EventReader {
+    event: CalendarEvent,
+    duration: Option<i64>,
+    rrule: Option<String>,
+    exdates: Vec<i64>,
+    /// `None` once a trigger was malformed: the event is kept without alarms.
+    alarms: Option<Vec<AlarmTime>>,
+    has_end: bool,
+}
+
+impl EventReader {
+    fn new() -> Self {
+        EventReader { alarms: Some(Vec::new()), ..Default::default() }
+    }
+
+    fn alarm(&mut self, trigger: &Property) {
+        self.alarms = self.alarms.take().and_then(|mut l| {
+            l.push(AlarmTime::parse(trigger).ok()?);
+            Some(l)
+        });
+    }
+
+    fn property(&mut self, p: &Property) -> Result<()> {
+        let e = &mut self.event;
         match p.name.as_str() {
             "UID" => e.uid = Some(p.value.clone()),
-            "SEQUENCE" => e.sequence = p.value.trim().parse().unwrap_or(0),
+            "SEQUENCE" => e.sequence = p.value.trim().parse().map_err(|_| Error::malformed(format!("bad SEQUENCE {:?}", p.value)))?,
             "SUMMARY" => e.summary = unescape_text(&p.value),
             "DESCRIPTION" => e.description = unescape_text(&p.value),
             "LOCATION" => e.location = unescape_text(&p.value),
             "DTSTART" => {
-                let (t, is_date) = parse_time(&p)?;
-                e.start_ms = t;
-                e.all_day = is_date;
+                (e.start_ms, e.all_day) = parse_time(p)?;
                 e.start_time_zone = p.param("TZID").map(str::to_string);
             }
             "DTEND" => {
-                e.end_ms = parse_time(&p)?.0;
+                e.end_ms = parse_time(p)?.0;
                 e.end_time_zone = p.param("TZID").map(str::to_string);
-                has_end = true;
+                self.has_end = true;
             }
-            "DURATION" => duration = parse_duration(&p.value),
-            "RECURRENCE-ID" => e.recurrence_id = Some(parse_time(&p)?.0),
-            "RRULE" => rrule_value = Some(p.value.clone()),
+            "DURATION" => self.duration = Some(parse_duration(&p.value)?.0 * MINUTE_MS),
+            "RECURRENCE-ID" => e.recurrence_id = Some(parse_time(p)?.0),
+            "RRULE" => self.rrule = Some(p.value.clone()),
             "EXDATE" => {
                 for v in p.value.split(',') {
                     let item = Property { name: p.name.clone(), params: p.params.clone(), value: v.to_string() };
-                    exdates.push(parse_time(&item)?.0);
+                    self.exdates.push(parse_time(&item)?.0);
                 }
             }
-            "ORGANIZER" => e.organizer = Some(parse_person(&p)),
-            "ATTENDEE" => e.attendees.push(parse_person(&p)),
+            "ORGANIZER" => e.organizer = parse_person(p),
+            "ATTENDEE" => e.attendees.extend(parse_person(p)),
             _ => {}
         }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<CalendarEvent> {
+        let mut e = self.event;
+        if !self.has_end {
+            e.end_ms = e.start_ms + self.duration.unwrap_or(if e.all_day { super::DAY_MS } else { 0 });
+        }
+        if let Some(v) = &self.rrule {
+            let tz = e.start_time_zone.as_deref().unwrap_or("UTC");
+            e.repeat_rule = parse_rrule(v, e.all_day, tz)?.map(|r| RepeatRule { excluded_dates: self.exdates, ..r });
+        }
+        e.alarms = self.alarms.unwrap_or_default().iter().map(|a| a.before(e.start_ms)).collect();
+        Ok(e)
+    }
+}
+
+/// Parses VEVENTs with alarms, recurrence and participants (§13.8); VTODO,
+/// VJOURNAL and VFREEBUSY components are ignored. An event with a malformed
+/// date, duration, rule or sequence is left out and listed as failed, one with
+/// a malformed trigger loses its alarms; only a file whose components cannot
+/// be told apart is refused.
+pub fn parse(text: &str) -> Result<ParsedCalendar> {
+    let mut out = ParsedCalendar::default();
+    let mut calendars = 0;
+    let mut stack: Vec<String> = Vec::new();
+    let mut event: Option<Result<EventReader>> = None;
+    for line in unfold(text.trim_start_matches('\u{feff}')) {
+        let Some(p) = parse_property(&line) else { continue };
+        match p.name.as_str() {
+            "BEGIN" => {
+                let comp = p.value.trim().to_ascii_uppercase();
+                if comp == "VEVENT" && stack.last().is_some_and(|c| c == "VCALENDAR") {
+                    event = Some(Ok(EventReader::new()));
+                }
+                calendars += usize::from(comp == "VCALENDAR");
+                stack.push(comp);
+                continue;
+            }
+            "END" => {
+                let comp = p.value.trim().to_ascii_uppercase();
+                if stack.pop().as_ref() != Some(&comp) {
+                    return Err(Error::malformed(format!("iCalendar component {comp} ends without having begun")));
+                }
+                if comp == "VEVENT" && stack.last().is_some_and(|c| c == "VCALENDAR") {
+                    match event.take().map(|e| e.and_then(EventReader::finish)) {
+                        Some(Ok(e)) => out.events.push(e),
+                        Some(Err(e)) => out.failed.push(e.to_string()),
+                        None => {}
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        match stack.last().map(String::as_str) {
+            Some("VCALENDAR") if p.name == "METHOD" => out.method = Some(p.value.trim().to_ascii_uppercase()),
+            Some("VALARM") if p.name == "TRIGGER" => {
+                if let Some(Ok(e)) = event.as_mut() {
+                    e.alarm(&p);
+                }
+            }
+            Some("VEVENT") => {
+                if let Some(Ok(e)) = event.as_mut()
+                    && let Err(error) = e.property(&p)
+                {
+                    event = Some(Err(error));
+                }
+            }
+            _ => {}
+        }
+    }
+    if calendars == 0 || !stack.is_empty() {
+        return Err(Error::malformed("no complete iCalendar object"));
     }
     Ok(out)
 }
@@ -498,6 +599,73 @@ mod tests {
         expected.organizer.as_mut().unwrap().name = "Ann A".into();
         expected.organizer.as_mut().unwrap().status = AttendeeStatus::NeedsAction;
         assert_eq!(parsed.events, vec![expected]);
+    }
+
+    fn time(v: &str) -> Option<(i64, bool)> {
+        parse_time(&Property { name: "DTSTART".into(), params: vec![], value: v.into() }).ok()
+    }
+
+    #[test]
+    fn dates_match_in_full() {
+        const JAN_1: i64 = 1_704_067_200_000;
+        assert_eq!((time("20240101"), time("20240101T")), (Some((JAN_1, true)), Some((JAN_1, true))));
+        assert_eq!((time("20240101T000001Z"), time("20240101T000001")), (Some((JAN_1 + 1000, false)), Some((JAN_1 + 1000, false))));
+        for bad in ["20240230", "20240101T10", "20240101T100000Zx", "20240101TZ", "20240101T250000Z", "2024-01-01", "2024 1 1", "202401011", ""] {
+            assert_eq!(time(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn durations() {
+        use TriggerUnit::*;
+        for (text, minutes, unit) in [
+            ("-P1DT2H", -26 * 60, Hours),
+            ("PT60M", 60, Minutes),
+            ("P7D", 7 * 24 * 60, Days),
+            ("P1W", 7 * 24 * 60, Weeks),
+            ("P1DT0H", 24 * 60, Days),
+            ("+P1H30M", 90, Minutes),
+            ("PT1D2W", 15 * 24 * 60, Days),
+            ("PT5M30S", 5, Minutes),
+            ("PT90S", 0, Minutes),
+            ("PT0H", 0, Minutes),
+        ] {
+            assert_eq!(parse_duration(text).unwrap(), (minutes, unit), "{text}");
+        }
+        for bad in ["P1M", "P1DT1D5M", "P1Y", "PT", "P", "PTM", "PT15", "PT1HT2S", "PT99999999999M", "P4000000000W", "15M", "PT5é"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn alarm_and_rule_values() {
+        let event = |lines: &str| parse(&format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n{lines}\r\nDTSTART:20240101T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")).map(|c| c.events[0].clone());
+        for (trigger, wire) in [("TRIGGER:-P1DT2H", "26H"), ("TRIGGER:PT15M", "-15M"), ("TRIGGER:PT0S", "0M"), ("TRIGGER;VALUE=DATE-TIME:20240101T094431Z", "15M"), ("TRIGGER;VALUE=DATE-TIME:20240101T101000Z", "-10M")] {
+            let e = event(&format!("BEGIN:VALARM\r\n{trigger}\r\nEND:VALARM")).unwrap();
+            assert_eq!(e.alarms.iter().map(Trigger::as_wire).collect::<Vec<_>>(), [wire], "{trigger}");
+        }
+        assert!(event("BEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nBEGIN:VALARM\r\nTRIGGER:-P1Y\r\nEND:VALARM").unwrap().alarms.is_empty(), "one bad trigger drops all alarms, not the event");
+        let people = event("ORGANIZER:urn:uuid:1\r\nATTENDEE:mailto:not an address\r\nATTENDEE:mailto:bob@example.org").unwrap();
+        assert_eq!((people.organizer, people.attendees.iter().map(|a| a.address.as_str()).collect::<Vec<_>>()), (None, vec!["bob@example.org"]));
+
+        let rule = |v: &str| event(&format!("RRULE:FREQ=DAILY;{v}")).unwrap().repeat_rule.unwrap();
+        let until = RepeatEnd::Until(1_704_412_800_000 + super::super::DAY_MS);
+        assert_eq!((rule("UNTIL=20240105;COUNT=3").end, rule("COUNT=3;UNTIL=20240105").end), (until, until));
+        assert_eq!((rule("COUNT=3").end, rule("COUNT=0").end, rule("COUNT=x").end), (RepeatEnd::Count(3), RepeatEnd::Never, RepeatEnd::Never));
+        assert_eq!((rule("INTERVAL=0").interval, rule("INTERVAL=-1").interval, rule("INTERVAL=2").interval), (1, 1, 2));
+    }
+
+    #[test]
+    fn a_malformed_event_does_not_take_the_others_with_it() {
+        for bad in ["DTSTART:20240230T100000Z", "DURATION:P1M", "RRULE:FREQ=DAILY;UNTIL=20240230", "RRULE:FREQ=SOMETIMES", "RRULE:COUNT=2", "RRULE:nonsense", "SEQUENCE:x", "EXDATE:tomorrow"] {
+            let text = format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:bad\r\nDTSTART:20240101T100000Z\r\n{bad}\r\nSUMMARY:x\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:good\r\nDTSTART:20240101T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+            let parsed = parse(&text).unwrap();
+            assert_eq!((parsed.events.iter().map(|e| e.uid.as_deref()).collect::<Vec<_>>(), parsed.failed.len()), (vec![Some("good")], 1), "{bad}");
+        }
+        for unreadable in ["", "UID:x", "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VCALENDAR", "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VEVENT", "BEGIN:VEVENT\r\nEND:VEVENT", "END:VCALENDAR"] {
+            assert!(parse(unreadable).is_err(), "{unreadable:?}");
+        }
+        assert!(parse("\u{feff}BEGIN:VCALENDAR\r\nEND:VCALENDAR").unwrap().events.is_empty());
     }
 
     #[test]

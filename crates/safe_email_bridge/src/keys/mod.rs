@@ -505,6 +505,32 @@ impl KeyChain {
         Ok(pair)
     }
 
+    /// Gives a group with an RSA-only key pair an X25519 key pair as well
+    /// (§8.11.5), so that it can sign and authenticate as a hybrid sender. The
+    /// key version stays.
+    async fn add_x25519_key_pair(&self, group: &str) -> Result<()> {
+        let key = self.current_group_key(group).await?;
+        let pair = crate::crypto::pq::X25519KeyPair::generate();
+        let mut body = Entity::new();
+        body.set_bytes(2152, &pair.public).set_bytes(2153, &crate::crypto::sym::encrypt_bytes(&key.key, &pair.private[..])).set_refs(2154, &[group.to_string()]);
+        let body = self.rest.dto("sys", 2150, body)?;
+        let req = self.rest.service_request(crate::rest::http::Method::Put, "sys", "publickeyservice", Some(2150), None);
+        self.rest.service(req, Some(body)).await?;
+        self.key_pairs.lock().unwrap().remove(&(group.to_string(), key.version));
+        Ok(())
+    }
+
+    /// The group's current key pair for signing or as a hybrid sender: one
+    /// with an X25519 key, which an RSA-only pair is given first (§8.11.5).
+    pub async fn signing_key_pair(&self, group: &str) -> Result<(u64, Arc<AsymmetricKeyPair>)> {
+        let (version, pair) = self.current_key_pair(group).await?;
+        if pair.x25519().is_some() {
+            return Ok((version, pair));
+        }
+        self.add_x25519_key_pair(group).await?;
+        self.current_key_pair(group).await
+    }
+
     /// The group's current key pair and its version.
     pub async fn current_key_pair(&self, group: &str) -> Result<(u64, Arc<AsymmetricKeyPair>)> {
         let g = self.load_group(group).await?;

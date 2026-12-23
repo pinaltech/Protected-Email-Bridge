@@ -357,7 +357,6 @@ mod tests {
     use crate::crypto::sym::{Legacy, decrypt_bytes, unwrap_key};
     use crate::encoding::{b64, b64_decode};
     use crate::entity::codec::{EncryptionKey, encrypt_instance};
-    use crate::ids::root_instance_id;
     use crate::keys::KeyChain;
     use crate::keys::pairs::{AsymmetricKeyPair, CryptoProtocol, encrypt_pq_key_pair};
     use crate::keys::tests::{membership_json, rest};
@@ -433,9 +432,7 @@ mod tests {
         assert_eq!(decrypt_bytes(&info_sk, &bytes(&data["962"]), Legacy::Reject).unwrap(), b"Work");
         assert_eq!((data["1424"].as_str(), data["1425"].as_str()), (Some("0"), Some("0")));
 
-        let rid = root_instance_id("tutanota", 947);
-        f.stub.on(Method::Get, &format!("/rest/sys/rootinstance/CAL/{rid}"), |_| json_response(json!({"236": "CROOT"})));
-        f.stub.on(Method::Get, "/rest/tutanota/calendargrouproot/CROOT", |_| json_response(json!({"949": "CROOT", "954": ["S"], "955": ["L"]})));
+        f.stub.on(Method::Get, "/rest/tutanota/calendargrouproot/CAL", |_| json_response(json!({"949": "CAL", "954": ["S"], "955": ["L"]})));
         let deleted = Arc::new(Mutex::new(Value::Null));
         let d2 = deleted.clone();
         f.stub.on(Method::Delete, "/rest/tutanota/calendarservice", move |req| {
@@ -443,7 +440,7 @@ mod tests {
             HttpResponse::new(200, "")
         });
         groups.delete_user_area_group(UserAreaGroup::Calendar, "CAL").await.unwrap();
-        assert_eq!(deleted.lock().unwrap()["984"], json!(["CROOT"]));
+        assert_eq!(deleted.lock().unwrap()["984"], json!(["CAL"]));
         f.stub.on(Method::Delete, "/rest/tutanota/contactlistgroupservice", move |req| {
             let v: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
             assert_eq!(v["1192"], json!(["CL"]));
@@ -493,9 +490,7 @@ mod tests {
         assert_eq!(unwrap_key(&f.calendar_key, &bytes(&data["999"]), Legacy::Reject).unwrap(), f.user_info_sk);
 
         // The invitee's view: a received invitation owned by its user group.
-        let rid = root_instance_id("sys", 1618);
-        f.stub.on(Method::Get, &format!("/rest/sys/rootinstance/UG/{rid}"), |_| json_response(json!({"236": "UGR"})));
-        f.stub.on(Method::Get, "/rest/sys/usergrouproot/UGR", |_| json_response(json!({"1620": "UGR", "1624": ["INV"]})));
+        f.stub.on(Method::Get, "/rest/sys/usergrouproot/UG", |_| json_response(json!({"1620": "UG", "1624": ["INV"]})));
         let models = f.entities.models().clone();
         let inv_sk = AesKey::generate();
         let shared_key = AesKey::generate();
@@ -569,9 +564,7 @@ mod tests {
     #[tokio::test]
     async fn received_invitations_are_read_bounded_one_or_all() {
         let f = fixture();
-        let rid = root_instance_id("sys", 1618);
-        f.stub.on(Method::Get, &format!("/rest/sys/rootinstance/UG/{rid}"), |_| json_response(json!({"236": "UGR"})));
-        f.stub.on(Method::Get, "/rest/sys/usergrouproot/UGR", |_| json_response(json!({"1620": "UGR", "1624": ["INV"]})));
+        f.stub.on(Method::Get, "/rest/sys/usergrouproot/UG", |_| json_response(json!({"1620": "UG", "1624": ["INV"]})));
         let good = received_wire(&f, "I1", &f.ugk);
         let broken = received_wire(&f, "I2", &AesKey::generate());
         let counts = Arc::new(Mutex::new(Vec::new()));
