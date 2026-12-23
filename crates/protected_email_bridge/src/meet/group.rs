@@ -61,6 +61,9 @@ pub struct JoinParams<'a> {
     /// The meeting's waiting room is on: a group created by this join
     /// starts with it (§21.19.8).
     pub waiting_room: bool,
+    /// The breakout room to join, by name: its group goes by that name
+    /// instead of `link_name` (§21.20.4).
+    pub breakout_room: Option<&'a str>,
 }
 
 /// The coordination channel and group of one meeting.

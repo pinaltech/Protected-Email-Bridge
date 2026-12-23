@@ -363,6 +363,86 @@ redacted!(Asset {});
 redacted!(Settings { stored });
 redacted!(Skill { id, tag });
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct Change {
+    #[serde(rename = "ID")]
+    id: String,
+    /// 0 deleted, 1 created, 2 updated.
+    #[serde(rename = "Action", deserialize_with = "flex_i64")]
+    action: i64,
+}
+
+impl Change {
+    fn is_deletion(&self) -> bool {
+        self.action == 0
+    }
+}
+
+/// A page of the change log. It carries no content.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ChangePage {
+    #[serde(rename = "EventID")]
+    pub event_id: String,
+    #[serde(deserialize_with = "crate::mobile::wire::flex_bool")]
+    pub more: bool,
+    #[serde(deserialize_with = "crate::mobile::wire::flex_bool")]
+    refresh: bool,
+    lumo_spaces: Option<Vec<Change>>,
+    lumo_conversations: Option<Vec<Change>>,
+    lumo_user_settings: Option<Vec<Change>>,
+    lumo_skills: Option<Vec<Change>>,
+}
+
+/// What a change-log page asks of the client, by remote ID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangePlan {
+    /// Repeat the initial pull ([`AssistantStorage::spaces`]). The spaces and
+    /// conversations below are empty then.
+    pub pull: bool,
+    pub read_spaces: Vec<String>,
+    pub read_conversations: Vec<String>,
+    /// Delete these locally only.
+    pub deleted_spaces: Vec<String>,
+    pub deleted_conversations: Vec<String>,
+    /// Read the settings again.
+    pub read_settings: bool,
+    /// The settings were deleted: back to the defaults.
+    pub reset_settings: bool,
+    /// Reconcile all skills ([`AssistantStorage::skills`]).
+    pub skills: bool,
+}
+
+impl ChangePage {
+    /// `known` tells whether the client has a space or conversation, by
+    /// remote ID.
+    pub fn plan(&self, known: impl Fn(&str) -> bool) -> ChangePlan {
+        let of = |c: &Option<Vec<Change>>| c.clone().unwrap_or_default();
+        let (spaces, conversations) = (of(&self.lumo_spaces), of(&self.lumo_conversations));
+        let settings = of(&self.lumo_user_settings);
+        let reset_settings = !settings.is_empty() && settings.iter().all(Change::is_deletion);
+        let mut plan = ChangePlan {
+            read_settings: self.refresh || (!settings.is_empty() && !reset_settings),
+            reset_settings: reset_settings && !self.refresh,
+            skills: self.refresh || !of(&self.lumo_skills).is_empty(),
+            ..Default::default()
+        };
+        let many = |c: &[Change]| c.len() > limits::EVENT_PULL_ABOVE;
+        let unknown = |c: &[Change]| c.iter().any(|c| !c.is_deletion() && !known(&c.id));
+        plan.pull = self.refresh || [&spaces, &conversations].iter().any(|c| many(c) || unknown(c));
+        if !plan.pull {
+            let ids = |c: &[Change], deleted: bool| {
+                c.iter().filter(|c| c.is_deletion() == deleted).map(|c| c.id.clone()).collect()
+            };
+            plan.read_spaces = ids(&spaces, false);
+            plan.deleted_spaces = ids(&spaces, true);
+            plan.read_conversations = ids(&conversations, false);
+            plan.deleted_conversations = ids(&conversations, true);
+        }
+        plan
+    }
+}
+
 /// What the failure of a write means (§22.10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteFailure {
@@ -1013,10 +1093,16 @@ impl AssistantStorage {
 
     // -- Change log ---------------------------------------------------------
 
-    /// The ID of the newest change-log page. What a page holds is not
-    /// specified (§22.16): when it moves on, pull again.
+    /// The ID of the newest change-log page: take it before the initial pull,
+    /// so that nothing in between is missed.
     pub async fn latest_event(&self) -> Result<String> {
         self.get("/lumo/v1/events/latest".into(), "EventID").await
+    }
+
+    /// The change-log page after `event_id`. Apply its [`ChangePage::plan`],
+    /// keep its ID, and go on while [`ChangePage::more`].
+    pub async fn changes(&self, event_id: &str) -> Result<ChangePage> {
+        Ok(serde_json::from_value(self.send(Request::get(api_path!("/lumo/v1/events/{}", event_id))).await?)?)
     }
 }
 

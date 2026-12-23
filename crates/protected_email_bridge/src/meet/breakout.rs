@@ -333,7 +333,8 @@ impl MeetClient {
 
     /// The access token for another room (§21.20.4). Then leave the current
     /// media room and group, clear chat and reactions, and join with the
-    /// token (§21.9 steps 7–9). When it is refused ([`token_refused`]), stay;
+    /// token: a breakout room with [`MeetClient::join_breakout`], the main
+    /// room as in §21.9 steps 7–9. When it is refused ([`token_refused`]), stay;
     /// when joining a breakout room fails, return to the main room.
     pub async fn room_access(
         &self,

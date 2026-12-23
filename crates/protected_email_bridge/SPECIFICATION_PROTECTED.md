@@ -125,8 +125,8 @@ The document covers:
   calendar UIDs and public calendar links, and file-storage lookup hashes,
   content hashes, verification tokens, manifests, external-invitation
   payloads and size rounding, meeting links, meeting metadata encryption and
-  whiteboard envelopes, and assistant key derivation and content encryption
-  (Appendix E).
+  whiteboard envelopes, assistant key derivation and content encryption, and
+  meeting-group credentials and states (Appendix E).
 
 ## Table of Contents
 
@@ -465,6 +465,16 @@ response, including an error status, counts as reachable.
 The Gateway SHOULD validate that the API server's certificate chain contains a
 public key matching one of `API_TLS_PINS`. On a mismatch it MAY report the
 failure to `TLS_REPORT_URL` and SHOULD refuse the connection.
+
+The same pins apply to **every** host of the operator's own domain that a client
+contacts directly. The reference native clients use them, unchanged, for the
+API and for both the HTTPS and WebSocket connections to
+`MEET_COORDINATION_BASE` (§21.19.1). `EVENT_NOTIFIER_BASE_URL` and the dictation
+hosts lie in the same domain, but are used only by browser clients, which
+cannot pin. A native client SHOULD apply the pins there too, and be able to
+fall back to the API path (§17.3.4) if the notification host does not match.
+The pins do not cover the media relay, whose URL the Service supplies, or hosts
+outside the domain. The match is against the **leaf** certificate.
 
 When reporting a mismatch, the client sends an unauthenticated `POST` to
 `TLS_REPORT_URL` with headers `User-Agent` and `x-pm-appversion` and an
@@ -8971,7 +8981,23 @@ navigates to the portal's sign-out page with the sessions, its product
 (`app`) and a `returnUrl` path **in the URL fragment**, since the path may
 itself hold a secret. The portal revokes the sessions, waits for that to
 finish, and only then redirects, and only to that path on the product's own
-host.
+host. The page is `/switch` on the account portal:
+
+`/switch?product=<slug>&reason=signout&type=all#sessions=<list>&app=<client>&returnUrl=<path>`
+
+| Parameter | Place | Value |
+|---|---|---|
+| `product` | query | Product slug of the child. |
+| `reason` | query | `signout`. Any other value (such as `session-expired`) signs nobody out. |
+| `type` | query | `all`: the portal revokes the listed sessions through the API. `self`: the child has already revoked its own session, and the portal only forgets it. |
+| `clear-recovery` | query | Optional, `true`: also delete the device-recovery data of the listed users. |
+| `sessions` | fragment | B64URL-NP of the UTF-8 JSON array `[{"l": <local ID, integer>, "id": "<user ID>"}]`. More than **50** entries make the whole list count as empty. |
+| `app` | fragment | Client identifier; with `returnUrl` only. |
+| `returnUrl` | fragment | Path starting with `/`, percent-encoded once more than usual. A local-ID prefix (`/u/<n>`) is removed. |
+
+A listed session that the portal does not know is skipped. A client on a host
+of its own without a portal uses `/login` there with the same parameters,
+without `product`.
 
 ##### 17.19.7.9 Extension Flow (Flow B)
 
@@ -17588,7 +17614,8 @@ that joins the meeting as a participant.
    encrypted, the agent can transcribe only after it is admitted into the
    group: every participant that receives the pending-agent notification
    (or, after a 2 s grace, finds pending agents when listing them) asks the
-   coordination channel to admit it. The commit is arbitrated as in §21.10.1.
+   coordination channel to admit it (in a waiting-room meeting only hosts can,
+   §21.19.14). The commit is arbitrated as in §21.10.1.
    Admissions are retried for up to 30 s (3 s back-off).
    §21.19.14 defines the calls and the admission commit.
 3. Admission starts a new epoch; from then on the agent can decrypt audio.
@@ -17786,8 +17813,9 @@ Members identify themselves with **selective-disclosure CBOR web tokens**
    every disclosure matches a digest, and its expiry (30 s leeway).
 
 **SD-CWT.** Protected header: `16` (type) = 293, `1` (algorithm) = EdDSA,
-`27` (disclosure hash) = SHA-256. Unprotected header `17` carries the
-disclosures. The claims used by clients are:
+`4` (key ID) = location of the issuer keys, `27` (disclosure hash) = −16
+(SHA-256). Unprotected header `17` carries the disclosures, an array that may
+be empty. The claims used by clients are:
 
 | Label | Claim | Type | Meaning |
 |---|---|---|---|
@@ -17820,6 +17848,10 @@ deterministic encoding, signed with the holder key:
   creating a group or joining by external commit, and the empty string
   otherwise, including for HTTP and WebSocket authorisation.
 
+The audience is informative. Members MUST NOT reject a credential because of it:
+it is empty for members who join by Welcome or external proposal, and the
+reference client does not check it.
+
 The same form is the leaf credential in the group: credential type
 **0x0005**, whose content is the presentation as `opaque<V>`.
 
@@ -17849,6 +17881,15 @@ the waiting-room policy use the Meeting PSK.
 
 A receiver MUST reject a commit that has no external PSK proposal, or one
 whose ID is neither of the two values above.
+
+A receiver SHOULD also reject the Agent PSK when no agent is involved, that is,
+when neither the group before the commit has an agent leaf nor the commit adds
+one. The Agent PSK is the same for the whole life of the link, so the operator
+of an agent that was once admitted can keep it. The reference client does not
+check this, but none of its own commits break the rule. The opposite case is
+legitimate and MUST be accepted: the Meeting PSK in a group with an agent
+(waiting-room admissions, policy changes), or in a commit from queued proposals
+that adds the first agent.
 
 #### 21.19.5 Group Parameters
 
@@ -17889,6 +17930,12 @@ of the following:
   without padding). It never changes. The other fields are empty, and the
   meeting name MUST NOT be put there.
 * External senders are not used: the group context carries an empty list.
+* `authenticated_data` is **empty** in every message: commits, proposals,
+  external proposals and application messages. Its only trace on the wire is the
+  ordinary length prefix 0 in the middle of the message, which an MLS library
+  writes itself; nothing is appended to the message. Although component 0x0002 is present, no safe-AAD
+  structure is put there, not even an empty one. Receivers MUST accept empty
+  `authenticated_data`.
 
 **Secrets.** *G*ₑ is the MLS exporter with label `meet-key`, empty context and
 length 32. The verification code (§21.10.1) is the lower-case hexadecimal of
@@ -17928,7 +17975,7 @@ unknown commands.
 |---|---|---|
 | `JoinRoom`, `LeaveRoom` | request | `{"room_id"}`; response `{"success", "error"}` |
 | `GroupInfoSummary` | request | none; response `{"meeting_id", "epoch", "group_id", "version"}` |
-| `AgentPending` | push | `{"DeviceId"}`: an agent waits for admission (§21.19.14) |
+| `AgentPending` | push | `{"DeviceId"}`: an agent waits for admission. Last segment of its device URI (§21.19.14) |
 | `AgentLeft` | push | `{"DeviceId"}`: an admitted agent has been gone beyond its grace period |
 | `Error` | response | `{"Command": S?, "Code": S, "Message": S}` |
 | `UploadKeyPackage`, `AgentStatus` | request | Agents only |
@@ -17992,18 +18039,33 @@ After §21.19.3 and §21.19.4, a client reads `GET v1/groupInfo`.
 * **Fewer than 20: external commit.** Build an RFC 9420 external commit with
   the PSK proposal and, unless the user is already in the participant list,
   an application-data update that adds the user with the role given by the
-  pre-authorisation list (§21.19.9). If an own leaf is still present from an
-  earlier connection, remove it in the same commit and omit the role update.
+  pre-authorisation list (§21.19.9). Own leaves of earlier connections are
+  treated as described below.
   Upload the new state with the commit as `CommitData`.
 * **20 or more: external proposal.** Send an external Add proposal with
   `POST v1/join`, then wait up to 15 s for the Welcome (kind 6) and join with
   it and its tree. This avoids the commit conflicts of large meetings.
 
+**Stale own leaf.** What to do depends on the device URI and signature key of
+the old leaf:
+
+| Old leaf | Action |
+|---|---|
+| Other device URI (the normal case, since each join has a new key and credential) | Join without removing it. No role update is needed, because the user is already listed. The old leaf is removed later: by a member with role 4 (§21.19.11), or by the client itself in a following commit, which every role that can be in the group may do for its own user. |
+| Same device URI **and** same signature key | The removal MUST be in the external commit itself, without a role update. Otherwise the new leaf counts as a duplicate and the commit is refused. |
+| Same device URI, other signature key | Not possible: receivers refuse both the duplicate and the replacement. Obtain a new credential, or wait until the old leaf is gone. |
+
+An external commit can remove at most one leaf.
+
 **Retries.** On 422, or if no Welcome arrives, repeat from
 `GET v1/groupInfo`: up to 5 times with exponential delays from 500 ms to 10 s.
 If all fail, make one last attempt by external commit, in case no member is
 able to handle proposals. All of this is subject to the overall time limit
-of §21.9 step 7.
+of §21.9 step 7. The reference values do not fit together: after one missed
+Welcome (15 s) the 20 s limit leaves no time for a second wait. The retries
+therefore only help with 422. A client SHOULD make the external commit right
+after the **first** missed Welcome. This is safe: its commit starts a new epoch,
+which makes the outstanding Add stale.
 
 After joining, a client whose credential has the Host claim checks its role
 (§21.19.11).
@@ -18021,6 +18083,18 @@ created. An update of this component is a **difference**:
 indices, then `(opaque user_uri<V> ‖ uint32 role)<V>` added users. It is
 applied in that order; indices refer to the list before removal; added users
 go to the end.
+
+**Several updates in one commit** are applied **one after the other**, in the
+order of the commit's proposal list, each to the result of the previous one.
+Two updates that were made from the same old list therefore interfere: if
+indices 1 and 2 are removed by separate updates in that order, the second
+removes the user who was at index 3. Every receiver computes the same wrong
+list, so nothing fails. Receivers MUST apply updates in this way all the same,
+or their group state differs. Committers MUST avoid the problem: put referenced
+updates that remove users in **descending** order of index, leave out one that
+cannot be ordered safely, and combine their own changes in a single update. A
+wrong entry does no harm to encryption, but it changes a user's role; it can be
+repaired with a later update.
 
 **Roles** (0x0025), ordered by index: `role<V>` of
 
@@ -18128,19 +18202,48 @@ epoch, proposals before commits. Commits MUST be processed one at a time.
 * **Removing a participant.** The host first calls
   `POST /meet/v1/meetings/links/{linkName}/participants/{uuid}/remove`
   (§21.4), which ends the media connection, and then commits a Remove for the
-  leaf whose Participant UUID claim matches, together with the participant-list
-  removal and the PSK proposal. This requires role 4. On 422 the client retries
+  leaf whose Participant UUID claim matches, together with the PSK proposal and,
+  if no other leaf has the same user URI, the removal of the user from the
+  participant list, all in the **same** commit. The list removal MUST NOT be
+  left out (see *Listed users* below). This requires role 4. On 422 the client retries
   with a new commit, at most 4 attempts with delays of 500 ms, 1 s and 2 s
-  (± 10 %). If the leaf is already gone, the removal has succeeded.
+  (± 10 %). If the leaf is already gone, only a list entry that is still there
+  and that no other leaf uses remains to be removed.
 * **Departed members.** Whenever the application reports the participants on
   the media relay (§21.10.1), a member with role 4 commits, at most once per
   epoch, the removal of all leaves not seen for more than 15 s. An agent leaf
-  is kept while an agent is on the media relay.
+  is kept while an agent is on the media relay. In a waiting-room meeting the
+  list entries of users without a remaining leaf SHOULD be removed as well,
+  but **not** while a breakout session is open: a participant who returns from a
+  breakout room joins by external commit and can do so only if still listed.
 * **Leaving.** A member cannot commit its own removal. It sends two proposals
   (kind 2), one removing its user from the participant list if no other device
-  of the user remains and one removing its leaf; then `LeaveRoom`, without
+  of the user remains and one removing its leaf (see §21.19.9 on several such
+  updates in one commit). When it leaves the main room only to enter a breakout
+  room, it sends just the second. Then it sends `LeaveRoom`, without
   waiting for the response; then it closes the channel and destroys its keys.
   Another member commits the removal.
+* **Listed users.** A user in the participant list may join by external commit
+  without being admitted, **even in a waiting-room meeting**: being listed
+  counts as admission, whatever credential or device is new. If only the leaf
+  is removed, a removed participant who gets a new credential is back without a
+  host. After the list removal the same commit is refused in a waiting-room
+  meeting. In an open meeting anyone can join again in any case.
+
+  The reference client leaves the list entry in place, both when it removes
+  others and when it leaves: a check in its sending code treats the user as
+  still present, because the leaf is removed only by the same commit. Receivers,
+  the reference client included, accept a commit with both changes. Stale
+  entries are therefore to be expected in groups with reference clients.
+
+  **Guests share one entry.** The credentials of all guests have the same user
+  part, `anonymous@anonymous.invalid`, and so the same user URI. Two things
+  follow. The entry MUST NOT be removed while another guest has a leaf, since
+  that would take the role from all of them. And as long as it is there, the
+  group itself cannot keep out **any** guest who has the password and a
+  credential for the meeting, admitted before or not. Only the Service can,
+  which places every new access token in the waiting room (§21.9); whether it
+  also refuses the group commit of someone still waiting is not known.
 * **Ending.** `POST /meet/v1/meetings/links/{linkName}/end` (§21.4), then
   close the channel.
 
@@ -18186,7 +18289,11 @@ kind 9; a kind 9 frame without request ID is ignored. To admit, a host
 decrypts each key package, verifies its credential, and commits an Add for
 each together with the participant-list updates and the Meeting PSK. One
 commit SHOULD cover all requests admitted together. Requests from devices
-already in the group count as admitted. The Service delivers the Welcome. To
+already in the group count as admitted. The host SHOULD check that the
+Participant UUID claim of the credential equals the `participant_uuid` of the
+request, and refuse the request otherwise: the user interface shows the name of
+the latter, but the former is admitted. (The reference client does not check
+this.) The Service delivers the Welcome. To
 reject, `POST v1/joinRequest/{linkName}/reject`. Both require role 4.
 
 **Switching the waiting room during a meeting.** This needs a policy commit
@@ -18220,7 +18327,16 @@ This details §21.14. Commands to the Service are API calls:
 agent has meanwhile joined or left. A client that requested an agent that has
 not yet joined cancels the request without delay.
 
-**Admission**, by any member, on `AgentPending` or for each device listed by
+**Who may admit.** The Add needs capability 0x0000 (add participant). In an
+**open** meeting every member has it. In a **waiting-room** meeting only role 4
+has it: a commit by a plain member is refused by every receiver (and by the
+reference client before sending), so such a member MUST NOT try.
+
+**Device IDs.** `DeviceId`, `DeviceIds`, `agent_device_id` and `AgentDeviceId`
+hold only the **last segment** of the device URI, not the whole URI. Clients
+compare it with the last segment of each member's subject.
+
+**Admission**, by any permitted member, on `AgentPending` or for each device listed by
 `GET v1/agent/keypackages`:
 
 1. Stop if the device is already in the group. Wait the rank delay
@@ -18236,11 +18352,23 @@ not yet joined cancels the request without delay.
 5. Upload the state and apply the commit; then send `POST v1/agent/bundle`
    with the PSK ID, `EncryptedPsk`, the TLS Welcome and the tagged tree.
 
-**Removal.** On `AgentLeft`, after the same delay and epoch check, a member
-commits the removal of the agent's leaf with the Agent PSK, so that the agent
-cannot read later epochs.
+**Removal.** The agent's leaf is removed with the Agent PSK, so that the agent
+cannot read later epochs. This needs capability 0x0001 and the role change
+5 → 0, that is, role 4, or role 3 under a *host absent* template. On
+`AgentLeft` a member with that right waits the same delay, checks the epoch
+and commits the removal; others do nothing. The current reference applications
+do not react to `AgentLeft` with a commit: the leaf goes when a member with
+role 4 removes departed members (§21.19.11). With no such member present under
+the other templates, the leaf **stays**, and commits keep using the Agent PSK.
 
 #### 21.19.15 Application Messages
+
+**Trailing octet.** The reference client appends one octet `0x00` after the MLS
+message of an **application** message. It is an artefact of its internal format,
+not part of RFC 9420 or of `authenticated_data`. Receivers MUST ignore it if it
+is there. Senders SHOULD NOT write it; the reference reader accepts messages
+without it. Commits, proposals, Welcomes and GroupInfo messages never have it on
+the wire, and it MUST NOT be added to them.
 
 The plaintext of every application message is
 `media_type ‖ opaque content<V>`, with `media_type` encoded as in component
@@ -18278,8 +18406,17 @@ Participant UUID claim of the sending leaf.
 
 Other combinations are ignored. The reference client derives the salt as the
 first 16 octets of SHA-256(sender URI ‖ room URI ‖ time in ms as big-endian
-`uint64` ‖ kind octet (0, 1, 2) ‖ fields of the event); random octets are
-equally valid.
+`uint64` ‖ kind octet ‖ fields); random octets are equally valid. The fields
+are concatenated without separators, identifiers as their 32 raw octets:
+
+| Kind | Fields, in order |
+|---|---|
+| 0 message | text; for a reply also the identifier of the message replied to; then the thread root, only if one was given |
+| 1 reaction | target; emoji |
+| 2 removed reaction | target; reaction being removed |
+
+For a reply without a thread root, `topic` is set to the message replied to,
+but the salt covers that identifier only **once**.
 
 **Event identifier** (32 octets): `0x01` ‖ the first 31 octets of
 
@@ -18317,7 +18454,9 @@ message content, and SHOULD let the user turn it off.
 The following are not specified, because no authoritative definition was
 available when this section was written:
 
-* the encoding of a chat **attachment** (§21.12) in the chat content;
+* the encoding of a chat **attachment** (§21.12) in the chat content. Known is
+  only that it carries the link URL and its expiry in Unix seconds, and that
+  text MAY be empty beside it;
 * the set of allowed `emojiReaction` values (§21.11.1);
 * when a client switches a generation 2 policy between *host present* and
   *host absent*, and from which protocol version the Service refuses
@@ -18394,10 +18533,32 @@ The participant list (§21.3.3) covers all rooms: `InBreakout` (boolean) and
    ordinarily.
 2. Leave the current media room and group, clear in-room chat and reactions,
    then connect with the new token, repeating the group join (§21.9 steps
-   7–9).
+   7–9) for the room as described below.
 3. If a breakout token is refused (2011, 2026, or 2000), a client that is
    still connected stays where it is. If joining the breakout room fails after
    the client left, it returns to the main room.
+
+**One group per room.** Each breakout room has a group of its own, separate from
+that of the main room. In all of §21.19 the **room name** takes the place of the
+link name:
+
+| Value | In a breakout room |
+|---|---|
+| `MeetLinkName` in `POST v1/session` | Room name, with the breakout media access token |
+| Meeting claim (−67550) of the credential | Room name |
+| Room ID in frames, `LeaveRoom` | Room name |
+| Group ID | `<room name>_<random UUIDv4>` |
+| Meeting PSK | §21.19.4 with the **same password** *P*, but the salt and the PSK ID from the room name |
+| Agent PSK and its ID | Derived from that PSK; `agent-psk-id.` ‖ room name |
+| Room URI in chat event identifiers (§21.19.15) | Ends in the room name |
+
+The credential, signature key and group are new on every change of room. A new
+breakout group always uses the **open** policy, also when the meeting has a
+waiting room. The API paths of §21.4 and §21.20.2, *K*ₘ, display names, labels
+and announcements keep the link name. (That the Meeting claim holds the room
+name follows from the reference client, which finds its group by that claim; it
+has not been observed on the wire.) How captions work inside a breakout room is
+not known; clients SHOULD NOT request them there.
 
 A participant follows `MyRoomName`, but MAY return to the main room when
 `AllowReturnToMain` is true. A host or administrator MAY visit any room.
@@ -19027,7 +19188,24 @@ deleted elsewhere.
 
 **Change log.** `/lumo/v1/events/latest` and `/lumo/v1/events/{eventID}`
 follow the conventions of §15.3. The change-notification channel uses loop
-type `lumo` (§17.3.4). The contents of a page are not specified (§22.16).
+type `lumo` (§17.3.4). `latest` returns `{"EventID"}`. A page is
+
+`{"EventID": S, "More": bool, "Refresh": bool, "LumoSpaces"?, "LumoConversations"?, "LumoMessages"?, "LumoAssets"?, "LumoUserSettings"?, "LumoSkills"?}`
+
+where each collection is `null`, absent, or `[{"ID", "Action"}]` with the
+**remote** ID and `Action` 0 deleted, 1 created, 2 updated. Pages carry no
+content; the client reads the objects:
+
+| Change | Client action |
+|---|---|
+| `Refresh` = true | Repeat the initial pull and reconcile the skills. |
+| Space or conversation, known, created or updated | Read that object. |
+| Space or conversation, unknown | Repeat the initial pull. |
+| Space or conversation, deleted | Delete it locally only. |
+| More than 6 changes in one of these collections | Repeat the initial pull instead (reference threshold). |
+| `LumoUserSettings` | Read the settings again; if only deletions are listed, reset them. |
+| `LumoSkills` | Reconcile all skills. |
+| `LumoMessages`, `LumoAssets` | Not used by the reference client. A client MAY read the object. |
 
 ### 22.11 Dictation
 
@@ -19223,12 +19401,10 @@ retries of 429 (§4.5) SHOULD be disabled for interactive generations.
 
 ### 22.16 Known Gaps
 
-Not specified, because no authoritative definition was available: the
-collections of the assistant change log (§22.10); the response of
+Not specified, because no authoritative definition was available: the response of
 `/invitation/remaining`; the wire format of the developer translation API
 (§23.8); and the server's retention time for buffered job output. An
-implementation MUST NOT guess them; it can synchronise by repeating §22.10's
-initial pull.
+implementation MUST NOT guess them.
 
 ---
 
@@ -19872,6 +20048,12 @@ and failures reported by the model are not retried.
 91. **API keys** of the assistant (§22.13) are bearer secrets that spend
     credits. Clients MUST show them once, MUST NOT log or store them, and
     SHOULD offer expiry and revocation.
+92. **The waiting room is only partly enforced by the group.** A listed user, and
+    any guest while the shared guest entry exists, can enter without a host as
+    far as the group is concerned (§21.19.11). Hosts MUST remove the list entry
+    together with the leaf where possible. Clients SHOULD show every new member
+    to the host, and SHOULD offer to lock the meeting (§21.13) for a lasting
+    exclusion.
 
 ---
 
@@ -22286,6 +22468,10 @@ Sender URI `mimi://example.com/d/alice/dev1`, room URI
 | Its event identifier | `017e9f42b950aa2ebdbf568694d9992562b34d2eb5cc11df59a318b1795c5c7b` |
 | Removal of the reaction, content | `87503c0473576ac003f4ec4af6a9d65f90c05820017e9f42b950aa2ebdbf568694d9992562b34d2eb5cc11df59a318b1795c5c7b40f65820013ba42786b7addce72b245b69afe15fdedb7a31eaff42aa1f7bd1652afb1154a103a2011a693ff84022187b83026000` |
 | Its event identifier | `015554e44187a5ffe13753e22a778b743f03942fd6bc5c38860c6f2a0bd3e9c7` |
+| Reply `Hi` to the message, no thread root given, content | `8750231c7cdd2112836d1caa2820c3542ac9f65820013ba42786b7addce72b245b69afe15fdedb7a31eaff42aa1f7bd1652afb1154f65820013ba42786b7addce72b245b69afe15fdedb7a31eaff42aa1f7bd1652afb1154a103a2011a693ff84022187b850160016d746578742f6d61726b646f776e424869` |
+| Its event identifier | `01c85691f9cab90ac8549030c328f66c5ab12c2b11d892e865f6db9ad2d2558a` |
+| Reply `Yes` to that reply, with the first message as thread root, content | `875081c2188742db8bdee75b32ef35df95fcf65820013ba42786b7addce72b245b69afe15fdedb7a31eaff42aa1f7bd1652afb1154f6582001c85691f9cab90ac8549030c328f66c5ab12c2b11d892e865f6db9ad2d2558aa103a2011a693ff84022187b850160016d746578742f6d61726b646f776e43596573` |
+| Its event identifier | `0194ba18c929347af580962467820af6f9c31d6a95883167e84af3c9924690e9` |
 
 ### E.38 Assistant Keys and Content (§22.4, §22.9)
 
@@ -22304,6 +22490,253 @@ Space key, skill key, search-index key and request key = octets 0x00 … 0x1f;
 | Request ID | `44444444-4444-4444-8444-444444444444` |
 | Request text `Hello` | `AAECAwQFBgcICQoLD2e6d6rJvojrRgzRPsoqLrMH1uZw` |
 | Response text `Hi` | `AAECAwQFBgcICQoLD2sWQO/xPhKmlUYLnh8iV/Iq` |
+
+### E.39 Member Credential (§21.19.3)
+
+Made with the reference implementation. No claim is redacted, so header 17 is
+an empty array. The provider number is the one reserved for examples.
+
+| Item | Value (hex) |
+|---|---|
+| Issuer public key | `2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12` |
+| Issuer key set, as from `.well-known/cks` | `81a4010103272158202152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db122006` |
+| Holder private seed (Ed25519) | `40aedd66125612f5d82c2f3fb7ea7aa4285a4a2ce430265abf2cf94374f6897d` |
+| Holder public key | `f0b3b13396fa99c7ed9d9f170a13720631353ae0354776f3f5c3286068da0f15` |
+| SD-CWT, 323 octets | `d284582ca4012704581f68747470733a2f2f6973737565722e6578616d706c652e636f6d2f6b65797310190125181b2fbf1180ff58cbac01781a68747470733a2f2f6973737565722e6578616d706c652e636f6d02782b6d696d693a2f2f6578616d706c652e636f6d2f642f616c696365406578616d706c652e636f6d2f64657631041af4865700061a693ff84008a101a401010327215820f0b3b13396fa99c7ed9d9f170a13720631353ae0354776f3f5c3286068da0f1520063a000103ec003a000103ed197ed93a000107dd6a4142334445354748394b3a000107de50a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a13a000107dff43a000107e0f53a000107e1015840e61a14c827192368ad11fedca6fee23b0e8eb83439777b587896cce1abb2f84002c66697d1726ad3af0864a6c9e4c65713854a04563fce269d7c5da4c0abb40c` |
+| Presentation with an empty audience, 423 octets | `d28459014ea30127101901260d590143d284582ca4012704581f68747470733a2f2f6973737565722e6578616d706c652e636f6d2f6b65797310190125181b2fbf1180ff58cbac01781a68747470733a2f2f6973737565722e6578616d706c652e636f6d02782b6d696d693a2f2f6578616d706c652e636f6d2f642f616c696365406578616d706c652e636f6d2f64657631041af4865700061a693ff84008a101a401010327215820f0b3b13396fa99c7ed9d9f170a13720631353ae0354776f3f5c3286068da0f1520063a000103ec003a000103ed197ed93a000107dd6a4142334445354748394b3a000107de50a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a13a000107dff43a000107e0f53a000107e1015840e61a14c827192368ad11fedca6fee23b0e8eb83439777b587896cce1abb2f84002c66697d1726ad3af0864a6c9e4c65713854a04563fce269d7c5da4c0abb40ca050bf0360041af48656ff061a693ff840ff584067de7429f3584f9e31385f10eeec105c4266f88bccdae86f92ba90fa4146ce5cd620b19b87c96ea14b53e4a55ed98e8221ecd1658b9ff64a9282c0fe27a6590e` |
+
+Claims: subject `mimi://example.com/d/alice@example.com/dev1`, issued at
+1765800000, expiry 4102444800, account role 0, provider 32473, meeting
+`AB3DE5GH9K`, participant UUID 16 × 0xa1, not the Service, host, client type 1.
+The presentation expires 1 s before the token, a test setting; clients use 5 s.
+
+### E.40 Group Creation, External Add and Welcome (§21.19)
+
+Made with the reference implementation, starting from the member of E.39 and
+the Meeting PSK of E.34. Values in code blocks are B64, in the form sent on the
+wire (RFC 9420 encoding, nothing appended). All tokens are valid until 2100.
+
+1. The host creates the group `mimi://example.com/g/AB3DE5GH9K_00000000-0000-4000-8000-000000000001`
+   (open policy, generation 1; room URI
+   `mimi://example.com/r/mgBcvXkDsMFzPsD5fa4Mdg`) and commits once with the
+   Meeting PSK → epoch 1.
+2. A guest `mimi://example.com/d/bob@example.com/dev1` (UUID 16 × 0xb2, client
+   type 2) sends an external Add for epoch 1.
+3. The host commits the Add by reference, with the participant-list update
+   (guest, role 3) and the Meeting PSK by value → epoch 2. The guest joins with
+   the Welcome and the tagged tree.
+
+| Item | Value (hex) |
+|---|---|
+| Epoch 1: *G*₁ | `a5d01b75bae938243e02554b262728b9e5840d58130252e701acbf085e69df07` |
+| Epoch 1: epoch authenticator | `80fa3db27e37c9ba8bde33b67d7bddce5da7a7b1082e3acad842643b2af37f1c` |
+| Guest: signature private seed | `6aa9d38912ebbd2e4b57b6172f2fe7032c92c02d9d7a8d53d3d31be68d5a4786` |
+| Guest: signature public key | `7e1738cc8df336a3f7400cfcd3a225654edb54954cf76412f6f56739216b7f18` |
+| Guest: key-package init private key (X25519) | `d5288ef409e9d4a3fee09e844d5ff3fc4cda0ca8b7522feae0e6916f3c990b55` |
+| Guest: leaf encryption private key (X25519) | `6828bcc503822fde96721e54c0dbf12614f47cf2c08fadab57a5ca492bd08235` |
+| Epoch 2: *G*₂ | `3ffc548b635c324a6d1de040b1c7824787e2ca9ff25ebdbbbae17c927b740556` |
+| Epoch 2: epoch authenticator | `33f441f1b3ad22d62c923f564415ad8a4e750ab88f57fade7fd9fbefaf17fa6c` |
+
+The group state `Data` of epoch 1 is the tagged tree followed by the GroupInfo
+message.
+
+Epoch 1, tagged tree (811 octets):
+
+```
+AUMoAQEg89289eqzsxuAOruisNx3MYNl9VwpvW6XQudVtRTHb0wg8LOxM5b6mcftnZ8XChNyBjE1
+OuA1R3bz9cMoYGjaDxUABUHU0oRZAU6jAScQGQEmDVkBQ9KEWCykAScEWB9odHRwczovL2lzc3Vl
+ci5leGFtcGxlLmNvbS9rZXlzEBkBJRgbL78RgP9Yy6wBeBpodHRwczovL2lzc3Vlci5leGFtcGxl
+LmNvbQJ4K21pbWk6Ly9leGFtcGxlLmNvbS9kL2FsaWNlQGV4YW1wbGUuY29tL2RldjEEGvSGVwAG
+Gmk/+EAIoQGkAQEDJyFYIPCzsTOW+pnH7Z2fFwoTcgYxNTrgNUd28/XDKGBo2g8VIAY6AAED7AA6
+AAED7Rl+2ToAAQfdakFCM0RFNUdIOUs6AAEH3lChoaGhoaGhoaGhoaGhoaGhOgABB9/0OgABB+D1
+OgABB+EBWEDmGhTIJxkjaK0R/tym/uI7Do64NDl3e1h4lszhq7L4QALGZpfRcmrTrwhkpsnkxlcT
+hUoEVj/OJp18XaTAq7QMoFg8vwN4K21pbWk6Ly9leGFtcGxlLmNvbS9yL21nQmN2WGtEc01GelBz
+RDVmYTRNZGcEGvSGVv8GGmsrXlv/WEDUe+Wu72pMKmyWhU6EWb/3mi4yYz/wfKZVTPLwwmVhMHTB
+DW4VUkQCYFz9QowfvSKm3jDmV2MGjazrMMdmeqkAAgABAgABBgAGAAcACAQACAAJAgAFAwBAsQAG
+QKlApwABDw4AAQACAAMAIwAlACIAJgACAQAAA0CNQIsKdGV4dC9wbGFpbg4HY2hhcnNldAVVVEYt
+OAp0ZXh0L3BsYWluABhhcHBsaWNhdGlvbi9taW1pLWNvbnRlbnQACWltYWdlL3BuZwAKaW1hZ2Uv
+anBlZwAJdmlkZW8vbXA0ACdhcHBsaWNhdGlvbi92bmQucHJvdG9uLW1lZXQtb2xkLW1lc3NhZ2UA
+AAcBAEBAVZnRnfIn4CPdWd9rN0C9aDxQmNsXEX+SmWLfugA/6i7OkbrRLpbV+aTu8Y7ppmBZl8Zi
+hTirxKHl1pRoLqx+Dg==
+```
+
+Epoch 1, GroupInfo message (2190 octets):
+
+```
+AAEABAABAAFARG1pbWk6Ly9leGFtcGxlLmNvbS9nL0FCM0RFNUdIOUtfMDAwMDAwMDAtMDAwMC00
+MDAwLTgwMDAtMDAwMDAwMDAwMDAxAAAAAAAAAAEgX0VHoeubR1EztysIFL6FkNTukduJI6VTeR5j
+i7MrHHog0AdVihfcrVVOH4iO7haCUbgFHltBZz58EdVCoGnTyQ1HaAAGR0pHSAABDw4AAQACAAMA
+IwAlACIAJgACAQAAAzIxCnRleHQvcGxhaW4OB2NoYXJzZXQFVVRGLTgJaW1hZ2UvcG5nAAppbWFn
+ZS9qcGVnAAAiLCsmbWltaTovL2V4YW1wbGUuY29tL3UvYWxpY2VAZXhhbXBsZS5jb20AAAAEACMx
+K21pbWk6Ly9leGFtcGxlLmNvbS9yL21nQmN2WGtEc01GelBzRDVmYTRNZGcAAAAAAAAlQu5C7AAA
+AAAHbm8gcm9sZQdubyByb2xlDAAGABAABAYFAAkADQAAAAAAAAAAAAEAAAAACQAAAAAEAAAAAwAA
+AAEGYmFubmVkBmJhbm5lZAAAAAAAAAAAAAABAAAAAAAAAAADBm1lbWJlcgZtZW1iZXJAeAACA4AD
+gQOCA4MGAwYBBgUGBAEAARABEQAFAA8ABgUEAAAAAwAGAQABEQEBAQIBBAEFAQYBBwEJAQ0BDgIA
+AgICAQIDAgQCBQIGAgcCCAIJAgoCCwQBBAIEAwQEBAUEBgQHAQoGAgAQBgUGBAUEAAkABQEDAQwE
+AAAAAAAAAAAAAAAWAAAAAwQAAAAAAAAAAAgAAAADAAAABQAAAAQKcm9vbSBhZG1pbgpyb29tIGFk
+bWluQJwABgYFAAEACgALAAwAAAACA4ADgQOCA4MGAwYBBgUGBAEAARABEQAFAA8ABgUEAAAAAwAG
+AQABEQEBAQIBBAEFAQYBBwEJAQ0BDgIAAgICAQIDAgQCBQIGAgcCCAIJAgoCCwQBBAIEAwQEBAUE
+BgQHAQoGAgAQBgUGBAUEAAkABQEDAQwEAAMAAwEDAgMDAwQFAQAPBQQBCwAOBQMAAAABAAAAAAAA
+QFUAAAAAEAAAAAEAAAADAAAABAAAAAUAAAABDAAAAAAAAAADAAAABAAAAAMMAAAAAAAAAAEAAAAE
+AAAABAwAAAAAAAAAAQAAAAMAAAAFCAAAAAAAAAABAAAABQVhZ2VudAVhZ2VudA4ABQAGBAEEAwEA
+AQEGAwAAAAAAAAAAAAAJAAAABQQAAAAAAAAA8A9wb2xpY3kgZW5mb3JjZXIPcG9saWN5IGVuZm9y
+Y2VyGgAKAAsADAUBBQMFBAUFBgAGAQYEAAEADwUCAAAAAQEAAAABAAAAAAEAAAAAQEUAAAAABAAA
+AAEAAAABBAAAAAAAAAADCAAAAAAAAAABAAAABAwAAAAAAAAAAQAAAAMAAADwEAAAAAAAAAABAAAA
+AwAAAAQAJkOkQ6INAAUIgYIAOgABA+wBAwAAAPAPcG9saWN5IGVuZm9yY2VyD3BvbGljeSBlbmZv
+cmNlchoACgALAAwFAQUDBQQFBQYABgEGBAABAA8FAgAAAAEBAAAAAQAAAAABAAAAAEBFAAAAAAQA
+AAABAAAAAQQAAAAAAAAAAwgAAAAAAAAAAQAAAAQMAAAAAAAAAAEAAAADAAAA8BAAAAAAAAAAAQAA
+AAMAAAAEDQAFCIGCADoAAQfgAfUAAAAECnJvb20gYWRtaW4Kcm9vbSBhZG1pbkCcAAYGBQABAAoA
+CwAMAAAAAgOAA4EDggODBgMGAQYFBgQBAAEQAREABQAPAAYFBAAAAAMABgEAAREBAQECAQQBBQEG
+AQcBCQENAQ4CAAICAgECAwIEAgUCBgIHAggCCQIKAgsEAQQCBAMEBAQFBAYEBwEKBgIAEAYFBgQF
+BAAJAAUBAwEMBAADAAMBAwIDAwMEBQEADwUEAQsADgUDAAAAAQAAAAAAAEBVAAAAABAAAAABAAAA
+AwAAAAQAAAAFAAAAAQwAAAAAAAAAAwAAAAQAAAADDAAAAAAAAAABAAAABAAAAAQMAAAAAAAAAAEA
+AAADAAAABQgAAAAAAAAAAQ0ABQiBggA6AAED7AECAAAABApyb29tIGFkbWluCnJvb20gYWRtaW5A
+nAAGBgUAAQAKAAsADAAAAAIDgAOBA4IDgwYDBgEGBQYEAQABEAERAAUADwAGBQQAAAADAAYBAAER
+AQEBAgEEAQUBBgEHAQkBDQEOAgACAgIBAgMCBAIFAgYCBwIIAgkCCgILBAEEAgQDBAQEBQQGBAcB
+CgYCABAGBQYEBQQACQAFAQMBDAQAAwADAQMCAwMDBAUBAA8FBAELAA4FAwAAAAEAAAAAAABAVQAA
+AAAQAAAAAQAAAAMAAAAEAAAABQAAAAEMAAAAAAAAAAMAAAAEAAAAAwwAAAAAAAAAAQAAAAQAAAAE
+DAAAAAAAAAABAAAAAwAAAAUIAAAAAAAAAAEAAAAAAwZtZW1iZXIGbWVtYmVyQHgAAgOAA4EDggOD
+BgMGAQYFBgQBAAEQAREABQAPAAYFBAAAAAMABgEAAREBAQECAQQBBQEGAQcBCQENAQ4CAAICAgEC
+AwIEAgUCBgIHAggCCQIKAgsEAQQCBAMEBAQFBAYEBwEKBgIAEAYFBgQFBAAJAAUBAwEMBAAAAAAA
+AAAAAAAAFgAAAAMEAAAAAAAAAAAIAAAAAwAAAAUAAw8GAAYABwAIBAAIAAkCAAUACAEAAAUBACQA
+BCEgvSg1G66pAsWMsyjhMw8a7xrmIQlvGgv8lNf+nC5LQCcgfK7a+5gkKl5M5YwPIUH062Wuesn2
+p1XKJ1VxcP7rqykAAAAAQECfm3iB7L4IARYRZkluL2OZj6KTGOqlTeWatlOV6zVtuVCWJ9s1Xhxo
+EolGuoDfWHquplqJplRNFaEy4mpHEy8L
+```
+
+External Add proposal (1031 octets):
+
+```
+AAEAAUBEbWltaTovL2V4YW1wbGUuY29tL2cvQUIzREU1R0g5S18wMDAwMDAwMC0wMDAwLTQwMDAt
+ODAwMC0wMDAwMDAwMDAwMDEAAAAAAAAAAQMAAgABAAEAASCHdKgz4hupZPodA+oMPdYweosHUFj1
+8Bynjo2T5TyRAyDNS4CcO27N2TYXtC9dDAO8IjylOoHWKwKHCvh/u+k2PyB+FzjMjfM2o/dADPzT
+oiVlTttUlUz3ZBL29Wc5IWt/GAAFQaXShFkBTKMBJxAZASYNWQFB0oRYLKQBJwRYH2h0dHBzOi8v
+aXNzdWVyLmV4YW1wbGUuY29tL2tleXMQGQElGBsvvxGA/1jJrAF4Gmh0dHBzOi8vaXNzdWVyLmV4
+YW1wbGUuY29tAngpbWltaTovL2V4YW1wbGUuY29tL2QvYm9iQGV4YW1wbGUuY29tL2RldjEEGvSG
+VwAGGmk/+EAIoQGkAQEDJyFYIH4XOMyN8zaj90AM/NOiJWVO21SVTPdkEvb1Zzkha38YIAY6AAED
+7AA6AAED7Rl+2ToAAQfdakFCM0RFNUdIOUs6AAEH3lCysrKysrKysrKysrKysrKyOgABB9/0OgAB
+B+D0OgABB+ECWEAhjJb2Bw7Fjey8ZMwJcjV0VZxdyke1jfbu8kTqhXV8ehOfHIWTAHKM7giQDESI
+2rrM5cJpqKL39vhT3OsrY/YJoFC/A2AEGvSGVv8GGmsrXlv/WEClnFyb89Y5AhAtrfmt0qBbZqjO
+YYHolbiJuYf/+QOfslFJuYvqwzI5ELJ9lEYFZl+a9Orxdlhh4vhBTxwnjroCAgABAgABBgAGAAcA
+CAQACAAJAgAFAQAAAABrK15bAAAAAPSGVwBAsQAGQKlApwABDw4AAQACAAMAIwAlACIAJgACAQAA
+A0CNQIsKdGV4dC9wbGFpbg4HY2hhcnNldAVVVEYtOAp0ZXh0L3BsYWluABhhcHBsaWNhdGlvbi9t
+aW1pLWNvbnRlbnQACWltYWdlL3BuZwAKaW1hZ2UvanBlZwAJdmlkZW8vbXA0ACdhcHBsaWNhdGlv
+bi92bmQucHJvdG9uLW1lZXQtb2xkLW1lc3NhZ2UAAAcBAEBAtzIYP4GFmepFt6MeDsnobvrTG4mz
++SHb6HdyJLxMw0IviijbV17pWa3on+vefT3hOivCle7ELWVwiWp62fpsCgBAQL1/nkNuUm/m5Ly1
+kG+qX7c0ts4+4IBB6ifKoxhxfBvmDQtf0HIZQrhDULiLy+a3Y0YFHSfpU8lAr7RDdoEIRA5AQMDI
+kBnjgD18NRYvAtwXYOIOKsdtC2gWk2ps90A6IZL3O3nTREqdvfO2LYti4zE+hma8goGYJBmukAcg
+cmrFpAY=
+```
+
+Commit leading to epoch 2 (1230 octets):
+
+```
+AAEAAUBEbWltaTovL2V4YW1wbGUuY29tL2cvQUIzREU1R0g5S18wMDAwMDAwMC0wMDAwLTQwMDAt
+ODAwMC0wMDAwMDAwMDAwMDEAAAAAAAAAAQEAAAAAAANAhQIgsUJ86BGAvlA/8O5ioqQRtNK7GbmZ
+1OnYDxNzzpK+eWABAAQBCkFCM0RFNUdIOUsgcSbBEpvRgVo9D679Js+6PN9ieBytzHRCflWDL3fl
+2woBAAgAIgEsAAApJG1pbWk6Ly9leGFtcGxlLmNvbS91L2JvYkBleGFtcGxlLmNvbQAAAAMBICmh
+WLwpGKM566GbK3xXr0srf3npjVMWqhvgeOowy/QhIPCzsTOW+pnH7Z2fFwoTcgYxNTrgNUd28/XD
+KGBo2g8VAAVB1NKEWQFOowEnEBkBJg1ZAUPShFgspAEnBFgfaHR0cHM6Ly9pc3N1ZXIuZXhhbXBs
+ZS5jb20va2V5cxAZASUYGy+/EYD/WMusAXgaaHR0cHM6Ly9pc3N1ZXIuZXhhbXBsZS5jb20CeCtt
+aW1pOi8vZXhhbXBsZS5jb20vZC9hbGljZUBleGFtcGxlLmNvbS9kZXYxBBr0hlcABhppP/hACKEB
+pAEBAychWCDws7EzlvqZx+2dnxcKE3IGMTU64DVHdvP1wyhgaNoPFSAGOgABA+wAOgABA+0Zftk6
+AAEH3WpBQjNERTVHSDlLOgABB95QoaGhoaGhoaGhoaGhoaGhoToAAQff9DoAAQfg9ToAAQfhAVhA
+5hoUyCcZI2itEf7cpv7iOw6OuDQ5d3tYeJbM4auy+EACxmaX0XJq068IZKbJ5MZXE4VKBFY/ziad
+fF2kwKu0DKBYPL8DeCttaW1pOi8vZXhhbXBsZS5jb20vci9tZ0JjdlhrRHNNRnpQc0Q1ZmE0TWRn
+BBr0hlb/BhprK15b/1hA1Hvlru9qTCpsloVOhFm/95ouMmM/8HymVUzy8MJlYTB0wQ1uFVJEAmBc
+/UKMH70ipt4w5ldjBo2s6zDHZnqpAAIAAQIAAQYABgAHAAgEAAgACQIABQMgEa15HYRTn8Rq0A7G
+gUdXG/T7GKwowKfM8+7iGQAHy31AsQAGQKlApwABDw4AAQACAAMAIwAlACIAJgACAQAAA0CNQIsK
+dGV4dC9wbGFpbg4HY2hhcnNldAVVVEYtOAp0ZXh0L3BsYWluABhhcHBsaWNhdGlvbi9taW1pLWNv
+bnRlbnQACWltYWdlL3BuZwAKaW1hZ2UvanBlZwAJdmlkZW8vbXA0ACdhcHBsaWNhdGlvbi92bmQu
+cHJvdG9uLW1lZXQtb2xkLW1lc3NhZ2UAAAcBAEBA9+V5tsTaAy58ozNMND278ZtrlD6YPuD6r/Yd
+SbYGsqQRJ52CF4hoIEd/wFwurGPLtr+SxUNRT/TbkuWa9mK4DSIgzTCAFcs2hJ7uCRhweLZUU1Pu
+IMPuBkBRIr8xdZj1vzIAQEApjPrEZv6+xP6+ydwrwMfgYHtDwhUd5eI0r6xJp36PpXwIpcz/fqq3
++T9NPBVbikDittfPd1PxFNrTCEtWpvUJICq2tC3Ym//QAEUVdDlm28YMl38JhMW4apDWaP58Ckk3
+IJmn9ZhydhbXWgJZgaD5jmxzc9oOii3PtZdtRS9gWanW
+```
+
+Welcome message (2416 octets):
+
+```
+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
+Fj6wd5kLprGXtbDF3z1kYgqqzKLGcQ==
+```
+
+Epoch 2, tagged tree (1656 octets):
+
+```
+AUZ1AQEgKaFYvCkYoznroZsrfFevSyt/eemNUxaqG+B46jDL9CEg8LOxM5b6mcftnZ8XChNyBjE1
+OuA1R3bz9cMoYGjaDxUABUHU0oRZAU6jAScQGQEmDVkBQ9KEWCykAScEWB9odHRwczovL2lzc3Vl
+ci5leGFtcGxlLmNvbS9rZXlzEBkBJRgbL78RgP9Yy6wBeBpodHRwczovL2lzc3Vlci5leGFtcGxl
+LmNvbQJ4K21pbWk6Ly9leGFtcGxlLmNvbS9kL2FsaWNlQGV4YW1wbGUuY29tL2RldjEEGvSGVwAG
+Gmk/+EAIoQGkAQEDJyFYIPCzsTOW+pnH7Z2fFwoTcgYxNTrgNUd28/XDKGBo2g8VIAY6AAED7AA6
+AAED7Rl+2ToAAQfdakFCM0RFNUdIOUs6AAEH3lChoaGhoaGhoaGhoaGhoaGhOgABB9/0OgABB+D1
+OgABB+EBWEDmGhTIJxkjaK0R/tym/uI7Do64NDl3e1h4lszhq7L4QALGZpfRcmrTrwhkpsnkxlcT
+hUoEVj/OJp18XaTAq7QMoFg8vwN4K21pbWk6Ly9leGFtcGxlLmNvbS9yL21nQmN2WGtEc01GelBz
+RDVmYTRNZGcEGvSGVv8GGmsrXlv/WEDUe+Wu72pMKmyWhU6EWb/3mi4yYz/wfKZVTPLwwmVhMHTB
+DW4VUkQCYFz9QowfvSKm3jDmV2MGjazrMMdmeqkAAgABAgABBgAGAAcACAQACAAJAgAFAyARrXkd
+hFOfxGrQDsaBR1cb9PsYrCjAp8zz7uIZAAfLfUCxAAZAqUCnAAEPDgABAAIAAwAjACUAIgAmAAIB
+AAADQI1Aiwp0ZXh0L3BsYWluDgdjaGFyc2V0BVVURi04CnRleHQvcGxhaW4AGGFwcGxpY2F0aW9u
+L21pbWktY29udGVudAAJaW1hZ2UvcG5nAAppbWFnZS9qcGVnAAl2aWRlby9tcDQAJ2FwcGxpY2F0
+aW9uL3ZuZC5wcm90b24tbWVldC1vbGQtbWVzc2FnZQAABwEAQED35Xm2xNoDLnyjM0w0Pbvxm2uU
+Ppg+4Pqv9h1JtgaypBEnnYIXiGggR3/AXC6sY8u2v5LFQ1FP9NuS5Zr2YrgNAQIgzTCAFcs2hJ7u
+CRhweLZUU1PuIMPuBkBRIr8xdZj1vzIAAAEBIM1LgJw7bs3ZNhe0L10MA7wiPKU6gdYrAocK+H+7
+6TY/IH4XOMyN8zaj90AM/NOiJWVO21SVTPdkEvb1Zzkha38YAAVBpdKEWQFMowEnEBkBJg1ZAUHS
+hFgspAEnBFgfaHR0cHM6Ly9pc3N1ZXIuZXhhbXBsZS5jb20va2V5cxAZASUYGy+/EYD/WMmsAXga
+aHR0cHM6Ly9pc3N1ZXIuZXhhbXBsZS5jb20CeCltaW1pOi8vZXhhbXBsZS5jb20vZC9ib2JAZXhh
+bXBsZS5jb20vZGV2MQQa9IZXAAYaaT/4QAihAaQBAQMnIVggfhc4zI3zNqP3QAz806IlZU7bVJVM
+92QS9vVnOSFrfxggBjoAAQPsADoAAQPtGX7ZOgABB91qQUIzREU1R0g5SzoAAQfeULKysrKysrKy
+srKysrKysrI6AAEH3/Q6AAEH4PQ6AAEH4QJYQCGMlvYHDsWN7LxkzAlyNXRVnF3KR7WN9u7yROqF
+dXx6E58chZMAcozuCJAMRIjauszlwmmoovf2+FPc6ytj9gmgUL8DYAQa9IZW/wYaayteW/9YQKWc
+XJvz1jkCEC2t+a3SoFtmqM5hgeiVuIm5h//5A5+yUUm5i+rDMjkQsn2URgVmX5r06vF2WGHi+EFP
+HCeOugICAAECAAEGAAYABwAIBAAIAAkCAAUBAAAAAGsrXlsAAAAA9IZXAECxAAZAqUCnAAEPDgAB
+AAIAAwAjACUAIgAmAAIBAAADQI1Aiwp0ZXh0L3BsYWluDgdjaGFyc2V0BVVURi04CnRleHQvcGxh
+aW4AGGFwcGxpY2F0aW9uL21pbWktY29udGVudAAJaW1hZ2UvcG5nAAppbWFnZS9qcGVnAAl2aWRl
+by9tcDQAJ2FwcGxpY2F0aW9uL3ZuZC5wcm90b24tbWVldC1vbGQtbWVzc2FnZQAABwEAQEC3Mhg/
+gYWZ6kW3ox4Oyehu+tMbibP5Idvod3IkvEzDQi+KKNtXXulZreif6959PeE6K8KV7sQtZXCJanrZ
++mwK
+```
 
 ---
 

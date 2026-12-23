@@ -410,8 +410,8 @@ pub struct MeetConfig {
 /// Deployment constants of the group coordination service (§3.1, §21.19).
 #[derive(Debug, Clone, Default)]
 pub struct CoordinationConfig {
-    /// `MEET_COORDINATION_BASE` — HTTPS base (host and path prefix) of the
-    /// coordination service; the channel uses it over WSS (§21.19.1).
+    /// `MEET_COORDINATION_BASE` — host and path prefix of the coordination
+    /// service, used over HTTPS and WSS (§21.19.1).
     pub base_url: String,
     /// `MEET_AAD_KEY_PACKAGE` — suffix of the associated data of
     /// waiting-room key packages (§21.19.13).
@@ -1047,6 +1047,8 @@ pub mod limits {
         pub const ASSETS_PER_SPACE: usize = 100;
         pub const SPACES: usize = 10_000;
         pub const ASSET_ENCRYPTED_MAX: usize = 50 * 1024 * 1024;
+        /// Changes of one collection above which the pull is repeated.
+        pub const EVENT_PULL_ABOVE: usize = 6;
         pub const CONTEXT_UNKNOWN_TOKENS: u64 = 130_000;
         pub const DICTATION_SAMPLE_RATE: u32 = 16_000;
         pub const DICTATION_COMMIT: Duration = Duration::from_secs(1);

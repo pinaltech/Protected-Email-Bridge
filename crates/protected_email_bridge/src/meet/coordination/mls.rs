@@ -15,16 +15,15 @@ use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
     AppDataDictionary, AppDataDictionaryExtension, AppDataUpdateOperation, AppDataUpdateProposal, Capabilities,
     Ciphersuite, Credential as MlsCredential, CredentialType, CredentialWithKey, Extension, ExtensionType, Extensions,
-    ExternalSendersExtension, GroupContext, GroupId, HpkePublicKey, KeyPackage, KeyPackageIn,
+    ExternalSendersExtension, GroupContext, GroupId, HpkePublicKey, JoinProposal, KeyPackage, KeyPackageBundle, KeyPackageIn,
     LeafNode, LeafNodeLifetimePolicy, LeafNodeParameters, Lifetime, MlsGroup, MlsGroupCreateConfig,
     MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, OpenMlsCrypto, OpenMlsProvider as _, OpenMlsRand,
     MIXED_PLAINTEXT_WIRE_FORMAT_POLICY, PreSharedKeyId, PreSharedKeyProposal, ProcessMessageError, ProcessedMessageContent, Proposal,
     ProposalOrRefType, ProposalType, ProtocolMessage, ProtocolVersion, Psk, QueuedProposal, RatchetTreeIn,
-    RemoveProposal, RequiredCapabilitiesExtension, Sender, SignContent, StagedCommit, StagedWelcome, UnknownExtension,
+    RemoveProposal, RequiredCapabilitiesExtension, Sender, StagedCommit, StagedWelcome, UnknownExtension,
     Welcome,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
-use openmls_traits::signatures::Signer as _;
 use zeroize::Zeroizing;
 
 use super::content::MediaType;
@@ -181,9 +180,8 @@ pub struct StateUpdate {
 pub enum Change {
     /// The queued proposals of others.
     Queued,
-    /// Remove the members with these signature keys, and their users when
-    /// no client of theirs remains. (Not leaves: by the time this is
-    /// committed, one may belong to somebody else.)
+    /// Remove the members with these signature keys. (Not leaves: by the
+    /// time this is committed, one may belong to somebody else.)
     Remove(Vec<[u8; 32]>),
     /// Remove every client of the participant with this UUID.
     RemoveParticipant(String),
@@ -214,8 +212,18 @@ pub enum Receipt {
     Refused(String),
 }
 
+/// The reference implementation ends every MLS message with this octet, which
+/// RFC 9420 does not have (Appendix E.40). It is written, and read if there.
+const MESSAGE_END: u8 = 0;
+
 fn parse_message(data: &[u8]) -> Result<MlsMessageBodyIn> {
-    Ok(MlsMessageIn::tls_deserialize_exact(data).map_err(mls)?.extract())
+    let mut rest = data;
+    let m = MlsMessageIn::tls_deserialize(&mut rest).map_err(mls)?;
+    if rest.is_empty() || rest == [MESSAGE_END] {
+        Ok(m.extract())
+    } else {
+        Err(Error::Invalid("data after an MLS message".into()))
+    }
 }
 
 fn parse_handshake(data: &[u8]) -> Result<ProtocolMessage> {
@@ -226,7 +234,9 @@ fn parse_handshake(data: &[u8]) -> Result<ProtocolMessage> {
 }
 
 fn message_bytes(m: &MlsMessageOut) -> Result<Vec<u8>> {
-    m.tls_serialize_detached().map_err(mls)
+    let mut out = m.tls_serialize_detached().map_err(mls)?;
+    out.push(MESSAGE_END);
+    Ok(out)
 }
 
 fn parse_tree(tree: &TaggedTree) -> Result<RatchetTreeIn> {
@@ -399,21 +409,11 @@ impl Joiner {
 
         let own = &self.credential.claims;
         let mut proposals = Vec::new();
-        // openmls takes the leftmost blank leaf without looking at removals
-        // added here, but receivers count a leaf freed by the same commit.
-        // A stale leaf before that one is left to a commit of its own, as is
-        // all but one: an external commit removes at most one leaf.
-        let free = (0..).find(|i| !leaves.contains_key(i)).unwrap_or(u32::MAX);
-        // (A leaf with the same key it does remove by itself.)
-        let old = |m: &Claims| m.device_uri == own.device_uri && m.holder_key != own.holder_key;
-        let mut stale: Vec<(u32, [u8; 32])> =
-            members.iter().filter(|(_, m)| old(m)).map(|(i, m)| (*i, m.holder_key)).collect();
-        if !members.values().any(|m| m.holder_key == own.holder_key)
-            && let Some(n) = stale.iter().position(|(i, _)| *i > free)
-        {
-            proposals.push(remove_proposal(stale.swap_remove(n).0));
+        // A leaf with this key goes with the commit (openmls sees to it); one
+        // of this device with another key cannot be replaced.
+        if members.values().any(|m| m.device_uri == own.device_uri && m.holder_key != own.holder_key) {
+            return Err(Error::NotAllowed("this device is in the group with another key: obtain a new credential".into()));
         }
-        let stale = stale.into_iter().map(|(_, key)| key).collect();
         if let Some(own_role) = policy.joins_as(own)? {
             let update = ListUpdate::adding(vec![(own.user_uri()?, own_role)]);
             proposals.push(list_proposal(&update));
@@ -449,9 +449,7 @@ impl Joiner {
             proposals: None,
             welcome: None,
         };
-        let mut group = Group::open(self.clone(), group)?;
-        group.stale = stale;
-        Ok((group, update))
+        Ok((Group::open(self.clone(), group)?, update))
     }
 
     fn commit_frame(&self, welcome: Option<Vec<u8>>, commit: Vec<u8>) -> Vec<u8> {
@@ -465,13 +463,16 @@ impl Joiner {
     }
 
     fn new_key_package(&self, now: i64) -> Result<KeyPackage> {
-        Ok(KeyPackage::builder()
+        Ok(self.new_bundle(now)?.into_key_package())
+    }
+
+    fn new_bundle(&self, now: i64) -> Result<KeyPackageBundle> {
+        KeyPackage::builder()
             .key_package_lifetime(self.lifetime(now))
             .leaf_node_capabilities(capabilities())
             .leaf_node_extensions(leaf_extensions(&self.cfg)?)
             .build(SUITE, &self.provider, &self.credential.key, self.credential_with_key("", now))
-            .map_err(mls)?
-            .into_key_package())
+            .map_err(mls)
     }
 
     /// A key package for a join request (§21.19.13); its Welcome is taken
@@ -481,32 +482,17 @@ impl Joiner {
     }
 
     /// An external Add proposal (an MLS message) for `POST v1/join`.
-    ///
-    /// Framed here because openmls writes these without the safe associated
-    /// data that the group requires of every message, and then refuses to
-    /// read them.
     pub fn external_add(&self, group_id: &[u8], epoch: u64, now: i64) -> Result<Vec<u8>> {
         self.check_group_id(group_id)?;
-        const PUBLIC_MESSAGE: u16 = 1;
-        const NEW_MEMBER_PROPOSAL: u8 = 3;
-        const PROPOSAL: u8 = 2;
-        const ADD: u16 = 1;
-        const MLS_10: u16 = 1;
-        let mut w = Writer::default();
-        w.u16(MLS_10).u16(PUBLIC_MESSAGE);
-        w.opaque(group_id).u64(epoch).u8(NEW_MEMBER_PROPOSAL).opaque(&[EMPTY_VECTOR]).u8(PROPOSAL);
-        w.u16(ADD).raw(&self.key_package(now)?);
-        let mut message = w.finish();
-        let content = SignContent::new("FramedContentTBS", message.clone().into());
-        let signature = self
-            .credential
-            .key
-            .sign(&content.tls_serialize_detached().map_err(mls)?)
-            .map_err(|e| mls(format!("{e:?}")))?;
-        let mut w = Writer::default();
-        w.opaque(&signature);
-        message.extend(w.finish());
-        Ok(message)
+        let kp = self.new_key_package(now)?;
+        let id = GroupId::from_slice(group_id);
+        let m = JoinProposal::new::<<OpenMlsRustCrypto as openmls::prelude::OpenMlsProvider>::StorageProvider>(
+            kp,
+            id,
+            epoch.into(),
+            &self.credential.key,
+        );
+        message_bytes(&m.map_err(mls)?)
     }
 
     /// Join with a Welcome for one of this client's key packages.
@@ -600,6 +586,15 @@ struct Pending {
     action: Action,
 }
 
+impl Pending {
+    fn list_update(&self) -> Option<ListUpdate> {
+        match &self.action {
+            Action::Update(component::PARTICIPANTS, data) => ListUpdate::decode(data).ok(),
+            _ => None,
+        }
+    }
+}
+
 /// A commit ready to be applied: the policy after it and the credentials it
 /// brings.
 struct Checked {
@@ -630,8 +625,6 @@ pub struct Group {
     /// Commits of this epoch with a proposal missing.
     parked: Vec<Vec<u8>>,
     pending: Option<Checked>,
-    /// Members that are this device's earlier connections, by key.
-    pub stale: Vec<[u8; 32]>,
 }
 
 impl Group {
@@ -651,7 +644,6 @@ impl Group {
             later: BTreeMap::new(),
             parked: Vec::new(),
             pending: None,
-            stale: Vec::new(),
         };
         g.read_members()?;
         g.policy.check_members(g.members.values())?;
@@ -1020,8 +1012,6 @@ impl Group {
         self.verified.extend(checked.verified);
         self.policy = checked.policy;
         self.read_members()?;
-        let members = &self.members;
-        self.stale.retain(|key| members.values().any(|m| m.holder_key == *key));
         Ok(())
     }
 
@@ -1057,12 +1047,10 @@ impl Group {
                 if leaves.is_empty() {
                     return Ok(None);
                 }
-                let (mut gone, mut here) = (BTreeSet::new(), BTreeSet::new());
-                for (l, m) in &self.members {
-                    if leaves.contains(l) { &mut gone } else { &mut here }.insert(m.user_uri()?);
-                }
-                let update = self.policy.participants.removing(gone.difference(&here).map(String::as_str));
-                inline.extend((!update.is_empty()).then(|| list_proposal(&update)));
+                // Only the clients: the reference client refuses to take a user
+                // off the list while a client of theirs is in the group, which
+                // is judged before the commit. They keep their role for when
+                // they return (§21.19.11).
                 inline.extend(leaves.iter().copied().map(remove_proposal));
             }
             Change::Admit(packages) => {
@@ -1176,16 +1164,19 @@ impl Group {
     /// The queued proposals that can be committed together, with the
     /// participants to list for them.
     ///
-    /// A member's proposals belong together (leaving removes the leaf and the
-    /// participant), so they are taken or dropped per proposer. Differences
-    /// of the participant list are applied one after the other while each was
-    /// made against the same list: a second one may no longer fit. Then only
-    /// the member's removal is kept, which needs no list.
+    /// They are taken or dropped per proposer. Differences of the participant
+    /// list are applied one after the other while each was made against the
+    /// same list, so removals go last, the highest index first; one that would
+    /// still hit somebody else is left out (§21.19.9). Of a proposer whose
+    /// proposals do not fit together only the leaf removals are kept.
     fn select_queued(&mut self, now: i64) -> (Vec<Pending>, ListUpdate) {
         let mut by_proposer: Vec<Vec<Pending>> = Vec::new();
         let own = self.own_leaf();
         let mut removed = BTreeSet::new();
         let mut added_keys = BTreeSet::new();
+        let mut devices: BTreeSet<String> = self.members.values().map(|m| m.device_uri.clone()).collect();
+        let list = self.policy.participants.clone();
+        let present: BTreeSet<String> = self.members.values().filter_map(|m| m.user_uri().ok()).collect();
         for raw in self.queue.clone() {
             let Ok(p) = self.read_proposal(&raw, now) else { continue };
             if let Proposal::Add(add) = p.queued.proposal()
@@ -1196,8 +1187,14 @@ impl Group {
             let keep = match &p.action {
                 Action::Remove(l) => *l != own && self.members.contains_key(l) && removed.insert(*l),
                 Action::Add(c) => {
-                    !self.members.values().any(|m| m.holder_key == c.holder_key) && added_keys.insert(c.holder_key)
+                    !self.members.values().any(|m| m.holder_key == c.holder_key)
+                        && added_keys.insert(c.holder_key)
+                        && devices.insert(c.device_uri.clone())
                 }
+                // Refused by the reference client, see `Change::Remove`.
+                Action::Update(component::PARTICIPANTS, data) => ListUpdate::decode(data).is_ok_and(|u| {
+                    u.removed.iter().all(|i| list.0.get(*i as usize).is_some_and(|(u, _)| !present.contains(u)))
+                }),
                 _ => true,
             };
             if !keep {
@@ -1209,6 +1206,14 @@ impl Group {
                 None => by_proposer.push(vec![p]),
             }
         }
+        let highest = |g: &[Pending]| {
+            let updates = g.iter().filter_map(|p| p.list_update());
+            updates.flat_map(|u| u.removed).max().map(std::cmp::Reverse)
+        };
+        for g in &mut by_proposer {
+            g.sort_by_key(|p| highest(std::slice::from_ref(p)));
+        }
+        by_proposer.sort_by_key(|g| highest(g));
         let mut accepted: Vec<Pending> = Vec::new();
         for group in by_proposer {
             let before = accepted.len();
@@ -1230,6 +1235,10 @@ impl Group {
     /// The list additions that make `proposals` a valid commit of this
     /// client, or `None` when there are none.
     fn fits(&self, proposals: &[Pending]) -> Option<ListUpdate> {
+        let updates: Vec<_> = proposals.iter().filter_map(Pending::list_update).collect();
+        if !self.policy.participants.keeps_intent(&updates) {
+            return None;
+        }
         let mut actions: Vec<_> = proposals.iter().map(|p| (p.proposer, p.action.clone())).collect();
         let mut users: BTreeMap<String, u32> = BTreeMap::new();
         for p in proposals {
@@ -1374,21 +1383,15 @@ impl Group {
         Ok(Some(raw))
     }
 
-    /// The proposals that take this client out of the group (§21.19.11).
-    pub fn leave(&mut self) -> Result<Vec<Vec<u8>>> {
+    /// The proposal that takes this client out of the group (§21.19.11). The
+    /// user stays on the participant list, as with the reference client: its
+    /// members refuse to remove a user who still has a client.
+    pub fn leave(&mut self) -> Result<Vec<u8>> {
         self.discard()?;
-        let own = self.own_leaf();
-        let user = self.own_claims().user_uri()?;
-        let alone = !self.members.iter().any(|(l, m)| *l != own && m.user_uri().is_ok_and(|u| u == user));
-        let mut out = Vec::new();
-        if alone {
-            out.push(self.propose_update(&self.policy.participants.removing([user.as_str()]))?);
-        }
         let p = &self.joiner.provider;
         let m = self.group.leave_group(p, &self.joiner.credential.key).map_err(mls)?;
         self.group.clear_pending_proposals(p.storage()).map_err(mls)?;
-        out.push(message_bytes(&m)?);
-        Ok(out)
+        message_bytes(&m)
     }
 
     /// The Agent PSK encrypted to an agent's HPKE key (§21.19.14) → (PSK ID,
@@ -1443,11 +1446,23 @@ pub(crate) mod tests {
         }
 
         pub fn joiner_with(&self, name: &str, n: u8, extra: Vec<(i64, Value)>, psks: &GroupPsks) -> Arc<Joiner> {
+            self.make(&format!("{name}/dev"), n, extra, psks)
+        }
+
+        fn device(&self, name: &str, device: &str, n: u8) -> Arc<Joiner> {
+            self.make(&format!("{name}/{device}"), n, vec![], &self.psks)
+        }
+
+        fn host_device(&self, device: &str, n: u8) -> Arc<Joiner> {
+            self.make(&format!("host/{device}"), n, vec![(claim::HOST, true.into())], &self.psks)
+        }
+
+        fn make(&self, device: &str, n: u8, extra: Vec<(i64, Value)>, psks: &GroupPsks) -> Arc<Joiner> {
             let issuers = IssuerKeys::parse(&self.issuer.key_set()).unwrap();
             let key = HolderKey::generate();
             let mut claims = vec![(claim::PARTICIPANT, Value::Bytes(vec![n; 16]))];
             claims.extend(extra);
-            let device = format!("mimi://x.example/d/{name}/dev");
+            let device = format!("mimi://x.example/d/{device}");
             let token = self.issuer.issue(&key.public(), LINK, &device, NOW + 7200, claims);
             let credential = Credential::accept(key, &token, &issuers, LINK, NOW).unwrap();
             Joiner::new(credential, issuers, psks, LINK, config()).unwrap()
@@ -1524,6 +1539,10 @@ pub(crate) mod tests {
         assert!(alice.open_message(&sealed).is_err(), "its own");
         assert_eq!(alice.seal(&[0; 710]).unwrap().len(), alice.seal(&[0; 725]).unwrap().len(), "padded");
 
+        // A message without the final octet is as good.
+        let sealed = alice.seal(b"plain RFC 9420").unwrap();
+        assert!(bob.open_message(&sealed[..sealed.len() - 1]).is_ok());
+
         // The old commit arriving again is dropped.
         assert_eq!(host.receive_commit(&commit_of(&u), NOW).unwrap(), Receipt::Dropped);
         // A message sealed in an epoch that has just passed still opens.
@@ -1546,21 +1565,30 @@ pub(crate) mod tests {
         let carol = w.joiner("carol", 4);
         let add = carol.external_add(host.group_id(), host.epoch(), NOW).unwrap();
         let leaving = bob.leave().unwrap();
-        assert_eq!(leaving.len(), 2);
-        for p in std::iter::once(&add).chain(&leaving) {
+        for p in [&add, &leaving] {
             assert_eq!(alice.receive_proposal(p, NOW).unwrap(), Receipt::Queued);
         }
         assert!(alice.seal(b"proposals pending").is_ok());
         let u = alice.prepare(&Change::Queued, NOW).unwrap().unwrap();
         assert!(alice.seal(b"commit pending").is_ok());
-        assert_eq!(u.proposals.as_ref().unwrap().len(), 3);
+        assert_eq!(u.proposals.as_ref().unwrap().len(), 2);
+        // Every message has empty authenticated data (§21.19.5).
+        for m in [&commit_of(&u), &add, &leaving] {
+            let mut r = Reader::new(m);
+            assert_eq!((r.u16().unwrap(), r.u16().unwrap()), (1, 1));
+            r.opaque().unwrap();
+            r.u64().unwrap();
+            if r.u8().unwrap() == 1 {
+                r.u32().unwrap();
+            }
+            assert!(r.opaque().unwrap().is_empty());
+        }
         let key = alice.apply().unwrap();
         // The commit overtakes the proposals on its way to the host.
         let c = commit_of(&u);
         assert_eq!(host.receive_commit(&c, NOW).unwrap(), Receipt::Stored);
-        assert_eq!(host.receive_proposal(&leaving[1], NOW).unwrap(), Receipt::Queued);
         assert_eq!(host.receive_proposal(&add, NOW).unwrap(), Receipt::Queued);
-        assert_eq!(host.receive_proposal(&leaving[0], NOW).unwrap(), Receipt::Advanced(vec![key]));
+        assert_eq!(host.receive_proposal(&leaving, NOW).unwrap(), Receipt::Advanced(vec![key]));
         let mut carol = carol.join_by_welcome(u.welcome.as_ref().unwrap(), &u.state.tree).unwrap();
         agree(&[&alice, &host, &carol]);
         assert_eq!(carol.members().values().map(|m| m.participant_uuid.clone()).collect::<Vec<_>>(), [uuid(1), uuid(2), uuid(4)]);
@@ -1576,13 +1604,13 @@ pub(crate) mod tests {
         relay(&u, &mut [&mut host]);
         let (mut bob, u) = w.joiner("bob", 3).join_by_commit(&u.state, NOW).unwrap();
         relay(&u, &mut [&mut host, &mut alice]);
-        for p in alice.leave().unwrap().iter().chain(&bob.leave().unwrap()) {
-            host.receive_proposal(p, NOW).unwrap();
+        for p in [alice.leave().unwrap(), bob.leave().unwrap()] {
+            host.receive_proposal(&p, NOW).unwrap();
         }
-        // Bob's list update names an index that Alice's has shifted.
         host.prepare(&Change::Queued, NOW).unwrap().unwrap();
         host.apply().unwrap();
         assert_eq!(host.members().len(), 1);
+        assert_eq!(host.policy().participants.0.len(), 3, "their entries stay");
     }
 
     #[test]
@@ -1725,17 +1753,50 @@ pub(crate) mod tests {
         assert!(host.is_admin());
         agree(&[&alice, &host]);
 
-        // Alice comes back while her old leaf is still there.
-        let (mut again, u) = w.joiner("alice", 5).join_by_commit(&u.state, NOW).unwrap();
+        // Alice comes back while her old leaf is still there: with the same
+        // device URI only a new credential helps, and with a new one her own
+        // following commit removes the old leaf.
+        assert!(w.joiner("alice", 5).join_by_commit(&u.state, NOW).is_err());
+        let (mut again, u) = w.device("alice", "dev2", 5).join_by_commit(&u.state, NOW).unwrap();
         relay(&u, &mut [&mut host]);
-        assert_eq!(again.stale, [alice.own_claims().holder_key]);
-        let stale = again.stale.clone();
-        commit(&mut again, Change::Remove(stale), &mut [&mut host]);
-        assert_eq!((again.members().len(), again.stale.len()), (2, 0));
+        assert_eq!(host.policy().participants.0.len(), 2, "listed already");
+        commit(&mut again, Change::Remove(vec![alice.own_claims().holder_key]), &mut [&mut host]);
+        assert_eq!(again.members().len(), 2);
         agree(&[&again, &host]);
-        // Leaf 0 is blank now, so the next stale leaf goes with the join.
-        let state = again.prepare(&Change::Switch(again.policy().template), NOW).unwrap();
-        assert!(state.is_none());
+    }
+
+    #[test]
+    fn list_removals_go_from_the_end() {
+        let w = World::new();
+        let (mut host, u) = w.host(1).create_group(false, NOW).unwrap();
+        let mut state = u.state;
+        let mut gone = Vec::new();
+        for (n, name) in [(2, "alice"), (3, "bob"), (4, "carol")] {
+            let (g, u) = w.joiner(name, n).join_by_commit(&state, NOW).unwrap();
+            relay(&u, &mut [&mut host]);
+            gone.push(g.own_claims().holder_key);
+            state = u.state;
+        }
+        // A second host takes two users off the list whose clients have left,
+        // each with an update made from the same list.
+        let second = w.joiner_with("host", 9, vec![(claim::HOST, true.into())], &w.psks);
+        assert!(second.join_by_commit(&state, NOW).is_err(), "the same device");
+        let mut second = w.host_device("dev2", 9).join_by_commit(&state, NOW).map(|(g, u)| {
+            relay(&u, &mut [&mut host]);
+            g
+        }).unwrap();
+        commit(&mut host, Change::Remove(gone), &mut [&mut second]);
+        let user = |n: &str| format!("mimi://x.example/u/{n}");
+        for name in ["alice", "bob"] {
+            let update = second.policy().participants.removing([user(name).as_str()]);
+            let p = second.propose_update(&update).unwrap();
+            host.receive_proposal(&p, NOW).unwrap();
+            second.queue.push(p);
+        }
+        commit(&mut host, Change::Queued, &mut [&mut second]);
+        agree(&[&host, &second]);
+        let left: Vec<_> = host.policy().participants.0.iter().map(|(u, _)| u.clone()).collect();
+        assert_eq!(left, [user("host"), user("carol")]);
     }
 
     #[test]
@@ -1761,9 +1822,7 @@ pub(crate) mod tests {
         // An expired key package: valid when it was sent.
         let add = w.joiner("carol", 4).external_add(host.group_id(), host.epoch(), NOW).unwrap();
         host.receive_proposal(&add, NOW).unwrap();
-        for p in alice.leave().unwrap() {
-            host.receive_proposal(&p, NOW).unwrap();
-        }
+        host.receive_proposal(&alice.leave().unwrap(), NOW).unwrap();
         host.prepare(&Change::Queued, NOW + 7200).unwrap().unwrap();
         host.apply().unwrap();
         assert_eq!(host.members().len(), 1);
@@ -1798,6 +1857,93 @@ pub(crate) mod tests {
         relay(&u, &mut [&mut host]);
         agree(&[&host, &alice]);
         assert_eq!(host.members().len(), 2);
+    }
+
+    /// Appendix E.40, made with the reference implementation: a guest joins
+    /// with the Welcome, and both epochs' secrets come out.
+    #[test]
+    fn e40_reference_group() {
+        use base64::Engine;
+        // The guest's key package is valid from when the vector was made.
+        const MADE: i64 = 1_798_100_000;
+        let spec = include_str!("../../../SPECIFICATION_PROTECTED.md");
+        let e39 = &spec[spec.find("### E.39").unwrap()..];
+        let e40 = &spec[spec.find("### E.40").unwrap()..];
+        let row = |s: &str, item: &str| {
+            let line = s.lines().find(|l| l.starts_with(&format!("| {item}"))).unwrap();
+            hex::decode(line.split('`').rev().nth(1).unwrap()).unwrap()
+        };
+        let block = |title: &str| {
+            let b = e40[e40.find(title).unwrap()..].split("```").nth(1).unwrap();
+            base64::engine::general_purpose::STANDARD.decode(b.split_whitespace().collect::<String>()).unwrap()
+        };
+        let mut cfg = (*config()).clone();
+        cfg.group_domain = "example.com".into();
+        cfg.room_domain = "example.com".into();
+        cfg.legacy_chat_media_type = "application/vnd.proton-meet-old-message".into();
+        let issuers = IssuerKeys::parse(&row(e39, "Issuer key set")).unwrap();
+        let psks = GroupPsks::derive("Q7wErT9yUi0p", LINK).unwrap();
+
+        // The epoch-1 state, and the guest's key package from its proposal.
+        let tree = block("Epoch 1, tagged tree");
+        let state = GroupState::decode(&[tree, block("Epoch 1, GroupInfo message")].concat()).unwrap();
+        assert_eq!(member_count(&state).unwrap(), 1);
+        let add = block("External Add proposal");
+        let MlsMessageBodyIn::PublicMessage(_) = parse_message(&add).unwrap() else { panic!() };
+        let kp_at = add.windows(6).position(|w| w == [0, 1, 0, 1, 0, 1]).unwrap() + 2;
+        let kp = KeyPackageIn::tls_deserialize(&mut &add[kp_at..]).unwrap();
+        let kp = kp
+            .validate_with_lifetime_policy(
+                OpenMlsRustCrypto::default().crypto(), ProtocolVersion::Mls10, LeafNodeLifetimePolicy::VerifyAt(MADE as u64))
+            .unwrap();
+        let presentation = kp.leaf_node().credential().serialized_content().to_vec();
+        let key = HolderKey::from_seed(&row(e40, "Guest: signature private seed").try_into().unwrap());
+        assert_eq!(key.public()[..], row(e40, "Guest: signature public key"));
+        let credential = Credential::from_presentation(key, &presentation, &issuers, LINK).unwrap();
+        let guest = Joiner::new(credential, issuers, &psks, LINK, Arc::new(cfg)).unwrap();
+
+        // Our own external Add has the same shape, with no authenticated data.
+        let ours = guest.external_add(b"mimi://example.com/g/AB3DE5GH9K_00000000-0000-4000-8000-000000000001", 1, MADE).unwrap();
+        assert_eq!(ours[..kp_at], add[..kp_at]);
+        assert_eq!((add.last(), ours.last()), (Some(&MESSAGE_END), Some(&MESSAGE_END)));
+
+        // Put the guest's private keys where its key package would be.
+        let made = guest.new_bundle(MADE).unwrap();
+        let mut v = serde_json::to_value(&made).unwrap();
+        v["key_package"] = serde_json::to_value(&kp).unwrap();
+        let replace = |v: &mut serde_json::Value, key: Vec<u8>| {
+            fn walk(v: &mut serde_json::Value, key: &[u8]) {
+                match v {
+                    serde_json::Value::Array(a) if a.len() == 32 && a[0].is_u64() => *v = serde_json::json!(key),
+                    serde_json::Value::Object(o) => o.values_mut().for_each(|v| walk(v, key)),
+                    serde_json::Value::Array(a) => a.iter_mut().for_each(|v| walk(v, key)),
+                    _ => {}
+                }
+            }
+            walk(v, &key);
+        };
+        replace(&mut v["private_init_key"], row(e40, "Guest: key-package init private key"));
+        replace(&mut v["private_encryption_key"], row(e40, "Guest: leaf encryption private key"));
+        let bundle: openmls::prelude::KeyPackageBundle = serde_json::from_value(v).unwrap();
+        use openmls_traits::storage::StorageProvider as _;
+        let reference = kp.hash_ref(guest.provider.crypto()).unwrap();
+        guest.provider.storage().write_key_package(&reference, &bundle).unwrap();
+
+        let MlsMessageBodyIn::Welcome(welcome) = parse_message(&block("Welcome message")).unwrap() else { panic!() };
+        let tree = TaggedTree::decode(&block("Epoch 2, tagged tree")).unwrap();
+        let mut group = guest.join_by_welcome(&welcome.tls_serialize_detached().unwrap(), &tree).unwrap();
+        assert_eq!(group.epoch(), 2);
+        assert_eq!(group.key().unwrap().key[..], row(e40, "Epoch 2: *G*₂"));
+        assert_eq!(group.display_code(), hex::encode(row(e40, "Epoch 2: epoch authenticator")));
+        assert_eq!(group.room_uri(), "mimi://example.com/r/mgBcvXkDsMFzPsD5fa4Mdg");
+        assert_eq!(group.policy().template, Template::First { waiting_room: false });
+        assert!(group.seal(b"hi").is_ok());
+
+        // The same guest can also commit its own joining to epoch 1.
+        let (joined, _) = guest.join_by_commit(&state, MADE).unwrap();
+        assert_eq!((joined.epoch(), joined.members().len()), (2, 2));
+        let commit = block("Commit leading to epoch 2");
+        assert!(matches!(parse_handshake(&commit).unwrap().epoch().as_u64(), 1));
     }
 
     #[test]

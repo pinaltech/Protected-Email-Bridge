@@ -9,6 +9,8 @@ Picacho uses both crates straight from this repository: nothing patches or vendo
 
 The crates share no code; don't add a dependency between them or a third crate. Dependency versions go in the root `[workspace.dependencies]`; members use `name.workspace = true`.
 
+`vendor/openmls` is a patched openmls (why: `vendor/README.md`); don't edit it beyond its patch file.
+
 Each crate's spec, README and tests sit in its directory. Paths below are relative to the crate.
 
 - Code map: the module table in the crate's `README.md` (module → spec section → contents). `src/lib.rs` has the same list in short.

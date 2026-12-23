@@ -38,7 +38,7 @@ struct Stub {
 fn epoch_of(data: &[u8]) -> (u64, Vec<u8>) {
     use openmls::prelude::tls_codec::Deserialize;
     let state = GroupState::decode(data).unwrap();
-    let m = openmls::prelude::MlsMessageIn::tls_deserialize_exact(&state.group_info).unwrap();
+    let m = openmls::prelude::MlsMessageIn::tls_deserialize(&mut &state.group_info[..]).unwrap();
     let openmls::prelude::MlsMessageBodyIn::GroupInfo(info) = m.extract() else { panic!() };
     (info.epoch().as_u64(), info.group_id().as_slice().to_vec())
 }
@@ -68,7 +68,7 @@ impl Stub {
 
     /// `name:n[:h]` as media access token names participant *n*, the host
     /// with `h`.
-    fn token(&self, access: &str, public: &[u8]) -> Vec<u8> {
+    fn token(&self, access: &str, room: &str, public: &[u8]) -> Vec<u8> {
         let mut parts = access.split(':');
         let (name, n) = (parts.next().unwrap(), parts.next().unwrap().parse().unwrap());
         let mut claims = vec![(claim::PARTICIPANT, cbor::Value::Bytes(vec![n; 16]))];
@@ -77,13 +77,14 @@ impl Stub {
             Some("a") => claims.push((claim::CLIENT_TYPE, cbor::Value::Uint(3))),
             _ => {}
         }
-        self.issuer.issue(public, LINK, &format!("mimi://x.example/d/{name}/dev"), now_unix() + 7200, claims)
+        let device = format!("mimi://x.example/d/{name}/{}", uuid::Uuid::new_v4());
+        self.issuer.issue(public, room, &device, now_unix() + 7200, claims)
     }
 
     fn joiner(&self, access: &str, psks: &GroupPsks) -> Arc<Joiner> {
         let key = HolderKey::generate();
         let issuers = IssuerKeys::parse(&self.issuer.key_set()).unwrap();
-        let c = Credential::accept(key.duplicate(), &self.token(access, &key.public()), &issuers, LINK, now_unix()).unwrap();
+        let c = Credential::accept(key.duplicate(), &self.token(access, LINK, &key.public()), &issuers, LINK, now_unix()).unwrap();
         Joiner::new(c, issuers, psks, LINK, mls::tests::config()).unwrap()
     }
 
@@ -144,8 +145,9 @@ impl Stub {
         match (method, path) {
             ("POST", "/v1/session") => {
                 let public = b64_decode(json["HolderConfirmationKey"].as_str().unwrap()).unwrap();
-                assert_eq!((json["MeetLinkName"].as_str(), json["SessionId"].as_str()), (Some(LINK), Some("uid-1")));
-                ok(json!({"Token": b64(self.token(&bearer, &public))}))
+                assert_eq!(json["SessionId"], "uid-1");
+                let room = json["MeetLinkName"].as_str().unwrap();
+                ok(json!({"Token": b64(self.token(&bearer, room, &public))}))
             }
             ("GET", "/.well-known/cks") => (200, self.issuer.key_set()),
             ("GET", "/v1/groupInfo" | "/v1/groupInfo?summary=true") => {
@@ -258,6 +260,7 @@ fn params<'a>(access_token: &'a str, waiting_room: bool) -> JoinParams<'a> {
         session_uid: Some("uid-1"),
         via_waiting_room: false,
         waiting_room,
+        breakout_room: None,
     }
 }
 
@@ -417,6 +420,30 @@ async fn joining_a_large_meeting_by_proposal() {
     }
     host.connected(&[mls::tests::uuid(1), mls::tests::uuid(21)], false).await.unwrap();
     assert_eq!(host.members(), [mls::tests::uuid(1), mls::tests::uuid(21)]);
+}
+
+#[tokio::test]
+async fn coming_back_and_a_breakout_room() {
+    let stub = Stub::start().await;
+    let (host, alice) = (stub.session().await, stub.session().await);
+    let mut he = host.events();
+    host.join(params("host:1:h", false)).await.unwrap();
+    alice.join(params("alice:2", false)).await.unwrap();
+    // Alice joins again without having left: her old leaf goes at once.
+    alice.join(params("alice:3", false)).await.unwrap();
+    until(&mut he, epoch(4)).await;
+    assert_eq!(host.members(), [mls::tests::uuid(1), mls::tests::uuid(3)]);
+
+    // The breakout room has a group of its own, named after the room.
+    let main = std::mem::take(&mut *stub.meeting());
+    let room = "AB3DE5GH9K-0A1B2C";
+    let there = JoinParams { breakout_room: Some(room), ..params("alice:4", true) };
+    assert_eq!(alice.join(there).await.unwrap().epoch, 1);
+    let id = String::from_utf8(stub.meeting().group_id.clone()).unwrap();
+    assert!(id.contains("/g/AB3DE5GH9K-0A1B2C_"), "{id}");
+    assert_eq!(alice.waiting_room(), Some(false));
+    assert!(matches!(alice.request_captions().await, Err(Error::NotAllowed(_))));
+    drop(main);
 }
 
 #[test]

@@ -12,7 +12,7 @@
 //! `Shared::turn`; the group's state is under a plain lock, held only while
 //! computing, so messages are encrypted and decrypted meanwhile.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -54,6 +54,8 @@ const MAX_REQUEST_OCTETS: usize = 64 * 1024;
 /// Octets of frames waiting to be handled. Beyond them the connection is
 /// dropped; the state check after reopening it tells what was missed.
 const MAX_FRAME_BACKLOG: usize = 64 * 1024 * 1024;
+/// Joins remembered, to remove what they left behind.
+const MAX_EARLIER: usize = 16;
 /// How long leaving waits for its proposals to be sent.
 const LEAVE_FLUSH: Duration = Duration::from_secs(2);
 
@@ -135,6 +137,9 @@ struct State {
     /// Counts joins, so that late work of an earlier one does nothing.
     generation: u64,
     joiner: Option<Arc<Joiner>>,
+    /// The meeting's link name, for API calls. The group goes by the room
+    /// name in a breakout room (§21.20.4).
+    link_name: String,
     group: Option<Group>,
     /// A Welcome is awaited.
     awaiting: bool,
@@ -172,6 +177,8 @@ struct Shared {
     changed: watch::Sender<()>,
     state: Mutex<State>,
     turn: tokio::sync::Mutex<()>,
+    /// The keys of this session's joins, newest last.
+    earlier: Mutex<VecDeque<[u8; 32]>>,
     /// Octets of the frames that wait for [`Shared::run_frames`].
     backlog: AtomicUsize,
 }
@@ -197,6 +204,13 @@ impl Shared {
 
     fn joiner(&self) -> Result<Arc<Joiner>> {
         self.state().joiner.clone().ok_or_else(not_joined)
+    }
+
+    /// The link name for API calls of the main room.
+    fn main_room(&self) -> Result<String> {
+        let s = self.state();
+        let group = s.joiner.as_ref().ok_or_else(not_joined)?.link_name();
+        if group == s.link_name { Ok(s.link_name.clone()) } else { Err(Error::NotAllowed("not in a breakout room".into())) }
     }
 
     fn emit(&self, e: GroupEvent) {
@@ -300,10 +314,16 @@ impl Shared {
 
     async fn join(self: &Arc<Self>, p: &JoinParams<'_>) -> Result<GroupKey> {
         let entering = Entering::start(self);
-        let joiner = self.authenticate(p.link_name, p.access_token, p.password, p.session_uid).await?;
-        self.update_in(entering.generation, |s| s.joiner = Some(joiner.clone()))?;
+        let room = p.breakout_room.unwrap_or(p.link_name);
+        let joiner = self.authenticate(room, p.access_token, p.password, p.session_uid).await?;
+        self.update_in(entering.generation, |s| {
+            s.joiner = Some(joiner.clone());
+            s.link_name = p.link_name.into();
+        })?;
         self.open_channel(&joiner, entering.generation)?;
-        self.join_with_retries(&joiner, p.waiting_room, entering.generation).await?;
+        // A breakout room is always open.
+        let waiting_room = p.waiting_room && p.breakout_room.is_none();
+        self.join_with_retries(&joiner, waiting_room, entering.generation).await?;
         // Without the channel the group would be stale at the next commit.
         let generation = entering.generation;
         let open = |s: &State| s.connected || s.channel_failed || s.generation != generation;
@@ -319,7 +339,10 @@ impl Shared {
     async fn request_admission(self: &Arc<Self>, p: &JoinParams<'_>, km: &MetadataKey) -> Result<GroupKey> {
         let entering = Entering::start(self);
         let joiner = self.authenticate(p.link_name, p.access_token, p.password, p.session_uid).await?;
-        self.update_in(entering.generation, |s| s.joiner = Some(joiner.clone()))?;
+        self.update_in(entering.generation, |s| {
+            s.joiner = Some(joiner.clone());
+            s.link_name = p.link_name.into();
+        })?;
         let key = self.wait_for_admission(&joiner, km, entering.generation).await?;
         entering.done();
         Ok(key)
@@ -416,7 +439,20 @@ impl Shared {
     /// Take a joined group into use, in turn.
     fn enter(self: &Arc<Self>, group: Group, generation: u64) -> Result<GroupKey> {
         let key = group.key()?;
-        let stale = group.stale.clone();
+        // Earlier connections of this session that did not leave. Each join
+        // has a new device, so nobody else can tell whose they are.
+        let stale: Vec<[u8; 32]> = {
+            let own = group.own_claims().holder_key;
+            let mut earlier = self.earlier.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = group.members().values().map(|m| m.holder_key).filter(|k| *k != own && earlier.contains(k)).collect();
+            if !earlier.contains(&own) {
+                earlier.push_back(own);
+            }
+            while earlier.len() > MAX_EARLIER {
+                earlier.pop_front();
+            }
+            stale
+        };
         self.update_in(generation, |s| {
             s.group = Some(group);
             s.awaiting = false;
@@ -426,7 +462,7 @@ impl Shared {
             let me = self.clone();
             tokio::spawn(async move {
                 if let Err(e) = me.commit(&Change::Remove(stale)).await {
-                    debug!("an earlier connection of this device stays in the group: {e}");
+                    debug!("an earlier connection stays in the group: {e}");
                 }
             });
         }
@@ -938,19 +974,21 @@ impl Shared {
     }
 
     fn agent_members(&self, device_id: &str) -> Result<Vec<[u8; 32]>> {
-        let suffix = format!("/{device_id}");
         self.with_group(|g| {
             let agents = g.members().iter().filter(|(_, m)| m.is_agent());
             Ok(agents
-                .filter(|(_, m)| m.device_uri == device_id || m.device_uri.ends_with(&suffix))
+                .filter(|(_, m)| m.device_id() == device_id)
                 .map(|(_, m)| m.holder_key)
                 .collect())
         })
     }
 
     /// Remove an agent that has gone, so that it cannot read later epochs.
+    /// Only for those who may: else its leaf stays until a host's sweep.
     async fn remove_agent(self: &Arc<Self>, device_id: &str) -> Result<()> {
-        if self.staggered(arbitration::agent_delay).await? {
+        if self.with_group(|g| Ok(g.policy().may_handle_agents(g.own_claims(), false)))?
+            && self.staggered(arbitration::agent_delay).await?
+        {
             let members = self.agent_members(device_id)?;
             self.commit(&Change::Remove(members)).await?;
         }
@@ -962,6 +1000,9 @@ impl Shared {
         if !self.agent_members(device_id)?.is_empty() {
             self.send_agent_bundle(device_id).await?;
             return Ok(true);
+        }
+        if !self.with_group(|g| Ok(g.policy().may_handle_agents(g.own_claims(), true)))? {
+            return Err(Error::NotAllowed("with the waiting room on only a host admits agents".into()));
         }
         let epoch = self.with_group(|g| Ok(g.epoch()))?;
         if !self.staggered(arbitration::agent_delay).await? {
@@ -1105,7 +1146,7 @@ impl Shared {
     }
 
     async fn switch_waiting_room(self: &Arc<Self>, on: bool) -> Result<()> {
-        let joiner = self.joiner()?;
+        let (joiner, link) = (self.joiner()?, self.main_room()?);
         for attempt in 1.. {
             let turn = self.turn.lock().await;
             let now = self.service.now();
@@ -1123,7 +1164,7 @@ impl Shared {
             let data = service::policy_update_data(&update, on)?;
             let presentation = self.service.presentation(&joiner.credential);
             let sent =
-                crate::meet::api::set_waiting_room_active(&self.api, joiner.link_name(), on, &data, &presentation).await;
+                crate::meet::api::set_waiting_room_active(&self.api, &link, on, &data, &presentation).await;
             let settled = self.settle(sent);
             drop(turn);
             match settled {
@@ -1207,6 +1248,7 @@ impl GroupSession {
             changed: watch::channel(()).0,
             state: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
+            earlier: Mutex::default(),
             backlog: AtomicUsize::new(0),
         };
         Ok(Self { shared: Arc::new(shared) })
@@ -1297,8 +1339,8 @@ impl GroupSession {
         if !self.is_admin() {
             return Err(Error::NotAllowed("only a host removes participants".into()));
         }
-        let joiner = shared.joiner()?;
-        crate::meet::api::remove_participant(&shared.api, joiner.link_name(), participant_uuid, access_token).await?;
+        let link = shared.state().link_name.clone();
+        crate::meet::api::remove_participant(&shared.api, &link, participant_uuid, access_token).await?;
         shared.with_retries(&Change::RemoveParticipant(participant_uuid.into())).await
     }
 
@@ -1319,21 +1361,24 @@ impl GroupSession {
     }
 
     /// Ask for the captions agent. Every client that wants captions calls
-    /// this; they take turns, so one request is made (§21.19.14).
+    /// this; they take turns, so one request is made (§21.19.14). Not in
+    /// breakout rooms: how captions work there is not known.
     pub async fn request_captions(&self) -> Result<()> {
         let shared = &self.shared;
+        let link = shared.main_room()?;
         shared.state().captions_requested = true;
         shared.staggered(arbitration::captions_delay).await?;
         if self.has_agent() || !shared.state().captions_requested {
             return Ok(());
         }
-        crate::meet::api::request_agent(&shared.api, shared.joiner()?.link_name(), agent_type::CAPTIONS).await
+        crate::meet::api::request_agent(&shared.api, &link, agent_type::CAPTIONS).await
     }
 
     /// Dismiss the captions agent once nobody wants captions. A request that
     /// has not brought the agent yet is cancelled without delay.
     pub async fn dismiss_captions(&self) -> Result<()> {
         let shared = &self.shared;
+        let link = shared.main_room()?;
         let requested = std::mem::take(&mut shared.state().captions_requested);
         if self.has_agent() || !requested {
             shared.staggered(arbitration::captions_delay).await?;
@@ -1341,7 +1386,7 @@ impl GroupSession {
                 return Ok(());
             }
         }
-        crate::meet::api::dismiss_agent(&shared.api, shared.joiner()?.link_name(), agent_type::CAPTIONS).await
+        crate::meet::api::dismiss_agent(&shared.api, &link, agent_type::CAPTIONS).await
     }
 
     /// The devices of agents waiting for admission.
@@ -1351,6 +1396,8 @@ impl GroupSession {
 
     /// Admit a waiting agent, so that it can read the meeting. Every client
     /// that hears of it calls this; they take turns. Tried for up to 30 s.
+    /// [`Error::NotAllowed`] for members other than hosts while the waiting
+    /// room is on.
     pub async fn admit_agent(&self, device_id: &str) -> Result<()> {
         // Checked between attempts: a commit on its way is not given up.
         let started = Instant::now();
@@ -1413,9 +1460,9 @@ impl GroupSession {
         let shared = &self.shared;
         let sent = {
             let _turn = shared.turn.lock().await;
-            let proposals = shared.with_group(|g| g.leave());
-            if let Ok(proposals) = &proposals {
-                proposals.iter().for_each(|p| shared.send_proposal(p.clone()));
+            let proposal = shared.with_group(|g| g.leave());
+            if let Ok(p) = &proposal {
+                shared.send_proposal(p.clone());
                 if let Ok(text) = shared.joiner().and_then(|j| TextCommand::leave_room(j.link_name()).encode()) {
                     shared.send(Message::Text(text.into()));
                 }
@@ -1423,7 +1470,7 @@ impl GroupSession {
             if let Some(out) = &shared.state().out {
                 let _ = out.send(Out::Close);
             }
-            proposals.map(|_| ())
+            proposal.map(|_| ())
         };
         // Without a channel there is nobody to tell; the group removes this
         // client once it is gone from the media relay.

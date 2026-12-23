@@ -86,7 +86,7 @@ impl DeveloperApi {
         if !base.starts_with("https://") && !(cfg!(test) && base.starts_with("http://")) {
             return Err(Error::Invalid("the developer API has no HTTPS address".into()));
         }
-        Ok(Self { http: client_builder(api, &base).build().map_err(network)?, base, key })
+        Ok(Self { http: client_builder(api, &base, false)?.build().map_err(network)?, base, key })
     }
 
     async fn send(&self, r: reqwest::RequestBuilder) -> Result<Value> {

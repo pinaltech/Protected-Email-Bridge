@@ -388,6 +388,26 @@ impl ParticipantList {
         Ok(list)
     }
 
+    /// Whether applying `updates` one after the other does what each meant
+    /// when it was made from this list.
+    pub fn keeps_intent(&self, updates: &[ListUpdate]) -> bool {
+        let mut meant: BTreeMap<&str, u32> = self.0.iter().map(|(u, r)| (u.as_str(), *r)).collect();
+        let user = |i: &u32| self.0.get(*i as usize).map(|(u, _)| u.as_str());
+        let mut result = self.clone();
+        for d in updates {
+            let Ok(next) = result.apply(d) else { return false };
+            result = next;
+            for (i, r) in &d.changed {
+                user(i).and_then(|u| meant.insert(u, *r));
+            }
+            for i in &d.removed {
+                user(i).and_then(|u| meant.remove(u));
+            }
+            meant.extend(d.added.iter().map(|(u, r)| (u.as_str(), *r)));
+        }
+        meant == result.0.iter().map(|(u, r)| (u.as_str(), *r)).collect()
+    }
+
     /// The difference that removes `users` (those listed).
     pub fn removing<'a>(&self, users: impl IntoIterator<Item = &'a str>) -> ListUpdate {
         ListUpdate { removed: users.into_iter().filter_map(|u| self.index(u)).collect(), ..Default::default() }
@@ -569,15 +589,10 @@ impl Policy {
             match action {
                 Action::Add(claims) => {
                     let user = claims.user_uri()?;
-                    let allowed = if user == actor.user {
-                        actor.can(cap::ADD_OWN_CLIENT)
-                    } else if claims.is_agent() {
-                        // Any member admits agents, whatever the waiting
-                        // room (§21.19.14).
-                        actor.role.is_some_and(|r| r.may_change(role::NONE, role::AGENT))
-                    } else {
-                        actor.can(cap::ADD_PARTICIPANT)
-                    };
+                    // Agents too: with the waiting room on only a host admits
+                    // them (§21.19.14).
+                    let own = user == actor.user;
+                    let allowed = actor.can(if own { cap::ADD_OWN_CLIENT } else { cap::ADD_PARTICIPANT });
                     if !allowed {
                         return Err(refused("the proposer may not add this client"));
                     }
@@ -625,6 +640,15 @@ impl Policy {
             .filter(|t| self.template.may_become(*t))
             .ok_or_else(|| refused("not an allowed policy change"))?;
         }
+        // A device is in the group once. Its leaf can only be replaced by one
+        // with the same key, in the commit that removes it (§21.19.8).
+        for (n, a) in added.iter().enumerate() {
+            let twice = added[..n].iter().any(|b| b.device_uri == a.device_uri);
+            let there = c.members.iter().find(|(_, m)| m.device_uri == a.device_uri);
+            if twice || there.is_some_and(|(l, m)| m.holder_key != a.holder_key || !removed.contains(l)) {
+                return Err(refused("this device is in the group already"));
+            }
+        }
         let next = Policy { template, participants };
         let remaining = c.members.iter().filter(|(l, _)| !removed.contains(l)).map(|(_, m)| m);
         next.check_members(remaining.chain(added))?;
@@ -671,11 +695,7 @@ impl Policy {
                 // Only with a client: a user listed ahead could join later
                 // without a host, past the waiting room.
                 added.iter().any(|a| a.is_agent() == (*to == role::AGENT) && a.user_uri().is_ok_and(|u| u == *user))
-                    && if *to == role::AGENT {
-                        actor.role.is_some_and(|r| r.may_change(role::NONE, role::AGENT))
-                    } else {
-                        actor.may(cap::ADD_PARTICIPANT, role::NONE, *to)
-                    }
+                    && actor.may(cap::ADD_PARTICIPANT, role::NONE, *to)
             };
             if !allowed {
                 return no("the proposer may not add this participant");
@@ -703,6 +723,18 @@ impl Policy {
             }
         }
         Ok(())
+    }
+
+    /// Whether the member with `claims` can add an agent (`true`) or remove
+    /// one (`false`), §21.19.14.
+    pub fn may_handle_agents(&self, claims: &Claims, add: bool) -> bool {
+        let Some(r) = claims.user_uri().ok().and_then(|u| self.template.role(self.role_of(&u))) else { return false };
+        let may = |c, from, to| r.can(c) && r.may_change(from, to);
+        if add {
+            may(cap::ADD_PARTICIPANT, role::NONE, role::AGENT)
+        } else {
+            may(cap::REMOVE_PARTICIPANT, role::AGENT, role::NONE)
+        }
     }
 
     /// Whether the member with `claims` is a room administrator.
@@ -785,6 +817,16 @@ mod tests {
     }
 
     #[test]
+    fn updates_made_from_the_same_list() {
+        let l = policy(OPEN, &[("a", 4), ("b", 3), ("c", 3), ("d", 3)]).participants;
+        let remove = |i: u32| ListUpdate { removed: vec![i], ..Default::default() };
+        assert!(l.keeps_intent(&[remove(2), remove(1)]));
+        assert!(!l.keeps_intent(&[remove(1), remove(2)]), "takes `d` off instead of `c`");
+        assert!(!l.keeps_intent(&[remove(1), remove(3)]));
+        assert!(l.keeps_intent(&[ListUpdate { changed: vec![(3, 4)], ..Default::default() }, remove(1)]));
+    }
+
+    #[test]
     fn joining_from_outside() {
         let carol = person("carol");
         let me = |r| [(Proposer::Joiner, list(ListUpdate::adding(vec![(user("carol"), r)])))];
@@ -799,8 +841,14 @@ mod tests {
         let two = ListUpdate::adding(vec![(user("carol"), 3), (user("eve"), 3)]);
         assert!(check(OPEN, Some(&carol), &[(Proposer::Joiner, list(two))]).is_err(), "someone else too");
         assert!(check(OPEN, Some(&carol), &[(Proposer::Joiner, Action::Remove(1))]).is_err());
-        // A further device of a listed user, replacing its old leaf.
+        // A listed user comes back: with a new device, or replacing its leaf
+        // when that has the same key.
         assert!(check(WAIT, Some(&person("alice")), &[(Proposer::Joiner, Action::Remove(1))]).is_ok());
+        assert!(check(WAIT, Some(&person("alice")), &[]).is_err(), "twice in the group");
+        let rekeyed = Claims { holder_key: [1; 32], ..person("alice") };
+        assert!(check(WAIT, Some(&rekeyed), &[(Proposer::Joiner, Action::Remove(1))]).is_err());
+        let tablet = Claims { device_uri: "mimi://x.example/d/alice/tablet".into(), ..rekeyed };
+        assert!(check(WAIT, Some(&tablet), &[]).is_ok());
         let banned = policy(OPEN, &[("carol", role::BANNED)]);
         assert!(banned.joins_as(&carol).is_err());
     }
@@ -850,7 +898,13 @@ mod tests {
                 (Proposer::Member(1), list(ListUpdate::adding(vec![(user(&name), r)]))),
             ]
         };
-        assert!(check(WAIT, None, &add(&bot, 5)).is_ok());
+        assert!(check(OPEN, None, &add(&bot, 5)).is_ok());
+        assert!(check(WAIT, None, &add(&bot, 5)).is_err(), "only a host");
+        let p = |t| policy(t, &[("host", 4), ("alice", 3)]);
+        let absent = Template::Second { waiting_room: true, host_present: false };
+        assert!(p(WAIT).may_handle_agents(&person("host"), true) && !p(WAIT).may_handle_agents(&person("alice"), true));
+        assert!(p(OPEN).may_handle_agents(&person("alice"), true) && !p(OPEN).may_handle_agents(&person("alice"), false));
+        assert!(p(absent).may_handle_agents(&person("alice"), false));
         assert!(check(OPEN, None, &add(&bot, 3)).is_err());
         assert!(check(OPEN, None, &add(&person("carol"), 5)).is_err());
     }

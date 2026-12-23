@@ -281,3 +281,20 @@ fn kinds_and_failures() {
     assert_eq!(write_failure(&e(500, 0), false), WriteFailure::Retry);
     assert_eq!(write_failure(&Error::Network(String::new()), false), WriteFailure::Retry);
 }
+
+#[test]
+fn change_log_pages() {
+    let plan = |v: Value| serde_json::from_value::<ChangePage>(v).unwrap().plan(|id| id.starts_with("known"));
+    let c = |id: &str, action: i64| json!({"ID": id, "Action": action});
+    let p = plan(json!({"EventID": "e", "More": false, "Refresh": false, "LumoSpaces": [c("known1", 2), c("known2", 0)],
+        "LumoConversations": null, "LumoMessages": [c("m", 1)], "LumoUserSettings": [c("s", 0)], "LumoSkills": [c("k", 1)]}));
+    assert_eq!((p.pull, p.read_spaces, p.deleted_spaces), (false, vec!["known1".into()], vec!["known2".into()]));
+    assert!(p.reset_settings && !p.read_settings && p.skills);
+    assert!(plan(json!({"EventID": "e", "LumoConversations": [c("new", 1)]})).pull);
+    assert!(!plan(json!({"EventID": "e", "LumoConversations": [c("new", 0)]})).pull);
+    let many: Vec<_> = (0..7).map(|i| c(&format!("known{i}"), 2)).collect();
+    let p = plan(json!({"EventID": "e", "LumoSpaces": many}));
+    assert!(p.pull && p.read_spaces.is_empty() && !p.skills);
+    let p = plan(json!({"EventID": "e", "Refresh": true}));
+    assert!(p.pull && p.skills && p.read_settings);
+}

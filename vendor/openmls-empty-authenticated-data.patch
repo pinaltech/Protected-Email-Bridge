@@ -1,0 +1,39 @@
+--- a/src/framing/validation.rs
++++ b/src/framing/validation.rs
+@@ -513,6 +513,11 @@
+     /// untouched.
+     #[cfg(feature = "extensions-draft")]
+     pub(crate) fn try_attach_safe_aad(&mut self) -> Result<(), crate::framing::SafeAadError> {
++        // Patched: empty `authenticated_data` is accepted as having no items.
++        if self.authenticated_data.is_empty() {
++            self.safe_aad = Some(crate::framing::SafeAad::empty());
++            return Ok(());
++        }
+         let (safe_aad, prefix_len) =
+             crate::framing::safe_aad::parse_authenticated_data_prefix(&self.authenticated_data)?;
+         self.safe_aad = Some(safe_aad);
+--- a/src/group/mls_group/commit_builder.rs
++++ b/src/group/mls_group/commit_builder.rs
+@@ -1232,7 +1232,8 @@
+             // the prefix is empty unless the builder staged the
+             // virtual-clients marker.
+             #[cfg(feature = "extensions-draft")]
+-            if group.context().safe_aad_required() {
++            // Patched as `assembled_authenticated_data`.
++            if group.context().safe_aad_required() && !group.safe_aad.items().is_empty() {
+                 crate::framing::safe_aad::assemble_authenticated_data(&group.safe_aad, &aad)
+                     .map_err(|_| LibraryError::custom("SafeAad serialization failed"))?
+             } else {
+--- a/src/group/mls_group/mod.rs
++++ b/src/group/mls_group/mod.rs
+@@ -1233,7 +1233,9 @@
+     /// `self.aad`. Otherwise, the result is `self.aad` unchanged.
+     #[cfg(feature = "extensions-draft")]
+     pub(crate) fn assembled_authenticated_data(&self) -> Result<Vec<u8>, LibraryError> {
+-        if !self.context().safe_aad_required() {
++        // Patched: without items there is no SafeAad structure, not even an
++        // empty one.
++        if !self.context().safe_aad_required() || self.safe_aad.items().is_empty() {
+             return Ok(self.aad.clone());
+         }
+         crate::framing::safe_aad::assemble_authenticated_data(&self.safe_aad, &self.aad)

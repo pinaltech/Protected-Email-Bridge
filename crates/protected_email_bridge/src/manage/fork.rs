@@ -1077,14 +1077,54 @@ fn origin(u: &Url) -> String {
     }
 }
 
-/// The fragment of the portal's sign-out page that asks it to return to
-/// `return_path` of the child `app` afterwards; the caller adds the
-/// sessions to sign out. In the fragment, since the path may hold a secret.
-pub fn sign_out_fragment(app: &str, return_path: &str) -> String {
-    url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("app", app)
-        .append_pair("returnUrl", return_path)
-        .finish()
+/// Sessions the portal's sign-out page accepts; a longer list counts as
+/// empty there.
+pub const SIGN_OUT_SESSIONS_MAX: usize = 50;
+
+/// A sign-out at the account portal that comes back to the child
+/// (§17.19.7.8).
+#[derive(Debug, Clone, Default)]
+pub struct SignOut {
+    /// Product slug of the child.
+    pub product: String,
+    /// (local ID, user ID) of the sessions to sign out.
+    pub sessions: Vec<(i64, String)>,
+    /// The child has revoked its own session already: the portal only
+    /// forgets it. Otherwise the portal revokes the sessions.
+    pub already_revoked: bool,
+    /// Delete the users' device-recovery data too.
+    pub clear_recovery: bool,
+    /// (client identifier, path to return to). The path may hold a secret.
+    pub return_to: Option<(String, String)>,
+}
+
+impl SignOut {
+    /// The URL to open, on the account portal.
+    pub fn url(&self, portal: &str) -> Result<String> {
+        if self.sessions.len() > SIGN_OUT_SESSIONS_MAX {
+            return Err(Error::Invalid("at most 50 sessions can be signed out at once".into()));
+        }
+        let mut u = Url::parse(portal)?.join("/switch")?;
+        u.query_pairs_mut()
+            .append_pair("product", &self.product)
+            .append_pair("reason", "signout")
+            .append_pair("type", if self.already_revoked { "self" } else { "all" });
+        if self.clear_recovery {
+            u.query_pairs_mut().append_pair("clear-recovery", "true");
+        }
+        let sessions: Vec<_> = self.sessions.iter().map(|(l, id)| json!({ "l": l, "id": id })).collect();
+        let mut fragment = url::form_urlencoded::Serializer::new(String::new());
+        fragment.append_pair("sessions", &b64url_np(serde_json::to_vec(&sessions)?));
+        if let Some((app, path)) = &self.return_to {
+            if !path.starts_with('/') || path.starts_with("//") {
+                return Err(Error::Invalid("the return path starts with a single `/`".into()));
+            }
+            // Percent-encoded once more than usual.
+            fragment.append_pair("app", app).append_pair("returnUrl", &utf8_percent_encode(path, NON_ALPHANUMERIC).to_string());
+        }
+        u.set_fragment(Some(&fragment.finish()));
+        Ok(u.into())
+    }
 }
 
 /// Portal side: where to go once every session is revoked. Only a path on
@@ -1688,7 +1728,19 @@ mod tests {
 
         assert_eq!(sign_out_return_url(own, "/bookings#secret").unwrap(), "https://calendar.example.com/bookings#secret");
         assert!(sign_out_return_url(own, "//evil.com/").is_err() && sign_out_return_url(own, "https://evil.com/").is_err());
-        assert_eq!(sign_out_fragment("calendar", "/bookings#s"), "app=calendar&returnUrl=%2Fbookings%23s");
+        let out = SignOut {
+            product: "calendar".into(),
+            sessions: vec![(0, "u1".into())],
+            return_to: Some(("web-calendar".into(), "/bookings#s".into())),
+            ..Default::default()
+        };
+        // [{"id":"u1","l":0}]
+        assert_eq!(out.url("https://account.example.com").unwrap(), "https://account.example.com/switch\
+            ?product=calendar&reason=signout&type=all#sessions=W3siaWQiOiJ1MSIsImwiOjB9XQ&app=web-calendar\
+            &returnUrl=%252Fbookings%2523s");
+        assert!(SignOut { sessions: vec![(0, String::new()); 51], ..out.clone() }.url("https://account.example.com").is_err());
+        let evil = Some(("web-calendar".into(), "//evil.com".into()));
+        assert!(SignOut { return_to: evil, ..out }.url("https://account.example.com").is_err());
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //!
 //! Credentials use simple value 59 as a map key (the redacted claims of an
 //! SD-CWT), which the usual serde codecs refuse; and signed structures must
-//! be written back as they were read. Definite lengths only.
+//! be written back as they were read. Items of indefinite length, which the
+//! issuer writes, are read; written are definite lengths only.
 
 use crate::error::{Error, Result};
 
@@ -193,12 +194,74 @@ fn take<'a>(r: &mut &'a [u8], n: u64) -> Result<&'a [u8]> {
     Ok(a)
 }
 
+/// The end of an item of indefinite length.
+fn at_break(r: &mut &[u8]) -> bool {
+    let end = r.first() == Some(&0xff);
+    if end {
+        *r = &r[1..];
+    }
+    end
+}
+
+fn read_indefinite(r: &mut &[u8], major: u8, depth: usize) -> Result<Value> {
+    Ok(match major {
+        2 => {
+            let mut out = Vec::new();
+            while !at_break(r) {
+                // Chunks are of definite length.
+                match (r.first(), read(r, MAX_DEPTH)?) {
+                    (Some(h), Value::Bytes(b)) if h & 0x1f != 31 => out.extend(b),
+                    _ => return Err(malformed()),
+                }
+            }
+            Value::Bytes(out)
+        }
+        3 => {
+            let mut out = String::new();
+            while !at_break(r) {
+                match (r.first(), read(r, MAX_DEPTH)?) {
+                    (Some(h), Value::Text(t)) if h & 0x1f != 31 => out.push_str(&t),
+                    _ => return Err(malformed()),
+                }
+            }
+            Value::Text(out)
+        }
+        4 => {
+            let mut out = Vec::new();
+            while !at_break(r) {
+                out.push(read(r, depth + 1)?);
+            }
+            Value::Array(out)
+        }
+        5 => {
+            let mut out = Vec::new();
+            while !at_break(r) {
+                read_entry(r, &mut out, depth)?;
+            }
+            Value::Map(out)
+        }
+        _ => return Err(malformed()),
+    })
+}
+
+fn read_entry(r: &mut &[u8], m: &mut Vec<(Value, Value)>, depth: usize) -> Result<()> {
+    let k = read(r, depth + 1)?;
+    if m.len() >= MAX_ENTRIES || m.iter().any(|(k2, _)| *k2 == k) {
+        return Err(malformed());
+    }
+    m.push((k, read(r, depth + 1)?));
+    Ok(())
+}
+
 fn read(r: &mut &[u8], depth: usize) -> Result<Value> {
     if depth > MAX_DEPTH {
         return Err(malformed());
     }
     let first = take(r, 1)?[0];
     let (major, info) = (first >> 5, first & 0x1f);
+    if info == 31 {
+        return read_indefinite(r, major, depth);
+    }
     let n = match info {
         0..=23 => u64::from(info),
         24..=27 => take(r, 1 << (info - 24))?.iter().fold(0, |n, b| n << 8 | u64::from(*b)),
@@ -215,13 +278,8 @@ fn read(r: &mut &[u8], depth: usize) -> Result<Value> {
         4 => Value::Array((0..count(r)?).map(|_| read(r, depth + 1)).collect::<Result<_>>()?),
         5 => {
             let mut m: Vec<(Value, Value)> = Vec::new();
-            for _ in 0..Some(count(r)?).filter(|n| *n <= MAX_ENTRIES).ok_or_else(malformed)? {
-                let k = read(r, depth + 1)?;
-                if m.iter().any(|(k2, _)| *k2 == k) {
-                    return Err(malformed());
-                }
-                let v = read(r, depth + 1)?;
-                m.push((k, v));
+            for _ in 0..count(r)? {
+                read_entry(r, &mut m, depth)?;
             }
             Value::Map(m)
         }
@@ -261,7 +319,12 @@ mod tests {
         assert_eq!(Value::from(-3).encode(), [0x22]);
         assert_eq!(Value::from(-3).as_int(), Some(-3));
         assert_eq!(Value::Simple(59).encode(), [0xf8, 59]);
-        assert!(Value::decode(&[0x9f, 0xff]).is_err(), "indefinite length");
+        let m = Value::decode(&[0xbf, 0x11, 0x9f, 0x01, 0xff, 0x02, 0x5f, 0x41, 7, 0x40, 0x41, 8, 0xff, 0xff]).unwrap();
+        let entries = vec![(Value::Uint(17), Value::Array(vec![Value::Uint(1)])), (Value::Uint(2), Value::Bytes(vec![7, 8]))];
+        assert_eq!(m, Value::Map(entries), "indefinite lengths");
+        for bad in [&[0x9f, 0x01][..], &[0xff], &[0xbf, 0x01, 0xff], &[0x5f, 0x5f, 0xff, 0xff], &[0x5f, 0x61, 0x61, 0xff], &[0x1f], &[0x9f; 64]] {
+            assert!(Value::decode(bad).is_err(), "{bad:x?}");
+        }
         assert!(Value::decode(&[0xa2, 1, 1, 1, 2]).is_err(), "duplicate key");
         assert!(Value::decode(&[0x81; 64]).is_err(), "too deep");
         assert!(Value::decode(&[0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_err());

@@ -190,9 +190,32 @@ impl MeetClient {
             session_uid: uid.as_deref(),
             via_waiting_room: false,
             waiting_room: true,
+            breakout_room: None,
         };
         group.request_admission(params, km).await?;
         self.continue_join(link, opened, access, group).await
+    }
+
+    /// Join the group of breakout room `room_name` (§21.20.4) with the access
+    /// from [`MeetClient::room_access`], after leaving the current one.
+    pub async fn join_breakout(
+        &self,
+        link: &MeetingLink,
+        room_name: &str,
+        access: &MediaAccess,
+        group: &dyn GroupChannel,
+    ) -> Result<GroupKey> {
+        let uid = self.group_session_uid().await;
+        let params = JoinParams {
+            link_name: &link.link_name,
+            access_token: &access.access_token,
+            password: &link.password,
+            session_uid: uid.as_deref(),
+            via_waiting_room: false,
+            waiting_room: false,
+            breakout_room: Some(room_name),
+        };
+        join_group(group, params).await
     }
 
     /// The session UID a group join presents: signed-in users only.
@@ -219,6 +242,7 @@ impl MeetClient {
             session_uid: uid.as_deref(),
             via_waiting_room,
             waiting_room: opened.info.waiting_room,
+            breakout_room: None,
         };
         let key = join_group(group, params).await?;
         Ok(Joining::Ready { opened, access, key })

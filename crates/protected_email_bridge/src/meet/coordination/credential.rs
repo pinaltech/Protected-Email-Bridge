@@ -114,6 +114,11 @@ impl Claims {
         }
     }
 
+    /// The last segment of the device URI: the Service's `DeviceId`.
+    pub fn device_id(&self) -> &str {
+        self.device_uri.rsplit('/').next().unwrap_or_default()
+    }
+
     pub fn is_agent(&self) -> bool {
         self.client_type == ClientType::Agent
     }
@@ -356,6 +361,11 @@ impl HolderKey {
         Self(self.0.clone())
     }
 
+    #[cfg(test)]
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(SigningKey::from_bytes(seed))
+    }
+
     fn sign_raw(&self, data: &[u8]) -> Vec<u8> {
         self.0.sign(data).to_bytes().to_vec()
     }
@@ -374,15 +384,15 @@ impl Signer for HolderKey {
 /// The credential of one join: the holder's key and the issued token.
 pub struct Credential {
     pub key: HolderKey,
-    token: Value,
+    /// As it was issued.
+    token: Vec<u8>,
     pub claims: Claims,
 }
 
 impl Credential {
     /// Accept the token issued for `key` in the meeting `link_name`.
     pub fn accept(key: HolderKey, token: &[u8], issuers: &IssuerKeys, link_name: &str, now: i64) -> Result<Self> {
-        let token = Value::decode(token)?;
-        let claims = verify_token(&token, issuers)?;
+        let claims = verify_token(&Value::decode(token)?, issuers)?;
         claims.check_expiry(now)?;
         if claims.holder_key != key.public() {
             return Err(invalid("issued for another key"));
@@ -390,19 +400,28 @@ impl Credential {
         if claims.meeting != link_name {
             return Err(invalid("issued for another meeting"));
         }
-        Ok(Self { key, token, claims })
+        Ok(Self { key, token: token.to_vec(), claims })
     }
 
-    /// A presentation revealing every claim (deterministic CBOR).
+    /// The credential behind a presentation, for keys given by a vector.
+    #[cfg(test)]
+    pub fn from_presentation(key: HolderKey, presentation: &[u8], issuers: &IssuerKeys, link: &str) -> Result<Self> {
+        let v = Value::decode(presentation)?;
+        let token = token_of(&Sign1::read(&v, TYPE_KEY_BINDING)?)?;
+        Self::accept(key, &token.encode(), issuers, link, 0)
+    }
+
+    /// A presentation revealing every claim.
     pub fn present(&self, audience: &str, now: i64) -> Vec<u8> {
         let expiry = match self.claims.expires_at {
             Some(e) => e - limits::PRESENTATION_MARGIN_SECS,
             None => now + limits::PRESENTATION_LIFETIME_SECS,
         };
-        let protected = Value::sorted_map(vec![
+        // In the order of the reference client (E.39).
+        let protected = Value::Map(vec![
             (Value::Uint(1), ALGORITHMS[0].into()),
-            (Value::Uint(13), self.token.clone()),
             (Value::Uint(16), Value::Uint(TYPE_KEY_BINDING)),
+            (Value::Uint(13), Value::Bytes(self.token.clone())),
         ])
         .encode();
         let payload = Value::sorted_map(vec![
@@ -425,10 +444,21 @@ impl Credential {
     }
 }
 
+/// The SD-CWT in a presentation: as a byte string or, as the draft has it, as
+/// an item.
+fn token_of(p: &Sign1<'_>) -> Result<Value> {
+    match p.protected.get(13) {
+        Some(Value::Bytes(b)) => Value::decode(b),
+        Some(v) => Ok(v.clone()),
+        None => Err(invalid("no token")),
+    }
+}
+
 /// Verify the credential of a leaf with signature key `leaf_key`: the
 /// presentation with that key, the token with the issuer's, and that the
 /// token confirms the key. `now` is given for clients being added; expiry
-/// is not checked for those already in the group.
+/// is not checked for those already in the group. Neither is the audience for
+/// anyone: it depends on how the member joined.
 pub fn verify_member(
     presentation: &[u8],
     leaf_key: &[u8],
@@ -442,7 +472,7 @@ pub fn verify_member(
     if !p.verify(&VerifyingKey::from_bytes(&leaf_key).map_err(|_| invalid("unusable signature key"))?) {
         return Err(invalid("not signed with the member's key"));
     }
-    let claims = verify_token(p.protected.get(13).ok_or_else(|| invalid("no token"))?, issuers)?;
+    let claims = verify_token(&token_of(&p)?, issuers)?;
     if claims.holder_key != leaf_key {
         return Err(invalid("the token confirms another key"));
     }
@@ -584,6 +614,30 @@ mod tests {
         d.push(Value::Bytes(Value::Array(vec![Value::Bytes(vec![0; 16]), true.into(), claim::HOST.into()]).encode()));
         let forged = Value::Tag(18, Box::new(Value::Array(parts))).encode();
         assert!(Credential::accept(key, &forged, &keys, "LINK", 10).is_err());
+    }
+
+    #[test]
+    fn e39_credential() {
+        let spec = include_str!("../../../SPECIFICATION_PROTECTED.md");
+        let row = |item: &str| {
+            let start = spec.find("### E.39").unwrap();
+            let line = spec[start..].lines().find(|l| l.starts_with(&format!("| {item}"))).unwrap();
+            hex::decode(line.split('`').rev().nth(1).unwrap()).unwrap()
+        };
+        let keys = IssuerKeys::parse(&row("Issuer key set")).unwrap();
+        let holder = row("Holder public key");
+        let key = HolderKey::from_seed(&row("Holder private seed").try_into().unwrap());
+        assert_eq!(key.public()[..], holder);
+        let c = Credential::accept(key, &row("SD-CWT"), &keys, "AB3DE5GH9K", 1_765_800_000).unwrap();
+        let claims = verify_member(&row("Presentation"), &holder, &keys, "AB3DE5GH9K", Some(1_765_800_000)).unwrap();
+        assert_eq!(claims, c.claims);
+        assert_eq!((claims.device_uri.as_str(), claims.device_id()), ("mimi://example.com/d/alice@example.com/dev1", "dev1"));
+        assert_eq!((claims.participant_uuid.as_str(), claims.provider), ("a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1", Some(32473)));
+        assert!(claims.host && !claims.service_issued && claims.client_type == ClientType::Account);
+        // Ours differs from the payload on: its expiry is 5 s before the
+        // token's, not 1 s, and its length is definite.
+        let ours = c.present("", 1_765_800_000);
+        assert_eq!(ours[..339], row("Presentation")[..339]);
     }
 
     #[test]

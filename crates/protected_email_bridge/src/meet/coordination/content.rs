@@ -162,13 +162,12 @@ pub struct ChatContent {
 }
 
 fn new_salt(event: &ChatEvent, sent_ms: i64, sender_uri: &str, room_uri: &str) -> [u8; 16] {
-    let (kind, fields): (u8, [&[u8]; 2]) = match event {
-        ChatEvent::Message { text, in_reply_to: None, topic: None } => (0, [text.as_bytes(), &[]]),
-        // E.37 has no reply, so the order in which the reference client
-        // hashes its fields is unknown. Random octets are equally valid.
-        ChatEvent::Message { .. } => return rand::random(),
-        ChatEvent::Reaction { target, emoji } => (1, [&target.0, emoji.as_bytes()]),
-        ChatEvent::Unreact { target, reaction } => (2, [&target.0, &reaction.0]),
+    let id = |i: &Option<EventId>| i.as_ref().map(|i| i.0.to_vec()).unwrap_or_default();
+    let (kind, fields): (u8, [Vec<u8>; 3]) = match event {
+        // A thread root that was not given is not hashed, although it is sent.
+        ChatEvent::Message { text, in_reply_to, topic } => (0, [text.as_bytes().to_vec(), id(in_reply_to), id(topic)]),
+        ChatEvent::Reaction { target, emoji } => (1, [target.0.to_vec(), emoji.as_bytes().to_vec(), Vec::new()]),
+        ChatEvent::Unreact { target, reaction } => (2, [target.0.to_vec(), reaction.0.to_vec(), Vec::new()]),
     };
     let mut h = Sha256::new();
     h.update(sender_uri);
@@ -342,14 +341,24 @@ mod tests {
     }
 
     #[test]
-    fn replies() {
-        let (a, b) = (EventId([1; 32]), EventId([2; 32]));
-        let reply = |topic| ChatEvent::Message { text: "x".into(), in_reply_to: Some(a), topic };
-        let c = ChatContent::new(reply(Some(b)), 5000, SENDER, "r");
-        assert_eq!(ChatContent::parse(&c.encode()).unwrap(), Some(c.clone()));
-        assert_ne!(c.salt, ChatContent::new(reply(Some(b)), 5000, SENDER, "r").salt);
-        let c = ChatContent::new(reply(None), 5000, SENDER, "r");
-        assert_eq!(ChatContent::parse(&c.encode()).unwrap().unwrap().event, reply(Some(a)));
+    fn e37_replies() {
+        let room = room_uri("example.com", "AB3DE5GH9K");
+        let first: EventId = "013ba42786b7addce72b245b69afe15fdedb7a31eaff42aa1f7bd1652afb1154".parse().unwrap();
+        let reply = |text: &str, to, topic| {
+            let event = ChatEvent::Message { text: text.into(), in_reply_to: Some(to), topic };
+            let c = ChatContent::new(event, SENT_MS, SENDER, &room);
+            let b = c.encode();
+            // It arrives with the message replied to as thread root.
+            let ChatEvent::Message { topic: received, .. } = ChatContent::parse(&b).unwrap().unwrap().event else { panic!() };
+            assert_eq!(received, Some(first));
+            (hex::encode(&b), event_id(SENDER, &room, &b, &c.salt))
+        };
+        let (content, second) = reply("Hi", first, None);
+        assert_eq!(content, "8750231c7cdd2112836d1caa2820c3542ac9f65820013ba42786b7addce72b245b69afe15fdedb7a31eaff42aa1f7bd1652afb1154f65820013ba42786b7addce72b245b69afe15fdedb7a31eaff42aa1f7bd1652afb1154a103a2011a693ff84022187b850160016d746578742f6d61726b646f776e424869");
+        assert_eq!(second.to_string(), "01c85691f9cab90ac8549030c328f66c5ab12c2b11d892e865f6db9ad2d2558a");
+        let (content, third) = reply("Yes", second, Some(first));
+        assert_eq!(content, "875081c2188742db8bdee75b32ef35df95fcf65820013ba42786b7addce72b245b69afe15fdedb7a31eaff42aa1f7bd1652afb1154f6582001c85691f9cab90ac8549030c328f66c5ab12c2b11d892e865f6db9ad2d2558aa103a2011a693ff84022187b850160016d746578742f6d61726b646f776e43596573");
+        assert_eq!(third.to_string(), "0194ba18c929347af580962467820af6f9c31d6a95883167e84af3c9924690e9");
     }
 
     #[test]

@@ -9,7 +9,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::AssistantClient;
 use super::crypt::RequestKey;
-use crate::api::observe::Watch;
 use crate::api::websocket::{self, Socket};
 use crate::config::limits::assistant as limits;
 use crate::error::{Error, Result};
@@ -72,8 +71,7 @@ impl AssistantClient {
         let key = self.request_key()?;
         let base = if cfg!(test) && host.starts_with("http://") { host.to_string() } else { format!("https://{host}") };
         let url = format!("{base}/api/ai/v1/realtime");
-        let http = websocket::client_builder(&self.api, &base)
-            .http1_only()
+        let http = websocket::client_builder(&self.api, &base, true)?
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(websocket::network)?;
@@ -82,7 +80,7 @@ impl AssistantClient {
         if let Some(c) = self.api.cookies_for(&url) {
             r = r.header(reqwest::header::COOKIE, c);
         }
-        let watch = self.api.connection_observer().map(|o| Watch::new(o, false));
+        let watch = websocket::watch(&self.api, &base);
         let mut d = Dictation {
             socket: websocket::upgrade(r, watch.as_ref(), MESSAGE_MAX, |_| ()).await?,
             key,

@@ -90,8 +90,8 @@ pub struct AgentKeys {
 pub(super) type Channel = websocket::Socket;
 
 /// A client of the coordination service. It shares the way to the network
-/// with the API client (proxy, connection observer), but no session headers
-/// or cookies.
+/// with the API client (proxy, TLS pins, connection observer), but no session
+/// headers or cookies.
 pub struct Service {
     http: reqwest::Client,
     /// The WebSocket handshake needs HTTP/1.1 and has no overall timeout.
@@ -119,15 +119,17 @@ pub fn policy_update_data(u: &StateUpdate, waiting_room: bool) -> Result<String>
 
 impl Service {
     pub fn new(api: &ApiClient, cfg: &CoordinationConfig) -> Result<Self> {
-        let base = cfg.base_url.trim_end_matches('/').to_string();
+        // `MEET_COORDINATION_BASE` is a host and path; a scheme is accepted.
+        let base = cfg.base_url.trim_matches('/');
+        let base = if base.contains("://") || base.is_empty() { base.to_string() } else { format!("https://{base}") };
         if !base.starts_with("https://") && !(cfg!(test) && base.starts_with("http://")) {
             return Err(Error::Invalid("the coordination service has no HTTPS address".into()));
         }
-        let watch = api.connection_observer().map(|o| Watch::new(o, false));
-        let builder = || websocket::client_builder(api, &base).connect_timeout(limits::CONNECT_TIMEOUT);
+        let watch = websocket::watch(api, &base);
+        let builder = |http1| Ok::<_, Error>(websocket::client_builder(api, &base, http1)?.connect_timeout(limits::CONNECT_TIMEOUT));
         Ok(Self {
-            http: builder().timeout(limits::REQUEST_TIMEOUT).build().map_err(network)?,
-            upgrade: builder().http1_only().build().map_err(network)?,
+            http: builder(false)?.timeout(limits::REQUEST_TIMEOUT).build().map_err(network)?,
+            upgrade: builder(true)?.build().map_err(network)?,
             watch,
             base,
             app_version: api.app_version(),

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/protected_email_bridge", "crates/safe_email_bridge"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -41,8 +42,8 @@ num-bigint = "0.5.1"
 num-integer = "0.1.47"
 num-traits = "0.2.19"
 # The meeting group (RFC 9420); `extensions-draft` has the application-data
-# dictionary its policy lives in (§21.19.5).
-openmls = { version = "0.10.0", features = ["extensions-draft"] }
+# dictionary its policy lives in (§21.19.5). Patched: see vendor/README.md.
+openmls = { path = "vendor/openmls", version = "0.10.0", features = ["extensions-draft"] }
 openmls_rust_crypto = { version = "0.7.0", features = ["extensions-draft"] }
 openmls_traits = { version = "0.7.0", features = ["extensions-draft"] }
 percent-encoding = "2.3.2"
