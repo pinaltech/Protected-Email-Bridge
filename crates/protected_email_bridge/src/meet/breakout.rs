@@ -97,6 +97,10 @@ fn path(link_name: &str, rest: &str) -> String {
     format!("{}{rest}", api_path!("/meet/v1/meetings/links/{}/breakouts", link_name))
 }
 
+pub(super) async fn current(api: &ApiClient, link_name: &str) -> Result<Option<BreakoutSession>> {
+    field_or_default(&get_json(api, Request::get(path(link_name, ""))).await?, "Session")
+}
+
 async fn unit(api: &ApiClient, req: Request) -> Result<()> {
     get_json(api, req).await.map(|_| ())
 }
@@ -259,7 +263,7 @@ pub fn token_refused(e: &Error) -> bool {
 impl MeetClient {
     /// The breakout session, if one is open.
     pub async fn breakouts(&self, link_name: &str) -> Result<Option<BreakoutSession>> {
-        field_or_default(&get_json(&self.api, Request::get(path(link_name, ""))).await?, "Session")
+        current(&self.api, link_name).await
     }
 
     /// Open breakout rooms (host or administrator). HTTP 409: a session is
@@ -332,7 +336,9 @@ impl MeetClient {
     }
 
     /// The access token for another room (§21.20.4). Then leave the current
-    /// media room and group, clear chat and reactions, and join with the
+    /// media room and group (the main room's with
+    /// [`GroupChannel::leave_for_breakout`](super::group::GroupChannel::leave_for_breakout),
+    /// or a waiting room lets nobody return without a host), clear chat and reactions, and join with the
     /// token: a breakout room with [`MeetClient::join_breakout`], the main
     /// room as in §21.9 steps 7–9. When it is refused ([`token_refused`]), stay;
     /// when joining a breakout room fails, return to the main room.

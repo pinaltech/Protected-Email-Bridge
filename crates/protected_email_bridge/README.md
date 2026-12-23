@@ -281,12 +281,10 @@ drive.poll(&mut sub).await?;                                               // in
   refuses them answers 426). Telemetry (§21.19.16) is not sent. The
   application decides whether an agent is let in
   (`GroupSession::admit_agent`), and joins again on `GroupEvent::OutOfSync`,
-  which needs a new media access token. Leaving and removing take the client
-  out of the group but not the user off the participant list, as the
-  reference client does: its members refuse a commit that does both.
-  Captions are not requested in breakout rooms. MLS messages end with an extra
-  zero octet, as those of the reference implementation do in Appendix E.40;
-  messages without it are read too. Meetings of calendar
+  which needs a new media access token. The group cannot keep out a removed
+  guest while another guest is in it, as all guests are one user (§21.19.11):
+  the application should offer to lock the meeting.
+  Captions are not requested in breakout rooms. Meetings of calendar
   events are updated by the calendar event write (`MeetEncryptedTitle`), as
   the Service synchronises the record.
 * **Assistant and translation.** What §22.16 leaves open is not guessed: the

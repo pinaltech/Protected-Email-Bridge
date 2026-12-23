@@ -641,6 +641,9 @@ mod tests {
         fn leave(&self) -> futures::future::BoxFuture<'_, Result<()>> {
             unimplemented!()
         }
+        fn leave_for_breakout(&self) -> futures::future::BoxFuture<'_, Result<()>> {
+            unimplemented!()
+        }
         fn display_code(&self) -> Option<String> {
             None
         }

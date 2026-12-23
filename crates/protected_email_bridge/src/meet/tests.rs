@@ -113,6 +113,9 @@ impl GroupChannel for FakeGroup {
     fn leave(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }
+    fn leave_for_breakout(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     fn display_code(&self) -> Option<String> {
         None
     }

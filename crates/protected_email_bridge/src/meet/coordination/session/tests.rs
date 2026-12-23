@@ -27,6 +27,7 @@ struct Meeting {
     /// Statuses to answer the next uploads with instead.
     fail: Vec<u16>,
     secrets_seen: bool,
+    breakouts: bool,
 }
 
 struct Stub {
@@ -180,6 +181,10 @@ impl Stub {
             ("POST", "/v1/joinRequest/AB3DE5GH9K/reject") => {
                 Self::relay(&mut self.meeting(), Frame::JoinDecision { request_id: "req-1".into(), admitted: false });
                 status(200)
+            }
+            ("GET", "/meet/v1/meetings/links/AB3DE5GH9K/breakouts") => {
+                let session = self.meeting().breakouts.then(|| json!({"State": "Open", "Rooms": [], "AllowReturnToMain": true}));
+                (200, json!({"Code": 1000, "Session": session}).to_string().into_bytes())
             }
             ("PUT", "/meet/v1/meetings/links/AB3DE5GH9K/waiting-room") => {
                 assert!(headers.to_ascii_lowercase().contains("x-pm-meet-mls-sd-kbt: bearer "));
@@ -382,6 +387,46 @@ async fn the_waiting_room() {
     });
     assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
     assert!(stub.meeting().calls.iter().any(|c| c.starts_with("DELETE /v1/joinRequest/")));
+}
+
+#[tokio::test]
+async fn cleaning_up_after_breakout_rooms() {
+    let stub = Stub::start().await;
+    let (host, alice) = (stub.session().await, stub.session().await);
+    let mut he = host.events();
+    host.join(params("host:1:h", true)).await.unwrap();
+    let km = km();
+    let (key, _) = tokio::join!(alice.request_admission(params("alice:2", true), &km), async {
+        let r = until(&mut he, |e| if let GroupEvent::JoinRequested(r) = e { Some(r) } else { None }).await;
+        host.wait_channels(&stub, 2).await;
+        host.admit(Some(&[&r.request_id]), &km).await.unwrap();
+    });
+    key.unwrap();
+    let listed = || host.shared.with_group(|g| Ok(g.policy().participants.0.len())).unwrap();
+    let here = [mls::tests::uuid(1)];
+    let long_ago = || host.shared.state().breakouts = Instant::now().checked_sub(RETURN_GRACE * 2);
+
+    stub.meeting().breakouts = true;
+    alice.leave_for_breakout().await.unwrap();
+    until(&mut he, epoch(3)).await;
+    long_ago();
+    host.connected(&here, false).await.unwrap();
+    assert_eq!(listed(), 2, "she may return");
+    stub.meeting().breakouts = false;
+    host.connected(&here, false).await.unwrap();
+    assert_eq!(listed(), 2, "she may be on her way");
+    alice.join(params("alice:3", true)).await.unwrap();
+    until(&mut he, epoch(4)).await;
+
+    // Gone without a word.
+    alice.close();
+    for s in host.shared.state().seen.values_mut() {
+        *s -= limits::DEPARTED_AFTER * 2;
+    }
+    long_ago();
+    host.connected(&here, false).await.unwrap();
+    assert_eq!((host.members().len(), listed()), (1, 1));
+    assert!(alice.join(params("alice:4", true)).await.is_err(), "must ask");
 }
 
 impl GroupSession {

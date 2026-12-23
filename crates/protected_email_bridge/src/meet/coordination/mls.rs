@@ -183,7 +183,11 @@ pub enum Change {
     /// Remove the members with these signature keys. (Not leaves: by the
     /// time this is committed, one may belong to somebody else.)
     Remove(Vec<[u8; 32]>),
-    /// Remove every client of the participant with this UUID.
+    /// Remove the members with these signature keys, who have left, and take
+    /// every user without a client off the participant list.
+    CleanUp(Vec<[u8; 32]>),
+    /// Remove every client of the participant with this UUID, and its user
+    /// from the participant list unless another client is theirs.
     RemoveParticipant(String),
     /// Admit from the waiting room: the participant UUID the host was shown
     /// and the key package (TLS encoding).
@@ -212,8 +216,8 @@ pub enum Receipt {
     Refused(String),
 }
 
-/// The reference implementation ends every MLS message with this octet, which
-/// RFC 9420 does not have (Appendix E.40). It is written, and read if there.
+/// The reference client leaves this octet at the end of its application
+/// messages; RFC 9420 has none. It is read if there, never written.
 const MESSAGE_END: u8 = 0;
 
 fn parse_message(data: &[u8]) -> Result<MlsMessageBodyIn> {
@@ -234,9 +238,7 @@ fn parse_handshake(data: &[u8]) -> Result<ProtocolMessage> {
 }
 
 fn message_bytes(m: &MlsMessageOut) -> Result<Vec<u8>> {
-    let mut out = m.tls_serialize_detached().map_err(mls)?;
-    out.push(MESSAGE_END);
-    Ok(out)
+    m.tls_serialize_detached().map_err(mls)
 }
 
 fn parse_tree(tree: &TaggedTree) -> Result<RatchetTreeIn> {
@@ -1035,23 +1037,28 @@ impl Group {
                 inline.extend((!added.is_empty()).then(|| list_proposal(&added)));
                 refs = accepted;
             }
-            Change::Remove(_) | Change::RemoveParticipant(_) => {
+            Change::Remove(_) | Change::CleanUp(_) | Change::RemoveParticipant(_) => {
                 let own = self.own_leaf();
                 let chosen = |m: &Claims| match change {
-                    Change::Remove(keys) => keys.contains(&m.holder_key),
+                    Change::Remove(keys) | Change::CleanUp(keys) => keys.contains(&m.holder_key),
                     Change::RemoveParticipant(uuid) => m.participant_uuid == *uuid,
                     _ => false,
                 };
                 let leaves: BTreeSet<u32> =
                     self.members.iter().filter(|(l, m)| **l != own && chosen(m)).map(|(l, _)| *l).collect();
-                if leaves.is_empty() {
+                // A listed user gets past the waiting room without a host, so
+                // the entry goes in the same commit (§21.19.11).
+                let users: BTreeSet<String> = match change {
+                    Change::RemoveParticipant(uuid) => self.users_of(uuid),
+                    Change::CleanUp(_) => self.policy.participants.0.iter().map(|(u, _)| u.clone()).collect(),
+                    _ => BTreeSet::new(),
+                };
+                let update = self.unlisting(&users, &leaves);
+                if leaves.is_empty() && update.is_empty() {
                     return Ok(None);
                 }
-                // Only the clients: the reference client refuses to take a user
-                // off the list while a client of theirs is in the group, which
-                // is judged before the commit. They keep their role for when
-                // they return (§21.19.11).
                 inline.extend(leaves.iter().copied().map(remove_proposal));
+                inline.extend((!update.is_empty()).then(|| list_proposal(&update)));
             }
             Change::Admit(packages) => {
                 // The waiting room always uses the meeting's key (§21.19.4).
@@ -1103,6 +1110,32 @@ impl Group {
             Err(_) if matches!(change, Change::Queued) && self.drop_queued_adds(now) => self.prepare(change, now),
             r => r.map(Some),
         }
+    }
+
+    /// The users the participant with this UUID has been in this group,
+    /// also when its client is gone already.
+    fn users_of(&self, uuid: &str) -> BTreeSet<String> {
+        self.verified.values().filter(|c| c.participant_uuid == uuid).filter_map(|c| c.user_uri().ok()).collect()
+    }
+
+    /// The update that takes those of `users` off the list who have no client
+    /// once `leaves` are gone. All guests are one user (§21.19.11). A banned
+    /// user stays listed: the entry is the ban.
+    fn unlisting(&self, users: &BTreeSet<String>, leaves: &BTreeSet<u32>) -> ListUpdate {
+        let staying: BTreeSet<String> =
+            self.members.iter().filter(|(l, _)| !leaves.contains(l)).filter_map(|(_, m)| m.user_uri().ok()).collect();
+        let list = &self.policy.participants;
+        let present = |r| matches!(r, role::MEMBER | role::ADMIN | role::AGENT);
+        let gone = users.iter().filter(|u| !staying.contains(*u) && list.role(u).is_some_and(present));
+        list.removing(gone.map(String::as_str))
+    }
+
+    /// Whether [`Change::CleanUp`] of these members would take someone off
+    /// the participant list.
+    pub fn has_departed_users(&self, keys: &[[u8; 32]]) -> bool {
+        let leaves = self.members.iter().filter(|(_, m)| keys.contains(&m.holder_key)).map(|(l, _)| *l).collect();
+        let users = self.policy.participants.0.iter().map(|(u, _)| u.clone()).collect();
+        !self.unlisting(&users, &leaves).is_empty()
     }
 
     /// Take the Adds out of the queue; `false` when there were none.
@@ -1175,8 +1208,6 @@ impl Group {
         let mut removed = BTreeSet::new();
         let mut added_keys = BTreeSet::new();
         let mut devices: BTreeSet<String> = self.members.values().map(|m| m.device_uri.clone()).collect();
-        let list = self.policy.participants.clone();
-        let present: BTreeSet<String> = self.members.values().filter_map(|m| m.user_uri().ok()).collect();
         for raw in self.queue.clone() {
             let Ok(p) = self.read_proposal(&raw, now) else { continue };
             if let Proposal::Add(add) = p.queued.proposal()
@@ -1191,10 +1222,6 @@ impl Group {
                         && added_keys.insert(c.holder_key)
                         && devices.insert(c.device_uri.clone())
                 }
-                // Refused by the reference client, see `Change::Remove`.
-                Action::Update(component::PARTICIPANTS, data) => ListUpdate::decode(data).is_ok_and(|u| {
-                    u.removed.iter().all(|i| list.0.get(*i as usize).is_some_and(|(u, _)| !present.contains(u)))
-                }),
                 _ => true,
             };
             if !keep {
@@ -1383,15 +1410,23 @@ impl Group {
         Ok(Some(raw))
     }
 
-    /// The proposal that takes this client out of the group (§21.19.11). The
-    /// user stays on the participant list, as with the reference client: its
-    /// members refuse to remove a user who still has a client.
-    pub fn leave(&mut self) -> Result<Vec<u8>> {
+    /// The proposals that take this client out of the group and, when it
+    /// leaves for good, its user off the participant list unless another
+    /// client is theirs (§21.19.11).
+    pub fn leave(&mut self, for_good: bool) -> Result<Vec<Vec<u8>>> {
         self.discard()?;
+        let mut proposals = Vec::new();
+        if for_good {
+            let update = self.unlisting(&[self.own_claims().user_uri()?].into(), &[self.own_leaf()].into());
+            if !update.is_empty() {
+                proposals.push(self.propose_update(&update)?);
+            }
+        }
         let p = &self.joiner.provider;
         let m = self.group.leave_group(p, &self.joiner.credential.key).map_err(mls)?;
         self.group.clear_pending_proposals(p.storage()).map_err(mls)?;
-        message_bytes(&m)
+        proposals.push(message_bytes(&m)?);
+        Ok(proposals)
     }
 
     /// The Agent PSK encrypted to an agent's HPKE key (§21.19.14) → (PSK ID,
@@ -1539,9 +1574,11 @@ pub(crate) mod tests {
         assert!(alice.open_message(&sealed).is_err(), "its own");
         assert_eq!(alice.seal(&[0; 710]).unwrap().len(), alice.seal(&[0; 725]).unwrap().len(), "padded");
 
-        // A message without the final octet is as good.
-        let sealed = alice.seal(b"plain RFC 9420").unwrap();
-        assert!(bob.open_message(&sealed[..sealed.len() - 1]).is_ok());
+        // The reference client's messages have one more octet.
+        let sealed = alice.seal(b"reference").unwrap();
+        MlsMessageIn::tls_deserialize_exact(&sealed).unwrap();
+        assert!(bob.open_message(&[&sealed[..], &[1]].concat()).is_err());
+        assert!(bob.open_message(&[&sealed[..], &[MESSAGE_END]].concat()).is_ok());
 
         // The old commit arriving again is dropped.
         assert_eq!(host.receive_commit(&commit_of(&u), NOW).unwrap(), Receipt::Dropped);
@@ -1564,16 +1601,17 @@ pub(crate) mod tests {
         // Carol proposes herself, Bob leaves; Alice commits both.
         let carol = w.joiner("carol", 4);
         let add = carol.external_add(host.group_id(), host.epoch(), NOW).unwrap();
-        let leaving = bob.leave().unwrap();
-        for p in [&add, &leaving] {
+        let [unlisting, leaving] = bob.leave(true).unwrap().try_into().unwrap();
+        for p in [&add, &unlisting, &leaving] {
             assert_eq!(alice.receive_proposal(p, NOW).unwrap(), Receipt::Queued);
         }
         assert!(alice.seal(b"proposals pending").is_ok());
         let u = alice.prepare(&Change::Queued, NOW).unwrap().unwrap();
         assert!(alice.seal(b"commit pending").is_ok());
-        assert_eq!(u.proposals.as_ref().unwrap().len(), 2);
+        assert_eq!(u.proposals.as_ref().unwrap().len(), 3);
         // Every message has empty authenticated data (§21.19.5).
-        for m in [&commit_of(&u), &add, &leaving] {
+        for m in [&commit_of(&u), &add, &unlisting, &leaving] {
+            MlsMessageIn::tls_deserialize_exact(m).unwrap();
             let mut r = Reader::new(m);
             assert_eq!((r.u16().unwrap(), r.u16().unwrap()), (1, 1));
             r.opaque().unwrap();
@@ -1588,6 +1626,7 @@ pub(crate) mod tests {
         let c = commit_of(&u);
         assert_eq!(host.receive_commit(&c, NOW).unwrap(), Receipt::Stored);
         assert_eq!(host.receive_proposal(&add, NOW).unwrap(), Receipt::Queued);
+        assert_eq!(host.receive_proposal(&unlisting, NOW).unwrap(), Receipt::Queued);
         assert_eq!(host.receive_proposal(&leaving, NOW).unwrap(), Receipt::Advanced(vec![key]));
         let mut carol = carol.join_by_welcome(u.welcome.as_ref().unwrap(), &u.state.tree).unwrap();
         agree(&[&alice, &host, &carol]);
@@ -1604,13 +1643,96 @@ pub(crate) mod tests {
         relay(&u, &mut [&mut host]);
         let (mut bob, u) = w.joiner("bob", 3).join_by_commit(&u.state, NOW).unwrap();
         relay(&u, &mut [&mut host, &mut alice]);
-        for p in [alice.leave().unwrap(), bob.leave().unwrap()] {
+        for p in [alice.leave(true).unwrap(), bob.leave(true).unwrap()].concat() {
             host.receive_proposal(&p, NOW).unwrap();
         }
         host.prepare(&Change::Queued, NOW).unwrap().unwrap();
         host.apply().unwrap();
         assert_eq!(host.members().len(), 1);
-        assert_eq!(host.policy().participants.0.len(), 3, "their entries stay");
+        assert_eq!(host.policy().participants.0.len(), 1);
+    }
+
+    /// A host and the named clients, admitted from the waiting room.
+    fn waiting_room_group(w: &World, joiners: &[&Arc<Joiner>]) -> (Group, Vec<Group>, StateUpdate) {
+        let (mut host, _) = w.host(1).create_group(true, NOW).unwrap();
+        let package = |j: &&Arc<Joiner>| (j.credential.claims.participant_uuid.clone(), j.key_package(NOW).unwrap());
+        let u = commit(&mut host, Change::Admit(joiners.iter().map(package).collect()), &mut []);
+        let join = |j: &&Arc<Joiner>| j.join_by_welcome(u.welcome.as_ref().unwrap(), &u.state.tree).unwrap();
+        let groups = joiners.iter().map(join).collect();
+        (host, groups, u)
+    }
+
+    #[test]
+    fn a_removed_participant_needs_a_host_again() {
+        let w = World::new();
+        let (alice, bob) = (w.joiner("alice", 2), w.joiner("bob", 3));
+        let back = || w.device("alice", "dev2", 5);
+        // Without the list entry's removal she would be back by herself.
+        let (mut host, mut others, _) = waiting_room_group(&w, &[&alice, &bob]);
+        let u = commit(&mut host, Change::Remove(vec![alice.credential.claims.holder_key]), &mut [&mut others[1]]);
+        assert!(back().join_by_commit(&u.state, NOW).is_ok());
+        // The entry alone is left to remove.
+        assert!(host.has_departed_users(&[]));
+        let u = commit(&mut host, Change::RemoveParticipant(uuid(2)), &mut [&mut others[1]]);
+        assert!(back().join_by_commit(&u.state, NOW).is_err());
+        assert!(host.prepare(&Change::RemoveParticipant(uuid(2)), NOW).unwrap().is_none());
+
+        let (mut host, mut others, _) = waiting_room_group(&w, &[&alice, &bob]);
+        let u = commit(&mut host, Change::RemoveParticipant(uuid(2)), &mut [&mut others[1]]);
+        agree(&[&host, &others[1]]);
+        assert!(back().join_by_commit(&u.state, NOW).is_err());
+    }
+
+    #[test]
+    fn a_user_with_another_client_stays_listed() {
+        let w = World::new();
+        // As guests, who are all the same user.
+        let guests = [w.device("guest", "a", 2), w.device("guest", "b", 3)];
+        let (mut host, mut others, _) = waiting_room_group(&w, &[&guests[0], &guests[1]]);
+        assert_eq!(others[0].leave(true).unwrap().len(), 1);
+        commit(&mut host, Change::RemoveParticipant(uuid(2)), &mut [&mut others[1]]);
+        assert_eq!((host.members().len(), host.policy().participants.0.len()), (2, 2));
+        assert_eq!(others[1].leave(true).unwrap().len(), 2);
+        commit(&mut host, Change::RemoveParticipant(uuid(3)), &mut []);
+        assert_eq!(host.policy().participants.0.len(), 1);
+    }
+
+    #[test]
+    fn leaving_for_a_breakout_room_and_for_good() {
+        let w = World::new();
+        let alice = w.joiner("alice", 2);
+        for for_good in [false, true] {
+            let (mut host, mut others, _) = waiting_room_group(&w, &[&alice]);
+            for p in others[0].leave(for_good).unwrap() {
+                host.receive_proposal(&p, NOW).unwrap();
+            }
+            let u = commit(&mut host, Change::Queued, &mut []);
+            assert_eq!(host.members().len(), 1);
+            assert_eq!(w.device("alice", "dev2", 5).join_by_commit(&u.state, NOW).is_err(), for_good);
+        }
+        // The host's own way out, committed by a member.
+        let (mut host, mut others, _) = waiting_room_group(&w, &[&alice]);
+        for p in host.leave(true).unwrap() {
+            others[0].receive_proposal(&p, NOW).unwrap();
+        }
+        commit(&mut others[0], Change::Queued, &mut []);
+        assert_eq!(others[0].policy().participants.0.len(), 1);
+    }
+
+    #[test]
+    fn cleaning_up() {
+        let w = World::new();
+        let (alice, bob) = (w.joiner("alice", 2), w.joiner("bob", 3));
+        let (mut host, mut others, _) = waiting_room_group(&w, &[&alice, &bob]);
+        assert!(!host.has_departed_users(&[]));
+        let gone = vec![alice.credential.claims.holder_key];
+        assert!(host.has_departed_users(&gone));
+        commit(&mut host, Change::CleanUp(gone), &mut [&mut others[1]]);
+        assert_eq!((host.members().len(), host.policy().participants.0.len()), (2, 2));
+        assert!(host.prepare(&Change::CleanUp(vec![]), NOW).unwrap().is_none());
+        // A ban is an entry without a client.
+        host.policy.participants.0.push(("mimi://x.example/u/eve".into(), role::BANNED));
+        assert!(!host.has_departed_users(&[]));
     }
 
     #[test]
@@ -1822,7 +1944,9 @@ pub(crate) mod tests {
         // An expired key package: valid when it was sent.
         let add = w.joiner("carol", 4).external_add(host.group_id(), host.epoch(), NOW).unwrap();
         host.receive_proposal(&add, NOW).unwrap();
-        host.receive_proposal(&alice.leave().unwrap(), NOW).unwrap();
+        for p in alice.leave(true).unwrap() {
+            host.receive_proposal(&p, NOW).unwrap();
+        }
         host.prepare(&Change::Queued, NOW + 7200).unwrap().unwrap();
         host.apply().unwrap();
         assert_eq!(host.members().len(), 1);
@@ -1905,7 +2029,10 @@ pub(crate) mod tests {
         // Our own external Add has the same shape, with no authenticated data.
         let ours = guest.external_add(b"mimi://example.com/g/AB3DE5GH9K_00000000-0000-4000-8000-000000000001", 1, MADE).unwrap();
         assert_eq!(ours[..kp_at], add[..kp_at]);
-        assert_eq!((add.last(), ours.last()), (Some(&MESSAGE_END), Some(&MESSAGE_END)));
+        // None of the messages has anything after its end.
+        for m in [&ours, &add, &state.group_info, &block("Commit leading to epoch 2"), &block("Welcome message")] {
+            MlsMessageIn::tls_deserialize_exact(m).unwrap();
+        }
 
         // Put the guest's private keys where its key package would be.
         let made = guest.new_bundle(MADE).unwrap();

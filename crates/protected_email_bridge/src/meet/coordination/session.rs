@@ -56,6 +56,10 @@ const MAX_REQUEST_OCTETS: usize = 64 * 1024;
 const MAX_FRAME_BACKLOG: usize = 64 * 1024 * 1024;
 /// Joins remembered, to remove what they left behind.
 const MAX_EARLIER: usize = 16;
+/// How long after breakout rooms were open, or may have been, the users
+/// without a client stay listed: they may be on their way back, and with the
+/// waiting room on only a listed user returns without a host.
+const RETURN_GRACE: Duration = Duration::from_secs(60);
 /// How long leaving waits for its proposals to be sent.
 const LEAVE_FLUSH: Duration = Duration::from_secs(2);
 
@@ -158,6 +162,9 @@ struct State {
     /// The epoch a commit timer runs for, and the commits tried in it.
     timer: Option<(u64, u32)>,
     swept: Option<u64>,
+    /// When breakout rooms were last open as far as known. Joining counts:
+    /// this client may be the first to return from one.
+    breakouts: Option<Instant>,
     claimed: Option<u64>,
     captions_requested: bool,
     /// What an admitted agent still has to be sent: its device, the
@@ -456,6 +463,7 @@ impl Shared {
         self.update_in(generation, |s| {
             s.group = Some(group);
             s.awaiting = false;
+            s.breakouts = Some(Instant::now());
         })?;
         self.advanced(vec![key.clone()]);
         if !stale.is_empty() {
@@ -855,12 +863,30 @@ impl Shared {
         Ok(())
     }
 
+    /// Whether users without a client may be taken off the participant list:
+    /// not while breakout rooms are open, nor right after (§21.19.11).
+    async fn may_unlist(&self, generation: u64) -> bool {
+        let Ok(link) = self.main_room() else { return false };
+        match crate::meet::breakout::current(&self.api, &link).await {
+            Ok(None) => self.state().breakouts.is_none_or(|t| t.elapsed() > RETURN_GRACE),
+            Ok(Some(_)) => {
+                let _ = self.update_in(generation, |s| s.breakouts = Some(Instant::now()));
+                false
+            }
+            Err(e) => {
+                debug!("breakout rooms not known: {e}");
+                false
+            }
+        }
+    }
+
     /// Commit the removal of the leaves of participants not seen on the
-    /// media relay for 15 s (§21.19.11).
+    /// media relay for 15 s and, with the waiting room on, of the list entries
+    /// of users without a leaf (§21.19.11).
     async fn sweep(self: &Arc<Self>) -> Result<()> {
-        let departed: Vec<[u8; 32]> = {
+        let (departed, unlist, epoch, generation) = {
             let mut s = self.state();
-            let State { group: Some(g), seen, agent_on_relay, swept, .. } = &mut *s else { return Ok(()) };
+            let State { generation, group: Some(g), seen, agent_on_relay, swept, .. } = &mut *s else { return Ok(()) };
             if !g.is_admin() || *swept == Some(g.epoch()) {
                 return Ok(());
             }
@@ -871,14 +897,22 @@ impl Shared {
                 .filter(|(l, m)| **l != g.own_leaf() && !(m.is_agent() && *agent_on_relay) && gone(&m.participant_uuid))
                 .map(|(_, m)| m.holder_key)
                 .collect();
-            if !members.is_empty() {
-                *swept = Some(g.epoch());
-            }
-            members
+            let unlist = g.policy().template.waiting_room() && g.has_departed_users(&members);
+            (members, unlist, g.epoch(), *generation)
         };
-        if !departed.is_empty()
-            && let Err(e) = self.commit(&Change::Remove(departed)).await
+        let unlist = unlist && self.may_unlist(generation).await;
+        if departed.is_empty() && !unlist {
+            return Ok(());
+        }
         {
+            let mut s = self.state();
+            let current = s.generation == generation && s.group.as_ref().is_some_and(|g| g.epoch() == epoch);
+            if !current || s.swept.replace(epoch) == Some(epoch) {
+                return Ok(());
+            }
+        }
+        let change = if unlist { Change::CleanUp(departed) } else { Change::Remove(departed) };
+        if let Err(e) = self.commit(&change).await {
             self.state().swept = None;
             return Err(e);
         }
@@ -1332,8 +1366,13 @@ impl GroupSession {
     }
 
     /// Remove a participant (host, §21.19.11): end its media connection,
-    /// then remove its clients from the group. `access_token` is the
-    /// caller's media access token.
+    /// then remove its clients from the group and its user from the
+    /// participant list, so that with the waiting room on it needs a host to
+    /// return. `access_token` is the caller's media access token.
+    ///
+    /// All guests are one user, who stays listed while any of them is in the
+    /// group; the group lets a removed guest back in for that long. For a
+    /// lasting exclusion, lock the meeting (§21.13).
     pub async fn remove_participant(&self, participant_uuid: &str, access_token: &str) -> Result<()> {
         let shared = &self.shared;
         if !self.is_admin() {
@@ -1456,13 +1495,13 @@ impl GroupSession {
         })
     }
 
-    async fn leave_group(&self) -> Result<()> {
+    async fn leave_group(&self, for_good: bool) -> Result<()> {
         let shared = &self.shared;
         let sent = {
             let _turn = shared.turn.lock().await;
-            let proposal = shared.with_group(|g| g.leave());
-            if let Ok(p) = &proposal {
-                shared.send_proposal(p.clone());
+            let proposals = shared.with_group(|g| g.leave(for_good));
+            if let Ok(proposals) = &proposals {
+                proposals.iter().for_each(|p| shared.send_proposal(p.clone()));
                 if let Ok(text) = shared.joiner().and_then(|j| TextCommand::leave_room(j.link_name()).encode()) {
                     shared.send(Message::Text(text.into()));
                 }
@@ -1470,7 +1509,7 @@ impl GroupSession {
             if let Some(out) = &shared.state().out {
                 let _ = out.send(Out::Close);
             }
-            proposal.map(|_| ())
+            proposals.map(|_| ())
         };
         // Without a channel there is nobody to tell; the group removes this
         // client once it is gone from the media relay.
@@ -1535,7 +1574,11 @@ impl GroupChannel for GroupSession {
     }
 
     fn leave(&self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(self.leave_group())
+        Box::pin(self.leave_group(true))
+    }
+
+    fn leave_for_breakout(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.leave_group(false))
     }
 
     fn display_code(&self) -> Option<String> {

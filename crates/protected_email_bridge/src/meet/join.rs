@@ -197,7 +197,8 @@ impl MeetClient {
     }
 
     /// Join the group of breakout room `room_name` (§21.20.4) with the access
-    /// from [`MeetClient::room_access`], after leaving the current one.
+    /// from [`MeetClient::room_access`], after leaving the current one (the
+    /// main room's with [`GroupChannel::leave_for_breakout`]).
     pub async fn join_breakout(
         &self,
         link: &MeetingLink,

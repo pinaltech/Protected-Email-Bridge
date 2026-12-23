@@ -83,8 +83,12 @@ pub trait GroupChannel: Send + Sync {
     /// on the media relay and whether an agent is present, on every join or
     /// leave and every 10 s, so that departed participants are removed.
     fn connected<'a>(&'a self, participant_uuids: &'a [String], agent_present: bool) -> BoxFuture<'a, Result<()>>;
-    /// Leave the group.
+    /// Leave the group for good: with the waiting room on, only a host lets
+    /// the user back in.
     fn leave(&self) -> BoxFuture<'_, Result<()>>;
+    /// Leave the main room's group to enter a breakout room (§21.20.4): the
+    /// user stays on the participant list and can return without a host.
+    fn leave_for_breakout(&self) -> BoxFuture<'_, Result<()>>;
     /// The verification code (§21.10.1): 64 hexadecimal digits that change
     /// with every epoch, compared out of band to detect a man in the middle.
     fn display_code(&self) -> Option<String>;
