@@ -847,6 +847,7 @@ async fn public_link_create_open_and_read() {
     let content = b"hello through a public link".to_vec();
     let params = UploadParams { name: "note.txt".into(), size: Some(content.len() as u64), ..Default::default() };
     let up = c.upload_file("V1", &docs, &params, &content[..]).await.unwrap();
+    let sub = c.create_folder("V1", &docs, "Sub", None).await.unwrap();
 
     // Owner side (§20.16.2, §20.16.3).
     let past = c.create_public_link("V1", &docs, 4, None, Some(1)).await.unwrap_err();
@@ -869,12 +870,32 @@ async fn public_link_create_open_and_read() {
     let shared_root = v.link_root().await.unwrap();
     assert_eq!(shared_root.name.as_deref().ok(), Some("Shared"));
     let kids = v.list_children("V1", &docs, false).await.unwrap();
-    assert_eq!(kids.len(), 1);
-    assert_eq!(kids[0].name.as_deref().ok(), Some("note.txt"));
+    assert_eq!(kids.len(), 2);
+    assert!(kids.iter().any(|k| k.name.as_deref().ok() == Some("note.txt")));
     let (data, rep) = v.download("V1", &up.link_id, None).await.unwrap();
     assert_eq!(data, content);
     // Visitors verify with public-key lookup only; none is served here.
     assert_eq!(rep.manifest, Verification::KeysUnavailable);
+
+    // An anonymous visitor moving an anonymous node signs with the new
+    // parent's key (§20.10.2 step 4).
+    let held = v.node("V1", &up.link_id).await.unwrap();
+    let mut note = v.decrypt_node("V1", held.details.clone(), held.parent_key.clone()).await;
+    note.anonymous = true;
+    let target = v.node("V1", &sub).await.unwrap();
+    let e = v.prepare_move(&note, &target, &super::Signer::Anonymous).unwrap();
+    let parent = target.keys().unwrap().key.clone();
+    let ring = crate::crypto::KeyRing::new(vec![parent.duplicate()]);
+    let name = crypt::decrypt_name(&e.name, &ring).unwrap();
+    let signed = |data: &[u8], sig: Option<&[u8]>| crypt::verify(&[parent.public_key()], data, sig, None).is_valid();
+    assert!(signed(name.name.as_bytes(), name.signature.as_deref()));
+    let opened = crypt::unlock_node_key(&note.details.link.node_key, &e.node_passphrase, &ring).unwrap();
+    assert!(signed(opened.passphrase.as_bytes(), Some(e.node_passphrase_signature.unwrap().as_bytes())));
+    note.anonymous = false;
+    let e = v.prepare_move(&note, &target, &super::Signer::Anonymous).unwrap();
+    assert!(e.node_passphrase_signature.is_none());
+    let sent = super::api::Move { signature_email: Some(None), ..Default::default() };
+    assert_eq!(serde_json::to_value(sent).unwrap().get("SignatureEmail"), Some(&Value::Null));
 }
 
 impl DriveClient {

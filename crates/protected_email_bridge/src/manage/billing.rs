@@ -2,7 +2,7 @@
 //! address, the subscription, price checks, payment tokens, subscribing
 //! and renewal, payment methods, invoices, transactions and credits, and
 //! entitlements. Amounts are integers in the currency's minor unit.
-//! Raw card data never reaches this API client (§22 item 54).
+//! Raw card data never reaches this API client (§24 item 54).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -319,6 +319,14 @@ pub async fn latest_cancelled(api: &ApiClient) -> Result<Option<Value>> {
 // §17.24.4 Price check
 // ---------------------------------------------------------------------------
 
+/// `TrialType`. Clients send only [`trial_type::MAIL_IMPORT`].
+pub mod trial_type {
+    pub const REFERRAL: i64 = 0;
+    pub const FAMILY_PLAN: i64 = 1;
+    pub const MANUAL: i64 = 2;
+    pub const MAIL_IMPORT: i64 = 3;
+}
+
 /// A price check request.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -332,6 +340,9 @@ pub struct CheckRequest {
     pub offer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_trial: Option<bool>,
+    /// [`trial_type`]; [`subscribe`] sends it too when it starts a trial.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trial_type: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub billing_address: Option<BillingAddress>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -565,7 +576,7 @@ pub async fn subscribe_for(
     let opts = SubscribeOptions {
         start_trial,
         product: product.map(str::to_string),
-        auto_renew: None,
+        ..Default::default()
     };
     subscribe_with(api, req, checked, payment_token, billing_address, &opts).await
 }
@@ -577,8 +588,9 @@ pub struct SubscribeOptions {
     /// The `x-pm-product` header naming the product the checkout is
     /// attributed to.
     pub product: Option<String>,
-    /// `AutoRenew`: `Some(false)` creates a subscription that does not
-    /// renew at the end of its period; `None` leaves the field out.
+    /// `AutoRenew` is no longer sent. `Some(false)` is refused, since the
+    /// subscription would renew.
+    #[deprecated(note = "disable renewal with `set_renewal` after subscribing")]
     pub auto_renew: Option<bool>,
 }
 
@@ -591,6 +603,10 @@ pub async fn subscribe_with(
     billing_address: &BillingAddress,
     opts: &SubscribeOptions,
 ) -> Result<Value> {
+    #[allow(deprecated)]
+    if opts.auto_renew == Some(false) {
+        return Err(Error::Invalid("AutoRenew is no longer accepted: disable renewal after subscribing".into()));
+    }
     let (start_trial, product) = (opts.start_trial, opts.product.as_deref());
     let mut b = json!({
         "Plans": req.plans, "Currency": req.currency, "Cycle": req.cycle, "Amount": checked.amount,
@@ -608,18 +624,41 @@ pub async fn subscribe_with(
     }
     if start_trial {
         b["StartTrial"] = json!(true);
+        if let Some(t) = req.trial_type {
+            b["TrialType"] = json!(t);
+        }
     }
     if let Some(p) = &req.provisioning_token {
         b["ProvisioningToken"] = json!(p);
-    }
-    if let Some(a) = opts.auto_renew {
-        b["AutoRenew"] = json!(u8::from(a));
     }
     let mut r = Request::post("/payments/v5/subscription").json(b);
     if let Some(p) = product {
         r = r.header("x-pm-product", p);
     }
     get_json(api, r).await
+}
+
+/// Start the 30-day trial of the mail plan `plan` for a user who connects
+/// an external mailbox, if [`super::importer::trial_eligible`]. With
+/// `payment` (a token for a verified method) the subscription renews after
+/// the trial; without it the Service disables renewal. The trial ends at
+/// `PeriodEnd` in the response.
+pub async fn start_mail_import_trial(
+    api: &ApiClient,
+    plan: &str,
+    currency: &str,
+    payment: Option<(&str, &BillingAddress)>,
+) -> Result<Value> {
+    let mut b = json!({
+        "Plans": {plan: 1}, "Currency": currency, "Cycle": 1, "Amount": 0,
+        "StartTrial": true, "TrialType": trial_type::MAIL_IMPORT,
+    });
+    if let Some((token, address)) = payment {
+        b["PaymentToken"] = json!(token);
+        b["v"] = json!(5);
+        b["BillingAddress"] = json!(address);
+    }
+    get_json(api, Request::post("/payments/v5/subscription").json(b)).await
 }
 
 /// Cancellation feedback.
@@ -1141,5 +1180,39 @@ mod tests {
         assert!(s.offers("Bitcoin"));
         assert!(!s.offers("Apple"));
         assert!(s.offers("Cash"));
+    }
+
+    #[tokio::test]
+    async fn trials() {
+        let stub = test_support::start(Arc::new(|s| match s.path.as_str() {
+            "/importer/v1/mail/trial/eligibility" => (200, r#"{"Code":1000,"Eligible":true}"#.into()),
+            _ => (200, r#"{"Code":1000}"#.into()),
+        }))
+        .await;
+        let api = test_support::client(&stub.base).await;
+        let body = || stub.seen.lock().unwrap().last().unwrap().body.clone();
+        assert!(super::super::importer::trial_eligible(&api).await.unwrap());
+        start_mail_import_trial(&api, "mail-plan", "EUR", None).await.unwrap();
+        let mut want = json!({"Plans": {"mail-plan": 1}, "Currency": "EUR", "Cycle": 1, "Amount": 0, "StartTrial": true, "TrialType": 3});
+        assert_eq!(body(), want);
+        let address = BillingAddress { country_code: "CH".into(), ..Default::default() };
+        start_mail_import_trial(&api, "mail-plan", "EUR", Some(("T", &address))).await.unwrap();
+        want["PaymentToken"] = json!("T");
+        want["v"] = json!(5);
+        want["BillingAddress"] = json!(address);
+        assert_eq!(body(), want);
+
+        let req = CheckRequest { currency: "EUR".into(), cycle: 1, trial_type: Some(trial_type::MAIL_IMPORT), ..Default::default() };
+        check(&api, &req).await.unwrap();
+        assert_eq!(body()["TrialType"], 3);
+        subscribe(&api, &req, &CheckResult::default(), None, true, &address).await.unwrap();
+        assert_eq!((body()["TrialType"].as_i64(), body().get("AutoRenew")), (Some(3), None));
+        subscribe(&api, &req, &CheckResult::default(), None, false, &address).await.unwrap();
+        assert!(body().get("TrialType").is_none());
+        let sent = stub.seen.lock().unwrap().len();
+        #[allow(deprecated)]
+        let opts = SubscribeOptions { auto_renew: Some(false), ..Default::default() };
+        assert!(subscribe_with(&api, &req, &CheckResult::default(), None, &address, &opts).await.is_err());
+        assert_eq!(stub.seen.lock().unwrap().len(), sent);
     }
 }

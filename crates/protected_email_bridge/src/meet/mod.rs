@@ -10,21 +10,26 @@
 //!   token, participants, re-joining and expiry (§21.9, §21.15).
 //! * [`group`] — the group-channel interface, epoch discipline, the media
 //!   key ring and seamless rotation (§21.10).
+//! * [`coordination`] — the meeting's RFC 9420 group and its coordination
+//!   service (§21.19): [`coordination::GroupSession`] is the
+//!   [`group::GroupChannel`] to use.
 //! * [`messages`] — data envelopes and topics, chat text, recording status
 //!   and the whiteboard (§21.11).
 //! * [`attachments`] — chat attachments through file storage (§21.12).
 //! * [`events`] — the meeting change log (§21.16).
+//! * [`breakout`] — breakout rooms (§21.20).
 //! * [`integration`] — meetings for calendar events and booking pages
 //!   (§21.17).
 //!
 //! A [`MeetClient`] holds the API client, the account session (absent for
 //! guests on an anonymous session, who can join meetings and create
 //! instant meetings only), the deployment constants and a cache of
-//! session-key passphrases. The group key agreement and the media relay
-//! belong to the application ([`group::GroupChannel`]).
+//! session-key passphrases. The media relay belongs to the application.
 
 pub mod api;
 pub mod attachments;
+pub mod breakout;
+pub mod coordination;
 pub mod crypt;
 pub mod events;
 pub mod group;
@@ -55,7 +60,8 @@ pub use model::*;
 
 /// Error codes of the meeting domain (§21.18).
 pub mod code {
-    /// Invalid requirement, e.g. a waiting room the plan lacks.
+    /// Invalid requirement: a waiting room the plan lacks, or one switched
+    /// without a policy commit while the meeting runs (§21.19.13).
     pub const INVALID: i64 = 2000;
     /// Not allowed into this meeting (access-token request).
     pub const NOT_ALLOWED: i64 = 2011;
@@ -68,7 +74,8 @@ pub mod code {
     /// The transcription provider failed.
     pub const CAPTIONS_FAILED: i64 = 2902;
     /// HTTP status of a coordination protocol version that is no longer
-    /// supported: the client must be updated.
+    /// supported, or of a new group whose policy is not accepted
+    /// (§21.19.8): the client or the meeting is outdated.
     pub const HTTP_UPGRADE_REQUIRED: u16 = 426;
 }
 
@@ -371,6 +378,12 @@ impl MeetClient {
         api::upcoming(&self.api).await
     }
 
+    /// The user's active meetings from the alternative listing some clients
+    /// use (§21.8.1).
+    pub async fn active(&self) -> Result<Vec<Meeting>> {
+        api::active(&self.api).await
+    }
+
     /// Rename a meeting (§21.8.2).
     pub async fn rename(&self, opened: &OpenedMeeting, name: &str) -> Result<Meeting> {
         let km = self.metadata_key(&opened.session_key)?;
@@ -403,6 +416,11 @@ impl MeetClient {
     /// Set the live-captions language; `None` detects it (§21.14).
     pub async fn set_captions_locale(&self, locale: Option<&str>) -> Result<MeetUserSettings> {
         api::set_captions_locale(&self.api, locale).await
+    }
+
+    /// Set whether new meetings have a waiting room by default (§21.3.4).
+    pub async fn set_waiting_room_default(&self, enabled: bool) -> Result<MeetUserSettings> {
+        api::set_waiting_room_default(&self.api, enabled).await
     }
 
     /// The Service-clock time (§4.3): local time corrected by the last

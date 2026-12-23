@@ -298,8 +298,14 @@ pub async fn set_quota(api: &ApiClient, member_id: &str, max_space: i64) -> Resu
     put(api, member_id, "quota", json!({ "MaxSpace": max_space })).await
 }
 
+/// `PUT /vpn/v1/business/members/{id}/vpn`.
 pub async fn set_vpn(api: &ApiClient, member_id: &str, max_vpn: i64) -> Result<()> {
-    put(api, member_id, "vpn", json!({ "MaxVPN": max_vpn })).await
+    get_json(
+        api,
+        Request::put(crate::util::api_path!("/vpn/v1/business/members/{}/vpn", member_id)).json(json!({ "MaxVPN": max_vpn })),
+    )
+    .await
+    .map(|_| ())
 }
 
 pub async fn set_ai(api: &ApiClient, member_id: &str, seat: bool) -> Result<()> {

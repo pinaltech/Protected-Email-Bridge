@@ -2,7 +2,7 @@
 //! through the media relay. The sender uploads into `MEET_CHAT_FOLDER_PATH`
 //! under its My files root and shares a viewer link that expires after 7
 //! days; the link URL (with its password) and the expiry form the chat
-//! attachment. Attachment URLs MUST NOT be logged (§22 item 84).
+//! attachment. Attachment URLs MUST NOT be logged (§24 item 84).
 
 use tokio::io::AsyncRead;
 use zeroize::Zeroizing;

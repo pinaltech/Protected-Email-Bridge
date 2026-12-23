@@ -11,6 +11,7 @@ license = "MIT"
 [workspace.dependencies]
 aes = "0.9.4"
 aes-gcm = "0.11.1"
+aes-kw = "0.3.1"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 bip39 = "3"
 base64 = "0.23.1"
@@ -39,10 +40,16 @@ ml-kem = { version = "0.3.8", features = ["hazmat", "zeroize"] }
 num-bigint = "0.5.1"
 num-integer = "0.1.47"
 num-traits = "0.2.19"
+# The meeting group (RFC 9420); `extensions-draft` has the application-data
+# dictionary its policy lives in (§21.19.5).
+openmls = { version = "0.10.0", features = ["extensions-draft"] }
+openmls_rust_crypto = { version = "0.7.0", features = ["extensions-draft"] }
+openmls_traits = { version = "0.7.0", features = ["extensions-draft"] }
 percent-encoding = "2.3.2"
 pgp = { version = "0.23.0", features = ["draft-wussler-openpgp-forwarding", "pqc"] }
 quoted_printable = "0.5.2"
 rand = "0.10.5"
+rand_chacha = "0.10.1"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 # rcgen and tokio-rustls on the ring provider, for safe_email_bridge's listeners.
 rcgen-ring = { package = "rcgen", version = "0.14.12", default-features = false, features = ["ring", "pem"] }
@@ -52,6 +59,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "m
 # link on hosts where aws-lc-sys does not. Its `aws-lc` feature adds the aws-lc
 # provider to the same rustls.
 reqwest-ring = { package = "reqwest", version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2"] }
+rmpv = "1.3.1"
 rsa = { version = "0.10.0", default-features = false, features = ["std"] }
 rustls = "0.23.49"
 rustls-ring = { package = "rustls", version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
@@ -67,12 +75,14 @@ thiserror = "2.0.21"
 tokio = { version = "1.55.0", features = ["full"] }
 tokio-rustls = "0.26.6"
 tokio-rustls-ring = { package = "tokio-rustls", version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
+tls_codec = { version = "0.5.0", features = ["derive", "mls"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }
 tracing = "0.1.45"
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }
 x509-parser = "0.18.1"
 zeroize = "1.9.2"
+zstd = { version = "0.14.6", default-features = false }
 time = "0.3.55"
 
 # Argon2id (offline keys, §17.19.6) is slow without optimisation.

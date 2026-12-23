@@ -99,6 +99,11 @@ pub(crate) struct Request {
     /// Skip the transport-level retries of §4.5: the caller applies its own
     /// retry profile (§20.3.4). A 401 still refreshes the session.
     pub no_retry: bool,
+    /// Opens an event stream (§17.3.4): no cookies, and no time budget of
+    /// the client.
+    pub event_stream: bool,
+    /// Streams its response: no time budget of the client.
+    pub unbounded: bool,
 }
 
 impl Request {
@@ -114,6 +119,8 @@ impl Request {
             timeout: None,
             base_url: None,
             no_retry: false,
+            event_stream: false,
+            unbounded: false,
         }
     }
     pub fn get(path: impl Into<String>) -> Self {
@@ -171,6 +178,19 @@ impl Request {
     /// Disable the transport-level retries of §4.5 for this request.
     pub fn no_retry(mut self) -> Self {
         self.no_retry = true;
+        self
+    }
+    /// Mark an event stream whose token is its only credential.
+    pub fn event_stream(mut self) -> Self {
+        self.event_stream = true;
+        self.unbounded = true;
+        self.authenticated = false;
+        self
+    }
+    /// Lift the client's time budget: reading the response can take any time
+    /// (§22.5). The session's credentials are sent as usual.
+    pub fn unbounded(mut self) -> Self {
+        self.unbounded = true;
         self
     }
     /// Append query parameters.
@@ -368,8 +388,8 @@ struct HttpState {
 }
 
 /// What a WebSocket connection to the current route needs (§17.3.4): the
-/// `wss` URL, the request headers (app version, User-Agent, route headers,
-/// cookies) and a TLS configuration enforcing the route's pins, plus the
+/// `wss` URL, the request headers (app version, User-Agent, route headers)
+/// and a TLS configuration enforcing the route's pins, plus the
 /// route's DNS overrides.
 pub(crate) struct WebSocketTarget {
     pub url: String,
@@ -479,16 +499,22 @@ impl ApiClient {
         Ok(())
     }
 
+    /// The `x-pm-appversion` value of this client's requests.
+    pub(crate) fn app_version(&self) -> String {
+        self.inner.opts.app_version.clone().unwrap_or_else(|| self.inner.cfg.app_version_header())
+    }
+
     /// The base URL requests currently go to.
     pub fn base_url(&self) -> String {
         self.inner.http.read().expect("route lock").base_url.clone()
     }
 
     /// The WebSocket target of `path_and_query` on the current route.
-    pub(crate) async fn websocket_target(&self, path_and_query: &str) -> Result<WebSocketTarget> {
+    /// `base` replaces the route's base URL.
+    pub(crate) async fn websocket_target(&self, base: Option<&str>, path_and_query: &str) -> Result<WebSocketTarget> {
         let (base, route_headers, pins, resolve) = {
             let s = self.inner.http.read().expect("route lock");
-            (s.base_url.clone(), s.headers.clone(), s.pins.clone(), s.resolve.clone())
+            (base.map_or_else(|| s.base_url.clone(), str::to_string), s.headers.clone(), s.pins.clone(), s.resolve.clone())
         };
         check_path(path_and_query)?;
         let http_url = format!("{}{}", base.trim_end_matches('/'), path_and_query);
@@ -500,20 +526,10 @@ impl ApiClient {
             return Err(Error::Invalid("the API base URL is not HTTP(S)".into()));
         };
         let mut headers = vec![
-            (
-                "x-pm-appversion".to_string(),
-                self.inner
-                    .opts
-                    .app_version
-                    .clone()
-                    .unwrap_or_else(|| self.inner.cfg.app_version_header()),
-            ),
+            ("x-pm-appversion".to_string(), self.app_version()),
             ("User-Agent".to_string(), self.user_agent().await),
         ];
         headers.extend(route_headers);
-        if let Some(c) = self.cookies_for(&http_url) {
-            headers.push(("Cookie".to_string(), c));
-        }
         let mut tls = if pins.is_empty() {
             let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let verifier = rustls_platform_verifier::Verifier::new(provider.clone())
@@ -534,6 +550,12 @@ impl ApiClient {
             tls,
             resolve,
         })
+    }
+
+    /// Whether requests go through a relay (alternative routing, §16.3.8),
+    /// which reaches the API host only.
+    pub(crate) fn on_alternative_route(&self) -> bool {
+        self.inner.http.read().expect("route lock").headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-pm-doh-host"))
     }
 
     /// Cookies the jar would send to `url` (§16.3.9), for diagnostics.
@@ -825,6 +847,22 @@ impl ApiClient {
     /// Open a streaming response (Server-Sent Events, §17.3.4). The request
     /// is sent once, with the session's credentials if it is
     /// authenticated; an HTTP error status is returned as an API error.
+    /// [`ApiClient::open_stream`] with the session, refreshed once if it has
+    /// expired.
+    pub(crate) async fn open_session_stream(
+        &self,
+        req: Request,
+    ) -> Result<impl futures::Stream<Item = Result<Vec<u8>>> + Send + use<>> {
+        let used = self.tokens().await.access_token;
+        match self.open_stream(req.clone()).await {
+            Err(e) if e.status() == Some(401) => {
+                self.refresh_shared(&used).await?;
+                self.open_stream(req).await
+            }
+            r => r,
+        }
+    }
+
     pub(crate) async fn open_stream(
         &self,
         req: Request,
@@ -848,8 +886,10 @@ impl ApiClient {
         }
         let status = resp.status();
         if status.as_u16() >= 400 {
+            let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER);
+            let retry_after = retry_after.and_then(|v| v.to_str().ok()?.trim().parse().ok());
             let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
-            return Err(Error::Api(decode_api_error(status, &body, None)));
+            return Err(Error::Api(decode_api_error(status, &body, retry_after)));
         }
         Ok(resp
             .bytes_stream()
@@ -861,9 +901,24 @@ impl ApiClient {
         req: &Request,
         tokens: Option<&SessionTokens>,
     ) -> Result<reqwest::RequestBuilder> {
+        let opts = &self.inner.opts;
         let (http, base, route_headers) = {
             let s = self.inner.http.read().expect("route lock");
-            (s.http.clone(), s.base_url.clone(), s.headers.clone())
+            let no_cookies = req.event_stream && opts.cookies;
+            let http = if no_cookies || (req.unbounded && opts.request_timeout.is_some()) {
+                let cookies = opts.cookies && !req.event_stream;
+                let opts = ClientOptions { cookies, request_timeout: None, ..opts.clone() };
+                let route = Route {
+                    base_url: s.base_url.clone(),
+                    headers: Vec::new(),
+                    resolve: s.resolve.clone(),
+                    pins: Some(s.pins.clone()),
+                };
+                build_http(&self.inner.cfg, &opts, &self.inner.jar, &route)?.http
+            } else {
+                s.http.clone()
+            };
+            (http, s.base_url.clone(), s.headers.clone())
         };
         let base = req.base_url.clone().unwrap_or(base);
         check_path(&req.path)?;
@@ -1150,7 +1205,8 @@ pub(crate) fn decode_api_error(status: StatusCode, body: &[u8], retry_after: Opt
             status: status.as_u16(),
             code: 0,
             message: status.canonical_reason().unwrap_or("unknown").to_string(),
-            details: None,
+            // A body of another form, as from the model backend (§22.15).
+            details: serde_json::from_slice::<Value>(body).ok().filter(Value::is_object),
         },
     };
     if let Some(ra) = retry_after {

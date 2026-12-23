@@ -249,6 +249,12 @@ pub async fn mail_auth_info(api: &ApiClient, email: &str) -> Result<Value> {
     )
 }
 
+/// `GET /importer/v1/mail/trial/eligibility`: whether the mail-import trial
+/// may be offered ([`super::billing::start_mail_import_trial`]).
+pub async fn trial_eligible(api: &ApiClient) -> Result<bool> {
+    field(&get_json(api, Request::get("/importer/v1/mail/trial/eligibility")).await?, "Eligible")
+}
+
 /// The mail part of an importer: `{"Account", "ImapHost"?, "ImapPort"?,
 /// "Sasl", "Code"?, "AllowSelfSigned"?, "RedirectUri"?}`.
 #[derive(Debug, Clone, Default, Serialize)]

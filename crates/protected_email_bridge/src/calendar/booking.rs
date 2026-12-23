@@ -1,7 +1,7 @@
 //! Booking pages (§19.22): key derivation, creating and editing pages, the
 //! public view and its verification, and booking a slot. The link secret is
 //! in the URL fragment and MUST NOT be sent to the Service or logged
-//! (§22 item 60).
+//! (§24 item 60).
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
@@ -20,6 +20,8 @@ use super::{CalendarClient, api, context};
 use crate::config::limits::calendar as limits;
 use crate::crypto::{self, SessionKey, SigContext, UnlockedKey};
 use crate::error::{Error, Result};
+use crate::manage::session::{BlobVersion, decrypt_blob, encrypt_blob};
+use crate::mobile::api_code;
 use crate::mobile::wire::{flex_i64, null_string};
 use crate::util::{b64, b64_decode, b64url_np_decode, random_bytes};
 
@@ -491,6 +493,46 @@ pub fn confirmation(
     }))
 }
 
+/// What to ask of a visitor whose booking was refused because the entered
+/// address is hosted by the Service and is not theirs (§19.22.4 step 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignAddress {
+    /// Sign in to the account that owns the address, then book again.
+    SignIn,
+    /// Signed in already: switch account, or enter another address.
+    SwitchAccount,
+}
+
+/// Classify a [`CalendarClient::book_slot`] failure: `Some` for HTTP 403
+/// with code 2011.
+///
+/// To sign in with the redirect flow (§17.19.7.8), keep the visitor's input
+/// with [`seal_input`], append its key to `state`
+/// (`AuthorizeRequest::with_state_secret`) and return to `/bookings`. The
+/// booking secret MUST NOT be put into a query parameter.
+pub fn foreign_address(e: &Error, authenticated: bool) -> Option<ForeignAddress> {
+    (e.status() == Some(403) && api_code(e) == Some(2011)).then_some(if authenticated {
+        ForeignAddress::SwitchAccount
+    } else {
+        ForeignAddress::SignIn
+    })
+}
+
+const AAD_INPUT: &[u8] = b"booking-input";
+
+/// Encrypt a visitor's input (the booking link included) for storage during
+/// a sign-in. Returns the B64 blob to store and its random key, which MUST
+/// travel only as the round-trip secret in `state`.
+pub fn seal_input(input: &str) -> Result<(String, Zeroizing<Vec<u8>>)> {
+    let key = Zeroizing::new(random_bytes(32));
+    Ok((encrypt_blob(&key, input, BlobVersion::V3, AAD_INPUT)?, key))
+}
+
+/// Open the input stored by [`seal_input`].
+pub fn open_input(sealed: &str, key: &[u8]) -> Result<Zeroizing<String>> {
+    decrypt_blob(key, sealed, BlobVersion::V3, AAD_INPUT)
+}
+
 impl CalendarClient {
     /// Create a booking page (§19.22.2). Returns the link (with the secret
     /// in its fragment) and the Service response.
@@ -620,7 +662,8 @@ impl CalendarClient {
     }
 
     /// Book a slot (§19.22.4). A visitor booking with one of their own
-    /// disabled addresses is refused.
+    /// disabled addresses is refused. For an address of another account see
+    /// [`foreign_address`].
     #[allow(clippy::too_many_arguments)]
     pub async fn book_slot(
         &self,
@@ -863,5 +906,21 @@ mod tests {
         );
         let ics = body["EmailData"]["Ics"].as_str().unwrap();
         assert!(ics.contains("METHOD:REQUEST") && ics.contains("RSVP=TRUE"));
+    }
+
+    #[test]
+    fn foreign_addresses_and_kept_input() {
+        let e = |status, code| Error::Api(crate::error::ApiError { status, code, message: String::new(), details: None });
+        assert_eq!(foreign_address(&e(403, 2011), false), Some(ForeignAddress::SignIn));
+        assert_eq!(foreign_address(&e(403, 2011), true), Some(ForeignAddress::SwitchAccount));
+        assert_eq!(foreign_address(&e(422, 2011), false), None);
+        assert_eq!(foreign_address(&e(403, 2000), false), None);
+
+        let (sealed, key) = seal_input("Zo\u{eb}, https://book.example/bookings#secret").unwrap();
+        let (req, _) = crate::manage::fork::AuthorizeRequest::new("calendar", false, true);
+        let state = req.with_state_secret(&key).unwrap().state;
+        let back = crate::manage::fork::ForkFragment { state, ..Default::default() }.state_secret().unwrap();
+        assert_eq!(*open_input(&sealed, &back).unwrap(), "Zo\u{eb}, https://book.example/bookings#secret");
+        assert!(open_input(&sealed, &[0; 32]).is_err());
     }
 }

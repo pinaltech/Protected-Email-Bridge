@@ -351,6 +351,32 @@ pub struct Member {
     pub create_time: i64,
     #[serde(default)]
     pub is_group_share: bool,
+    /// [`share_flags`].
+    #[serde(default)]
+    pub flags: i64,
+}
+
+impl Member {
+    /// The member cannot reveal passwords and similar secrets.
+    pub fn hides_sensitive_content(&self) -> bool {
+        self.flags & share_flags::SENSITIVE_HIDDEN != 0
+    }
+
+    /// Whether an expiry is offered: not for managers or the owner.
+    pub fn can_expire(&self) -> bool {
+        !self.owner && role::rank(&self.share_role_id) < role::rank(role::MANAGER)
+    }
+}
+
+/// Shortest time ahead of an `ExpireTime` or `ExpirationTime` (§18.6.1).
+pub const MIN_EXPIRY_SECS: i64 = 3600;
+
+/// Check a new expiry (Unix seconds) against the Service clock.
+pub(crate) fn check_expiry(expire_time: i64, now: i64) -> Result<()> {
+    if expire_time < now + MIN_EXPIRY_SECS {
+        return Err(Error::Invalid("access must last at least one hour".into()));
+    }
+    Ok(())
 }
 
 /// Members of a vault (or of one item).
@@ -366,7 +392,21 @@ pub async fn members(
     paginate(api, Request::get(path), "/Shares", "/LastToken", "Since").await
 }
 
-/// Change a member's role or expiry.
+/// Changes to a member; `None` leaves a value as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MemberUpdate {
+    #[serde(rename = "ShareRoleID", skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Unix seconds, at least one hour ahead; 0 removes the expiry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expire_time: Option<i64>,
+    /// Accepted only if the resulting role is read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hide_sensitive_content: Option<bool>,
+}
+
+/// Change a member's role or expiry ([`MemberUpdate`]).
 pub async fn update_member(
     api: &ApiClient,
     share_id: &str,
@@ -374,20 +414,46 @@ pub async fn update_member(
     role: Option<&str>,
     expire_time: Option<i64>,
 ) -> Result<()> {
-    let mut body = serde_json::Map::new();
-    if let Some(r) = role {
-        body.insert("ShareRoleID".into(), json!(r));
+    let update = MemberUpdate {
+        role: role.map(str::to_string),
+        expire_time,
+        hide_sensitive_content: None,
+    };
+    update_member_with(api, share_id, member_share_id, &update).await
+}
+
+/// `PUT /pass/v1/share/{id}/user/{memberShareID}`.
+pub async fn update_member_with(api: &ApiClient, share_id: &str, member_share_id: &str, update: &MemberUpdate) -> Result<()> {
+    if let Some(e) = update.expire_time.filter(|e| *e != 0) {
+        check_expiry(e, api.server_now())?;
     }
-    if let Some(e) = expire_time {
-        body.insert("ExpireTime".into(), json!(e));
+    if update.hide_sensitive_content.is_some() && update.role.as_deref().is_some_and(|r| r != role::READ) {
+        return Err(Error::Invalid("only the read role can have sensitive content hidden".into()));
     }
     get_json(
         api,
-        Request::put(crate::util::api_path!("/pass/v1/share/{}/user/{}", share_id, member_share_id))
-            .json(Value::Object(body)),
+        Request::put(crate::util::api_path!("/pass/v1/share/{}/user/{}", share_id, member_share_id)).json(update),
     )
     .await
     .map(|_| ())
+}
+
+/// Change the expiry of everybody who can have one (0 removes it), each
+/// member separately. Returns the members whose update failed.
+pub async fn set_expiry_for_all(
+    api: &ApiClient,
+    share_id: &str,
+    members: &[Member],
+    expire_time: i64,
+) -> Vec<(String, Error)> {
+    let update = MemberUpdate { expire_time: Some(expire_time), ..Default::default() };
+    let mut failed = Vec::new();
+    for m in members.iter().filter(|m| m.can_expire()) {
+        if let Err(e) = update_member_with(api, share_id, &m.share_id, &update).await {
+            failed.push((m.share_id.clone(), e));
+        }
+    }
+    failed
 }
 
 /// Remove a member.
@@ -799,5 +865,36 @@ mod tests {
             ..keys[0].clone()
         }];
         assert!(open_user_keys(&bad, &ring, &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn member_expiry() {
+        use crate::push::test_support;
+        let stub = test_support::start(std::sync::Arc::new(|s| match s.path.as_str() {
+            "/pass/v1/share/s/user/w" => (422, r#"{"Code":2000}"#.into()),
+            _ => (200, r#"{"Code":1000}"#.into()),
+        }))
+        .await;
+        let api = test_support::client(&stub.base).await;
+        let body = || stub.seen.lock().unwrap().last().unwrap().body.clone();
+        let later = api.server_now() + 7200;
+        update_member(&api, "s", "m", Some(role::READ), Some(later)).await.unwrap();
+        assert_eq!(body(), json!({"ShareRoleID": "3", "ExpireTime": later}));
+        let update = MemberUpdate { expire_time: Some(0), hide_sensitive_content: Some(true), ..Default::default() };
+        update_member_with(&api, "s", "m", &update).await.unwrap();
+        assert_eq!(body(), json!({"ExpireTime": 0, "HideSensitiveContent": true}));
+        assert!(update_member(&api, "s", "m", None, Some(later - 5400)).await.is_err());
+        let write = MemberUpdate { role: Some(role::WRITE.into()), ..update };
+        assert!(update_member_with(&api, "s", "m", &write).await.is_err());
+        assert_eq!(stub.seen.lock().unwrap().len(), 2);
+
+        let member = |id: &str, role: &str, owner| Member { share_id: id.into(), share_role_id: role.into(), owner, ..Default::default() };
+        let members = [member("o", "1", true), member("m", "1", false), member("w", "2", false), member("r", "3", false)];
+        let failed = set_expiry_for_all(&api, "s", &members, later).await;
+        assert_eq!(failed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["w"]);
+        let paths: Vec<String> = stub.seen.lock().unwrap()[2..].iter().map(|s| s.path.clone()).collect();
+        assert_eq!(paths, ["/pass/v1/share/s/user/w", "/pass/v1/share/s/user/r"]);
+        let m: Member = serde_json::from_value(json!({"ShareID": "x", "Flags": 2})).unwrap();
+        assert!(m.hides_sensitive_content());
     }
 }

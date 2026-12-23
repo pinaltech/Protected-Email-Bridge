@@ -10,6 +10,7 @@ pub mod observe;
 pub mod pinning;
 pub mod push;
 pub mod types;
+pub(crate) mod websocket;
 
 pub use client::{
     ApiClient, ClientOptions, FormPart, HumanVerification, HumanVerificationChallenge,

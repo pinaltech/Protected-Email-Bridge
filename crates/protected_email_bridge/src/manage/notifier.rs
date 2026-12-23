@@ -192,17 +192,22 @@ pub enum Transport {
     WebSocket,
 }
 
-/// Open a WebSocket to `path_and_query` on the client's current route,
-/// with its pins, route headers, cookies and DNS overrides.
-async fn open_websocket(
-    api: &ApiClient,
-    path_and_query: &str,
-) -> Result<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-> {
+/// The stream's path on the API, and on a host of its own.
+const API_EVENTS_PATH: &str = "/event-notifier/v1/events";
+const EVENT_HOST_PATH: &str = "/v1/events";
+
+/// How long the event host may take to open the stream before the API path
+/// is used.
+const EVENT_HOST_TIMEOUT: Duration = Duration::from_secs(15);
+
+type WebSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Open a WebSocket to `path_and_query` on `base`, or else on the client's
+/// current route, with the route's pins, headers and DNS overrides.
+async fn open_websocket(api: &ApiClient, base: Option<&str>, path_and_query: &str) -> Result<WebSocket> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
-    let t = api.websocket_target(path_and_query).await?;
+    let t = api.websocket_target(base, path_and_query).await?;
     let parsed =
         url::Url::parse(&t.url).map_err(|e| Error::Invalid(format!("WebSocket URL: {e}")))?;
     let host = parsed.host_str().unwrap_or_default().to_string();
@@ -260,6 +265,7 @@ pub struct ChangeNotifier {
     /// connection has stayed up this long).
     poll_interval: Duration,
     wake: Arc<Notify>,
+    event_base_url: Option<String>,
 }
 
 impl ChangeNotifier {
@@ -276,7 +282,16 @@ impl ChangeNotifier {
             handler,
             poll_interval,
             wake: Arc::new(Notify::new()),
+            event_base_url: None,
         }
+    }
+
+    /// Open the stream on `EVENT_NOTIFIER_BASE_URL` (§3.1), an HTTPS origin
+    /// of its own. The API is used when that host cannot be reached and on
+    /// alternative routes. The route's certificate pins apply to it too.
+    pub fn with_event_base_url(mut self, base_url: &str) -> Self {
+        self.event_base_url = Some(base_url.to_string()).filter(|b| !b.is_empty());
+        self
     }
 
     /// Use another transport.
@@ -315,18 +330,47 @@ impl ChangeNotifier {
         }
     }
 
+    /// The event host, where it can be used now.
+    fn event_host(&self) -> Option<&str> {
+        self.event_base_url
+            .as_deref()
+            .filter(|b| b.starts_with("https://") || !self.api.base_url().starts_with("https://"))
+            .filter(|_| !self.api.on_alternative_route())
+    }
+
+    /// Open the stream on the event host, else on the API.
+    async fn open<S, F>(&self, open: impl Fn(Option<String>) -> F) -> Result<S>
+    where
+        F: Future<Output = Result<S>>,
+    {
+        if let Some(host) = self.event_host() {
+            match tokio::time::timeout(EVENT_HOST_TIMEOUT, open(Some(host.to_string()))).await {
+                Ok(Ok(s)) => return Ok(s),
+                Ok(Err(e)) => debug!("change-notification host: {e}"),
+                Err(_) => debug!("change-notification host: no answer"),
+            }
+        }
+        open(None).await
+    }
+
     /// One connection: fetch a fresh token, open the stream, process frames
     /// until the connection drops or `Goodbye` arrives.
     async fn connect_once(&self) -> Result<()> {
-        let token = connection_token(&self.api).await?;
         if self.transport == Transport::WebSocket {
-            return self.connect_websocket(&token).await;
+            return self.connect_websocket().await;
         }
-        let req = Request::get("/event-notifier/v1/events")
-            .query("ConnectionToken", token)
-            .header("Accept", "text/event-stream")
-            .unauthenticated();
-        let mut stream = Box::pin(self.api.open_stream(req).await?);
+        let stream = self
+            .open(|host| async move {
+                let token = connection_token(&self.api).await?;
+                let req = match &host {
+                    Some(h) => Request::get(EVENT_HOST_PATH).base_url(h),
+                    None => Request::get(API_EVENTS_PATH),
+                };
+                let req = req.query("ConnectionToken", token).header("Accept", "text/event-stream").event_stream();
+                self.api.open_stream(req).await
+            })
+            .await?;
+        let mut stream = Box::pin(stream);
         let mut parser = SseParser::new();
         while let Some(chunk) = stream.next().await {
             for (event, data) in parser.feed(&chunk?) {
@@ -338,14 +382,16 @@ impl ChangeNotifier {
         Ok(())
     }
 
-    async fn connect_websocket(&self, token: &str) -> Result<()> {
+    async fn connect_websocket(&self) -> Result<()> {
         use tokio_tungstenite::tungstenite::Message;
-        let enc = percent_encoding::utf8_percent_encode(token, percent_encoding::NON_ALPHANUMERIC);
-        let mut ws = open_websocket(
-            &self.api,
-            &format!("/event-notifier/v1/events?ConnectionToken={enc}"),
-        )
-        .await?;
+        let mut ws = self
+            .open(|host| async move {
+                let token = connection_token(&self.api).await?;
+                let enc = percent_encoding::utf8_percent_encode(&token, percent_encoding::NON_ALPHANUMERIC);
+                let path = if host.is_some() { EVENT_HOST_PATH } else { API_EVENTS_PATH };
+                open_websocket(&self.api, host.as_deref(), &format!("{path}?ConnectionToken={enc}")).await
+            })
+            .await?;
         while let Some(msg) = ws.next().await {
             let ev = match msg.map_err(|e| Error::Network(e.to_string()))? {
                 Message::Text(t) => decode_ws_message(t.as_str()),
@@ -451,7 +497,7 @@ mod tests {
             seen.lock().unwrap().clone()
         });
         let api = crate::push::test_support::client(&format!("http://{addr}")).await;
-        let mut ws = open_websocket(&api, "/event-notifier/v1/events?ConnectionToken=t")
+        let mut ws = open_websocket(&api, None, "/event-notifier/v1/events?ConnectionToken=t")
             .await
             .unwrap();
         let first = ws.next().await.unwrap().unwrap();
@@ -478,5 +524,77 @@ mod tests {
             max_notified_interval(Duration::from_secs(30)),
             Duration::from_secs(1800)
         );
+    }
+
+    #[derive(Default)]
+    struct Pings(std::sync::Mutex<Vec<String>>);
+
+    impl PingHandler for Pings {
+        fn ping(&self, kind: &str, _: &str) {
+            self.0.lock().unwrap().push(kind.into());
+        }
+    }
+
+    #[tokio::test]
+    async fn event_host() {
+        use crate::api::{ClientOptions, Route};
+        use crate::push::test_support::{self, Seen};
+        let api_stub = test_support::start(Arc::new(|s: &Seen| match s.path.as_str() {
+            "/event-notifier/v1/connection-token" => (200, r#"{"Code":1000,"ConnectionToken":{"Token":"t/1"}}"#.into()),
+            p if p.starts_with("/event-notifier/v1/events?") => (200, "event: Ping\ndata: {\"type\":\"api\",\"identifier\":\"u\"}\n\n".into()),
+            _ => (404, "{}".into()),
+        }))
+        .await;
+        let host = test_support::start(Arc::new(|_: &Seen| (200, "event: Ping\ndata: {\"type\":\"host\",\"identifier\":\"u\"}\n\n".into()))).await;
+        let refusing = test_support::start(Arc::new(|_: &Seen| (503, "{}".into()))).await;
+        let opts = ClientOptions { cookies: true, request_timeout: Some(Duration::from_secs(60)), ..Default::default() };
+        let api = ApiClient::with_options(test_support::config(&api_stub.base), opts).unwrap();
+        let pings = Arc::new(Pings::default());
+        let notifier = |base: &str| ChangeNotifier::new(api.clone(), vec![], pings.clone(), Duration::from_secs(30)).with_event_base_url(base);
+
+        notifier(&host.base).connect_once().await.unwrap();
+        notifier(&refusing.base).connect_once().await.unwrap();
+        notifier("").connect_once().await.unwrap();
+        assert_eq!(*pings.0.lock().unwrap(), ["host", "api", "api"]);
+        let seen = host.seen.lock().unwrap()[0].clone();
+        assert_eq!(seen.path, "/v1/events?ConnectionToken=t%2F1");
+        assert!(seen.header("authorization").is_none() && seen.header("cookie").is_none());
+        // One token per attempt, the refused one included.
+        let tokens = |s: &test_support::Stub| s.seen.lock().unwrap().iter().filter(|r| r.method == "POST").count();
+        assert_eq!(tokens(&api_stub), 4);
+
+        let relay = Route { headers: vec![("x-pm-doh-host".into(), "api.example".into())], ..Default::default() };
+        api.set_route(&relay).unwrap();
+        notifier(&host.base).connect_once().await.unwrap();
+        assert_eq!(host.seen.lock().unwrap().len(), 1, "the relay reaches the API only");
+    }
+
+    #[tokio::test]
+    async fn streams_carry_no_cookies() {
+        use crate::api::ClientOptions;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut out = Vec::new();
+            for _ in 0..3 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0; 4096];
+                let n = s.read(&mut buf).await.unwrap();
+                out.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                s.write_all(b"HTTP/1.1 200 OK\r\nSet-Cookie: Session-Id=x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await
+                    .unwrap();
+            }
+            out
+        });
+        let opts = ClientOptions { cookies: true, ..Default::default() };
+        let api = ApiClient::with_options(crate::push::test_support::config(&base), opts).unwrap();
+        api.send(Request::get("/a")).await.unwrap();
+        api.send(Request::get("/b")).await.unwrap();
+        drop(api.open_stream(Request::get("/c").event_stream()).await.unwrap());
+        let seen = requests.await.unwrap();
+        assert!(seen[1].contains("cookie: session-id=x") && !seen[2].contains("cookie"));
+        assert!(api.websocket_target(None, "/d").await.unwrap().headers.iter().all(|(k, _)| k != "Cookie"));
     }
 }

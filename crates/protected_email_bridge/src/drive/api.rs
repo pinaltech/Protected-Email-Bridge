@@ -1977,8 +1977,9 @@ pub struct Move {
     pub node_passphrase: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_passphrase_signature: Option<String>,
+    /// Sent with a new passphrase signature; null for an anonymous signer.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub signature_email: Option<String>,
+    pub signature_email: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
 }
@@ -2009,8 +2010,9 @@ pub struct MoveMultiple {
     #[serde(rename = "ParentLinkID")]
     pub parent_link_id: String,
     pub name_signature_email: Option<String>,
+    /// Sent with a new passphrase signature; null for an anonymous signer.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub signature_email: Option<String>,
+    pub signature_email: Option<Option<String>>,
     pub links: Vec<MoveEntry>,
 }
 
@@ -2028,8 +2030,9 @@ pub struct Copy {
     pub name_signature_email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_passphrase_signature: Option<String>,
+    /// Sent with a new passphrase signature; null for an anonymous signer.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub signature_email: Option<String>,
+    pub signature_email: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub photos: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

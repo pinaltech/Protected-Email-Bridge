@@ -2,7 +2,7 @@
 //! tolerance rules (wrong-typed members ignored, invalid JSON ignored,
 //! non-positive block sizes ignored, historical unordered block sizes).
 
-use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, SecondsFormat, TimeZone, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::config::limits::drive as limits;
@@ -79,6 +79,9 @@ pub struct Camera {
 pub struct XAttr {
     /// `Common.ModificationTime` as Unix seconds.
     pub modification_time: Option<i64>,
+    /// The UTC offset `ModificationTime` keeps, in seconds east; `None` for
+    /// the form with `Z`. For an upload set it in `UploadParams::extra`.
+    pub modification_offset: Option<i32>,
     /// `Common.Size`.
     pub size: Option<u64>,
     /// `Common.BlockSizes`, in index order (None when ignored).
@@ -99,8 +102,42 @@ pub fn iso_utc(ts: i64) -> Option<String> {
         .map(|d| d.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
-fn parse_iso(s: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp())
+/// The largest UTC offset of a modification time: 14 h.
+const MAX_OFFSET_SECS: i32 = 14 * 3600;
+
+/// Format a modification time (§20.4.7), with the UTC offset if one of
+/// whole minutes is known. `None` for a time that cannot be written.
+fn format_modification_time(ts: i64, offset: Option<i32>) -> Option<String> {
+    let utc = Utc.timestamp_opt(ts, 0).single()?;
+    let s = match offset {
+        Some(o) if o % 60 == 0 && o.abs() <= MAX_OFFSET_SECS => {
+            utc.with_timezone(&FixedOffset::east_opt(o)?).to_rfc3339_opts(SecondsFormat::Secs, false)
+        }
+        _ => iso_utc(ts)?,
+    };
+    // Years beyond four digits have another form.
+    parse_modification_time(&s).map(|_| s)
+}
+
+/// Read a modification time → (Unix seconds, UTC offset unless `Z`).
+/// Anything but the two forms of §20.4.7 is invalid.
+fn parse_modification_time(s: &str) -> Option<(i64, Option<i32>)> {
+    let (date, rest) = s.split_at_checked(19)?;
+    let digits = |i: usize| !matches!(i, 4 | 7 | 10 | 13 | 16);
+    let shape = date.bytes().enumerate().all(|(i, b)| b.is_ascii_digit() == digits(i)) && date.as_bytes()[10] == b'T';
+    let zone = match rest.strip_prefix('.') {
+        Some(f) => {
+            let n = f.bytes().take_while(u8::is_ascii_digit).count();
+            (1..=7).contains(&n).then(|| &f[n..])?
+        }
+        None => rest,
+    };
+    let d = DateTime::parse_from_rfc3339(s).ok()?;
+    let offset = d.offset().local_minus_utc();
+    if !shape || (zone != "Z" && zone.len() != 6) || offset.abs() > MAX_OFFSET_SECS {
+        return None;
+    }
+    Some((d.timestamp(), (zone != "Z").then_some(offset)))
 }
 
 impl XAttr {
@@ -116,7 +153,7 @@ impl XAttr {
     /// are never placed in it.
     pub fn to_json(&self) -> Value {
         let mut common = Map::new();
-        if let Some(t) = self.modification_time.and_then(iso_utc) {
+        if let Some(t) = self.modification_time.and_then(|t| format_modification_time(t, self.modification_offset)) {
             common.insert("ModificationTime".into(), Value::String(t));
         }
         if let Some(s) = self.size {
@@ -183,10 +220,9 @@ impl XAttr {
         let obj = v.as_object()?;
         let mut x = XAttr::default();
         if let Some(c) = obj.get("Common").and_then(Value::as_object) {
-            x.modification_time = c
-                .get("ModificationTime")
-                .and_then(Value::as_str)
-                .and_then(parse_iso);
+            if let Some((t, offset)) = c.get("ModificationTime").and_then(Value::as_str).and_then(parse_modification_time) {
+                (x.modification_time, x.modification_offset) = (Some(t), offset);
+            }
             x.size = c.get("Size").and_then(Value::as_u64);
             x.block_sizes = c.get("BlockSizes").and_then(Value::as_array).and_then(|a| {
                 let mut out = Vec::with_capacity(a.len());
@@ -339,5 +375,32 @@ mod tests {
                 right: 12
             }
         );
+    }
+
+    #[test]
+    fn modification_times() {
+        let read = |s: &str| XAttr::parse(json!({"Common": {"ModificationTime": s, "Size": 1}}).to_string().as_bytes(), None).unwrap();
+        let x = read("2026-10-21T09:55:00+08:00");
+        assert_eq!((x.modification_time, x.modification_offset), (Some(1_792_547_700), Some(8 * 3600)));
+        assert_eq!(x.to_json()["Common"]["ModificationTime"], "2026-10-21T09:55:00+08:00");
+        let x = read("2026-10-21T01:55:00.1234567Z");
+        assert_eq!((x.modification_time, x.modification_offset), (Some(1_792_547_700), None));
+        assert_eq!(x.to_json()["Common"]["ModificationTime"], "2026-10-21T01:55:00.000Z");
+        for ok in ["2026-10-21T09:55:00-14:00", "2026-10-21T09:55:00.5+00:00"] {
+            assert!(read(ok).modification_offset.is_some(), "{ok}");
+        }
+        for bad in [
+            "", "2026-10-21", "2026-10-21T09:55Z", "2026-10-21 09:55:00Z", "2026-10-21t09:55:00z", "2026-10-21T09:55:00",
+            "2026-10-21T09:55:00.12345678Z", "2026-10-21T09:55:00.Z", "2026-10-21T09:55:00+14:01", "2026-10-21T09:55:00+0800",
+            "2026-13-21T09:55:00Z", "+12026-10-21T09:55:00Z", "2026-10-21T09:55:0\u{e9}Z",
+        ] {
+            let x = read(bad);
+            assert_eq!((x.modification_time, x.size), (None, Some(1)), "{bad}");
+        }
+        let write = |t, offset| XAttr { modification_time: Some(t), modification_offset: offset, ..Default::default() }.to_json()["Common"]["ModificationTime"].clone();
+        assert_eq!(write(0, Some(-90 * 60)), "1969-12-31T22:30:00-01:30");
+        assert_eq!(write(0, Some(15 * 3600)), "1970-01-01T00:00:00.000Z");
+        assert_eq!(write(i64::MAX, None), Value::Null);
+        assert_eq!(write(400_000_000_000, None), Value::Null);
     }
 }

@@ -403,7 +403,7 @@ impl DriveClient {
                     &MoveMultiple {
                         parent_link_id: target.to_string(),
                         name_signature_email: signer.email(),
-                        signature_email: if adopt { signer.email() } else { None },
+                        signature_email: adopt.then(|| signer.email()),
                         links,
                     },
                 )

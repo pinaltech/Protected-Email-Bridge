@@ -1,12 +1,13 @@
 //! Joining a meeting (§21.9), moderation (§21.13) and expiry (§21.15).
 //!
 //! Steps 1–6 and 10–11 are requests to the Service; the group join (step
-//! 7) goes through the application's [`GroupChannel`], and installing the
+//! 7) goes through a [`GroupChannel`] ([`GroupSession`]), and installing the
 //! media key and connecting to the media relay (steps 8–9) belong to its
 //! media stack: frame encryption MUST be enabled before connecting.
 
 use serde_json::Value;
 
+use super::coordination::GroupSession;
 use super::crypt::MetadataKey;
 use super::group::{GroupChannel, GroupKey, JoinParams, join_group};
 use super::model::*;
@@ -57,11 +58,10 @@ pub struct ShownParticipant {
 /// Where a join stopped.
 pub enum Joining {
     /// The waiting room is on and the caller cannot manage it: with
-    /// `access`, prepare a provisional group session and submit a join
-    /// request through the group channel (polling every 3 s until the host
-    /// has started the group, §21.13.3). On admission call
+    /// `access`, call [`MeetClient::wait_for_admission`]. (Another
+    /// [`GroupChannel`] asks for admission itself, then calls
     /// [`MeetClient::continue_join`] with the same `access`: no second token
-    /// is requested.
+    /// is requested.)
     Waiting { opened: OpenedInfo, access: MediaAccess },
     /// Steps 2–7 done: install the media key, enable frame encryption, then
     /// connect to the media relay with `access`. When the relay refreshes
@@ -172,6 +172,37 @@ impl MeetClient {
         self.join_group_with(link, opened, access, group, true).await
     }
 
+    /// Wait for admission after [`Joining::Waiting`] (§21.13.3), then finish
+    /// the join. [`Error::NotAllowed`]: the host declined.
+    pub async fn wait_for_admission(
+        &self,
+        link: &MeetingLink,
+        opened: OpenedInfo,
+        access: MediaAccess,
+        group: &GroupSession,
+    ) -> Result<Joining> {
+        let km = opened.metadata_key.as_ref().ok_or_else(|| Error::Crypto("the meeting's key is not known".into()))?;
+        let uid = self.group_session_uid().await;
+        let params = JoinParams {
+            link_name: &link.link_name,
+            access_token: &access.access_token,
+            password: &link.password,
+            session_uid: uid.as_deref(),
+            via_waiting_room: false,
+            waiting_room: true,
+        };
+        group.request_admission(params, km).await?;
+        self.continue_join(link, opened, access, group).await
+    }
+
+    /// The session UID a group join presents: signed-in users only.
+    async fn group_session_uid(&self) -> Option<String> {
+        match &self.session {
+            Some(_) => Some(self.api.tokens().await.uid),
+            None => None,
+        }
+    }
+
     async fn join_group_with(
         &self,
         link: &MeetingLink,
@@ -180,16 +211,14 @@ impl MeetClient {
         group: &dyn GroupChannel,
         via_waiting_room: bool,
     ) -> Result<Joining> {
-        let uid = match &self.session {
-            Some(_) => Some(self.api.tokens().await.uid),
-            None => None,
-        };
+        let uid = self.group_session_uid().await;
         let params = JoinParams {
             link_name: &link.link_name,
             access_token: &access.access_token,
             password: &link.password,
             session_uid: uid.as_deref(),
             via_waiting_room,
+            waiting_room: opened.info.waiting_room,
         };
         let key = join_group(group, params).await?;
         Ok(Joining::Ready { opened, access, key })
@@ -238,6 +267,48 @@ impl MeetClient {
         api::set_permissions(&self.api, link_name, participant, p, &access.access_token).await
     }
 
+    /// Mute a participant or disable its video, or allow them again. `access`
+    /// is the caller's own (host or admin) access token.
+    pub async fn set_track_settings(
+        &self,
+        link_name: &str,
+        participant: &str,
+        settings: TrackSettings,
+        access: &MediaAccess,
+    ) -> Result<TrackSettings> {
+        api::set_track_settings(&self.api, link_name, participant, settings, &access.access_token).await
+    }
+
+    /// End a participant's media connection (host). This alone leaves it in
+    /// the group, able to read what follows:
+    /// [`GroupSession::remove_participant`] does this and commits the
+    /// removal (§21.19.11).
+    pub async fn remove_participant(&self, link_name: &str, participant: &str, access: &MediaAccess) -> Result<()> {
+        api::remove_participant(&self.api, link_name, participant, &access.access_token).await
+    }
+
+    /// End the meeting for everyone (host, §21.10.4).
+    pub async fn end_meeting(&self, link_name: &str, access: &MediaAccess) -> Result<()> {
+        api::end(&self.api, link_name, &access.access_token).await
+    }
+
+    /// Ask for an agent ([`agent_type`]) at once. For captions use
+    /// [`GroupSession::request_captions`], which waits for this client's
+    /// turn (§21.19.14). A member then admits the agent to the group.
+    pub async fn request_agent(&self, link_name: &str, agent_type: i64) -> Result<()> {
+        api::request_agent(&self.api, link_name, agent_type).await
+    }
+
+    /// Dismiss an agent, or cancel its request.
+    pub async fn dismiss_agent(&self, link_name: &str, agent_type: i64) -> Result<()> {
+        api::dismiss_agent(&self.api, link_name, agent_type).await
+    }
+
+    /// Allow or forbid an agent in this meeting (host).
+    pub async fn set_agent_available(&self, link_name: &str, agent_type: i64, available: bool) -> Result<()> {
+        api::set_agent_available(&self.api, link_name, agent_type, available).await
+    }
+
     /// Lock or unlock the meeting: while locked, new access-token requests
     /// fail with 2502; those present stay.
     pub async fn set_locked(&self, link_name: &str, locked: bool, access: &MediaAccess) -> Result<()> {
@@ -245,9 +316,9 @@ impl MeetClient {
     }
 
     /// Toggle the waiting room of a meeting that is not running (owner).
-    /// While it runs the host toggles it only through the coordination
-    /// channel; this endpoint then answers 2000 (as it does when the plan
-    /// lacks a waiting room).
+    /// While it runs this answers 2000 (as it does when the plan lacks a
+    /// waiting room): the host then uses [`GroupSession::set_waiting_room`]
+    /// (§21.19.13).
     pub async fn set_waiting_room(&self, link_name: &str, enabled: bool) -> Result<Meeting> {
         api::set_waiting_room(&self.api, link_name, enabled).await
     }

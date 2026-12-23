@@ -242,7 +242,7 @@ impl CalendarClient {
 
     /// Reset the keys of the given owned calendars (§19.6.5). The map may be
     /// empty when only shared or holiday calendars need cleaning. Callers
-    /// MUST have the user's explicit confirmation (§22 item 64).
+    /// MUST have the user's explicit confirmation (§24 item 64).
     pub async fn reset_keys(&self, owned: &[Calendar]) -> Result<Value> {
         let mut map = Map::new();
         for cal in owned {

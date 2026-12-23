@@ -407,6 +407,54 @@ pub struct MeetConfig {
     pub meet_deep_link_scheme: Option<String>,
 }
 
+/// Deployment constants of the group coordination service (§3.1, §21.19).
+#[derive(Debug, Clone, Default)]
+pub struct CoordinationConfig {
+    /// `MEET_COORDINATION_BASE` — HTTPS base (host and path prefix) of the
+    /// coordination service; the channel uses it over WSS (§21.19.1).
+    pub base_url: String,
+    /// `MEET_AAD_KEY_PACKAGE` — suffix of the associated data of
+    /// waiting-room key packages (§21.19.13).
+    pub aad_key_package: String,
+    /// `MEET_GROUP_DOMAIN` — domain of group URIs and chat room URIs.
+    pub group_domain: String,
+    /// `MEET_ROOM_DOMAIN` — domain of the room URI in the group metadata.
+    pub room_domain: String,
+    /// `MEET_LEGACY_CHAT_MEDIA_TYPE` — media type of legacy chat text.
+    pub legacy_chat_media_type: String,
+}
+
+/// Deployment constants of breakout rooms (§3.1, §21.20.1).
+#[derive(Debug, Clone, Default)]
+pub struct BreakoutConfig {
+    /// `MEET_AAD_BREAKOUT_LABEL` — associated data of room labels.
+    pub aad_label: String,
+    /// `MEET_AAD_BREAKOUT_ANNOUNCEMENT` — associated data of announcements.
+    pub aad_announcement: String,
+}
+
+/// Deployment constants of the AI assistant and translation clients (§3.1,
+/// §22, §23).
+#[derive(Debug, Clone, Default)]
+pub struct AssistantConfig {
+    /// `ASSISTANT_BACKEND_KEY` — armored OpenPGP public key of the model
+    /// backend, pinned (§22.4.1).
+    pub backend_key: String,
+    /// `SIG_CONTEXT_NOTATION` (§17.6.3): carries the master key's context.
+    pub sig_context_notation: String,
+    /// `ASSISTANT_API_BASE_URL` — base URL of the developer API (§22.13).
+    pub developer_api_base_url: String,
+    /// `ASSISTANT_REALTIME_HOST` — host of the dictation WebSocket.
+    pub realtime_host: String,
+    /// `TRANSLATE_REALTIME_HOST` — the same for the translation client.
+    pub translate_realtime_host: String,
+    /// `ASSISTANT_INFO_TOOL` — the server tool that searches the operator's
+    /// help pages, and `ASSISTANT_INFO_RESULT_TYPE`, the `type` of its
+    /// result (§22.7.1).
+    pub info_tool: String,
+    pub info_result_type: String,
+}
+
 /// The honest identification of a third-party file-storage client
 /// (§20.3.2): `external-<FILE_PRODUCT_TOKEN>-<name>@<version>[-<channel>][+<suffix>]`.
 #[derive(Debug, Clone, Default)]
@@ -911,6 +959,115 @@ pub mod limits {
         /// Meeting entries in one change-log page above which the whole
         /// upcoming list MAY be re-fetched instead (§21.16).
         pub const EVENT_REFETCH_ABOVE: usize = 6;
+
+        pub const BREAKOUT_ROOMS_MAX: usize = 20;
+        /// Decoded octets of an encrypted announcement.
+        pub const BREAKOUT_ANNOUNCEMENT_MAX: usize = 2048;
+        pub const BREAKOUT_REFRESH_JITTER: Duration = Duration::from_secs(1);
+        pub const BREAKOUT_HOST_POLL: Duration = Duration::from_secs(5);
+        pub const BREAKOUT_RETURN_SPREAD: Duration = Duration::from_secs(10);
+
+        /// Group coordination (§21.19).
+        pub mod coordination {
+            use std::time::Duration;
+
+            pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+            pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+            pub const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+            pub const CHANNEL_OPEN_ATTEMPTS: usize = 3;
+            pub const CHANNEL_OPEN_RETRY: Duration = Duration::from_millis(200);
+            pub const PING_INTERVAL: Duration = Duration::from_secs(5);
+            pub const PONG_TIMEOUT: Duration = Duration::from_secs(3);
+            pub const PING_FAILURES: u32 = 2;
+            pub const RECONNECT_ATTEMPTS: usize = 5;
+            pub const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+            /// Members from which a joiner proposes itself instead of
+            /// committing (§21.19.8).
+            pub const EXTERNAL_PROPOSAL_FROM: usize = 20;
+            pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(15);
+            pub const JOIN_RETRIES: u32 = 5;
+            pub const JOIN_RETRY_MIN: Duration = Duration::from_millis(500);
+            pub const JOIN_RETRY_MAX: Duration = Duration::from_secs(10);
+            pub const ADMISSION_TIMEOUT: Duration = Duration::from_secs(300);
+            pub const POLICY_ATTEMPTS: u32 = 3;
+            pub const REMOVE_ATTEMPTS: u32 = 4;
+            pub const REMOVE_RETRY: Duration = Duration::from_millis(500);
+            pub const COMMIT_BASE_DELAY: Duration = Duration::from_secs(2);
+            pub const COMMIT_JITTER_STEP: Duration = Duration::from_millis(100);
+            pub const COMMIT_JITTER_STEPS: u32 = 20;
+            pub const COMMIT_RANK_DELAY: Duration = Duration::from_secs(5);
+            pub const CAPTIONS_RANK_DELAY: Duration = Duration::from_secs(8);
+            pub const RANKS_PER_STEP: u32 = 3;
+            pub const CANDIDATE_SEEN: Duration = Duration::from_secs(60);
+            pub const DEPARTED_AFTER: Duration = Duration::from_secs(15);
+            pub const CHECK_SETTLE: Duration = Duration::from_secs(5);
+            pub const CHECK_ATTEMPTS: u32 = 4;
+            pub const CHECK_RETRY: Duration = Duration::from_millis(500);
+            pub const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+            pub const CHECK_INTERVAL_RECONNECTED: Duration = Duration::from_secs(5);
+            pub const FRAME_STATE_WAIT: Duration = Duration::from_secs(3);
+            pub const PAST_EPOCHS: usize = 3;
+            pub const CREDENTIAL_LEEWAY_SECS: i64 = 30;
+            pub const PRESENTATION_MARGIN_SECS: i64 = 5;
+            pub const PRESENTATION_LIFETIME_SECS: i64 = 90 * 24 * 3600;
+            pub const KEY_PACKAGE_MARGIN_SECS: i64 = 60;
+            pub const GROUP_VERSION_MAX: i64 = 2;
+            pub const PSK_MEMORY_KIB: u32 = 19_456;
+            pub const PSK_PASSES: u32 = 2;
+            /// Zstandard level of state updates (§21.19.2).
+            pub const ZSTD_LEVEL: i32 = 3;
+            /// Frames and HTTP bodies above this size are refused.
+            pub const MESSAGE_MAX: usize = 16 * 1024 * 1024;
+        }
+    }
+
+    /// Assistant and Translation Client values (§22, §23, Appendix B).
+    pub mod assistant {
+        use std::time::Duration;
+
+        pub const RESPONSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(90);
+        /// Silence after which a resumable stream is resumed.
+        pub const STREAM_IDLE: Duration = Duration::from_secs(60);
+        pub const LINE_MAX: usize = 1_000_000;
+        /// The same with images expected: a Base64 image is one line.
+        pub const LINE_MAX_IMAGES: usize = 64 * 1024 * 1024;
+        pub const TOOL_ROUNDS: usize = 100;
+        pub const TOOL_IMAGES: usize = 10;
+        pub const TOOL_IMAGE_MAX: usize = 5 * 1024 * 1024;
+        pub const RESUME_RECORD_LIFETIME: Duration = Duration::from_secs(48 * 3600);
+        pub const TITLE_CHARS: usize = 100;
+        pub const TITLE_EXTRACT_LINES: usize = 4;
+        pub const TITLE_FILE_LINES: usize = 3;
+        pub const TITLE_LINE_CHARS: usize = 256;
+        pub const MASTER_KEY_WAITS: [Duration; 4] =
+            [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(4)];
+        pub const STORAGE_REQUESTS: usize = 5;
+        pub const MESSAGES_PER_CONVERSATION: usize = 250;
+        pub const CONVERSATIONS_PER_SPACE: usize = 100;
+        pub const ASSETS_PER_SPACE: usize = 100;
+        pub const SPACES: usize = 10_000;
+        pub const ASSET_ENCRYPTED_MAX: usize = 50 * 1024 * 1024;
+        pub const CONTEXT_UNKNOWN_TOKENS: u64 = 130_000;
+        pub const DICTATION_SAMPLE_RATE: u32 = 16_000;
+        pub const DICTATION_COMMIT: Duration = Duration::from_secs(1);
+        pub const DICTATION_SILENCE: Duration = Duration::from_secs(2);
+        pub const DICTATION_SILENCE_RMS: f32 = 0.01;
+        pub const API_KEY_NAME_CHARS: usize = 191;
+        pub const SCAM_CHECK_CHARS: usize = 24_000;
+        pub const SCAM_CHECK_LINKS: usize = 30;
+        pub const SCAM_CHECK_LINK_TEXT: usize = 200;
+        pub const SCAM_CHECK_LINK_URL: usize = 300;
+
+        pub const TRANSLATE_CONTEXT_CHARS: usize = 200;
+        pub const TRANSLATE_LANGUAGE_NAME_CHARS: usize = 40;
+        pub const TRANSLATE_PART_CHARS: usize = 3_500;
+        pub const TRANSLATE_AROUND_CHARS: usize = 300;
+        pub const TRANSLATE_GLOSSARY_TERMS: usize = 80;
+        pub const TRANSLATE_GLOSSARY_TERM_CHARS: usize = 120;
+        pub const TRANSLATE_REQUESTS: usize = 6;
+        pub const TRANSLATE_SPACING: Duration = Duration::from_millis(120);
+        pub const TRANSLATE_ATTEMPTS: usize = 3;
+        pub const TRANSLATE_FEEDBACK_CHARS: usize = 1_000;
     }
 
     /// Mobile Client profile values (§15, §16, Appendix B).

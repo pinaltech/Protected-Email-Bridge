@@ -85,6 +85,11 @@ pub struct Address {
     /// Bitmask of Appendix C.35.
     #[serde(default, deserialize_with = "flex_i64")]
     pub permissions: i64,
+    /// The provider behind a connected external address (§17.18.4): 1
+    /// Google, 2 Outlook ([`crate::manage::importer::provider`]); `None`
+    /// for every other address.
+    #[serde(default, deserialize_with = "flex_opt_i64")]
+    pub byoe_provider: Option<i64>,
     /// Properties with deployment-defined names (`PROP_HOSTED_MX_FLAG`).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -725,5 +730,9 @@ mod tests {
         assert!(a.is_byoe() && a.can_send() && a.is_enabled());
         assert!(a.hosted_mx("HostedMx"));
         assert!(!a.hosted_mx(""));
+        assert_eq!(a.byoe_provider, None);
+        let a: Address = serde_json::from_value(serde_json::json!({"ID": "a", "ByoeProvider": 2})).unwrap();
+        assert_eq!(a.byoe_provider, Some(crate::manage::importer::provider::OUTLOOK));
+        assert!(a.extra.is_empty());
     }
 }

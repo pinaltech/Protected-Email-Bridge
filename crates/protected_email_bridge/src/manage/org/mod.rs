@@ -3,10 +3,12 @@
 //! administrator key access (D.3), member devices (D.4), custom domains
 //! (D.5), single sign-on and directory provisioning (D.6), organisation
 //! keys (D.8), groups (D.9), roles and permissions (D.10), service
-//! accounts (D.11), managed subsidiaries (D.12) and activity logs (D.13).
+//! accounts (D.11), managed subsidiaries (D.12), activity logs and dashboard
+//! widgets (D.13).
 //!
 //! [`crate::mobile::org`] keeps the small subset a mail client needs.
 
+pub mod console;
 pub mod devices;
 pub mod domains;
 pub mod groups;

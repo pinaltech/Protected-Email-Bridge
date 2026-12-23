@@ -1071,8 +1071,10 @@ impl DriveClient {
             &tk.public_key(),
             signer.name_key(&tk),
         )?;
-        // Adopt anonymous nodes only (§20.10.2 step 5, §20.16.7).
-        let adopt = n.anonymous && !signer.is_anonymous();
+        // Anonymous nodes only (§20.10.2 step 5): a user adopts them, and for
+        // an anonymous visitor the old signature, made with the old parent's
+        // key, could no longer be verified.
+        let adopt = n.anonymous;
         let content_hash = match (
             &n.xattr,
             target.details.is_album() || self.is_photo_volume(&target.volume_id),
@@ -1118,7 +1120,7 @@ impl DriveClient {
                     name_signature_email: signer.email(),
                     node_passphrase: e.node_passphrase,
                     node_passphrase_signature: e.node_passphrase_signature,
-                    signature_email: if adopt { signer.email() } else { None },
+                    signature_email: adopt.then(|| signer.email()),
                     content_hash: e.content_hash,
                 },
             )
@@ -1158,7 +1160,7 @@ impl DriveClient {
                     &MoveMultiple {
                         parent_link_id: target.to_string(),
                         name_signature_email: signer.email(),
-                        signature_email: if adopt { signer.email() } else { None },
+                        signature_email: adopt.then(|| signer.email()),
                         links: batch,
                     },
                 )
@@ -1256,7 +1258,7 @@ impl DriveClient {
                     node_passphrase: e.node_passphrase,
                     name_signature_email: signer.email(),
                     node_passphrase_signature: e.node_passphrase_signature,
-                    signature_email: if adopt { signer.email() } else { None },
+                    signature_email: adopt.then(|| signer.email()),
                     photos,
                     content_key_packet_signature,
                     node_hash_key,

@@ -175,13 +175,13 @@ pub struct VpnConnection {
     pub gateway: String,
 }
 
-/// `POST /vpn/v1/business/members/usage` → (`ColumnDisplay`, usage by
+/// `POST /vpn/v2/business/members/usage` → (`ColumnDisplay`, usage by
 /// member ID).
 pub async fn vpn_members_usage(
     api: &ApiClient,
     member_ids: &[String],
 ) -> Result<(Value, std::collections::BTreeMap<String, VpnMemberUsage>)> {
-    let v = get_json(api, Request::post("/vpn/v1/business/members/usage").json(json!({ "MemberIDs": member_ids }))).await?;
+    let v = get_json(api, Request::post("/vpn/v2/business/members/usage").json(json!({ "MemberIDs": member_ids }))).await?;
     Ok((
         v.get("ColumnDisplay").cloned().unwrap_or(Value::Null),
         crate::mobile::field_or_default(&v, "UsageByMemberID")?,

@@ -1,10 +1,10 @@
 //! Group keys and media encryption (§21.10).
 //!
-//! The group key agreement (RFC 9420) and its coordination channel are
-//! defined by the Service's group-messaging component and are outside the
-//! specification: the application provides them as a [`GroupChannel`].
-//! This module holds the client-side rules around them: epoch discipline,
-//! the media key ring and seamless rotation.
+//! The group key agreement (RFC 9420) and its coordination channel are behind
+//! [`GroupChannel`]; [`GroupSession`](super::coordination::GroupSession)
+//! implements it with the protocol of §21.19. This module holds the
+//! client-side rules around them: epoch discipline, the media key ring and
+//! seamless rotation.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -58,10 +58,12 @@ pub struct JoinParams<'a> {
     pub session_uid: Option<&'a str>,
     /// Admission came through the waiting room (§21.13.3).
     pub via_waiting_room: bool,
+    /// The meeting's waiting room is on: a group created by this join
+    /// starts with it (§21.19.8).
+    pub waiting_room: bool,
 }
 
-/// The coordination channel and group of one meeting, implemented with the
-/// Service's group-messaging component.
+/// The coordination channel and group of one meeting.
 pub trait GroupChannel: Send + Sync {
     /// Join (or, after admission from the waiting room, continue with) the
     /// meeting's group; the result is the current epoch's key. The channel
@@ -80,8 +82,8 @@ pub trait GroupChannel: Send + Sync {
     fn connected<'a>(&'a self, participant_uuids: &'a [String], agent_present: bool) -> BoxFuture<'a, Result<()>>;
     /// Leave the group.
     fn leave(&self) -> BoxFuture<'_, Result<()>>;
-    /// The short verification code derived from the group state, compared
-    /// out of band to detect a man in the middle.
+    /// The verification code (§21.10.1): 64 hexadecimal digits that change
+    /// with every epoch, compared out of band to detect a man in the middle.
     fn display_code(&self) -> Option<String>;
 }
 
@@ -145,9 +147,10 @@ pub enum EpochStep {
     Same,
 }
 
-/// Epoch discipline (§21.10.1, §22 item 83): epochs increase by exactly 1.
+/// Epoch discipline (§21.10.1, §24 item 83): epochs increase by exactly 1.
 /// A lower epoch or a gap means the group state is out of sync and the
-/// client re-joins from the access token (§21.9 step 6).
+/// client re-joins (§21.9 from step 7), unless stored messages close the gap
+/// (§21.19.10).
 #[derive(Debug, Clone, Default)]
 pub struct EpochTracker {
     last: Option<u64>,

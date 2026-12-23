@@ -8,13 +8,21 @@ use crate::api::ApiClient;
 use crate::api::client::Request;
 use crate::config::limits::manage as limits;
 use crate::error::{Error, Result};
-use crate::mobile::core::UserSettings;
+use crate::mobile::core::{User, UserSettings};
 use crate::mobile::{api_code, get_json};
 use crate::srp;
 
 /// Second-factor bits of `2FA.Enabled` / `2FA.Allowed`.
 pub const TWO_FACTOR_TOTP: i64 = 1;
 pub const TWO_FACTOR_FIDO2: i64 = 2;
+
+/// Whether to advise turning off password reset by email and phone
+/// (§17.5.1): enhanced account protection is on and such a reset is
+/// possible. Never for a managed member whose keys the organisation holds,
+/// whose own reset (§17.28.10) needs these channels.
+pub fn advise_against_reset(user: &User, settings: &UserSettings) -> bool {
+    user.private && settings.high_security.value == 1 && (settings.email.reset != 0 || settings.phone.reset != 0)
+}
 
 /// Decode the `UserSettings` of a settings response, if present.
 pub fn settings_of(v: &Value) -> Option<UserSettings> {
@@ -628,5 +636,20 @@ mod tests {
         let r = SettingChange::Welcome.request().unwrap();
         assert_eq!(r.path, "/core/v4/settings/welcome");
         assert!(SettingChange::Density(2).request().is_err());
+    }
+
+    #[test]
+    fn reset_advice() {
+        let mut user = User { private: true, ..Default::default() };
+        let mut s: UserSettings = serde_json::from_value(json!({"HighSecurity": {"Value": 1}, "Phone": {"Reset": 1}})).unwrap();
+        assert!(advise_against_reset(&user, &s));
+        user.private = false;
+        assert!(!advise_against_reset(&user, &s), "the organisation holds the keys");
+        user.private = true;
+        s.phone.reset = 0;
+        assert!(!advise_against_reset(&user, &s), "already off");
+        s.email.reset = 1;
+        s.high_security.value = 0;
+        assert!(!advise_against_reset(&user, &s));
     }
 }

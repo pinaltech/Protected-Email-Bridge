@@ -676,7 +676,8 @@ impl VaultClient {
     }
 
     /// Record when items were viewed (activity logs).
-    /// At most 100 entries go in one request.
+    /// At most 100 entries go in one request. Business accounts keep what
+    /// could not be sent: [`super::reads::PendingReads`].
     pub async fn mark_read(&self, share_id: &str, item_times: &[(String, i64)]) -> Result<()> {
         for chunk in item_times.chunks(limits::ITEM_BATCH) {
             let list: Vec<Value> = chunk

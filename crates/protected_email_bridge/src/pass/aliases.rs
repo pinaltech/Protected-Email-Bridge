@@ -147,6 +147,20 @@ impl VaultClient {
         Ok(rev)
     }
 
+    /// Re-read the alias-sync state and, if aliases created elsewhere are
+    /// pending, create their items in the default vault for them. Returns
+    /// how many were created.
+    pub async fn import_pending_aliases(&self) -> Result<usize> {
+        let (enabled, pending) = sync_status(&self.api).await?;
+        let access = super::access::get_access(&self.api).await?;
+        let share = access.user_data.default_share_id.clone().filter(|s| !s.is_empty());
+        self.with_state(|s| s.access = Some(access));
+        match share {
+            Some(s) if enabled && pending > 0 => self.sync_pending_aliases(&s).await,
+            _ => Ok(0),
+        }
+    }
+
     /// Create items for aliases created elsewhere (§18.13.5): name = the
     /// alias email, note = `AliasNote`; ≤ 100 per request.
     pub async fn sync_pending_aliases(&self, share_id: &str) -> Result<usize> {

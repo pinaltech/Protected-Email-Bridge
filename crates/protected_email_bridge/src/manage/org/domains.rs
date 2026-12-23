@@ -5,10 +5,20 @@ use serde_json::{Map, Value, json};
 
 use crate::api::ApiClient;
 use crate::api::client::Request;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::mobile::core::Address;
 use crate::mobile::wire::{flex_i64, null_string};
-use crate::mobile::{field, field_or_default, get_json};
+use crate::mobile::{api_code, field, field_or_default, get_json};
+
+/// `Type` of a domain.
+pub mod domain_type {
+    /// Owned by the Service and offered to everyone.
+    pub const SERVICE: i64 = 1;
+    /// A subdomain of a Service domain, claimed by the organisation.
+    pub const SUBDOMAIN: i64 = 2;
+    /// The organisation's own domain.
+    pub const CUSTOM: i64 = 3;
+}
 
 /// Domain state enumerations.
 pub mod states {
@@ -59,6 +69,9 @@ pub struct Domain {
     pub id: String,
     #[serde(default, deserialize_with = "null_string")]
     pub domain_name: String,
+    /// [`domain_type`].
+    #[serde(rename = "Type", default, deserialize_with = "flex_i64")]
+    pub kind: i64,
     #[serde(default, deserialize_with = "flex_i64")]
     pub state: i64,
     #[serde(default, deserialize_with = "null_string")]
@@ -228,13 +241,77 @@ pub async fn lookup(api: &ApiClient, id: &str) -> Result<DnsLookup> {
     )?)
 }
 
-/// Service-hosted domains available for new addresses.
+/// Service-hosted domains available for new addresses; `kind` is `signup`
+/// for sign-up, or `subdomain` for the parents of claimable subdomains.
 pub async fn available(api: &ApiClient, kind: Option<&str>) -> Result<Vec<String>> {
     let mut r = Request::get("/core/v4/domains/available");
     if let Some(t) = kind {
         r = r.query("Type", t);
     }
     field_or_default(&get_json(api, r).await?, "Domains")
+}
+
+/// The domain under which an organisation may claim one subdomain
+/// (`ORG_SUBDOMAIN_APEX`), read at run time; `None` if nothing can be
+/// claimed.
+pub async fn subdomain_parent(api: &ApiClient) -> Result<Option<String>> {
+    Ok(available(api, Some("subdomain")).await?.into_iter().next())
+}
+
+/// The normalised label of a subdomain to claim: 1–63 characters from
+/// `a-z 0-9 -`, no `-` at either end and no `--` at positions 3–4 (which
+/// marks encoded names).
+pub fn subdomain_label(input: &str) -> Result<String> {
+    let l = input.trim().to_ascii_lowercase();
+    let ok = (1..=63).contains(&l.len())
+        && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !l.starts_with('-')
+        && !l.ends_with('-')
+        && l.get(2..4) != Some("--");
+    if ok { Ok(l) } else { Err(Error::Invalid("invalid subdomain name".into())) }
+}
+
+/// Why a subdomain cannot be claimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubdomainRefusal {
+    /// 2059.
+    Malformed,
+    /// 2500. Reserved names are reported the same way.
+    Taken,
+    /// 2011: the plan, no free domain slot, one was claimed already, or the
+    /// wrong parent.
+    NotPossible,
+    /// 2032.
+    Disabled,
+    /// 2502: another change locks the organisation; retry.
+    Locked,
+}
+
+/// The refusal an error of [`claim_subdomain`] stands for.
+pub fn subdomain_refusal(e: &Error) -> Option<SubdomainRefusal> {
+    Some(match api_code(e)? {
+        2059 => SubdomainRefusal::Malformed,
+        2500 => SubdomainRefusal::Taken,
+        2011 => SubdomainRefusal::NotPossible,
+        2032 => SubdomainRefusal::Disabled,
+        2502 => SubdomainRefusal::Locked,
+        _ => return None,
+    })
+}
+
+/// `GET /core/v4/domains/subdomain/available`: whether `<label>.<parent>`
+/// is refused. Advisory only: nothing is reserved. A request that itself
+/// fails gives `None`, since only the claim decides.
+pub async fn check_subdomain(api: &ApiClient, label: &str, parent: &str) -> Result<Option<SubdomainRefusal>> {
+    let name = format!("{}.{parent}", subdomain_label(label)?);
+    let r = get_json(api, Request::get("/core/v4/domains/subdomain/available").query("Name", name)).await;
+    Ok(r.err().as_ref().and_then(subdomain_refusal))
+}
+
+/// Claim `<label>.<parent>` once the user has confirmed: the name cannot be
+/// changed later. Errors: [`subdomain_refusal`].
+pub async fn claim_subdomain(api: &ApiClient, label: &str, parent: &str) -> Result<Domain> {
+    create(api, &format!("{}.{parent}", subdomain_label(label)?), None, None).await
 }
 
 /// Premium short domains.
@@ -248,7 +325,7 @@ pub struct DomainConversion {
     /// Addresses converted, by ID.
     pub converted: Vec<String>,
     /// Addresses whose conversion failed.
-    pub failed: Vec<(String, crate::error::Error)>,
+    pub failed: Vec<(String, Error)>,
     /// `AllowedForMail` was turned off (SSO-only conversion only).
     pub mail_disabled: bool,
 }
@@ -263,7 +340,7 @@ impl ConversionGuard {
     fn take(domain_id: &str) -> Result<Self> {
         let mut c = CONVERTING.lock().unwrap_or_else(|e| e.into_inner());
         if c.iter().any(|d| d == domain_id) {
-            return Err(crate::error::Error::Invalid("a conversion of this domain is already running".into()));
+            return Err(Error::Invalid("a conversion of this domain is already running".into()));
         }
         c.push(domain_id.to_string());
         Ok(Self(domain_id.to_string()))
@@ -348,7 +425,7 @@ pub async fn convert_to_custom(
 ) -> Result<DomainConversion> {
     use crate::api::types::address_type::{CUSTOM, EXTERNAL};
     if domain.external_address() || domain.state != states::domain::VERIFIED {
-        return Err(crate::error::Error::Invalid("the domain is not a verified mail domain".into()));
+        return Err(Error::Invalid("the domain is not a verified mail domain".into()));
     }
     let _guard = ConversionGuard::take(&domain.id)?;
     Ok(convert(km, domain, addresses, EXTERNAL, CUSTOM).await)
@@ -361,16 +438,44 @@ mod tests {
     #[test]
     fn domain_shape() {
         let d: Domain = serde_json::from_value(json!({
-            "ID": "d", "DomainName": "x.org", "State": 1, "VerifyState": 2, "MxState": 3, "SpfState": 3,
+            "ID": "d", "DomainName": "x.org", "Type": 3, "State": 1, "VerifyState": 2, "MxState": 3, "SpfState": 3,
             "DmarcState": 4, "DKIM": {"State": 4, "Config": []}, "Flags": {"mail-intent": true}, "CheckTime": 1
         }))
         .unwrap();
         assert!(d.fully_configured());
         assert_eq!(d.extra["CheckTime"], 1);
+        assert_eq!(d.kind, domain_type::CUSTOM);
         assert!(d.flag("mail-intent") && !d.external_address());
         let g = ConversionGuard::take("d").unwrap();
         assert!(ConversionGuard::take("d").is_err());
         drop(g);
         assert!(ConversionGuard::take("d").is_ok());
+    }
+
+    #[tokio::test]
+    async fn subdomains() {
+        use crate::push::test_support;
+        assert_eq!(subdomain_label(" My-Team ").unwrap(), "my-team");
+        assert!(subdomain_label(&"a".repeat(63)).is_ok() && subdomain_label("a--b").is_ok());
+        for bad in ["", "-a", "a-", "xn--a", "a.b", "a_b", "\u{e9}t\u{e9}", &"a".repeat(64)] {
+            assert!(subdomain_label(bad).is_err(), "{bad}");
+        }
+        let stub = test_support::start(std::sync::Arc::new(|s| match (s.method.as_str(), s.path.as_str()) {
+            ("GET", "/core/v4/domains/available?Type=subdomain") => (200, r#"{"Code":1000,"Domains":["org.example"]}"#.into()),
+            ("GET", "/core/v4/domains/subdomain/available?Name=taken.org.example") => (422, r#"{"Code":2500}"#.into()),
+            ("GET", "/core/v4/domains/subdomain/available?Name=broken.org.example") => (500, "{}".into()),
+            ("GET", p) if p.starts_with("/core/v4/domains/subdomain/available") => (200, r#"{"Code":1000}"#.into()),
+            ("POST", "/core/v4/domains") if s.body["Name"] == "team.org.example" => (200, r#"{"Code":1000,"Domain":{"ID":"d","Type":2}}"#.into()),
+            _ => (422, r#"{"Code":2011}"#.into()),
+        }))
+        .await;
+        let api = test_support::client(&stub.base).await;
+        let parent = subdomain_parent(&api).await.unwrap().unwrap();
+        assert_eq!(check_subdomain(&api, "taken", &parent).await.unwrap(), Some(SubdomainRefusal::Taken));
+        assert_eq!(check_subdomain(&api, "broken", &parent).await.unwrap(), None);
+        assert_eq!(check_subdomain(&api, "team", &parent).await.unwrap(), None);
+        assert_eq!(claim_subdomain(&api, "Team", &parent).await.unwrap().kind, domain_type::SUBDOMAIN);
+        let e = claim_subdomain(&api, "other", &parent).await.unwrap_err();
+        assert_eq!(subdomain_refusal(&e), Some(SubdomainRefusal::NotPossible));
     }
 }

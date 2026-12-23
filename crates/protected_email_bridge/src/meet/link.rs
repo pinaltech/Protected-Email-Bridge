@@ -2,7 +2,7 @@
 //!
 //! The password travels only in the URL fragment and is the root of every
 //! meeting secret: it MUST NOT be sent to the Service, logged or reported
-//! (§22 item 79). [`MeetingLink`] therefore redacts it in `Debug`.
+//! (§24 item 79). [`MeetingLink`] therefore redacts it in `Debug`.
 
 use std::fmt;
 

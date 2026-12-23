@@ -5,34 +5,60 @@ use serde_json::{Value, json};
 
 use crate::api::ApiClient;
 use crate::api::client::Request;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::mobile::wire::{flex_bool, flex_i64, null_string};
-use crate::mobile::{field_or_default, get_json};
+use crate::mobile::{field, field_or_default, get_json};
 
 /// The account resources and their actions.
-pub const ACCOUNT_PERMISSIONS: [(&str, &[&str]); 10] = [
+pub const ACCOUNT_PERMISSIONS: [(&str, &[&str]); 11] = [
     // `approve_password_reset`: restore access for a managed member who
     // lost their password (§17.5.2).
-    ("user", &["create", "read", "update", "delete", "approve_password_reset"]),
+    ("user", &["create", "read", "update", "delete", "approve_password_reset", "suspend_resume", "impersonate"]),
+    ("role", &["create", "read", "update", "assign", "delete"]),
     ("group", &["create", "read", "update", "delete"]),
     ("security_policy", &["create", "read", "update", "delete"]),
     ("data_retention", &["create", "read", "update", "delete"]),
     ("sso_config", &["create", "read", "update", "delete"]),
     ("domain", &["create", "read", "update", "delete"]),
+    // Deprecated duplicates of `vpn.gateway` and `vpn.shared_server`:
+    // `gateway` here, `shared_server` below.
     ("gateway", &["create", "read", "update", "delete"]),
     ("service_account", &["create", "read", "update", "delete"]),
     ("activity_log", &["read", "export"]),
     ("shared_server", &["read", "update"]),
 ];
 
-/// Whether `p` is one of the listed account permissions
-/// (`account.<resource>.<action>`).
+/// Further resources of the catalogue. Their actions are those the
+/// Service's catalogue lists ([`catalog`]).
+pub const CATALOG_RESOURCES: [&str; 16] = [
+    "account.user_key",
+    "account.auth_device",
+    "account.organization_identity",
+    "account.organization_key",
+    "account.access_control",
+    "account.scim",
+    "mail.organization_filter",
+    "vpn.gateway",
+    "vpn.shared_server",
+    "vpn.activity_log",
+    "pass.policy",
+    "pass.password_rule",
+    "pass.pause_list",
+    "pass.report",
+    "pass.vault_ownership",
+    "pass.activity_log",
+];
+
+/// Whether `p` (`<product>.<resource>.<action>`) is a listed account
+/// permission or an action on one of the [`CATALOG_RESOURCES`].
 pub fn is_known_permission(p: &str) -> bool {
-    let mut it = p.split('.');
-    let (Some("account"), Some(r), Some(a), None) = (it.next(), it.next(), it.next(), it.next()) else {
+    let Some((resource, action)) = p.rsplit_once('.') else {
         return false;
     };
-    ACCOUNT_PERMISSIONS.iter().any(|(res, acts)| *res == r && acts.contains(&a))
+    let listed = resource
+        .strip_prefix("account.")
+        .is_some_and(|r| ACCOUNT_PERMISSIONS.iter().any(|(res, acts)| *res == r && acts.contains(&action)));
+    listed || (!action.is_empty() && CATALOG_RESOURCES.contains(&resource))
 }
 
 /// The permissions a client honours: every permission not listed is
@@ -150,6 +176,62 @@ pub struct CustomRole {
     pub permissions: Vec<String>,
 }
 
+impl CustomRole {
+    /// A copy of `role` named `name`, with those of its permissions that a
+    /// custom role can hold.
+    pub fn duplicate(name: &str, role: &RoleDetails, catalog: &[CatalogEntry]) -> Self {
+        Self {
+            name: name.into(),
+            description: Some(role.role.description.clone()).filter(|d| !d.is_empty()),
+            permissions: role.permissions.iter().filter(|p| holdable(p, catalog)).cloned().collect(),
+        }
+    }
+
+    /// The role as it is sent: the name checked, no permission a custom
+    /// role may not hold, and `read` granted with any other action on a
+    /// resource, where it exists.
+    fn checked(&self, catalog: &[CatalogEntry]) -> Result<Self> {
+        validate_role_name(&self.name)?;
+        check_custom(self, catalog)?;
+        let mut role = self.clone();
+        for p in &self.permissions {
+            if let Some((resource, _)) = p.rsplit_once('.') {
+                let read = format!("{resource}.read");
+                if !role.permissions.contains(&read) && holdable(&read, catalog) {
+                    role.permissions.push(read);
+                }
+            }
+        }
+        Ok(role)
+    }
+}
+
+/// The longest name of a custom role.
+pub const ROLE_NAME_MAX: usize = 191;
+
+/// A custom role's name: Latin letters, digits and single spaces between
+/// words. The Service also refuses a name another role has, regardless of
+/// case.
+pub fn validate_role_name(name: &str) -> Result<()> {
+    let words_ok = name.split(' ').all(|w| !w.is_empty() && w.chars().all(is_latin_or_digit));
+    if words_ok && name.chars().count() <= ROLE_NAME_MAX {
+        Ok(())
+    } else {
+        Err(Error::Invalid("invalid role name".into()))
+    }
+}
+
+fn is_latin_or_digit(c: char) -> bool {
+    // The Latin letters of U+00C0–U+024F, without × and ÷, and U+1E00–U+1EFF.
+    c.is_ascii_alphanumeric() || matches!(c, '\u{c0}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}') && c.is_alphabetic()
+}
+
+/// The permissions the user may put in a custom role: they can grant only
+/// what they hold.
+pub fn grantable<'a>(catalog: &'a [CatalogEntry], held: &[String]) -> Vec<&'a CatalogEntry> {
+    catalog.iter().filter(|c| c.allowed_in_custom_role() && held.contains(&c.permission)).collect()
+}
+
 /// `GET /permissions/v1/roles/details` (paged from page 0).
 pub async fn role_details(api: &ApiClient) -> Result<Vec<RoleDetails>> {
     crate::manage::fetch_paged(api, Request::get("/permissions/v1/roles/details"), "RoleDetails").await
@@ -160,29 +242,37 @@ pub async fn catalog(api: &ApiClient) -> Result<Vec<CatalogEntry>> {
     field_or_default(&get_json(api, Request::get("/permissions/v1/catalog")).await?, "Catalog")
 }
 
+fn holdable(permission: &str, catalog: &[CatalogEntry]) -> bool {
+    catalog.iter().any(|c| c.permission == permission && c.allowed_in_custom_role())
+}
+
 /// Reject permissions a custom role may not hold: those outside `catalog`
 /// and those with flag 2.
 fn check_custom(role: &CustomRole, catalog: &[CatalogEntry]) -> Result<()> {
     for p in &role.permissions {
-        if !catalog.iter().any(|c| c.permission == *p && c.allowed_in_custom_role()) {
-            return Err(crate::error::Error::Invalid(format!("{p} cannot be placed in a custom role")));
+        if !holdable(p, catalog) {
+            return Err(Error::Invalid(format!("{p} cannot be placed in a custom role")));
         }
     }
     Ok(())
 }
 
-/// `POST /permissions/v1/roles`: create a custom role. Its permissions are
-/// checked against the `catalog`.
-pub async fn create_role(api: &ApiClient, role: &CustomRole, catalog: &[CatalogEntry]) -> Result<Value> {
-    check_custom(role, catalog)?;
-    get_json(api, Request::post("/permissions/v1/roles").json(role)).await
+/// `POST /permissions/v1/roles`: create a custom role (needs
+/// `account.role.create`). Its name and permissions are checked against the
+/// `catalog`; `read` is granted with any other action on a resource.
+pub async fn create_role(api: &ApiClient, role: &CustomRole, catalog: &[CatalogEntry]) -> Result<RoleDetails> {
+    let role = role.checked(catalog)?;
+    field(&get_json(api, Request::post("/permissions/v1/roles").json(role)).await?, "RoleDetail")
 }
 
 /// `PUT /permissions/v1/roles/{roleID}`: replace a custom role's name,
-/// description and permission set.
-pub async fn update_role(api: &ApiClient, role_id: &str, role: &CustomRole, catalog: &[CatalogEntry]) -> Result<Value> {
-    check_custom(role, catalog)?;
-    get_json(api, Request::put(crate::util::api_path!("/permissions/v1/roles/{}", role_id)).json(role)).await
+/// description and permission set, checked as in [`create_role`].
+pub async fn update_role(api: &ApiClient, role_id: &str, role: &CustomRole, catalog: &[CatalogEntry]) -> Result<RoleDetails> {
+    let role = role.checked(catalog)?;
+    field(
+        &get_json(api, Request::put(crate::util::api_path!("/permissions/v1/roles/{}", role_id)).json(role)).await?,
+        "RoleDetail",
+    )
 }
 
 /// `DELETE /permissions/v1/roles/{roleID}`: its assignments end.
@@ -356,6 +446,9 @@ mod tests {
         assert_eq!(h(json!({"Code": 1000, "A": [{}], "B": [{}]})), 0);
         assert!(!is_known_permission("account.user"));
         assert!(!is_known_permission("pass.user.read"));
+        assert!(is_known_permission("account.role.assign") && is_known_permission("account.user.suspend_resume"));
+        assert!(is_known_permission("vpn.gateway.read") && !is_known_permission("mail.gateway.read"));
+        assert!(!is_known_permission("vpn.gateway.") && !is_known_permission("vpn.gateway"));
         let p = Permissions::new(&["account.domain.read".into(), "account.unknown.read".into(), "x".into()]);
         assert!(p.has("account.domain.read") && !p.has("account.unknown.read"));
         assert!(p.any_on("domain") && !p.any_on("user"));
@@ -366,5 +459,46 @@ mod tests {
         .unwrap();
         assert!(m.requires_org_key_promotion);
         assert_eq!(m.role_assignments[0].role.name, "Owner");
+    }
+
+    #[tokio::test]
+    async fn custom_roles() {
+        use crate::push::test_support;
+        for ok in ["Help desk 2", "\u{c9}quipe", "a", &"x".repeat(191)] {
+            assert!(validate_role_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", " a", "a ", "a  b", "a-b", "a\tb", "\u{433}", "a\u{d7}b", &"x".repeat(192)] {
+            assert!(validate_role_name(bad).is_err(), "{bad}");
+        }
+        let entry = |p: &str, flags| CatalogEntry { permission: p.into(), permission_flags: flags };
+        let cat = [
+            entry("account.user.read", 0),
+            entry("account.user.update", 1),
+            entry("account.domain.read", catalog_flags::NOT_IN_CUSTOM_ROLE),
+            entry("account.domain.update", 0),
+            entry("vpn.gateway.read", 0),
+        ];
+        let held = ["account.user.read".to_string(), "account.domain.read".into()];
+        assert_eq!(grantable(&cat, &held), [&cat[0]]);
+        let source = RoleDetails {
+            role: Role { description: "d".into(), ..Default::default() },
+            permissions: vec!["account.user.update".into(), "account.domain.read".into(), "account.domain.update".into(), "gone.x.read".into()],
+            ..Default::default()
+        };
+        let copy = CustomRole::duplicate("Copy", &source, &cat);
+        assert_eq!(copy.permissions, ["account.user.update", "account.domain.update"]);
+
+        let stub = test_support::start(std::sync::Arc::new(|s| {
+            let detail = json!({"Role": {"OrganizationRoleID": "r"}, "AssignmentUserCount": 2, "Permissions": s.body["Permissions"]});
+            (200, json!({"Code": 1000, "RoleDetail": detail}).to_string())
+        }))
+        .await;
+        let api = test_support::client(&stub.base).await;
+        let made = create_role(&api, &copy, &cat).await.unwrap();
+        assert_eq!((made.role.id.as_str(), made.assignment_user_count), ("r", 2));
+        assert_eq!(made.permissions, ["account.user.update", "account.domain.update", "account.user.read"]);
+        assert_eq!(update_role(&api, "r", &copy, &cat).await.unwrap().permissions, made.permissions);
+        assert!(create_role(&api, &CustomRole { name: "a_b".into(), ..copy }, &cat).await.is_err());
+        assert_eq!(stub.seen.lock().unwrap().len(), 2);
     }
 }

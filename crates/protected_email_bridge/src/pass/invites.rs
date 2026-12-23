@@ -110,6 +110,7 @@ pub struct Invite {
     pub folder_id: Option<String>,
     /// A message encrypted with the target key.
     pub message: Option<String>,
+    /// Unix seconds, at least one hour ahead.
     pub expiration_time: Option<i64>,
     /// Read role only.
     pub hide_sensitive_content: Option<bool>,
@@ -203,6 +204,9 @@ impl VaultClient {
         share_id: &str,
         invites: &[Invite],
     ) -> Result<Vec<(String, InviteOutcome)>> {
+        for e in invites.iter().filter_map(|i| i.expiration_time) {
+            super::shares::check_expiry(e, self.api.server_now())?;
+        }
         let share = self.open_share(share_id)?;
         let inviter = self.inviter_key(&share.share)?;
         let mut existing = Vec::new();

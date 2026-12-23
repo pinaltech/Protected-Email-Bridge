@@ -1,6 +1,11 @@
-//! Mail AI writing assistant and completions (§17.18.6), controlled by
+//! The endpoints behind the mail writing assistant (§17.18.6), controlled by
 //! `UserSettings.AIAssistantFlags` (§17.4.1: 0 unset, 1 off, 2 server-side,
-//! 3 on-device).
+//! 3 on-device), and by the assistant profile (§22.3.1).
+//!
+//! These functions send what they are given. Content for the models MUST be
+//! encrypted to the model backend first (§22.4):
+//! [`AssistantClient`](crate::assistant::AssistantClient) does that, checks
+//! the answer and reads the stream; use it for completions.
 //!
 //! Completions are Server-Sent Events streams. A resumable job carries an
 //! opaque resumption token in the `x-lumo-resume-token` header, which is
@@ -170,7 +175,7 @@ pub async fn cancel(api: &ApiClient, job_id: &str, resume_token: &str) -> Result
 
 /// Feedback on a completion (`POST /ai/v1/feedback`). `Category`,
 /// `Sentiment` (`Positive`, `Negative`, `Neutral`), `Environment`
-/// (`Local`, `Remote`), `Component` (`Mail`, `Lumo`) and `Body` are
+/// (`Local`, `Remote`), `Component` (`Mail`, `Lumo`, `Translate`) and `Body` are
 /// required; the remaining optional fields (`ModelID`, `Prompt`,
 /// `ModelOutput`, …) go in `extra`. Prompts and outputs are personal data:
 /// the user's consent is required.
@@ -190,7 +195,7 @@ pub async fn feedback(
     }
     if !["Positive", "Negative", "Neutral"].contains(&sentiment)
         || !["Local", "Remote"].contains(&environment)
-        || !["Mail", "Lumo"].contains(&component)
+        || !["Mail", "Lumo", "Translate"].contains(&component)
     {
         return Err(Error::Invalid("invalid feedback classification".into()));
     }

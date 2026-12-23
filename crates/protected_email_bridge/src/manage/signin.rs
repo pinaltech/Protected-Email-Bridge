@@ -669,19 +669,31 @@ pub enum ApprovalOption {
     BackupPassword,
 }
 
+/// The key a new device's activation token is encrypted to (§17.28.5 step
+/// 3, §17.28.10): the primary key of the first enabled address.
+pub fn activation_address_key(addresses: &[Address]) -> Result<pgp::composed::SignedPublicKey> {
+    let key = addresses
+        .iter()
+        .filter(|a| a.is_enabled())
+        .min_by_key(|a| a.order)
+        .and_then(Address::primary_key)
+        .ok_or_else(|| Error::NotFound("the account has no enabled address with a key".into()))?;
+    Ok(crate::crypto::parse_secret_key(key.private_key.as_bytes())?.to_public_key())
+}
+
 /// §17.28.5 step 3: create a device whose activation token is encrypted to
-/// the primary key of the first address, store it, and list the approval
+/// `activation_key` ([`activation_address_key`]), store it, and list the approval
 /// options (the backup password unless disabled or the user has a
 /// temporary password).
 pub async fn sso_new_device(
     api: &ApiClient,
     store: &dyn crate::push::device_key::SecureStore,
     user: &User,
-    first_address_key: &pgp::composed::SignedPublicKey,
+    activation_key: &pgp::composed::SignedPublicKey,
     device_name: &str,
     backup_password_disabled: bool,
 ) -> Result<(super::devices::PendingDevice, Vec<ApprovalOption>)> {
-    let pending = super::devices::register_new_device(api, store, &user.id, device_name, first_address_key).await?;
+    let pending = super::devices::register_new_device(api, store, &user.id, device_name, activation_key).await?;
     let mut options = vec![ApprovalOption::OtherDevice, ApprovalOption::Administrator];
     if !backup_password_disabled && !user.flag(crate::mobile::core::user_flag::HAS_TEMPORARY_PASSWORD) {
         options.push(ApprovalOption::BackupPassword);
@@ -774,6 +786,39 @@ pub async fn set_up_address(api: &ApiClient, user: &User, username: &str) -> Res
         .await?,
         "Address",
     )
+}
+
+/// Add the first hosted address to an account that has keys and is not
+/// private (§17.28.6). The organisation must be able to read the address
+/// key, so only an administrator can do this alone: the organisation key
+/// is unlocked before anything changes, so that a failure cannot leave the
+/// address without keys.
+pub async fn set_up_address_as_administrator(
+    api: &ApiClient,
+    user: &User,
+    username: &str,
+    user_ring: &KeyRing,
+    salted_passphrase: &[u8],
+    notation: &str,
+) -> Result<Address> {
+    use super::org::{keys as org_keys, members};
+    use pgp::types::KeyDetails;
+    if user.private || user.role != crate::mobile::core::user_role::ADMIN {
+        return Err(Error::NotAllowed("an administrator of the organisation must set up the address".into()));
+    }
+    let stored = org_keys::fetch(api).await?;
+    let org = org_keys::unlock(&stored, user_ring, Some(salted_passphrase), notation)?;
+    if let Some(p) = stored.public_key.as_deref().filter(|p| !p.is_empty())
+        && crate::crypto::parse_public_key(p.as_bytes())?.fingerprint() != org.public().fingerprint()
+    {
+        return Err(Error::Crypto("the organisation key does not match its public key".into()));
+    }
+    let member = members::get(api, "me").await?;
+    let member_ring = members::unlock_user_keys_with_org(&member.keys, &org.key)?;
+    let member_key = member_ring.first()?;
+    let address = set_up_address(api, user, username).await?;
+    members::add_address_key(api, &member.id, &address, &[], member_key, &org.key, true, notation).await?;
+    Ok(address)
 }
 
 /// The key-setup body without `Auth`: a user key under `password`, one
@@ -1055,5 +1100,74 @@ mod tests {
         assert!(matches!(account_type(&api, "sso", "Proton").await.unwrap(), AccountType::Sso(t) if t == "tok"));
         assert!(matches!(account_type(&api, "u", "Proton").await.unwrap(), AccountType::Password(_)));
         assert!(matches!(account_type(&api, "off", "Proton").await, Err(Error::NotAllowed(_))));
+    }
+
+    #[tokio::test]
+    async fn first_address_of_a_managed_administrator() {
+        use crate::crypto;
+        use crate::manage::org::{keys as org_keys, members};
+        let unlocked = |uid: &str| UnlockedKey::unlock(&crypto::generate_key(uid, b"p").unwrap(), b"p").unwrap();
+        let admin = unlocked("u <u>");
+        let ring = KeyRing::new(vec![admin.duplicate()]);
+        let new = org_keys::generate_passwordless(&admin, "n@x").unwrap();
+        let org = UnlockedKey::unlock(&new.private_key, &new.org.passphrase).unwrap();
+        let m = members::new_member_token();
+        let member = json!({"Member": {"ID": "m", "Private": 0, "Self": 1, "Keys": [{
+            "ID": "k", "PrivateKey": super::super::keys::reprotect_unlocked(&admin, m.as_bytes()).unwrap(),
+            "Token": members::encrypt_member_token(m.as_bytes(), &org).unwrap(), "Primary": 1, "Active": 1,
+        }]}});
+        let org_public = crypto::armored_public_key(&org.public_key()).unwrap();
+        let mut org_keys = json!({"PrivateKey": new.private_key, "Token": new.token, "Signature": new.signature, "PublicKey": org_public});
+        let start = |org_keys: Value, member: Value| {
+            test_support::start(Arc::new(move |s| {
+                let mut v = match (s.method.as_str(), s.path.split('?').next().unwrap()) {
+                    ("GET", "/core/v4/organizations/keys") => org_keys.clone(),
+                    ("GET", "/core/v4/members/me") => member.clone(),
+                    ("GET", "/core/v4/domains/available") => json!({"Domains": ["x.org"]}),
+                    ("POST", "/core/v4/addresses/setup") => json!({"Address": {"ID": "a", "Email": "ann@x.org", "Status": 1}}),
+                    ("POST", "/members/m/keys") => json!({"MemberKey": {"ID": "ak"}}),
+                    _ => return (404, r#"{"Code":404}"#.into()),
+                };
+                v["Code"] = json!(1000);
+                (200, v.to_string())
+            }))
+        };
+        let user = User { name: "ann".into(), role: 2, ..Default::default() };
+
+        let stub = start(org_keys.clone(), member.clone()).await;
+        let api = test_support::client(&stub.base).await;
+        let a = set_up_address_as_administrator(&api, &user, "ann", &ring, b"", "n@x").await.unwrap();
+        assert_eq!(a.email, "ann@x.org");
+        let body = stub.seen.lock().unwrap().last().unwrap().body.clone();
+        assert_eq!((body["AddressID"].as_str(), body["Primary"].as_i64()), (Some("a"), Some(1)));
+        // The organisation can read the address key.
+        let token = KeyRing::new(vec![org.duplicate()]).decrypt(body["Token"].as_str().unwrap().as_bytes()).unwrap().data;
+        assert!(UnlockedKey::unlock(body["PrivateKey"].as_str().unwrap(), &token).is_ok());
+
+        // Nothing is set up without the organisation key.
+        org_keys["PublicKey"] = json!(crypto::armored_public_key(&admin.public_key()).unwrap());
+        let stub = start(org_keys, member).await;
+        let api = test_support::client(&stub.base).await;
+        assert!(set_up_address_as_administrator(&api, &user, "ann", &ring, b"", "n@x").await.is_err());
+        for refused in [User { role: 1, ..user.clone() }, User { private: true, ..user.clone() }] {
+            assert!(matches!(
+                set_up_address_as_administrator(&api, &refused, "ann", &ring, b"", "n@x").await,
+                Err(Error::NotAllowed(_))
+            ));
+        }
+        assert!(stub.seen.lock().unwrap().iter().all(|s| s.method == "GET"));
+    }
+
+    #[test]
+    fn activation_key_of_the_first_enabled_address() {
+        use pgp::types::KeyDetails;
+        let address = |order, status, key: &str| {
+            serde_json::from_value::<Address>(json!({"ID": "a", "Order": order, "Status": status, "Keys": [{"ID": "k", "PrivateKey": key, "Primary": 1, "Active": 1}]})).unwrap()
+        };
+        let keys: Vec<String> = (0..3).map(|i| crate::crypto::generate_key(&format!("{i} <{i}>"), b"p").unwrap()).collect();
+        let addresses = [address(1, 0, &keys[0]), address(3, 1, &keys[1]), address(2, 1, &keys[2])];
+        let want = crate::crypto::parse_secret_key(keys[2].as_bytes()).unwrap().fingerprint();
+        assert_eq!(activation_address_key(&addresses).unwrap().fingerprint(), want);
+        assert!(activation_address_key(&addresses[..1]).is_err());
     }
 }

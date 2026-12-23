@@ -46,14 +46,23 @@
 //!   per-volume change feed, settings and maintenance (§20).
 //! * [`meet`] — the video-meeting client profile: meeting records and
 //!   their link-derived secrets, creating and managing meetings, joining
-//!   with the link grant, group-keyed media, in-meeting messages and the
-//!   whiteboard, chat attachments, moderation, the meeting change log and
-//!   the calendar and booking integration (§21).
+//!   with the link grant, the MLS group and its coordination service,
+//!   group-keyed media, in-meeting messages and the whiteboard, chat
+//!   attachments, moderation, the meeting change log and the calendar and
+//!   booking integration (§21).
+//! * [`assistant`] — the AI assistant client profile: requests encrypted to
+//!   the model backend, their event stream, tools, resumable jobs, the
+//!   encrypted storage of conversations, dictation, usage and the developer
+//!   API (§22).
+//! * [`translate`] — the translation client profile over it: usage labels,
+//!   text, image and document requests, checked answers and refinements
+//!   (§23).
 //! * [`keyops`] — key-level OpenPGP operations shared by both (key
 //!   versions, fingerprints, reformatting, v6 keys, forwardee keys).
 
 pub mod account;
 pub mod api;
+pub mod assistant;
 pub mod auth;
 pub mod calendar;
 pub mod config;
@@ -77,6 +86,7 @@ pub mod smtp;
 pub mod srp;
 pub mod sync;
 pub mod tls;
+pub mod translate;
 pub mod util;
 
 pub use error::{Error, Result};

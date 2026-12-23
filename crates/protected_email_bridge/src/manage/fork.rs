@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -32,25 +33,50 @@ use crate::util::{
 // ---------------------------------------------------------------------------
 
 /// The platforms of a child client identifier.
-pub const PLATFORMS: [&str; 10] = [
+pub const PLATFORMS: [&str; 12] = [
     "web", "ios", "android", "apple_tv", "android_tv", "vega_tv", "linux", "windows", "macos",
-    "browser",
+    "browser", "cli", "external",
 ];
 
 /// Validate `<platform>-<product>[-<qualifier>…]` (each further component
 /// lower-case letters only).
 pub fn validate_child_client_id(id: &str) -> Result<()> {
+    split_client_id(id).map(drop)
+}
+
+/// The platform of a client identifier and what follows it.
+fn split_client_id(id: &str) -> Result<(&'static str, &str)> {
     let bad = || Error::Invalid(format!("invalid child client identifier {id:?}"));
     let platform = PLATFORMS
         .iter()
+        .copied()
         .filter(|p| id.starts_with(&format!("{p}-")))
         .max_by_key(|p| p.len())
         .ok_or_else(bad)?;
     let rest = &id[platform.len() + 1..];
     if rest.split('-').all(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_lowercase())) {
-        Ok(())
+        Ok((platform, rest))
     } else {
         Err(bad())
+    }
+}
+
+/// Check that `id`, received from an untrusted source, is a client of the
+/// product whose own identifier is `product_id` (`web-mail`; `linux-…` for
+/// a product without a web client, such as the Gateway). `extension`: the
+/// fork is for a browser extension.
+pub fn check_child_client_id(id: &str, product_id: &str, extension: bool) -> Result<()> {
+    let (platform, product) = split_client_id(id)?;
+    let (own_platform, own_product) = split_client_id(product_id)?;
+    let desktop = matches!(platform, "linux" | "windows" | "macos");
+    let allowed = match platform {
+        "browser" => extension,
+        _ => desktop || matches!(own_platform, "web" | "browser"),
+    };
+    if product == own_product && allowed {
+        Ok(())
+    } else {
+        Err(Error::NotAllowed(format!("client {id} does not belong to this product")))
     }
 }
 
@@ -164,18 +190,16 @@ pub fn desktop_login_url(
 }
 
 /// Portal-side checks of a desktop hand-off: the child client identifier
-/// contains `app`, and `redirectUrl`, if present, uses one of the
-/// operator's application URL schemes.
+/// belongs to the product given in `app`, whose own identifier is
+/// `product_id` ([`check_child_client_id`]), and `redirectUrl`, if present,
+/// uses one of the operator's application URL schemes.
 pub fn check_desktop_handoff(
-    app: &str,
+    product_id: &str,
     transfer: &TransferString,
     redirect_url: Option<&str>,
     app_schemes: &[&str],
 ) -> Result<()> {
-    validate_child_client_id(&transfer.client_id)?;
-    if app.is_empty() || !transfer.client_id.contains(app) {
-        return Err(Error::NotAllowed("the client identifier does not match the product".into()));
-    }
+    check_child_client_id(&transfer.client_id, product_id, false)?;
     if let Some(r) = redirect_url {
         let u = Url::parse(r)?;
         if !app_schemes.iter().any(|s| s.eq_ignore_ascii_case(u.scheme())) {
@@ -607,10 +631,17 @@ pub mod session_source {
     pub const MSP: u8 = 3;
 }
 
+/// The lookup key of a `state`: what precedes the round-trip secret.
+fn state_key(state: &str) -> &str {
+    state.split('.').next().unwrap_or_default()
+}
+
 /// The query of the child's `/authorize` request (§17.19.7.8 step 1).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AuthorizeRequest {
     pub app: String,
+    /// The lookup key, optionally followed by `.` and a secret
+    /// ([`AuthorizeRequest::with_state_secret`]).
     pub state: String,
     pub version: Option<u32>,
     pub local_id: Option<i64>,
@@ -630,8 +661,25 @@ pub struct AuthorizeRequest {
     pub remember: Option<u8>,
     pub redirect_url: Option<String>,
     pub return_path: Option<String>,
+    /// A path on the child's own host that receives the fork.
+    pub return_url: Option<String>,
+    /// `returnUrlTarget=account`: `return_url` names a page of the portal
+    /// instead.
+    pub return_to_portal: bool,
+    /// A plan name, or `free`.
     pub plan: Option<String>,
+    /// Billing cycle in months.
+    pub cycle: Option<u32>,
     pub partner_id: Option<String>,
+}
+
+impl std::fmt::Debug for AuthorizeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizeRequest")
+            .field("app", &self.app)
+            .field("state", &state_key(&self.state))
+            .finish_non_exhaustive()
+    }
 }
 
 /// What the child keeps under `state` until the fork comes back.
@@ -669,6 +717,17 @@ impl AuthorizeRequest {
         )
     }
 
+    /// Append a secret to `state` that comes back in the fork's fragment
+    /// ([`ForkFragment::state_secret`]) and exists nowhere else: it is not
+    /// part of the stored [`ChildForkContext`].
+    pub fn with_state_secret(mut self, secret: &[u8]) -> Result<Self> {
+        self.state = format!("{}.{}", state_key(&self.state), b64url_np(secret));
+        if self.state.len() > limits::FORK_STATE_MAX_CHARS {
+            return Err(Error::Invalid("the state secret is too long".into()));
+        }
+        Ok(self)
+    }
+
     /// The `/authorize` URL at `portal`.
     pub fn to_url(&self, portal: &str) -> Result<String> {
         let mut u = Url::parse(portal)?.join("authorize")?;
@@ -695,7 +754,11 @@ impl AuthorizeRequest {
             put("remember", self.remember.map(|v| v.to_string()));
             put("redirectUrl", self.redirect_url.clone());
             put("uru", self.return_path.clone());
+            // Encoded once more than the other parameters.
+            put("returnUrl", self.return_url.as_deref().map(|p| utf8_percent_encode(p, NON_ALPHANUMERIC).to_string()));
+            put("returnUrlTarget", self.return_to_portal.then(|| "account".into()));
             put("plan", self.plan.clone());
+            put("cycle", self.cycle.map(|c| c.to_string()));
             put("partnerId", self.partner_id.clone());
         }
         Ok(u.to_string())
@@ -732,7 +795,12 @@ impl AuthorizeRequest {
                 "remember" => r.remember = v.parse().ok().filter(|n| *n <= 3),
                 "redirectUrl" => r.redirect_url = Some(v),
                 "uru" => r.return_path = Some(v).filter(|p| p.starts_with('/') && !p.starts_with("//")),
+                "returnUrl" => {
+                    r.return_url = percent_decode_str(&v).decode_utf8().ok().map(|p| p.into_owned()).filter(|p| p.starts_with('/'))
+                }
+                "returnUrlTarget" => r.return_to_portal = v == "account",
                 "plan" => r.plan = Some(v),
+                "cycle" => r.cycle = v.parse().ok(),
                 "partnerId" => r.partner_id = Some(v),
                 _ => {}
             }
@@ -744,6 +812,26 @@ impl AuthorizeRequest {
             return Err(Error::Invalid("fork request without state".into()));
         }
         Ok(r)
+    }
+
+    /// Where the fork goes besides the child's `/login`: the first
+    /// acceptable of `redirectUrl` and `returnUrl`. Unacceptable values are
+    /// ignored. With [`RedirectKind::needs_confirmation`] the user MUST
+    /// confirm the destination. Do not store it: it MUST be validated again.
+    pub fn destination(&self, child_fork_url: &str, app_schemes: &[&str]) -> Option<Destination> {
+        let own = Url::parse(child_fork_url).ok()?;
+        let lands = |u: &Url| u.path() == "/" || landing_pages(&self.app).contains(&u.path());
+        let redirect = || {
+            let url = self.redirect_url.as_deref()?;
+            let kind = validate_redirect_url(url, child_fork_url, app_schemes).ok()?;
+            let parsed = Url::parse(url).ok()?;
+            (kind != RedirectKind::SameSite || lands(&parsed)).then_some(Destination { url: parsed, kind })
+        };
+        let return_url = || {
+            let url = on_own_host(&own, self.return_url.as_deref().filter(|_| !self.return_to_portal)?)?;
+            lands(&url).then_some(Destination { url, kind: RedirectKind::SameSite })
+        };
+        redirect().or_else(return_url)
     }
 
     /// The payload version the child asked for.
@@ -801,12 +889,23 @@ impl std::fmt::Debug for ForkFragment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ForkFragment")
             .field("selector", &self.selector)
-            .field("state", &self.state)
+            .field("state", &self.state_key())
             .finish_non_exhaustive()
     }
 }
 
 impl ForkFragment {
+    /// The part of `state` under which the child stored its context.
+    pub fn state_key(&self) -> &str {
+        state_key(&self.state)
+    }
+
+    /// The secret the child appended to `state`, if any.
+    pub fn state_secret(&self) -> Option<Zeroizing<Vec<u8>>> {
+        let (_, secret) = self.state.split_once('.')?;
+        b64url_np_decode(secret).ok().map(Zeroizing::new)
+    }
+
     /// The fragment text (without `#`).
     pub fn encode(&self) -> String {
         let mut s = url::form_urlencoded::Serializer::new(String::new());
@@ -886,12 +985,45 @@ impl RedirectKind {
     }
 }
 
+/// A validated destination of a fork ([`AuthorizeRequest::destination`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination {
+    url: Url,
+    kind: RedirectKind,
+}
+
+impl Destination {
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+
+    pub fn kind(&self) -> RedirectKind {
+        self.kind
+    }
+}
+
+/// The pages of product `app` that consume forks.
+fn landing_pages(app: &str) -> &'static [&'static str] {
+    match app {
+        "calendar" => &["/login", "/bookings"],
+        _ => &["/login"],
+    }
+}
+
+/// `path` (starting with `/`) on the host of `own`.
+fn on_own_host(own: &Url, path: &str) -> Option<Url> {
+    let u = own.join(path).ok()?;
+    (path.starts_with('/') && u.origin() == own.origin()).then_some(u)
+}
+
 fn second_level(host: &str) -> String {
     let parts: Vec<&str> = host.split('.').collect();
     parts[parts.len().saturating_sub(2)..].join(".")
 }
 
 /// Validate a `redirectUrl` against the child's own fork URL (§17.19.7.8).
+/// [`AuthorizeRequest::destination`] also checks that it lands on a page
+/// that consumes forks.
 pub fn validate_redirect_url(redirect: &str, child_fork_url: &str, app_schemes: &[&str]) -> Result<RedirectKind> {
     let r = Url::parse(redirect)?;
     let own = Url::parse(child_fork_url)?;
@@ -899,7 +1031,8 @@ pub fn validate_redirect_url(redirect: &str, child_fork_url: &str, app_schemes: 
     match r.scheme() {
         "https" => {
             let (rh, oh) = (r.host_str().ok_or_else(deny)?, own.host_str().ok_or_else(deny)?);
-            if second_level(rh) == second_level(oh) && (rh == oh || rh == format!("new-{oh}")) {
+            let same_port = r.port_or_known_default() == own.port_or_known_default();
+            if same_port && second_level(rh) == second_level(oh) && (rh == oh || rh == format!("new-{oh}")) {
                 Ok(RedirectKind::SameSite)
             } else {
                 Err(deny())
@@ -912,7 +1045,8 @@ pub fn validate_redirect_url(redirect: &str, child_fork_url: &str, app_schemes: 
 }
 
 /// Build the delivery URL: the child's fork URL (path `/login`) with the
-/// query and fragment, or the validated redirect URL in its place.
+/// query and fragment, or the validated redirect URL in its place, whose
+/// own query and fragment are dropped.
 pub fn delivery_url(
     child_fork_url: &str,
     redirect: Option<(&str, RedirectKind)>,
@@ -930,7 +1064,7 @@ pub fn delivery_url(
         }
         Some((r, _)) => {
             let u = Url::parse(r)?;
-            let path = if u.path() == "/" { "" } else { u.path() };
+            let path = if u.path() == "/" { fork.path() } else { u.path() };
             Ok(format!("{}{path}{q}{frag}", origin(&u)))
         }
     }
@@ -941,6 +1075,24 @@ fn origin(u: &Url) -> String {
         Some(p) => format!("{}://{}:{p}", u.scheme(), u.host_str().unwrap_or_default()),
         None => format!("{}://{}", u.scheme(), u.host_str().unwrap_or_default()),
     }
+}
+
+/// The fragment of the portal's sign-out page that asks it to return to
+/// `return_path` of the child `app` afterwards; the caller adds the
+/// sessions to sign out. In the fragment, since the path may hold a secret.
+pub fn sign_out_fragment(app: &str, return_path: &str) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("app", app)
+        .append_pair("returnUrl", return_path)
+        .finish()
+}
+
+/// Portal side: where to go once every session is revoked. Only a path on
+/// the product's own host is accepted.
+pub fn sign_out_return_url(child_fork_url: &str, return_path: &str) -> Result<String> {
+    on_own_host(&Url::parse(child_fork_url)?, return_path)
+        .map(String::from)
+        .ok_or_else(|| Error::NotAllowed("the return path is not on the product's host".into()))
 }
 
 /// What the parent knows about its session when producing a redirect fork.
@@ -954,8 +1106,11 @@ pub struct ParentSession {
 /// Parent side of flow A (§17.19.7.8 step 2–3), after any required
 /// re-authentication: draw *K*, encrypt the payload in the requested
 /// version, push with the requested `ChildClientID`, `Independent` and
-/// `ForkChallenge`, and build the delivery URL. `child_client_id` is the
-/// default identifier of `app` unless the request overrides it. A
+/// `ForkChallenge`, and build the delivery URL. The child is
+/// `default_child_client_id` unless the request names another client of
+/// `app`. `destination` is [`AuthorizeRequest::destination`], confirmed by
+/// the user where needed; with `None` only one that needs no confirmation
+/// is used, else the child's fork URL. A
 /// third-party session may only be forked to the application it was
 /// authorised for (`authorised_client`).
 #[allow(clippy::too_many_arguments)]
@@ -964,12 +1119,13 @@ pub async fn produce_redirect_fork(
     req: &AuthorizeRequest,
     default_child_client_id: &str,
     child_fork_url: &str,
-    redirect: Option<RedirectKind>,
+    destination: Option<&Destination>,
     secret: &SessionSecret,
     parent: ParentSession,
     authorised_client: Option<&str>,
 ) -> Result<String> {
     let child = req.client_id.clone().unwrap_or_else(|| default_child_client_id.to_string());
+    check_child_client_id(&child, default_child_client_id, false)?;
     if parent.source == session_source::THIRD_PARTY && authorised_client != Some(child.as_str()) {
         return Err(Error::NotAllowed("a third-party session cannot be forked to this application".into()));
     }
@@ -1003,11 +1159,8 @@ pub async fn produce_redirect_fork(
         offline: req.offline && sent.is_offline(),
         source: Some(parent.source),
     };
-    let redirect = match (&req.redirect_url, redirect) {
-        (Some(r), Some(kind)) => Some((r.as_str(), kind)),
-        (Some(r), None) => Some((r.as_str(), validate_redirect_url(r, child_fork_url, &[])?)),
-        _ => None,
-    };
+    let unconfirmed = req.destination(child_fork_url, &[]).filter(|d| !d.kind.needs_confirmation());
+    let redirect = destination.or(unconfirmed.as_ref()).map(|d| (d.url(), d.kind));
     delivery_url(child_fork_url, redirect, None, &fragment)
 }
 
@@ -1047,7 +1200,7 @@ pub async fn consume_redirect_fork(
 ) -> Result<ConsumedFork> {
     let f = ForkFragment::parse(fragment)?;
     let secret = stored
-        .filter(|c| c.state == f.state)
+        .filter(|c| c.state == f.state_key())
         .and_then(|c| c.fork_secret.as_ref());
     let pulled = pull(api, &f.selector, child_app_version, secret, false)
         .await?
@@ -1180,13 +1333,19 @@ mod tests {
 
     #[test]
     fn client_ids() {
-        for ok in ["web-mail", "android-mail", "apple_tv-vpn", "android_tv-vpn-beta", "browser-pass"] {
+        for ok in ["web-mail", "android-mail", "apple_tv-vpn", "android_tv-vpn-beta", "browser-pass", "cli-pass", "external-drive-some"] {
             assert!(validate_child_client_id(ok).is_ok(), "{ok}");
         }
         for bad in ["mail", "web-", "web-Mail", "web-mail-", "web-ma1l", "tv-mail", "android_tv"] {
             assert!(validate_child_client_id(bad).is_err(), "{bad}");
         }
         assert_eq!(client_id_of_app_version("web-mail@5.0.1"), "web-mail");
+        let check = |id, product, extension| check_child_client_id(id, product, extension).is_ok();
+        assert!(check("android-mail", "web-mail", false) && check("web-mail", "web-mail", false));
+        assert!(!check("android-mail-beta", "web-mail", false) && !check("web-mailx", "web-mail", false));
+        assert!(check("browser-pass", "web-pass", true) && !check("browser-pass", "web-pass", false));
+        assert!(check("windows-bridge", "linux-bridge", false));
+        assert!(!check("android-bridge", "linux-bridge", false) && !check("web-bridge", "linux-bridge", false));
     }
 
     #[test]
@@ -1236,10 +1395,13 @@ mod tests {
         r.local_id = Some(2);
         r.payload_version = Some(BlobVersion::V3);
         r.offline = true;
+        r.return_url = Some("/bookings?a=b c".into());
+        r.cycle = Some(12);
         let url = r.to_url("https://account.example/").unwrap();
         let q = Url::parse(&url).unwrap().query().unwrap().to_string();
         let p = AuthorizeRequest::parse(&q, &["mail"]).unwrap();
         assert_eq!(p, r);
+        assert!(q.contains("returnUrl=%252Fbookings%253Fa%253Db%2520c"));
         assert!(AuthorizeRequest::parse(&q, &["drive"]).is_err());
         assert!(AuthorizeRequest::parse("app=mail", &["mail"]).is_err());
         let p = AuthorizeRequest::parse(
@@ -1287,6 +1449,8 @@ mod tests {
         assert_eq!(validate_redirect_url("http://localhost:8080/cb", own, &[]).unwrap(), RedirectKind::Localhost);
         assert_eq!(validate_redirect_url("myapp://x", own, &["myapp"]).unwrap(), RedirectKind::AppScheme);
         assert!(RedirectKind::AppScheme.needs_confirmation());
+        assert!(validate_redirect_url("https://mail.example.com:8443/", own, &[]).is_err());
+        assert!(validate_redirect_url("https://mail.example.com:443/", own, &[]).is_ok());
 
         let frag = ForkFragment { selector: "s".into(), key: Some(vec![0; 32]), ..Default::default() };
         let enc = frag.encode();
@@ -1297,10 +1461,10 @@ mod tests {
         );
         assert_eq!(
             delivery_url(own, Some(("https://new-mail.example.com/", RedirectKind::SameSite)), None, &frag).unwrap(),
-            format!("https://new-mail.example.com#{enc}")
+            format!("https://new-mail.example.com/login#{enc}")
         );
         assert_eq!(
-            delivery_url(own, Some(("http://localhost:9/cb", RedirectKind::Localhost)), None, &frag).unwrap(),
+            delivery_url(own, Some(("http://localhost:9/cb?q=1#f", RedirectKind::Localhost)), None, &frag).unwrap(),
             format!("http://localhost:9/cb#{enc}")
         );
     }
@@ -1311,9 +1475,9 @@ mod tests {
         let u = desktop_login_url("https://account.example/", "mail", Some("myapp://cb"), BlobVersion::V3, &t).unwrap();
         assert!(u.starts_with("https://account.example/desktop/login?app=mail&pt=offline&pv=3&redirectUrl="));
         assert!(u.ends_with(&format!("&remember=2#payload={}", t.text())));
-        assert!(check_desktop_handoff("mail", &t, Some("myapp://cb"), &["myapp"]).is_ok());
-        assert!(check_desktop_handoff("drive", &t, None, &[]).is_err());
-        assert!(check_desktop_handoff("mail", &t, Some("https://x"), &["myapp"]).is_err());
+        assert!(check_desktop_handoff("web-mail", &t, Some("myapp://cb"), &["myapp"]).is_ok());
+        assert!(check_desktop_handoff("web-drive", &t, None, &[]).is_err());
+        assert!(check_desktop_handoff("web-mail", &t, Some("https://x"), &["myapp"]).is_err());
     }
 
     #[tokio::test]
@@ -1368,6 +1532,15 @@ mod tests {
         .await
         .unwrap();
         assert!(url.starts_with("https://mail.example.com/login#selector=SEL&sk="));
+        let foreign = AuthorizeRequest { client_id: Some("web-drive".into()), ..req.clone() };
+        let sent = stub.seen.lock().unwrap().len();
+        let secret = SessionSecret::new("the-key-password");
+        assert!(
+            produce_redirect_fork(&parent, &foreign, "web-mail", "https://mail.example.com/login", None, &secret, ParentSession::default(), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(stub.seen.lock().unwrap().len(), sent, "nothing is pushed");
         let pushed = st.lock().unwrap().push.clone().unwrap();
         assert_eq!(pushed["ChildClientID"], "web-mail");
         assert_eq!(pushed["Independent"], 0);
@@ -1485,5 +1658,50 @@ mod tests {
         assert_eq!(push_failure(&e), Some(PushFailure::ProductUnavailable));
         assert!(fork_companion(&api, "Web-Drive", false, None).await.is_err());
         assert_eq!(session_id_cookie(&["a=b", "Session-Id=xyz; Path=/; HttpOnly"]), Some("xyz".into()));
+    }
+
+    #[test]
+    fn destinations() {
+        let own = "https://calendar.example.com/login";
+        let request = |app: &str, redirect: Option<&str>, return_url: Option<&str>| AuthorizeRequest {
+            app: app.into(),
+            redirect_url: redirect.map(Into::into),
+            return_url: return_url.map(Into::into),
+            ..Default::default()
+        };
+        let to = |r: &AuthorizeRequest| r.destination(own, &["myapp"]).map(|d| (d.url().to_string(), d.kind()));
+        let same = |u: &str| Some((u.to_string(), RedirectKind::SameSite));
+        assert_eq!(to(&request("calendar", None, Some("/bookings"))), same("https://calendar.example.com/bookings"));
+        assert_eq!(to(&request("mail", None, Some("/bookings"))), None, "another product has no such page");
+        for bad in ["//evil.com/login", "/\\evil.com/login", "/\t/evil.com/login", "/settings", "/login/../settings"] {
+            assert_eq!(to(&request("calendar", None, Some(bad))), None, "{bad}");
+        }
+        // The first acceptable one wins.
+        let both = request("calendar", Some("https://evil.com/login"), Some("/bookings"));
+        assert_eq!(to(&both), same("https://calendar.example.com/bookings"));
+        let both = request("calendar", Some("https://new-calendar.example.com/login"), Some("/bookings"));
+        assert_eq!(to(&both), same("https://new-calendar.example.com/login"));
+        assert_eq!(to(&request("calendar", Some("https://calendar.example.com/settings"), None)), None);
+        assert_eq!(to(&request("calendar", Some("myapp://x"), None)).unwrap().1, RedirectKind::AppScheme);
+        let portal = AuthorizeRequest { return_to_portal: true, ..request("calendar", None, Some("/login")) };
+        assert_eq!(to(&portal), None);
+
+        assert_eq!(sign_out_return_url(own, "/bookings#secret").unwrap(), "https://calendar.example.com/bookings#secret");
+        assert!(sign_out_return_url(own, "//evil.com/").is_err() && sign_out_return_url(own, "https://evil.com/").is_err());
+        assert_eq!(sign_out_fragment("calendar", "/bookings#s"), "app=calendar&returnUrl=%2Fbookings%23s");
+    }
+
+    #[test]
+    fn state_secrets() {
+        let (req, ctx) = AuthorizeRequest::new("calendar", false, true);
+        let req = req.with_state_secret(&[7; 32]).unwrap();
+        assert!(req.state.len() <= limits::FORK_STATE_MAX_CHARS);
+        let f = ForkFragment { state: req.state.clone(), ..Default::default() };
+        assert_eq!(f.state_key(), ctx.state);
+        assert_eq!(*f.state_secret().unwrap(), [7; 32]);
+        assert!(!serde_json::to_string(&ctx).unwrap().contains(&b64url_np([7; 32])));
+        assert!(!format!("{req:?}{f:?}").contains(&b64url_np([7; 32])));
+        assert!(req.with_state_secret(&[7; 64]).is_err());
+        assert!(ForkFragment { state: ctx.state, ..Default::default() }.state_secret().is_none());
     }
 }

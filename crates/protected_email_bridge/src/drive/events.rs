@@ -8,9 +8,9 @@ use serde_json::Value;
 
 use super::api::VolumeEvent;
 use super::model::*;
-use super::{DriveClient, is_gone};
+use super::{DriveClient, is_forbidden, is_gone};
 use crate::config::limits::drive as limits;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// The outcome of one poll of a volume feed.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -24,7 +24,7 @@ pub struct PollOutcome {
     pub refreshed: bool,
     /// Skip client-side quota pre-checks (free-upload window).
     pub disable_quota_checks: bool,
-    /// Access to the volume was lost (2501): stop polling it.
+    /// Access to the volume was lost (2501 or 2011): stop polling it.
     pub lost: bool,
 }
 
@@ -89,6 +89,12 @@ pub fn core_event_needs_relist(event: &Value) -> bool {
     action == Some(2) || refresh != 0
 }
 
+/// Whether polling failed because the user lost access to the volume, for
+/// example by being removed from the only share in it (§20.20.2 step 4).
+fn access_lost(e: &Error) -> bool {
+    is_gone(e) || (is_forbidden(e) && e.status() == Some(422))
+}
+
 impl DriveClient {
     /// Subscribe to a volume (§20.20.2 step 1). `None` when the volume is
     /// not accessible (2501): do not subscribe.
@@ -128,7 +134,7 @@ impl DriveClient {
         loop {
             let r = match self.api.events(&sub.volume_id, &sub.last_event_id).await {
                 Ok(r) => r,
-                Err(e) if is_gone(&e) => {
+                Err(e) if access_lost(&e) => {
                     self.invalidate_volume(&sub.volume_id);
                     out.lost = true;
                     sub.failures = 0;
@@ -211,5 +217,12 @@ mod tests {
         assert!(!core_event_needs_relist(
             &serde_json::json!({"DriveShareRefresh": {"Action": 1}})
         ));
+    }
+
+    #[test]
+    fn lost_access() {
+        let e = |status, code| Error::Api(crate::error::ApiError { status, code, message: String::new(), details: None });
+        assert!(access_lost(&e(422, 2501)) && access_lost(&e(422, 2011)));
+        assert!(!access_lost(&e(403, 2011)) && !access_lost(&e(422, 2000)));
     }
 }

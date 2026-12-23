@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::mobile::wire::{flex_bool, flex_i64, flex_opt_i64, null_string};
+use crate::mobile::wire::{flex_bool, flex_i64, flex_opt_bool, flex_opt_i64, null_string};
 
 /// Meeting `Type`.
 pub mod meeting_type {
@@ -23,6 +23,12 @@ pub mod meeting_type {
 pub mod meeting_state {
     pub const DELETED: i64 = 0;
     pub const ACTIVE: i64 = 1;
+}
+
+/// `AgentType` of the agent endpoints (§21.19.14).
+pub mod agent_type {
+    /// The transcription agent of live captions (§21.14).
+    pub const CAPTIONS: i64 = 1;
 }
 
 /// A meeting record, as returned by the owner endpoints (§21.3.1).
@@ -167,6 +173,10 @@ pub struct Participant {
     pub is_admin: bool,
     #[serde(deserialize_with = "flex_bool")]
     pub is_host: bool,
+    /// In a breakout room (§21.20), and which.
+    #[serde(deserialize_with = "flex_bool")]
+    pub in_breakout: bool,
+    pub breakout_room_name: Option<String>,
 }
 
 /// The meeting user settings (§21.3.4).
@@ -181,6 +191,10 @@ pub struct MeetUserSettings {
     /// An underscore-separated, region-qualified locale (`en_US`, `zh_TW`,
     /// …); `None` asks the transcriber to detect the language.
     pub live_captions_locale: Option<String>,
+    /// Whether new meetings have a waiting room by default; `None` when the
+    /// Service does not say.
+    #[serde(deserialize_with = "flex_opt_bool")]
+    pub waiting_room: Option<bool>,
 }
 
 /// The `caption_language` participant attribute of a `LiveCaptionsLocale`
@@ -246,6 +260,17 @@ impl Permissions {
     };
 }
 
+/// Which tracks a participant may publish (§21.13.1). In a request `None`
+/// leaves the track as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct TrackSettings {
+    #[serde(deserialize_with = "flex_opt_bool")]
+    pub audio: Option<bool>,
+    #[serde(deserialize_with = "flex_opt_bool")]
+    pub video: Option<bool>,
+}
+
 /// A change-log page of the meeting domain (§21.16).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -287,6 +312,10 @@ mod tests {
         assert_eq!(m.kind, meeting_type::SCHEDULED);
         let i: MeetingInfo = serde_json::from_value(json!({"WaitingRoom": 1, "Locked": 0, "ExpirationTime": null})).unwrap();
         assert!(i.must_wait() && i.expiration_time.is_none());
+        let u: MeetUserSettings = serde_json::from_value(json!({"MeetingID": "m", "AddressID": "a"})).unwrap();
+        assert_eq!(u.waiting_room, None);
+        let u: MeetUserSettings = serde_json::from_value(json!({"WaitingRoom": 0})).unwrap();
+        assert_eq!(u.waiting_room, Some(false));
         let s = Schedule::from_unix(1_765_810_800, 1_765_814_400, "UTC", Some("RRULE:FREQ=WEEKLY".into()));
         assert_eq!(s.start_time, "2025-12-15T15:00:00.000Z");
         assert_eq!(s.rrule.as_deref(), Some("FREQ=WEEKLY"));

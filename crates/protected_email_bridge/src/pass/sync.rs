@@ -98,7 +98,8 @@ pub struct SyncNotes {
     pub alias_notes_changed: Vec<(String, String)>,
     /// Shares with new-user invitations ready for promotion.
     pub invites_to_promote: Vec<String>,
-    /// Re-read the alias-sync state.
+    /// Aliases created elsewhere may wait for their item: call
+    /// [`VaultClient::import_pending_aliases`].
     pub alias_sync_changed: bool,
     /// `ForceLockSeconds` to apply (after an organisation change).
     pub force_lock_seconds: Option<i64>,
@@ -181,6 +182,7 @@ impl VaultClient {
         let event_id = current_event_id(&self.api).await?;
         let acc = access::get_access(&self.api).await?;
         let business = acc.plan.kind == "business";
+        notes.alias_sync_changed = acc.user_data.alias_sync_enabled && acc.user_data.pending_alias_to_sync > 0;
         self.with_state(|s| {
             *s = super::VaultState::default();
             s.access = Some(acc);

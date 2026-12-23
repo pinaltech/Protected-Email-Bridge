@@ -390,8 +390,8 @@ impl LeakChecker {
     }
 }
 
-/// Aggregate health counts reported by business clients; no item data is
-/// sent.
+/// Aggregate health counts reported by business clients, over all vaults
+/// the user owns, hidden ones included; no item data is sent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct HealthReport {
@@ -401,7 +401,7 @@ pub struct HealthReport {
     pub inactive_2fa: i64,
     pub excluded_items: i64,
     pub weak_passwords: i64,
-    /// Optional count of compromised passwords.
+    /// `None` when it has not been determined.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compromised_passwords: Option<i64>,
 }

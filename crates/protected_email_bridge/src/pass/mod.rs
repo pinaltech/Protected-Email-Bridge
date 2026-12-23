@@ -8,6 +8,7 @@
 //!   rotation (§18.4.3, §18.4.6, §18.6).
 //! * [`folders`], [`items`] — folders, items and revisions (§18.4.4,
 //!   §18.4.5, §18.7, §18.8).
+//! * [`reads`] — item views waiting to be reported (§18.8).
 //! * [`invites`] — sharing with users, new users and groups (§18.9).
 //! * [`sync`] — initial synchronisation and the change logs (§18.10).
 //! * [`files`], [`links`] — file attachments and secure links (§18.11,
@@ -39,6 +40,7 @@ pub mod notifications;
 pub mod org;
 pub mod pat;
 pub mod proto;
+pub mod reads;
 pub mod shares;
 pub mod sync;
 

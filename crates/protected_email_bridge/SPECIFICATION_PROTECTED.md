@@ -100,8 +100,17 @@ The document covers:
   chat and whiteboard keys from its epochs, end-to-end encrypted media frames,
   in-meeting data messages, chat attachments shared through file storage,
   hosts, locking and the waiting room, the live-captions agent, meeting
-  expiry, the meeting change log and the calendar and booking integration
-  (§21),
+  expiry, the meeting change log, the calendar and booking integration and
+  breakout rooms (§21),
+* the AI assistant client profile: encryption of requests to the model
+  backend, completion requests and their event stream, server and client
+  tools, resumable jobs, the encrypted storage of conversations, files,
+  settings and skills with its key hierarchy, synchronisation, dictation,
+  models, limits, usage and credits, and the developer API with its keys
+  (§22),
+* the translation client profile: usage labels and tiers, text, image and
+  document translation, answer formats and their validation, refinement
+  requests, feedback and retry rules (§23),
 * optional organisation and business-account endpoints (Appendix D):
   organisation settings, member creation and management, member keys and
   acting as a member, administrator key access, member devices, custom
@@ -115,8 +124,9 @@ The document covers:
   password-manager item encoding, encryption and links, attendee tokens,
   calendar UIDs and public calendar links, and file-storage lookup hashes,
   content hashes, verification tokens, manifests, external-invitation
-  payloads and size rounding, and meeting links, meeting metadata
-  encryption and whiteboard envelopes (Appendix E).
+  payloads and size rounding, meeting links, meeting metadata encryption and
+  whiteboard envelopes, and assistant key derivation and content encryption
+  (Appendix E).
 
 ## Table of Contents
 
@@ -141,12 +151,14 @@ The document covers:
 19. Calendar Client Profile
 20. File-Storage Client Profile
 21. Video-Meeting Client Profile
-22. Security Considerations
-23. Appendix A — Message Fingerprint Algorithm
-24. Appendix B — Default Values and Limits
-25. Appendix C — Status and Error Code Tables
-26. Appendix D — Organisation and Business-Account Endpoints (Optional)
-27. Appendix E — Test Vectors
+22. AI Assistant Client Profile
+23. Translation Client Profile
+24. Security Considerations
+25. Appendix A — Message Fingerprint Algorithm
+26. Appendix B — Default Values and Limits
+27. Appendix C — Status and Error Code Tables
+28. Appendix D — Organisation and Business-Account Endpoints (Optional)
+29. Appendix E — Test Vectors
 
 ---
 
@@ -208,6 +220,8 @@ described in RFC 2119 and RFC 8174.
 | **Calendar Client** | An API client that implements the complete calendar profile of §19. Further terms are defined in §19.2. |
 | **File-Storage Client** | An API client that implements the file-storage profile of §20: encrypted files, folders, sharing, public links, devices and photos. Further terms are defined in §20.2. |
 | **Meeting Client** | An API client that implements the video-meeting profile of §21: encrypted meeting records, joining meetings, group-keyed media and in-meeting messages. Further terms are defined in §21.2. |
+| **Assistant Client** | An API client that implements the AI assistant profile of §22. Further terms are defined in §22.2. |
+| **Translation Client** | An API client that implements the translation profile of §23. |
 | **Mobile Client** | A mobile mail application that keeps a local replica of contacts and reads calendar data (§15), and keeps a local replica of mail (§16). Further terms specific to these profiles are defined in §15.2 and §16.2. |
 | **LE(x)** | The fixed-length little-endian byte encoding of integer *x*. |
 | **B64** | Standard Base64 (RFC 4648 §4) with padding, unless stated otherwise. |
@@ -289,10 +303,22 @@ not reproduce their values.
 | `MEET_APP_BASE_URL` | Absolute HTTPS origin of the meeting application; meeting links are built on it (§21.5). |
 | `MEET_INFO_METADATA_KEY` | HKDF info string that derives the meeting metadata key from the meeting session key (§21.6.3). |
 | `MEET_AAD_METADATA`, `MEET_AAD_DISPLAY_NAME` | AES-GCM associated-data strings for encrypted meeting names and participant display names (§21.6.3). |
+| `MEET_AAD_BREAKOUT_LABEL`, `MEET_AAD_BREAKOUT_ANNOUNCEMENT` | AES-GCM associated-data strings for breakout-room labels and announcements (§21.20.1). |
 | `MEET_CTX_PASSWORD` | Signature-context value (§17.6.3) of the escrowed meeting password (§21.6.4). |
+| `MEET_COORDINATION_BASE` | Host and path prefix of the group coordination service, used over HTTPS and WSS (§21.19.1). |
+| `MEET_AAD_KEY_PACKAGE` | Suffix of the AES-GCM associated data of waiting-room key packages (§21.19.13). |
+| `MEET_GROUP_DOMAIN`, `MEET_ROOM_DOMAIN` | Domains of the group URIs and chat room URIs, and of the room URI in the group metadata (§21.19.5, §21.19.15). |
+| `MEET_LEGACY_CHAT_MEDIA_TYPE` | Media type of legacy chat text inside group messages (§21.19.5, §21.19.15). |
+| `MEET_PROVIDER_NUMBER` | Private enterprise number of the operator, claimed in member credentials (§21.19.3). |
 | `PROP_HOSTED_CALENDAR_FLAG` | The JSON property name of the IntBool on a meeting that says it was created for an event of the Service's own calendar (§21.3.1, §21.7.1). |
 | `MEET_CHAT_FOLDER_PATH` | The two-level folder path, under the user's file-storage root, where chat attachments are uploaded (§21.12). |
 | `MEET_DEEP_LINK_SCHEME` | OPTIONAL URI scheme registered by desktop meeting clients to open meeting links (`<scheme>://<host><path><query><fragment>`, §21.5). |
+| `EVENT_NOTIFIER_BASE_URL` | OPTIONAL HTTPS origin dedicated to the change-notification stream (§17.3.4). |
+| `ORG_SUBDOMAIN_APEX` | The domain under which organisations claim a subdomain. Read it at run time (§D.5); do not configure it. |
+| `ASSISTANT_BACKEND_KEY` | Armored OpenPGP public key of the model backend (Ed25519 primary key with a Curve25519 encryption subkey). Clients MUST pin it (§22.4.1). |
+| `ASSISTANT_API_BASE_URL` | HTTPS base URL of the developer API of the assistant (§22.13). |
+| `ASSISTANT_REALTIME_HOST`, `TRANSLATE_REALTIME_HOST` | Hosts of the dictation WebSocket for the assistant and the translation client (§22.11, §23.5.5). |
+| `ASSISTANT_INFO_TOOL`, `ASSISTANT_INFO_RESULT_TYPE` | Name of the server tool that searches the operator's help pages, and the `type` value in its result (§22.7.1). |
 
 ### 3.2 Local Artifacts
 
@@ -347,7 +373,7 @@ but MUST use them consistently. Recommended neutral names are shown.
 | `x-pm-product` | Subscription and product purchase requests (§17.24.6) | Product identifier string for checkout attribution. |
 | `x-pm-drive-sdk-version` | File-storage SDK metadata and storage requests (§20.3.1) | SDK runtime identifier and version (e.g., `js@<ver>`, `dotnet@<ver>`). |
 | `X-PM-Payment-Info-Token` | Username availability checks during paid sign-up (§16.4.8, §17.28.7) | Opaque payment-info token. |
-| `x-lumo-resume-token` | Resumable AI completion requests and job control (§17.18.6) | Opaque resumption token for a server-side completion job. |
+| `x-lumo-resume-token` | Resumable AI completion requests and job control (§22.8) | Opaque resumption token for a server-side completion job. |
 | `Priority` | Metrics submission (§8.12) | `u=6`. |
 
 ### 4.3 Clock Synchronisation
@@ -1200,9 +1226,12 @@ ones require the authenticated headers of §4.2.
 | various | `/core/v4/referrals…`, `/core/v4/trials/{id}` | Referrals and trials | 17.25 |
 | various | `/core/v4/users/check`, `/core/v4/invites/check`, `/core/v4/system/config`, `/core/v4/connection-information`, `/core/v4/reports/…`, `/core/v4/nps/…`, `/core/v4/checklist/…`, `/core/v4/resources/zendesk`, `/core/v4/org-provisioning/{token}`, `/inapp/…`, `/mail/v4/onboarding-survey/…`, `/partner/v1/…`, `/account/v1/born-private/recover` | Ancillary account endpoints | 17.26 |
 | various | `/mail/v4/byoe-address…`, `/importer/v1/…`, `/oauth-token/v1/…` | BYOE, mail import/sync, external OAuth, org migration | 17.18.4, 17.18.5 |
-| various | `/mail/v4/ai-assistant`, `/ai/v1/…` | Mail AI writing assistant and completions | 17.18.6 |
+| GET | `/mail/v4/ai-assistant` | On-device mail writing assistant host | 17.18.6 |
+| various | `/ai/v1/…` | AI completions, jobs, dictation, models, limits, usage, feedback; also used for translation | 22.3.1, 23 |
+| various | `/lumo/v1/…` | Encrypted assistant storage: master keys, spaces, conversations, messages, assets, settings, skills, change log | 22.3.2 |
+| GET | `/console/v1/…` | Organisation dashboard widgets | D.13 |
 | various | `/auth/v4/sessions/external/{jwt}`, `/oauth/partners/{partnerId}/authorize`, `/challenge/v4/html`, `/challenge/v5/html`, `/auth/sso/{token}` | Additional session, partner OAuth and challenge endpoints | 17.19 |
-| various | `/core/v4/members/…lumo-api`, `/vpn/v1/business/…` | Additional organisation B2B endpoints | D.2.3, D.13 |
+| various | `/core/v4/members/…lumo-api`, `/vpn/v1/business/…`, `/vpn/v2/business/…` | Additional organisation B2B endpoints | D.2.3, D.13 |
 | various | `/pass/v1/user/access…`, `/pass/v1/user/srp…`, `/pass/v1/user/session/lock…` | Password-manager access, extra password, PIN lock | 18.3 |
 | various | `/pass/v1/share…`, `/pass/v1/vault…`, `/pass/v1/share/{id}/folder…`, `/pass/v1/share/{id}/item…` | Shares, vaults, folders and items | 18.6–18.8 |
 | various | `/pass/v1/invite…`, `/pass/v1/share/{id}/invite…` | Sharing and invitations | 18.9 |
@@ -1215,6 +1244,7 @@ ones require the authenticated headers of §4.2.
 | various | `/docs/volumes/{vol}/documents/{link}/…`, `/docs/urls/{token}/documents/{link}/…`, `/docs/recent` | Document-collaboration content (informative) | 20.19 |
 | various | `/drive/search/…` | Encrypted file-storage search extracts | 20.26 |
 | various | `/meet/v1/meetings…`, `/meet/v1/meetings/links/{linkName}…`, `/meet/v1/user-settings…`, `/meet/v1/events…` | Video meetings | 21.4 |
+| various | `v1/…`, `.well-known/…` on the coordination service (separate base address) | Meeting group coordination | 21.19 |
 | various | `/account/v1/session-verifications…` | Approving sign-ins from another session | 17.28.3 |
 
 ### 8.2 Users and Addresses
@@ -1671,6 +1701,25 @@ The persisted-state key SHOULD be held in the OS credential store.
   KeyUsage = keyEncipherment | digitalSignature | certSign;
   ExtKeyUsage = serverAuth, clientAuth; validity 20 years.
   It MUST be regenerated if it expires within 31 days.
+  * **Windows.** So that it can be added safely to the user's trusted roots,
+    the default certificate has a narrower profile: self-issued RSA-2048 with
+    SHA-256; subject CN = the product name shown in the system's trust
+    prompt; validity from 49 days before creation to 20 years after it; and
+    exactly four extensions: basic constraints (critical, CA = **false**, no
+    path length), key usage (critical, digitalSignature | keyEncipherment
+    only), extended key usage (serverAuth only) and one SAN, IP `127.0.0.1`.
+    Before use and before installation the Gateway MUST check this profile
+    and the self-signature. Certificate and key are stored encrypted for the
+    operating-system user, apart from the other settings, and survive a
+    factory reset, so that the trust the user granted stays valid. A damaged
+    identity is replaced. One that is only outside its validity period is
+    not, because the device clock may be wrong: starting fails instead.
+  * **Trust installation (OPTIONAL).** On platforms that support it, the
+    Gateway MAY offer to install its certificate as trusted for the current
+    user, with the user's confirmation. It MUST NOT do so for a certificate
+    supplied by the user on Windows, and never exports the private key there.
+  * **User-supplied certificate.** A PEM certificate and key MAY replace the
+    default. If they cannot be loaded, the default is used.
 * TLS parameters: minimum protocol version **TLS 1.2**. The server accepts
   connections without a client certificate, while verifying a client
   certificate if one is presented (causing a TLS `CertificateRequest` to be
@@ -5254,7 +5303,9 @@ for its address.
 
 In addition to §7.2, an Address carries `DomainID`, `CatchAll` (boolean),
 `Signature` (HTML address signature), `Flags` (bitmask), the hosted-MX flag
-named by `PROP_HOSTED_MX_FLAG` (boolean) and `SignedKeyList`
+named by `PROP_HOSTED_MX_FLAG` (boolean), `ByoeProvider` (provider behind a
+connected external address, §17.18.4: 1 Google, 2 Outlook; `null` for every
+other address, absent in older responses) and `SignedKeyList`
 (`{"Data", "Signature", "Revision", "MinEpochID", "MaxEpochID", "ExpectedMinEpochID", "ObsolescenceToken"}`,
 `null` ≡ empty). A `Send` value other than 0 means the address can send.
 
@@ -5390,7 +5441,7 @@ Message bulk actions use `"IDs"` with at most **150** IDs per request (§4.9).
 | `PUT /mail/v4/messages/mark/unsubscribed` | `{"IDs"}` | — | Records that the user unsubscribed (sets flag 19). |
 | `POST /mail/v4/messages/{id}/relabel` | `{"LabelIDs": [...]}` | `{"Message": MessageMetadata}` | Replaces the label set. |
 | `DELETE /mail/v4/messages/empty?LabelID=<id>[&AddressID=<id>]` | — | — | Empties a label (Trash, Spam, Drafts or a user folder/label) asynchronously (§16.8.7); optional `AddressID` scopes the operation to one address. |
-| `POST /core/v4/reports/phishing` | `{"MessageID", "MIMEType", "Body"}` | — | Reports phishing. `Body` is the **decrypted** message body (§22, item 23). |
+| `POST /core/v4/reports/phishing` | `{"MessageID", "MIMEType", "Body"}` | — | Reports phishing. `Body` is the **decrypted** message body (§24, item 23). |
 
 `SpamAction` = 1 on a move to Spam asks the Service to also perform a
 one-click unsubscribe when the message supports it.
@@ -5914,7 +5965,7 @@ The deleted items are removed from the replica by the change log.
   (concurrently).
 * **Report phishing:** a move to Spam, followed by an action that sets flag
   31 locally and sends the report of §16.6.5. The report includes the
-  decrypted body (§22, item 23).
+  decrypted body (§24, item 23).
 * **Block sender:** create an incoming default with `Location` = 14 for the
   sender address (`POST`), or update the existing one for that address
   (`PUT`). **Unblock:** `PUT /mail/v4/incomingdefaults/delete` with its ID.
@@ -5931,7 +5982,7 @@ The deleted items are removed from the replica by the change log.
    the Service). A non-success status is an error. Retry at most 3 times.
 5. On success, `PUT /mail/v4/messages/mark/unsubscribed` with the message ID.
 
-Step 4 reveals the device's network address to the list operator (§22,
+Step 4 reveals the device's network address to the list operator (§24,
 item 23).
 
 #### 16.8.10 Category Seen Marker
@@ -6196,7 +6247,7 @@ these differences:
   not 1.
 * **Pinned-key mismatch.** If the contact pins keys but none matches a key
   served by the Service, sending MUST NOT proceed until one of the served keys
-  is explicitly trusted (§22, item 24).
+  is explicitly trusted (§24, item 24).
 * **Password protection (EO).** If the draft has a message password and the
   recipient is external with *e* = false, the scheme is **2**; then *e* =
   true and *s* = true.
@@ -6666,8 +6717,13 @@ of the channel MUST be handled silently.
    minutes. A fresh token MUST be fetched for every connection attempt.
 2. Open `GET /event-notifier/v1/events?ConnectionToken=<token>` either as a
    Server-Sent Events stream (`text/event-stream`), or as a WebSocket on the
-   same URL with the `wss` scheme. The session cookies, if any, accompany the
-   request; no other credential is needed.
+   same URL with the `wss` scheme. The token is the only credential;
+   cookies SHOULD NOT be sent. Where the operator provides
+   `EVENT_NOTIFIER_BASE_URL` (§3.1), the stream is opened there instead, at
+   `<EVENT_NOTIFIER_BASE_URL>/v1/events?ConnectionToken=<token>`. A client
+   uses the path above when that host is not available, for example on
+   alternative routes (§16.3.8). The two `POST` requests always go to the
+   API.
 3. Frames carry an event name and data. Over SSE these are the `event` and
    `data` fields. Over WebSocket each message is a JSON object
    `{"event": S, "data": S|object}`; object data is treated as its JSON
@@ -6887,6 +6943,11 @@ dismisses future reminders.
 
 `login` applies to externally identified accounts and `mnemonic` is the
 recovery phrase. Code **2029** means that no method is available.
+
+With enhanced account protection on (`HighSecurity.Value` = 1, §17.4.1), a
+client SHOULD advise a **private** account to turn off password reset by
+email and phone. It MUST NOT do so for a managed member whose keys the
+organisation holds: that member's reset (§17.28.10) needs these channels.
 
 #### 17.5.2 Password Reset With an Ownership Code
 
@@ -8361,6 +8422,7 @@ to `GET /api/oauth-token/v1/authorization/{google|googleworkspace|microsoftbusin
 | Method & path | Parameters / Body | Response |
 |---|---|---|
 | `GET /importer/v1/mail/importers/authinfo?Email=` | query | `{"Authentication": {"Sasl", "OAuthUrl", "OAuthParams": [S], "ImapHost", "ImapPort", "ImporterID"}}` |
+| `GET /importer/v1/mail/trial/eligibility` | — | `{"Eligible": bool}`: whether the mail-import trial (§17.24.6) may be offered to this user. |
 | `POST /importer/v1/importers` | `{"TokenID"?, "Source"?, "Mail"?: {"Account", "ImapHost"?, "ImapPort"?, "Sasl": "PLAIN"\|"XOAUTH2", "Code"?, "AllowSelfSigned"?, "RedirectUri"?}, "Calendar"?, "Contacts"?, "Drive"?}` | `{"ImporterID": S}` |
 | `GET /importer/v1/importers` | — | `{"Importers": [importer]}` (`ID`, `TokenID`?, `Account`, `Provider`, `Product`, `Active`, `ModifyTime`, IMAP fields) |
 | `GET /importer/v1/importers/{importerID}` | — | `{"Importer": importer}` |
@@ -8393,20 +8455,48 @@ cancelled, `6` delayed. Rollback states: `0` cannot rollback, `1` can rollback,
 | `POST /importer/v1/organizations/{importerOrganizationId}/joining-link` | `{"EncryptedTempPassword": S}` | `{"JoiningLinkData": ...}` (§17.22.3) |
 | `GET /importer/v1/organizations/{importerOrganizationId}/reports?UserId=` | query | `{"Reports": [{"UserID", "Product", "Report": {"State", "TotalSize", "NumMessages"?, "NumContacts"?, "NumEvents"?, "Failures"?, "Journal": [...]}}]}` |
 
-#### 17.18.6 Mail AI Writing Assistant and Completions
+#### 17.18.6 Mail Writing Assistant and Scam Check
 
-Optional endpoints supporting on-device and server-side AI writing assistance
-in Mail (controlled by `UserSettings.AIAssistantFlags`, §17.4.1):
+**Writing assistant.** `UserSettings.AIAssistantFlags` (§17.4.1) selects
+where text is generated:
 
-| Method & path | Request / Headers | Response |
-|---|---|---|
-| `GET /mail/v4/ai-assistant` | Served on API subdomain | HTML iframe host for the on-device writing assistant. |
-| `GET /ai/v1/models` | — | On-device writing assistant: `[{"ModelID", "Priority", "ModelURL", "ModelLibURL", "VRAMRequiredMB", "LowResourceRequired", "RequiredFeatures"}]`. Remote assistant: `{"object": "list", "data": [model]}`. |
-| `POST /ai/v1/chat/completions` | Body: `{"model", "messages": [{"role": "system"\|"user"\|"assistant"\|"tool"\|"lumo_tool_call", "content", "encrypted"?}], "stream": boolean, "stream_options"?, "reasoning_effort"?, "tools"?, "tool_choice"?, "response_format"?, "lumo"?: {"client_type": "frontend"\|"lumo_desktop"\|"lumo_mail", "job_id"?, "resumable"?, "target"?, "request_key"?, "request_id"?, "feature_flags"?, "answer_now"?}}`. Optional header `x-lumo-resume-token`. | Server-Sent Events stream (`text/event-stream`). |
-| `GET /ai/v1/limits` | — | `{"limits": {"lite"?, "max"?, "images"?}}` |
-| `GET /ai/v1/jobs/{jobId}/resume` | Header `x-lumo-resume-token` | Resumes SSE completion stream. |
-| `DELETE /ai/v1/jobs/{jobId}` | Header `x-lumo-resume-token` | Cancels/discards a resumable completion job (`{"Code": 1000}`). |
-| `POST /ai/v1/feedback` | `{"Category", "Sentiment": "Positive"\|"Negative"\|"Neutral", "Environment": "Local"\|"Remote", "Component": "Mail"\|"Lumo", "Body", "ModelID"?, "RequestedModel"?, "HasGeneratedImages"?, "ToolsUsed"?, "Platform"?, "NativeAppVersion"?, "AppVersion"?, "PromptTokens"?, "CompletionTokens"?, "ShareWithApertus"?, "Prompt"?, "ModelOutput"?, "Conversation"?}` | `{"Code": 1000}` |
+* **Server-side:** a completion request (§22.5) with encrypted content,
+  `reasoning_effort` = `none` and no tools. HTTP 429 means that the allowance
+  is used up.
+* **On-device:** `GET /ai/v1/models` returns
+  `[{"ModelID", "Priority", "ModelURL", "ModelLibURL", "VRAMRequiredMB", "LowResourceRequired", "RequiredFeatures"}]`.
+  The model files are fetched through a helper page,
+  `GET /mail/v4/ai-assistant`, served from the API subdomain. Prompts and
+  results never leave the device.
+
+Feedback is sent as in §22.14 with `Component` = `Mail`.
+
+**Assistant in the mailbox.** When a mail client offers the assistant with
+mailbox tools, it uses `lumo.client_type` = `lumo_mail` and supplies the whole
+system prompt itself (§22.5). Message content given to the model is untrusted
+data (§24, item 87).
+
+**Scam check (OPTIONAL).** On the user's request, a client can have one
+received message assessed. It sends a strictly encrypted completion request
+(§22.4.3) without tools or reasoning, and with a JSON-schema
+`response_format`:
+
+* Input: the client's own findings (failed sender authentication, the
+  Service's phishing and suspicious flags, whether the sender is a contact,
+  whether the sender's name matches a contact at another address, whether
+  hidden text was removed), then, delimited as untrusted data, the sender,
+  differing `Reply-To` addresses, subject, up to 30 links with their visible
+  text (200 characters) and destination (300 characters), attachment names
+  and types, and the visible body. The delimited part is cut to 24 000
+  characters, and delimiter sequences inside it are neutralised. Attachments
+  are not sent.
+* Answer:
+  `{"verdict": S, "reasons": [{"reason": S, "quote": S}], "injection_attempt": bool}`,
+  with 1–3 reasons and `verdict` one of `no_clear_signs`, `be_careful`,
+  `likely_scam`, `likely_phishing_or_malicious` or `not_sure`.
+
+A client MUST NOT present any verdict as proof that a message is safe. An
+incomplete, unencrypted or invalid answer is a failure, not a verdict.
 
 ### 17.19 Session Extensions
 
@@ -8701,13 +8791,18 @@ A selector can be pulled **once**. A second pull fails.
 
 The child client identifier is `<platform>-<product>[-<qualifier>…]`, where
 `<platform>` is one of `web`, `ios`, `android`, `apple_tv`, `android_tv`,
-`vega_tv`, `linux`, `windows`, `macos`, `browser`, and each further component
-is lower-case letters only (regular expression
-`^(web|ios|android|apple_tv|android_tv|vega_tv|linux|windows|macos|browser)-[a-z]+(-[a-z]+)*$`).
+`vega_tv`, `linux`, `windows`, `macos`, `browser`, `cli`, `external` (clients
+built by third parties), and each further component is lower-case letters only
+(regular expression
+`^(web|ios|android|apple_tv|android_tv|vega_tv|linux|windows|macos|browser|cli|external)-[a-z]+(-[a-z]+)*$`).
 It is the part of the child's `x-pm-appversion` value before `@`
 (§4.2, §16.3.1). A parent MUST validate an identifier received from an
 untrusted source against this syntax; the Service rejects identifiers that
-do not exist.
+do not exist. The parent MUST also check that it belongs to the product the
+fork is for: the part after the platform equals that of the product's own
+identifier; `browser` is accepted only for browser extensions; and a product
+without a web client, such as the Gateway, is accepted only on `linux`,
+`windows` or `macos`.
 
 ##### 17.19.7.5 Fork Secret and Challenge
 
@@ -8743,8 +8838,8 @@ code; a non-empty client identifier; *K*, if present, decoding to exactly
 camera can send the user to the account portal's desktop sign-in page with
 the transfer string in the URL fragment:
 `<portal>/desktop/login?app=<product>&pt=offline&pv=3&redirectUrl=<custom scheme URL>&remember=2#payload=<transfer string>`.
-The portal MUST check that the child client identifier contains the product
-name given in `app`, and that `redirectUrl`, if present, uses one of the
+The portal MUST check that the child client identifier belongs to the
+product given in `app` (§17.19.7.4), and that `redirectUrl`, if present, uses one of the
 operator's application URL schemes. After the user picks an account and
 consents, the portal pushes the fork with `UserCode` and a payload encrypted
 under *K* (payload version from `pv`).
@@ -8781,7 +8876,7 @@ portal at `/authorize` with these query parameters:
 | Parameter | Meaning |
 |---|---|
 | `app` | REQUIRED. The child product. Requests without a known product are invalid. |
-| `state` | REQUIRED. Random 32 octets, B64URL-NP. Echoed back; the child keeps request context and the fork secret under it. At most 100 characters are used. |
+| `state` | REQUIRED. Random 32 octets, B64URL-NP. Echoed back; the child keeps request context and the fork secret under it. At most 100 characters are used. A child MAY append `.<secret>` (B64URL-NP) to get a value back that it does not store: only the part before the `.` is the lookup key, and the rest exists only in this parameter and the returned fragment. |
 | `v` | Fork protocol version, currently `2`. |
 | `u` | Optional `LocalID` of the session to fork (integer 0–100 000 000). |
 | `email` | Optional: prefer a session of this account (ignored if not a valid address). |
@@ -8797,7 +8892,8 @@ portal at `/authorize` with these query parameters:
 | `remember` | Whether the "stay signed in" choice is offered: 0 or 1 offered, 2 or 3 not offered (session always persistent). |
 | `redirectUrl` | Optional alternative destination for the fork (validated, below). |
 | `uru` | Optional relative return path used if the user abandons the sign-in (must start with `/`). |
-| `plan`, `partnerId` | Optional purchase context and partner identifier. |
+| `returnUrl` | Optional path (starting with `/`) on the child's own host that receives the fork, percent-encoded once more than usual. Only paths listed for that product are accepted (below). `returnUrlTarget` = `account` instead names a page of the portal. |
+| `plan`, `cycle`, `partnerId` | Optional purchase context (plan name, or `free`; billing cycle in months) and partner identifier. |
 
 **2. Parent produces the fork.** The portal resumes the session given by
 `u` (or lets the user pick or sign in). If `prompt=login`, it re-authenticates
@@ -8828,16 +8924,25 @@ Query parameters of the original request MAY be preserved in the query part.
 **Redirect URL validation.** A `redirectUrl` is accepted only if it is one
 of:
 
-* `https:` with the same second-level domain as the child's own fork URL
-  and either the same host name or that host name prefixed with `new-`;
+* `https:` with the same port and the same second-level domain as the
+  child's own fork URL, and either the same host name or that host name
+  prefixed with `new-`;
 * a URL in one of the operator's application URL schemes (desktop
   applications); the user MUST confirm the hand-off to the application;
 * `http://localhost…`; the user MUST confirm the redirect.
 
 For a custom scheme, the fork URL becomes
 `<scheme>://<fork path without leading slash><query><fragment>`. Otherwise
-the redirect URL keeps its origin (and its path unless it is `/`) and
-receives the fork URL's query and fragment.
+the redirect URL keeps its origin (and its path unless it is `/`, which
+stands for the fork path); its own query and fragment are dropped, and it
+receives the fork URL's.
+
+**Landing page.** On the child's own host a fork lands only on a page that
+consumes forks: `/login`, or for the calendar product also `/bookings`
+(§19.22.4). The parent takes the first acceptable of `redirectUrl` and
+`returnUrl`, and otherwise the child's `/login`. Unacceptable values are
+ignored without asking the user. A destination that was stored in between
+MUST be validated again.
 
 **4. Child consumes the fork.**
 
@@ -8860,6 +8965,13 @@ receives the fork URL's query and fragment.
 A client MAY refresh the child's tokens once immediately after the pull
 (§17.19.11) instead of using the pulled access token; the reference
 password-manager client does so.
+
+**Sign-out with return.** To sign out of all sessions and come back, a child
+navigates to the portal's sign-out page with the sessions, its product
+(`app`) and a `returnUrl` path **in the URL fragment**, since the path may
+itself hold a secret. The portal revokes the sessions, waits for that to
+finish, and only then redirects, and only to that path on the product's own
+host.
 
 ##### 17.19.7.9 Extension Flow (Flow B)
 
@@ -9415,7 +9527,7 @@ the most recent cancelled subscription.
 #### 17.24.4 Price Check
 
 `POST /payments/v5/subscription/check` with
-`{"Plans", "Currency", "Cycle", "Codes"?, "CouponCode"?, "Offer"?, "IsTrial"?, "BillingAddress"?, "VatId"?, "ProrationMode"?, "ValidateBillingAddress"?, "ValidateGuards"?, "ProvisioningToken"?}`
+`{"Plans", "Currency", "Cycle", "Codes"?, "CouponCode"?, "Offer"?, "IsTrial"?, "TrialType"?, "BillingAddress"?, "VatId"?, "ProrationMode"?, "ValidateBillingAddress"?, "ValidateGuards"?, "ProvisioningToken"?}`
 returns the price the account would pay:
 
 | Field | Meaning |
@@ -9472,13 +9584,21 @@ subdomain.
 #### 17.24.6 Subscribing and Renewal
 
 * `POST /payments/v5/subscription` (with optional header `x-pm-product`) with
-  `{"Plans", "Currency", "Cycle", "Amount", "PaymentToken"?, "v"?: 5, "Codes"?, "Offer"?, "StartTrial"?, "AutoRenew"?: 0|1, "BillingAddress", "ProvisioningToken"?}`
-  creates or changes the subscription. `AutoRenew` = 0 creates a
-  subscription that will not renew at the end of its period (as if renewal
-  had been disabled at once, below). A VAT number travels inside
+  `{"Plans", "Currency", "Cycle", "Amount", "PaymentToken"?, "v"?: 5, "Codes"?, "Offer"?, "StartTrial"?, "TrialType"?, "BillingAddress", "ProvisioningToken"?}`
+  creates or changes the subscription. (`AutoRenew`, 0|1, accepted by
+  earlier versions, is no longer sent; to stop renewal, disable it as below.)
+  A VAT number travels inside
   `BillingAddress` as `VatId`. When `AmountDue` is 0 (credits cover it, or a
   trial starts), `PaymentToken` is omitted. The response carries the new
   subscription (and optional `GuardFields`).
+* **Mail-import trial.** An eligible user (§17.18.5) who connects an external
+  mailbox can start a 30-day trial of the mail plan: the request above with
+  that plan, `Cycle` = 1, `Amount` = 0, `StartTrial` = `true` and `TrialType`
+  = 3. With a `PaymentToken` (a verified payment method and `BillingAddress`)
+  the subscription renews after the trial. Without one, both members are
+  omitted and the Service disables renewal. The end of the trial is
+  `PeriodEnd` in the response. `TrialType` values: 0 referral, 1 family plan,
+  2 manual, 3 mail import; clients send only 3.
 * `PUT /payments/v5/subscription/renew` (or `…/subscription/{id}/renew`
   for a secondary subscription) with `{"RenewalState": 1}` re-enables
   renewal, or with
@@ -9917,7 +10037,7 @@ password. With `User` and the auth response:
    `ActivationAddressID`, is invalid: delete it locally and continue with
    step 3.
 3. **Keys and no usable device.** Create a device with an activation token
-   encrypted to the primary key of the first address (§17.20.3 step 1),
+   encrypted to the primary key of the first **enabled** address (§17.20.3 step 1),
    store it, and offer, in this order of preference: approval by another
    active device of the user, approval by an administrator
    (`PUT /auth/v4/devices/{id}/admin`), and the backup password (unless
@@ -9961,6 +10081,20 @@ account claiming a hosted address): set up the username and address as
 above, then create an address key (§17.6.4) with the unlocked user keys; if
 the user keys are v6, also create a v6 address key. Accounts with legacy
 address keys create a legacy key instead.
+
+If the account is **not private** (the organisation holds its keys), the new
+address key must be readable with the organisation key too, or the Service
+refuses it. Only an administrator who already has keys can do this alone:
+
+1. fetch the organisation, its key and the caller's own member record
+   (`GET /core/v4/members/me`), and unlock and validate the organisation key
+   (§D.8);
+2. decrypt the member's primary key with it;
+3. only then set up the address, so that a failure cannot leave it without
+   keys;
+4. create the address key as for any non-private member (§D.2.4).
+
+Other non-private users without a hosted address need an administrator.
 
 **Claimed-address completion** (after §17.28.4 step 3):
 
@@ -10071,7 +10205,7 @@ for external sign-up. Codes 2001, 12106 and 2011 mean "not available".
 
 1. List members (§D.2.1) and find the one with `Self` = 1.
 2. If the plan includes VPN, set that member's VPN connections to the
-   per-user default (`PUT /core/v4/members/{id}/vpn`) so that connections
+   per-user default (`PUT /vpn/v1/business/members/{id}/vpn`) so that connections
    remain for other members; on plans where storage is allocated per seat,
    reduce the administrator's quota to one seat.
 3. `PUT /core/v4/organizations/name` with the organisation name, truncated
@@ -10150,6 +10284,11 @@ reset code of a member whose keys are held by the organisation for a session
 sign-in request (§17.28.1 step 2). The steps that follow are those of the
 organisation's key management (§D.2.5).
 
+If an administrator approves the reset through a device activation (§D.4),
+the device is created with the key of the member's first enabled address.
+Setting the new password then needs a recent approval: code **9101**
+(HTTP 403) means that the approval has expired, and the member must ask again.
+
 ### 17.29 Error Summary
 
 | Code | HTTP | Context | Meaning / behaviour |
@@ -10160,6 +10299,7 @@ organisation's key management (§D.2.5).
 | 8100 / 8101 | 422 | info request | Switch to SSO / to SRP (§16.4.13). |
 | 9001 | 422 | any | Human or ownership verification (§16.3.4, §17.3.3). |
 | 9100 | 403 | any | Scope missing in a way re-authentication cannot fix; report. |
+| 9101 | 403 | managed-member password change | The administrator's approval expired (§17.28.10); request it again. |
 | — | 403 | any | `Details.MissingScopes`: handle as §17.3.2. |
 | 9107 | 422 | SSO re-authentication | SSO re-authentication token invalid; restart. |
 | 10408 | 4xx | session verification | Sign-in approval still pending; keep polling (§17.28.3). |
@@ -10704,6 +10844,12 @@ update, move, trash and delete items and folders. *Managers* can also
 invite, change roles, remove members and edit the vault. Only the owner can
 delete the vault or transfer ownership.
 
+**Expiring access.** `ExpireTime` and `ExpirationTime` (§18.9) are Unix
+seconds and MUST be at least one hour ahead. Clients do not offer an expiry
+for managers or the owner. To change it for everybody, a client updates each
+eligible member separately and reports partial failure. A client MUST notice a
+change of `ExpireTime` on its own shares like any other share change.
+
 #### 18.6.2 Endpoints
 
 | Method & path | Body | Response / meaning |
@@ -10722,10 +10868,10 @@ delete the vault or transfer ownership.
 | `PUT /pass/v1/user/default_share/{shareID}` | — | Default vault for new items created outside a vault context (for example, aliases synchronised from the alias service). |
 | `GET /pass/v1/vault/share/{vaultID}` | — | `{"Share": Share \| null}`: the user's share for a vault. |
 | `GET /pass/v1/vault/usage/{shareID}` | — | `{"VaultFileStorageInfo": {"VaultID", "TotalSize", "LargestFiles": [{"ItemID", "TotalSize"}]}}` |
-| `GET /pass/v1/share/{id}/user` | — | Members of a vault: `{"Shares": [{"ShareID", "UserName", "UserEmail", "Owner", "TargetType", "TargetID", "Permission", "ShareRoleID", "ExpireTime", "CreateTime", "IsGroupShare"}], "Total", "LastToken"}` |
+| `GET /pass/v1/share/{id}/user` | — | Members of a vault: `{"Shares": [{"ShareID", "UserName", "UserEmail", "Owner", "TargetType", "TargetID", "Permission", "ShareRoleID", "ExpireTime", "CreateTime", "IsGroupShare", "Flags"}], "Total", "LastToken"}`. `Flags` as in §18.6.1. |
 | `GET /pass/v1/share/{id}/user/item/{itemID}` | — | Members with access to one item (same shape). |
 | `GET /pass/v1/share/{id}/user/{memberShareID}` | — | `{"Share": member}` |
-| `PUT /pass/v1/share/{id}/user/{memberShareID}` | `{"ShareRoleID"?, "ExpireTime"?}` | Change a member's role or expiry. |
+| `PUT /pass/v1/share/{id}/user/{memberShareID}` | `{"ShareRoleID"?, "ExpireTime"?, "HideSensitiveContent"?: bool}` | Change a member's role, expiry or access to sensitive content. Absent or `null` members are left unchanged; `ExpireTime` = **0** removes the expiry. `HideSensitiveContent` is accepted only if the resulting role is read. |
 | `DELETE /pass/v1/share/{id}/user/{memberShareID}` | — | Remove a member. |
 
 **Duplicate access.** A user can reach the same target through several
@@ -10800,7 +10946,7 @@ descendants. The client MUST remove the descendants locally as well.
 | `POST` / `DELETE /pass/v1/share/{id}/item/{itemID}/pin` | — | `{"Item"}` |
 | `PUT /pass/v1/share/{id}/item/{itemID}/flags` | `{"SkipHealthCheck"?, "SkipWeakPasswordCheck"?, "SkipCompromisedPasswordCheck"?, "SkipReusedPasswordCheck"?, "Skip2FACheck"?}` (null = unchanged) | `{"Item"}` |
 | `PUT /pass/v1/share/{id}/item/{itemID}/lastuse` | `{"LastUseTime"?}` (default: server time) | `{"Revision": ItemRevision}` |
-| `PUT /pass/v1/share/{id}/item/read` | `{"ItemTimes": [{"ItemID", "Timestamp"}]}` (≤ 100 entries) | Records when items were viewed (for activity logs). |
+| `PUT /pass/v1/share/{id}/item/read` | `{"ItemTimes": [{"ItemID", "Timestamp"}]}` (≤ 100 entries) | Records when items were viewed (for activity logs). Clients of business accounts send this at once. After a failure they keep the entries, also across sign-out but only for the same user, and retry with growing, jittered delays starting at 1 min. |
 | `POST /pass/v1/share/{id}/item/import/batch` | `{"Items": [{"Item": ItemCreateRequest, "AliasEmail"?, "Trashed"?, "CreateTime"?, "ModifyTime"?}]}` (≤ 100; reference client chunks at 50) | `{"Revisions": {"RevisionsData": [ItemRevision], "Total", "LastToken"}}` |
 
 **Restoring a revision** is an ordinary update whose content is the old
@@ -10842,7 +10988,7 @@ reference client sends at most 10 per request), or
   "ItemID": "<for item invitations>", "FolderID": "<for folder invitations>",
   "SourceNewUserInviteID": "<when promoting, §18.9.3>",
   "Data": "<optional B64 message encrypted with the target key>",
-  "ExpirationTime": <optional>, "HideSensitiveContent": <optional; read role only> }
+  "ExpirationTime": <optional Unix seconds or null>, "HideSensitiveContent": <optional; read role only> }
 ```
 
 `POST /pass/v1/share/{id}/invite/check_address` with `{"Emails": [...]}`
@@ -10967,7 +11113,7 @@ during the sync is lost.
 | `ItemsDeleted` | Remove each item. |
 | `AliasNoteChanged` | Re-fetch the alias details of each item (§18.13). |
 | `InvitesChanged`, `GroupInvitesChanged` | Non-null: re-list invitations. |
-| `PendingAliasToCreateChanged` | Non-null: re-read the alias-sync state (§18.13.5). |
+| `PendingAliasToCreateChanged` | Non-null: re-read the alias-sync state (§18.13.5) and import pending aliases. A full synchronisation does the same when the access state shows pending ones. |
 | `BreachUpdate` | Non-null: re-fetch the breach summary. |
 | `OrganizationInfoChanged` | Non-null: re-fetch the organisation settings and apply `ForceLockSeconds`. |
 | `SharesWithInvitesToCreate` | Shares with new-user invitations ready for promotion (§18.9.3). |
@@ -11280,7 +11426,9 @@ can exclude an item from all checks or from individual ones with the item
 flags of §18.8.2. Business clients report aggregate counts to the
 organisation with `POST /pass/v1/organization/report/client_data` and
 `{"ReusedPasswords", "Inactive2FA", "ExcludedItems", "WeakPasswords", "CompromisedPasswords"?: I}`.
-No item data is sent.
+The counts cover all vaults the user **owns**, hidden ones included.
+`CompromisedPasswords` is omitted when it has not been determined. No item
+data is sent.
 
 ### 18.15 Personal Access Tokens
 
@@ -13490,7 +13638,7 @@ The feed endpoint is unauthenticated. The Service checks
 recovers the passphrase as `PassphraseKey ⊕ EncryptedPassphrase`, unlocks the
 calendar key and decrypts the events on the fly. A full-access link
 therefore gives the Service transient access to the calendar content when
-the feed is fetched (§22). Deleting a link
+the feed is fetched (§24). Deleting a link
 (`DELETE …/urls/{urlID}`) invalidates it. Link changes appear in the
 per-calendar change log as `CalendarURL`.
 
@@ -13805,6 +13953,8 @@ next free slot after a time is `GET …/next-slot?StartTime=<t>` →
      default calendar, and the entered email is one of the visitor's own
      internal, non-BYOE, active addresses. With a disabled own internal
      address, booking MUST be refused.
+   A visitor who enters an address hosted by the Service must be signed in to
+   the account that owns it (step 5).
 2. **Event**: new `UID` (§19.7.6); `DTSTART`/`DTEND` in the slot zone;
    `SUMMARY` = `<page summary> (<visitor name>)`; `LOCATION` = the page
    location or a generated conference link; `DESCRIPTION` = the page
@@ -13840,6 +13990,14 @@ next free slot after a time is `GET …/next-slot?StartTime=<t>` →
   "MeetingLinkName": "<conference link name> | null"
 }
 ```
+
+5. **HTTP 403 with code 2011** means that the entered address is hosted by
+   the Service and the caller does not own it. An anonymous visitor signs in
+   and repeats the booking; a signed-in one switches account or enters
+   another address. With the redirect flow (§17.19.7.8) the client returns to
+   `/bookings`. The booking secret MUST NOT be put into a query parameter.
+   Input kept in browser storage meanwhile SHOULD be encrypted under a random
+   key that travels only as the round-trip secret in `state`.
 
 `EmailData.Timezone` is the time zone the visitor selected on the booking
 page (by default the browser's zone); the Service uses it to format the
@@ -14520,7 +14678,7 @@ uploader; a reader MUST treat them as untrusted metadata.
 
 | Member | Rules |
 |---|---|
-| `Common.ModificationTime` | ISO 8601 UTC timestamp of the source file's last modification. Omitted if unknown or invalid. |
+| `Common.ModificationTime` | ISO 8601 time of the source file's last modification, with seconds, at most 7 fractional digits, and `Z` or a UTC offset `±hh:mm` (at most ±14:00) that keeps the original time zone, for example `2026-10-21T09:55:00+08:00`. Omitted if unknown or invalid. A reader MUST accept both forms and treat an invalid value as absent. |
 | `Common.Size` | Plaintext size in octets. |
 | `Common.BlockSizes` | Plaintext size of each block, in index order. Every entry MUST be > 0; an empty file has no entries. |
 | `Common.Digests.SHA1` | Lower-case hex SHA-1 of the whole plaintext. |
@@ -15386,7 +15544,10 @@ Input: node *N* with parent *P*, target folder *T* (node key *K*_T, hash key
 4. Re-encrypt the **same passphrase** with the **same passphrase session
    key** to *K*_T and sign it (detached) with the signer → `NodePassphrase`,
    and a fresh `NodePassphraseSignature`. Reusing the session key is
-   REQUIRED: shares on the node hold a copy of it.
+   REQUIRED: shares on the node hold a copy of it. In an anonymous context
+   the signer of steps 2 and 4 is the node key of the **new** parent *T*
+   (§20.6.3), not that of the moved node; otherwise the result cannot be
+   verified.
 5. `PUT /drive/v2/volumes/{vol}/links/{link}/move` with `ParentLinkID`,
    `Name`, `Hash`, `OriginalHash`, `NameSignatureEmail`, `NodePassphrase`.
    **Only** if the node's key is currently anonymous (its `SignatureEmail`
@@ -16389,7 +16550,7 @@ on failure SHOULD multiply the interval by the next Fibonacci factor (1, 1,
 3. Persist the last processed `EventID` only after the events up to it have
    been applied. Process events in order; a failure in applying one stops the
    batch so that it is retried from the same position.
-4. HTTP 422/2501 while polling means access to the volume was lost (for
+4. HTTP 422 with 2501 or 2011 while polling means access to the volume was lost (for
    example the user was removed from the only share in it): remove the
    volume's nodes from the cache and stop polling it.
 
@@ -16700,13 +16861,13 @@ meetings, but cannot keep a meeting list.
 | Change log | Meeting-domain events. | 21.16 |
 | Calendar and booking integration | Conferences attached to events and booking pages. | 21.17 |
 | Errors | Error codes and client behaviour. | 21.18 |
+| Group coordination protocol | Coordination endpoints, credentials, group parameters and policy, channel framing, commit arbitration, waiting-room and agent admission, message encoding. | 21.19 |
+| Breakout rooms | Splitting a meeting into rooms, assignments, announcements, moving between rooms. | 21.20 |
 
 Out of scope: device selection, layouts, noise suppression, background
 effects, local recording and its storage, and every other presentation
-matter. The wire format of the group-key-agreement coordination channel
-(§21.10.1) is defined by the group-messaging component of the Service and is
-outside this specification; this section specifies its externally
-observable inputs and outputs.
+matter. The wire protocol of the group-key-agreement coordination channel is
+defined in §21.19.
 
 ### 21.2 Additional Terminology
 
@@ -16788,6 +16949,7 @@ link grant, `{"MeetingInfo": {...}}`:
 | `CanSubscribe`, `CanPublish`, `CanPublishData` | I | Optional. 1 when the participant may receive media, send media, send data packets. |
 | `IsAdmin` | I | Optional. 1 for participants with administrative permission. |
 | `IsHost` | I | Optional. 1 for the host. |
+| `InBreakout`, `BreakoutRoomName` | bool, S \| null | Optional. The breakout room the participant is in (§21.20). |
 
 The Service lists a participant only after the media relay has accepted its
 connection.
@@ -16801,6 +16963,7 @@ connection.
 | `MeetingID` | S | ID of the user's personal meeting (§21.7.3). |
 | `AddressID` | S | Address used for meetings. |
 | `LiveCaptionsLocale` | S \| null | Underscore-separated region-qualified locale of live captions (`ar_SA`, `zh_CN`, `zh_TW`, `nl_NL`, `en_US`, `fr_FR`, `de_DE`, `hi_IN`, `id_ID`, `it_IT`, `ja_JP`, `ko_KR`, `pl_PL`, `pt_PT`, `pt_BR`, `ru_RU`, `es_ES`, `tr_TR`, `uk_UA`, `vi_VN`), or `null` for automatic language detection. |
+| `WaitingRoom` | I | Optional. 1 when the user enables the waiting room by default. |
 
 ### 21.4 Endpoint Reference
 
@@ -16813,6 +16976,7 @@ the handshake endpoints themselves.
 |---|---|---|---|---|---|
 | POST | `/meet/v1/meetings` | Owner or anonymous | Create body (§21.7.1) | `{"Meeting"}` | 21.7 |
 | GET | `/meet/v1/meetings/upcoming` | Owner | — | `{"Meetings": [Meeting]}`: the user's active meetings, including the personal meeting. | 21.8.1 |
+| GET | `/meet/v1/meetings/active` | Owner | — | `{"Meetings": [Meeting]}`. Alternative listing used by some clients. | 21.8.1 |
 | GET | `/meet/v1/meetings/{meetingID}` | Owner | — | `{"Meeting"}` | 21.8.1 |
 | DELETE | `/meet/v1/meetings/{meetingID}` | Owner | — | — | 21.8.4 |
 | GET | `/meet/v1/meetings/by-link/{linkName}` | Owner | — | `{"Meeting"}` | 21.17 |
@@ -16822,16 +16986,24 @@ the handshake endpoints themselves.
 | GET | `/meet/v1/meetings/links/{linkName}/info` | Any session | — | `{"Modulus", "ServerEphemeral", "Salt", "SRPSession", "Version"}` | 21.9 |
 | POST | `/meet/v1/meetings/links/{linkName}/auth` | Any session | `{"ClientEphemeral", "ClientProof", "SRPSession"}` | `{"ServerProof", "UID", "AccessToken"?, "TokenType"?}` | 21.9 |
 | GET | `/meet/v1/meetings/links/{linkName}` | Link | — | `{"MeetingInfo"}` | 21.3.2 |
-| POST | `/meet/v1/meetings/links/{linkName}/access-tokens` | Link | `{"EncryptedDisplayName"}` | `{"AccessToken", "WebsocketUrl"}` | 21.9 |
+| POST | `/meet/v1/meetings/links/{linkName}/access-tokens` | Link | `{"EncryptedDisplayName", "BreakoutRoomName"?: S, "ReturnToMain"?: true}` | `{"AccessToken", "WebsocketUrl"}` | 21.9, 21.20.4 |
 | GET | `/meet/v1/meetings/links/{linkName}/participants` | Link | — | `{"Participants"}` | 21.3.3 |
 | GET | `/meet/v1/meetings/links/{linkName}/participants/count` | Link | — | `{"Current": I}` | 21.9 |
 | PUT | `/meet/v1/meetings/links/{linkName}/participants/{participantUUID}/permissions` | Link, host | `{"Publish", "PublishData", "Subscribe", "Admin", "AccessToken"}` | — | 21.13.1 |
+| PUT | `/meet/v1/meetings/links/{linkName}/participants/{participantUUID}/track-settings` | Link, host | `{"AccessToken", "Audio": 0\|1\|null, "Video": 0\|1\|null}` | `{"Audio": I, "Video": I}` | 21.13.1 |
+| POST | `/meet/v1/meetings/links/{linkName}/participants/{participantUUID}/remove` | Link, host | `{"AccessToken"}` | — | 21.19.11 |
+| POST | `/meet/v1/meetings/links/{linkName}/end` | Link, host | `{"AccessToken"}` | — | 21.10.4 |
+| POST | `/meet/v1/meetings/links/{linkName}/agents` | Link | `{"AgentType": 1}` | — | 21.19.14 |
+| DELETE | `/meet/v1/meetings/links/{linkName}/agents/{agentType}` | Link | — | — | 21.19.14 |
+| PUT | `/meet/v1/meetings/links/{linkName}/agents/{agentType}/available` | Link, host | `{"Available": 0\|1}` | — | 21.19.14 |
 | POST | `/meet/v1/meetings/links/{linkName}/lock` | Link, host | `{"AccessToken"}` | — | 21.13.2 |
 | POST | `/meet/v1/meetings/links/{linkName}/unlock` | Link, host | `{"AccessToken"}` | — | 21.13.2 |
-| PUT | `/meet/v1/meetings/links/{linkName}/waiting-room` | Owner | `{"WaitingRoom": 0\|1}` | `{"Meeting"}` (inactive meetings only; active meetings return 2000) | 21.13.3 |
+| PUT | `/meet/v1/meetings/links/{linkName}/waiting-room` | Owner | Inactive meeting: `{"WaitingRoom": 0\|1}`. Active meeting: also `"Data"` and a group credential header (§21.19.13); without them, code 2000. | `{"Meeting"}` when inactive | 21.13.3 |
+| various | `/meet/v1/meetings/links/{linkName}/breakouts…` | Link; writes: host | §21.20.2 | §21.20.2 | 21.20 |
 | POST | `/meet/v1/meetings/links/{linkName}/feedback` | Link | `{"Score": I, "Feedback": S}` | — | 21.8.5 |
 | GET | `/meet/v1/user-settings` | Owner | — | `{"UserSettings"}` | 21.3.4 |
 | PUT | `/meet/v1/user-settings/live-captions-locale` | Owner | `{"LiveCaptionsLocale": S\|null}` | `{"UserSettings"}` | 21.14 |
+| PUT | `/meet/v1/user-settings/waiting-room` | Owner | `{"WaitingRoom": 0\|1}` | `{"UserSettings"}` | 21.3.4 |
 | GET | `/meet/v1/events/latest` | Owner | — | `{"EventID"}` | 21.16 |
 | GET | `/meet/v1/events/{eventID}` | Owner | — | Change-log page (§21.16) | 21.16 |
 
@@ -16848,7 +17020,8 @@ A meeting link has the form
 ```
 
 * `<LinkName>`: exactly 10 characters from `A–Z a–z 0–9`, assigned by the
-  Service.
+  Service. The Service currently assigns only digits and upper-case letters
+  other than `I`, `L`, `O` and `U`; clients MUST NOT change the case.
 * `<P>`: the meeting password, exactly 12 characters from `A–Z a–z 0–9`,
   drawn by the creator from a cryptographically secure generator.
 * The password is in the URL fragment and MUST NOT be sent to the Service,
@@ -16912,6 +17085,7 @@ the kind of value:
 |---|---|
 | Meeting name (`MeetingName`, `Name`) | `MEET_AAD_METADATA` (§3.1) |
 | Participant display name (`EncryptedDisplayName`) | `MEET_AAD_DISPLAY_NAME` (§3.1) |
+| Breakout-room label, announcement | §21.20.1 |
 
 The plaintext is the UTF-8 text of the value. A display name SHOULD be
 sanitised (control characters removed, length bounded) before encryption. A
@@ -17077,7 +17251,8 @@ stalled for 60 s), a client SHOULD re-run steps 5–10; it MUST first re-read
 the meeting information and stop if the meeting was deleted (2501) or the
 grant was revoked (2026 or HTTP 401). Terminal media-relay disconnect reasons
 (`ROOM_DELETED`, `PARTICIPANT_REMOVED`, `DUPLICATE_IDENTITY`, `ROOM_CLOSED`,
-`CLIENT_INITIATED`) MUST NOT trigger automatic rejoin. If `WaitingRoom` = 1
+`CLIENT_INITIATED`) MUST NOT trigger automatic rejoin (inside a breakout
+room, see §21.20.4 instead). If `WaitingRoom` = 1
 and the participant is not a host (`ManageWaitingRoom` ≠ 1), any new access
 token is placed back into the waiting room; the client MUST return to the
 waiting-room flow instead of auto-rejoining directly.
@@ -17088,9 +17263,9 @@ waiting-room flow instead of auto-rejoining directly.
 
 Each meeting has one group (RFC 9420). The coordination channel is a
 WebSocket service of the Service that carries the group's handshake messages
-(proposals, commits, welcomes), join requests and agent notifications. Its
-framing is outside this specification. A conforming client MUST implement
-the following observable behaviour:
+(proposals, commits, welcomes), join requests and agent notifications. §21.19
+defines the protocol. In summary, a conforming client MUST implement the
+following behaviour:
 
 * Exactly one group member commits each membership change. Commits are
   staggered by a deterministic rank among members so that a stalled member
@@ -17100,8 +17275,8 @@ the following observable behaviour:
   exporter label `meet-key`. *G*ₑ is delivered to the application as
   B64 together with *e*.
 * Epochs increase by exactly 1. A client that observes a lower epoch, or a
-  gap, MUST treat the group state as out of sync and re-join (§21.9 from
-  step 6).
+  gap that stored messages do not close (§21.19.10), MUST treat the group
+  state as out of sync and re-join (§21.9 from step 7).
 * The client's clock MUST be close to the Service clock; the coordination
   channel rejects members with a skewed clock (the client reports "check
   device clock").
@@ -17117,9 +17292,10 @@ the following observable behaviour:
   and refreshing every 10 s, so that departed participants are removed from
   the group.
 
-**Verification code.** The group exposes a short **display code** derived
-from the group state. Participants MAY compare it out of band to detect a
-man in the middle; equal codes mean equal group state.
+**Verification code.** The group exposes a **display code**: the epoch
+authenticator in hexadecimal (64 characters, §21.19.5), usually shown in
+blocks of four. It changes with every epoch. Participants MAY compare it out
+of band to detect a man in the middle; equal codes mean equal group state.
 
 #### 21.10.2 Media-Frame Encryption
 
@@ -17158,12 +17334,14 @@ content; participants that join cannot read earlier content.
 
 #### 21.10.4 Leaving and Ending
 
-* **Leave.** The client leaves the group through the coordination channel,
-  then disconnects from the media relay, and discards all keys.
-* **End for everyone.** A host MAY end the meeting through the coordination
-  channel; every participant is disconnected.
-* **Remove a participant.** A host MAY remove a participant through the
-  coordination channel; the removal triggers a new epoch.
+* **Leave.** The client leaves the group through the coordination channel
+  (§21.19.11), then disconnects from the media relay, and discards all keys.
+* **End for everyone.** A host MAY end the meeting with
+  `POST /meet/v1/meetings/links/{linkName}/end`; every participant is
+  disconnected.
+* **Remove a participant.** A host MAY remove a participant with
+  `POST …/participants/{uuid}/remove` followed by a group commit
+  (§21.19.11); the commit starts a new epoch.
 
 ### 21.11 In-Meeting Messages
 
@@ -17346,8 +17524,8 @@ all of `Publish`, `PublishData`, `Subscribe` and `Admin` set to 1 and the
 host's `AccessToken` makes the target a host. Lower values restrict the
 target accordingly. Hosts (for any other participant) and admins (for
 non-host, non-admin participants) MAY also remotely mute a participant's
-audio or disable their video through the coordination channel (setting the
-track capability permission to `0` = not allowed). When the coordination
+audio or disable their video with `PUT …/participants/{uuid}/track-settings`
+(§21.4), where 0 = not allowed and `null` = unchanged. When the coordination
 channel reports an administrative change for the local participant, the
 client re-fetches the participant list; for a remote participant, clients MAY
 update `IsAdmin` directly from the notification without an extra HTTP call.
@@ -17387,11 +17565,13 @@ Toggling the waiting room uses two mutually exclusive paths:
   `{"WaitingRoom": 0|1}` (authenticated owner session) → `{"Meeting"}`. If
   the meeting is already active, the Service rejects this endpoint with code
   **2000**.
-* **Active meeting (in-call):** the host toggles the waiting room **only**
-  through the coordination channel (bound to the meeting session key),
-  without calling the REST endpoint.
+* **Active meeting (in-call):** the host commits the new room policy to the
+  group and submits that commit through the same REST endpoint, with the
+  additional body field and header of §21.19.13.
 
 A host SHOULD NOT admit participants beyond `MaxParticipants`.
+
+The messages, encryption and time limits are defined in §21.19.13.
 
 ### 21.14 Live Captions
 
@@ -17410,6 +17590,7 @@ that joins the meeting as a participant.
    (or, after a 2 s grace, finds pending agents when listing them) asks the
    coordination channel to admit it. The commit is arbitrated as in §21.10.1.
    Admissions are retried for up to 30 s (3 s back-off).
+   §21.19.14 defines the calls and the admission commit.
 3. Admission starts a new epoch; from then on the agent can decrypt audio.
    Clients MUST make the presence of the agent visible to all participants.
 4. **Caption delivery.** The agent publishes captions over media-relay text
@@ -17491,19 +17672,1820 @@ this log.
 
 | Code | HTTP | Meaning | Client behaviour |
 |---|---|---|---|
-| 2000 | 422 | Invalid requirement (waiting room unavailable for plan, or `PUT …/waiting-room` called while meeting is active) | Show the message; for an active meeting, use the coordination channel instead. |
+| 2000 | 422 | Invalid requirement (waiting room unavailable for plan, or `PUT …/waiting-room` called without a policy commit while the meeting is active) | Show the message; for an active meeting, submit a policy commit instead (§21.19.13). |
 | 2011 | 422 | Not allowed into this meeting (access-token request) | Stop joining. |
 | 2026 | 422 | Wrong meeting password, or link grant missing/revoked | Do not retry with the same *P*; re-run the handshake if the grant was lost. |
 | 2501 | 422 | Meeting does not exist (deleted or rotated) | Treat the link as invalid; leave if in the meeting. |
 | 2502 | 422 | Meeting locked | Inform the user; MAY retry later. |
 | 2902 | 422 | Transcription provider failed | Stop waiting for captions. |
 | — | 401 | Session expired | Refresh (§4.7); anonymous sessions are re-created. |
-| — | 426 | Coordination protocol version unsupported | Inform the user that the client must be updated. |
+| — | 426 | Coordination protocol version unsupported, or policy of a new group not accepted (§21.19.8) | Inform the user that the client or the meeting is outdated. |
 | — | 429 | Rate limited | Back off per §4.5. |
+
+The errors of the coordination service are listed in §21.19.17.
+
+### 21.19 Group Coordination Protocol
+
+This section defines the wire protocol of the **coordination service**: the
+component of the Service that stores the public group state of each meeting
+and relays group messages among its members. It fills in the group steps of
+§21.9, §21.10, §21.13.3 and §21.14. The coordination service sees only
+public group state and ciphertext.
+
+Notation: "TLS" encodings use the presentation language of RFC 9420 §2.1.
+`opaque<V>` and `T<V>` are vectors with the variable-size length prefix of
+RFC 9420 §2.1.2; `optional<T>` is one presence octet (0 or 1) followed by *T*
+when present. CBOR is RFC 8949; COSE is RFC 9052. "Room ID" is the UTF-8
+meeting link name.
+
+#### 21.19.1 Transport
+
+* **Base address.** All paths below are relative to `MEET_COORDINATION_BASE`
+  (§3.1), over HTTPS, and over WSS for the channel. This is not the API base
+  URL, and the API session headers (§4) are not used, except where a path
+  begins with `/meet/v1/`: those are ordinary API endpoints.
+* **Headers.** `x-app-version` (the value of `x-pm-appversion`, §4) and, where
+  the platform allows it, `User-Agent`.
+* **Authorisation.** `Authorization: Bearer <presentation>`, where
+  `<presentation>` is a fresh B64 credential presentation (§21.19.3), unless
+  stated otherwise.
+* **Responses.** JSON `{"success": bool, "data": T?, "error": S?}` with
+  lower-case keys. A client MUST treat `success` = false as a failure even
+  with a 2xx status, and MUST treat a missing `data` as a failure where data
+  is expected. Error bodies MAY instead be
+  `{"Code": I, "Error": S, "Details": …}`.
+* **Octet strings in JSON** are, unless marked B64, **arrays of integers**
+  0–255, not strings.
+* **Timeouts** (reference): 10 s to connect, 30 s per request.
+* **Clock.** A client SHOULD track the Service clock from the response headers
+  `x-pm-date` (`DD Mon YYYY HH:MM:SS GMT`), else `Date`, advance it with a
+  monotonic timer, never let it go backwards, and use it for every time value
+  of §21.19.3 and §21.19.5.
+
+#### 21.19.2 Endpoint Reference
+
+| Method | Path | Auth | Request | Response `data` | § |
+|---|---|---|---|---|---|
+| POST | `v1/session` | Bearer **media access token** | `{"MeetLinkName", "HolderConfirmationKey": B64, "SessionId"?}` | `{"Token": B64}` | 21.19.3 |
+| GET | `.well-known/cks` | none | — | Raw body: CBOR COSE key set of the credential issuer | 21.19.3 |
+| GET | `.well-known/external-sender` | none | — | Raw body: TLS external-sender entry; MAY be empty. Reserved, see §21.19.5. | 21.19.5 |
+| GET | `v1/groupInfo` | Presentation | — | `{"MeetingId", "Data": octets?, "Epoch": I?, "GroupId": octets?, "Version": I?}` | 21.19.8 |
+| GET | `v1/groupInfo?summary=true` | Presentation | — | As above, without `Data` | 21.19.12 |
+| POST | `v1/groupInfo` | Presentation | State update (below) | — | 21.19.8 |
+| POST | `v1/join` | Presentation | `{"Proposal": octets}`: a TLS group message holding an external Add proposal | — | 21.19.8 |
+| POST | `v1/joinRequest/{linkName}` | Presentation | `application/octet-stream`: the encrypted key package | HTTP 202, `{"request_id": S}` | 21.19.13 |
+| DELETE | `v1/joinRequest/{linkName}` | Presentation | — | — (404 counts as success) | 21.19.13 |
+| POST | `v1/joinRequest/{linkName}/reject` | Presentation, host | `{"request_id", "participant_uid"}` | — | 21.19.13 |
+| GET | `v1/agent/keypackages` | Presentation | — | `{"DeviceIds": [S]}` | 21.19.14 |
+| GET | `v1/agent/keypackage?agent_device_id={id}` | Presentation | — | `{"KeyPackage": B64, "HpkePublicKey": B64}` | 21.19.14 |
+| POST | `v1/agent/bundle` | Presentation | `{"AgentDeviceId", "PskId", "EncryptedPsk", "Welcome", "RatchetTree"}` (all but the first B64) | — | 21.19.14 |
+| POST | `v1/metrics` | Presentation | Telemetry (§21.19.16) | — | 21.19.16 |
+| GET (upgrade) | `v1/ws` | Presentation | — | WebSocket | 21.19.6 |
+
+**State update.** The body of `POST v1/groupInfo` is the JSON object
+`{"Data": octets, "CommitData": octets|null, "Proposals": [octets]|null}`,
+compressed with Zstandard (reference level 3) and sent with
+`Content-Type: application/json` and `Content-Encoding: zstd; q=3`.
+
+* `Data`: the TLS **group state** `ratchet_tree ‖ group_info`, where
+  `ratchet_tree` is a tagged tree and `group_info` is an RFC 9420 message of
+  type GroupInfo that allows external commits. The tagged tree is one octet
+  followed by: `0x01` the full RFC 9420 ratchet tree; `0x02` an `opaque<V>`
+  HTTPS URL; `0x03` nothing (out of band); `0x04` nothing (held by the
+  delivery service). Clients send and require `0x01`.
+* `CommitData`: the TLS frame of kind 0 (§21.19.7) with the commit that leads
+  to `Data`. `null` only when creating a group.
+* `Proposals`: the frames of kind 2 of all proposals that the commit
+  references, or `null`.
+
+The coordination service accepts an update only if it extends the epoch it
+holds. It answers **422** when another member's update was accepted first.
+On any failure the sender MUST discard its pending commit; it MUST apply a
+pending commit only after the update succeeded.
+
+`Version` is the format version of the group state. A client MUST stop with
+"client or meeting outdated" on a version it does not support (reference:
+1 and 2 supported).
+
+#### 21.19.3 Credentials
+
+Members identify themselves with **selective-disclosure CBOR web tokens**
+(SD-CWT) presented with a **key-binding token** (KBT).
+
+**Obtaining the token.**
+
+1. Generate a new Ed25519 key pair for this join. It is both the group
+   signature key and the token holder key. It MUST NOT be reused for another
+   meeting and SHOULD be kept in memory only.
+2. In parallel, `POST v1/session` with the media access token
+   (§21.9 step 5), the link name, the raw 32-octet public key in B64 and, for
+   signed-in users, the session UID as `SessionId`; and fetch the issuer keys
+   from `.well-known/cks` (cacheable for the life of the process).
+3. B64-decode `Token`: a tagged COSE_Sign1 SD-CWT. Verify its signature
+   against the issuer keys, that its confirmation key is the holder key, that
+   every disclosure matches a digest, and its expiry (30 s leeway).
+
+**SD-CWT.** Protected header: `16` (type) = 293, `1` (algorithm) = EdDSA,
+`27` (disclosure hash) = SHA-256. Unprotected header `17` carries the
+disclosures. The claims used by clients are:
+
+| Label | Claim | Type | Meaning |
+|---|---|---|---|
+| 1, 2, 4, 8 | issuer, subject, expiry, confirmation key | — | Standard CWT claims. The subject is the **device URI** (below). |
+| 170, 175, 177, 179 | name, preferred user name, picture, e-mail | text | Standard OpenID claims. Optional. |
+| −66541 | Account role | uint | 0 user, 1 organisation member, 2 organisation administrator, 3 Service |
+| −66542 | Provider | uint | Private enterprise number of the operator, `MEET_PROVIDER_NUMBER` (§3.1) |
+| −67550 | Meeting | text | Room ID. The legacy label −66550 MUST be accepted. |
+| −67551 | Participant UUID | 16 octets | Equals the media-relay identity (§21.2). Legacy label −66551. |
+| −67552 | Issued to the Service | bool | Legacy label −66552. |
+| −67553 | Host | bool | The participant is the meeting's host. |
+| −67554 | Client type | uint | 0 unspecified, 1 account, 2 guest, 3 agent. Unknown values are read as 0. |
+
+A client MUST check that the Meeting claim is the meeting it is joining.
+
+**Identifiers** are URIs: device `mimi://<domain>/d/<user>/<device>`, user
+`mimi://<domain>/u/<user>`, room `mimi://<domain>/r/<id>`, group
+`mimi://<domain>/g/<id>`. A member's user URI is derived from its device URI
+by dropping the device part and replacing `d` with `u`.
+
+**Presentation.** A presentation is a CBOR tag-18 COSE_Sign1, in
+deterministic encoding, signed with the holder key:
+
+* Protected header: `16` = 294, `1` = EdDSA, `13` = the SD-CWT with the
+  disclosures to reveal. Clients reveal all of them.
+* Payload: `3` audience (text), `4` expiry, `6` issue time.
+* The expiry MUST NOT be later than that of the SD-CWT (reference: 5 s
+  earlier; 90 days from now if the SD-CWT has none).
+* The audience is the room URI from the group's metadata (§21.19.5) when
+  creating a group or joining by external commit, and the empty string
+  otherwise, including for HTTP and WebSocket authorisation.
+
+The same form is the leaf credential in the group: credential type
+**0x0005**, whose content is the presentation as `opaque<V>`.
+
+**Validating members.** For each new leaf a client MUST verify the KBT with
+the leaf's signature key, the SD-CWT with the issuer keys, and that the
+signature key is the confirmed key. Expiry is checked for added members, but
+not for the existing members when joining through a Welcome. A client MUST
+reject a member whose account role is 3 (Service). A credential update MUST
+keep the subject, the confirmation key and the signature key.
+
+#### 21.19.4 Pre-Shared Keys
+
+Every commit injects an external pre-shared key derived from the meeting
+password, so that nobody who lacks *P* (in particular the Service) can add a
+member or compute an epoch's secrets.
+
+| Key | Value | PSK ID (octets) |
+|---|---|---|
+| Meeting PSK | Argon2id v1.3 (*P*, salt = first 16 octets of SHA-256(link name), memory 19 456 KiB, 2 passes, 1 lane), 32 octets | the link name |
+| Agent PSK | HKDF-**Expand**-SHA-256 (PRK = Meeting PSK, info = `meet:agent-psk`), 32 octets | `agent-psk-id.` ‖ link name |
+
+A client registers both before joining. A commit MUST carry exactly one
+external PSK proposal, by value: the Agent PSK if the group contains an agent
+leaf (client type 3) or the commit adds or removes one, otherwise the Meeting
+PSK. Commits that admit people from the waiting room and commits that change
+the waiting-room policy use the Meeting PSK.
+
+A receiver MUST reject a commit that has no external PSK proposal, or one
+whose ID is neither of the two values above.
+
+#### 21.19.5 Group Parameters
+
+| Parameter | Value |
+|---|---|
+| Protocol, cipher suite | MLS 1.0, suite 0x0001 (X25519, AES-128-GCM, SHA-256, Ed25519) |
+| Group ID | Group URI on `MEET_GROUP_DOMAIN` (§3.1) with identifier `<link name>_<random UUIDv4>`. Unique per group instance. |
+| Handshake messages | Public messages (not encrypted) |
+| Application messages | Private messages, padded with the Padmé scheme |
+| Commits | Always with an update path; GroupInfo always allows external commits; the ratchet tree is never put in an extension; one Welcome for all added members |
+| Credential types | 0x0005 only |
+| Extensions, supported and required | 0x0006 application-data dictionary, 0x0007 supported wire formats, 0x0008 required wire formats (both lists empty) |
+| Extra proposals, supported and required | 0x0008 application-data update, 0x0009 ephemeral application data |
+| Key-package lifetime | From 60 s before now to 60 s before the SD-CWT expiry |
+| Past epochs kept | 3 |
+
+The application-data dictionary is a `T<V>` vector, ordered by component ID,
+of `uint16 component_id ‖ opaque data<V>`. It appears in each leaf node with
+components 1–3 (what the client supports), and in the group context with all
+of the following:
+
+| ID | Component | Data |
+|---|---|---|
+| 0x0001 | Component list | `uint16<V>`: 0x0001, 0x0002, 0x0003, 0x0023, 0x0025, 0x0022, 0x0026, in this order |
+| 0x0002 | Safe associated data | `uint16<V>`, empty |
+| 0x0003 | Media types | `T<V>` of `opaque type<V> ‖ (opaque name<V> ‖ opaque value<V>)<V>` |
+| 0x0022 | Participant list | §21.19.9 |
+| 0x0023 | Room metadata | `opaque room_uri<V> ‖ opaque name<V> ‖ descriptions<V> ‖ opaque avatar<V> ‖ opaque subject<V> ‖ opaque mood<V>` |
+| 0x0025 | Roles | §21.19.9 |
+| 0x0026 | Pre-authorisation | §21.19.9 |
+
+* A leaf advertises the media types `text/plain` with `charset` = `UTF-8`,
+  `text/plain`, `application/mimi-content`, `image/png`, `image/jpeg`,
+  `video/mp4` and `MEET_LEGACY_CHAT_MEDIA_TYPE` (§3.1). The group requires the
+  first, `image/png` and `image/jpeg`.
+* In the room metadata only `room_uri` is set: a room URI on
+  `MEET_ROOM_DOMAIN` (§3.1) with a random identifier (B64URL of 16 octets
+  without padding). It never changes. The other fields are empty, and the
+  meeting name MUST NOT be put there.
+* External senders are not used: the group context carries an empty list.
+
+**Secrets.** *G*ₑ is the MLS exporter with label `meet-key`, empty context and
+length 32. The verification code (§21.10.1) is the lower-case hexadecimal of
+the epoch authenticator (RFC 9420 §8.7), 64 characters for this suite.
+
+#### 21.19.6 WebSocket Channel
+
+**Opening.** Connect to `v1/ws` with the Bearer header. Clients that cannot
+set headers on a WebSocket handshake (browsers) set the presentation in a
+cookie `meet-token`, scoped to the exact path and host, `Secure` and
+`SameSite=Strict`, immediately before connecting, and MUST delete the cookie
+as soon as the attempt ends. The presentation MUST NOT be put in the URL.
+
+Reference: each attempt is limited to 15 s, with 3 attempts 200 ms apart. The
+channel is opened in parallel with the group join (§21.19.8).
+
+**Frame types.**
+
+| WebSocket type | Content |
+|---|---|
+| Binary, exactly 25 octets, first octet 0x01 or 0x02 | Heartbeat |
+| Other binary | Group frame (§21.19.7), or its acknowledgement |
+| Text | JSON command |
+
+**Heartbeat.** `type` (1 octet: 0x01 ping, 0x02 pong) ‖ 16-octet random UUID ‖
+client time in Unix milliseconds (`uint64`, **little-endian**). The client
+pings; the coordination service answers with a pong that repeats the UUID.
+Reference: ping every 5 s; a ping unanswered for more than 3 s is a failure;
+2 failures close the connection. A pong resets the count.
+
+**Text commands.** Requests and responses are
+`{"RequestId": S?, "Command": S, "Payload": …?}`. A response repeats the
+request's `RequestId` (a UUID); a push has none. Receivers MUST ignore
+unknown commands.
+
+| Command | Direction | Payload |
+|---|---|---|
+| `JoinRoom`, `LeaveRoom` | request | `{"room_id"}`; response `{"success", "error"}` |
+| `GroupInfoSummary` | request | none; response `{"meeting_id", "epoch", "group_id", "version"}` |
+| `AgentPending` | push | `{"DeviceId"}`: an agent waits for admission (§21.19.14) |
+| `AgentLeft` | push | `{"DeviceId"}`: an admitted agent has been gone beyond its grace period |
+| `Error` | response | `{"Command": S?, "Code": S, "Message": S}` |
+| `UploadKeyPackage`, `AgentStatus` | request | Agents only |
+
+`JoinRoom` need not be sent: the presentation already names the meeting.
+
+**Reconnection.** After an unintentional loss the client reconnects with the
+same presentation: at most 5 attempts, 1 s apart, stopping at once if the
+handshake is answered with HTTP 4xx. Frames may have been missed, so the
+client then checks its state (§21.19.12).
+
+#### 21.19.7 Group Frames
+
+A group frame is TLS-encoded: one octet *kind*, then the body.
+
+| Kind | Name | Body | Use |
+|---|---|---|---|
+| 0 | Commit (submitted) | `opaque room_id<V> ‖ optional<Welcome> ‖ MLSMessage commit` | `CommitData` only |
+| 1 | Proposal and commit | `opaque room_id<V> ‖ MLSMessage proposal ‖ MLSMessage commit` | Unused; ignore |
+| 2 | Proposal | `opaque room_id<V> ‖ MLSMessage proposal` | Both directions |
+| 3 | Commit (relayed) | as kind 0 | To members |
+| 4 | Remove leaf | `opaque room_id<V> ‖ uint32 leaf` | Unused; ignore |
+| 5 | Administrator change | `opaque room_id<V> ‖ opaque participant_uuid<V> ‖ uint32 is_admin` | To members (§21.13.1) |
+| 6 | Welcome | `opaque room_id<V> ‖ Welcome ‖ tagged tree` | To the added member |
+| 7 | Join request | `opaque request_id<V> ‖ opaque participant_uuid<V> ‖ opaque encrypted_key_package<V> ‖ uint64 expires_at` (Unix seconds) | To hosts |
+| 8 | Join decision | `opaque request_id<V> ‖ uint8 status` (0 admitted, 1 rejected) | To the waiting participant |
+| 9 | Join request removed | `opaque participant_uuid<V> ‖ opaque request_id<V>` | To hosts |
+| 10 | Agent bundle | `opaque room_id<V> ‖ opaque psk_id<V> ‖ opaque encrypted_psk<V> ‖ Welcome ‖ tagged tree` | To the agent |
+
+Text values (room ID, request ID, participant UUID) are UTF-8.
+
+**Delivery wrapper.** The coordination service MAY wrap a frame in the CBOR
+map `{"id": [16 integers], "payload": bytes}`, where `id` is a UUID as an
+**array of 16 integers** and `payload` is the frame. A receiver tries the
+wrapper first and otherwise treats the whole message as a frame. After
+handling a wrapped frame it MUST acknowledge it with the binary CBOR map
+`{"type": "ack", "id": [16 integers]}`, except for kinds 7, 8 and 9, which are
+not acknowledged. A frame that could not be handled yet, because the client
+has not joined, is not acknowledged either. Clients send frames unwrapped.
+
+Kinds other than 7 and 9 are handled only once the client has joined the
+group or is waiting for a Welcome; otherwise a client waits up to 3 s for that
+state and then drops the frame.
+
+#### 21.19.8 Joining the Group
+
+After §21.19.3 and §21.19.4, a client reads `GET v1/groupInfo`.
+
+**No group yet** (`Data` absent). The client creates one:
+
+1. Create the group (§21.19.5) with itself as only member and the policy of
+   §21.19.9: the waiting-room policy when joining in waiting-room mode, the
+   open policy otherwise.
+2. Commit once with the Meeting PSK proposal, and apply it.
+3. Upload the group state with `CommitData` and `Proposals` = `null`. On 422
+   another participant created the group first: start again. On **426** the
+   policy of the new group is not accepted: the client must be updated.
+
+**Group exists.** The method depends on the number of leaves in the tree:
+
+* **Fewer than 20: external commit.** Build an RFC 9420 external commit with
+  the PSK proposal and, unless the user is already in the participant list,
+  an application-data update that adds the user with the role given by the
+  pre-authorisation list (§21.19.9). If an own leaf is still present from an
+  earlier connection, remove it in the same commit and omit the role update.
+  Upload the new state with the commit as `CommitData`.
+* **20 or more: external proposal.** Send an external Add proposal with
+  `POST v1/join`, then wait up to 15 s for the Welcome (kind 6) and join with
+  it and its tree. This avoids the commit conflicts of large meetings.
+
+**Retries.** On 422, or if no Welcome arrives, repeat from
+`GET v1/groupInfo`: up to 5 times with exponential delays from 500 ms to 10 s.
+If all fail, make one last attempt by external commit, in case no member is
+able to handle proposals. All of this is subject to the overall time limit
+of §21.9 step 7.
+
+After joining, a client whose credential has the Host claim checks its role
+(§21.19.11).
+
+#### 21.19.9 Room Policy
+
+Roles are enforced by every member: a client MUST verify each proposal in a
+commit against the policy **before** applying it, and MUST reject the commit
+if one is not allowed.
+
+**Participant list** (0x0022): `(opaque user_uri<V> ‖ uint32 role)<V>`. It
+lists users, not devices. The creator is the last entry when a group is
+created. An update of this component is a **difference**:
+`(uint32 index ‖ uint32 role)<V>` changed roles, then `uint32<V>` removed
+indices, then `(opaque user_uri<V> ‖ uint32 role)<V>` added users. It is
+applied in that order; indices refer to the list before removal; added users
+go to the end.
+
+**Roles** (0x0025), ordered by index: `role<V>` of
+
+```
+uint32 index ‖ opaque name<V> ‖ opaque description<V> ‖ uint16 capabilities<V>
+‖ uint32 min_participants ‖ optional<uint32> max_participants
+‖ uint32 min_active ‖ optional<uint32> max_active
+‖ (uint32 from ‖ uint32 to<V>)<V> allowed_role_changes
+```
+
+| Role | Meaning |
+|---|---|
+| 0 | Not a participant |
+| 1 | Banned |
+| 3 | Member |
+| 4 | Room administrator (host) |
+| 5 | Agent |
+| 240 | Policy enforcer (reserved for the Service) |
+
+**Pre-authorisation** (0x0026): `(claim<V> ‖ role)<V>`, where a claim is
+`uint16 credential_type (0x0005) ‖ opaque claim_id<V> ‖ opaque value<V>`;
+`claim_id` is the CBOR array `[[0, <label>]]` and `value` the CBOR claim value.
+The role is written out in full. A joiner receives the role of the **first**
+entry whose claims all match its credential. In order:
+
+| Claim | Role | Open | Waiting room |
+|---|---|---|---|
+| Account role = 3 | 240 | yes | yes |
+| Host = true | 4 | yes | yes |
+| Account role = 2 | 4 | yes | yes |
+| (none: matches everyone) | 3 | yes | **no** |
+
+Thus with the waiting room on, only hosts and organisation administrators can
+join on their own; everyone else must be added by a host.
+
+**Templates.** The coordination service accepts only known policies and
+compares them octet for octet, including the order and the repetition of
+capabilities. A client MUST therefore use one of the templates of Appendix
+C.71 unchanged. There are two generations:
+
+* **Generation 1**: open and waiting-room.
+* **Generation 2**: each of these in a *host present* and a *host absent*
+  variant. Members cannot change the pre-authorisation list; when the host is
+  absent, members may also remove other members and agents, but never an
+  administrator. A group created by the host MUST NOT use *host absent*.
+
+A room administrator may change the policy between templates as follows; all
+other changes are rejected: generation 1 open ↔ waiting room; generation 1 →
+any *host present*; any generation 2 → another *host present*; *host present*
+→ *host absent* of the same kind. Generation 2 never returns to 1.
+
+A client MUST be able to join and validate groups of both generations. A
+Service that no longer accepts generation 1 for new groups answers 426.
+
+#### 21.19.10 Proposals and Commits
+
+**Receiving a proposal** (kind 2). Compare its epoch with the group's:
+
+* older: drop it;
+* newer: store it for that epoch;
+* equal: queue it if it is an Add, a Remove or an application-data update, and
+  start the commit timer below. Ignore other types.
+
+**Electing the committer.** Each member computes its **rank** and waits. The
+first whose timer ends commits for everyone; the others see a new epoch and
+stop.
+
+1. Rank 0 if the member is a room administrator.
+2. Otherwise, take the leaf indices of members seen on the media relay within
+   60 s of the last participant report (§21.10.1), or of all members if there
+   is no report or none qualifies. Sort them and shuffle them with a generator
+   seeded with the epoch. The rank is the member's position.
+3. Delay = 2 000 ms + *r* × 100 ms + ⌊rank / 3⌋ × 5 000 ms, with *r* drawn
+   uniformly from 0–20.
+
+Only one timer runs per epoch. The shuffle only spreads load and has no
+security role, but members SHOULD agree on it. Reference: Fisher–Yates from
+the last element down, with a ChaCha12 generator whose key is expanded from
+the 64-bit epoch with the PCG32 step (Appendix E.35).
+
+**Committing.** If the epoch is unchanged when the timer ends:
+
+1. Validate the queued proposals. Drop duplicates, removals of members that
+   are gone and removals of the own leaf (a member cannot commit its own
+   removal).
+2. Commit them by reference. Add, by value, a participant-list update for each
+   added user not yet listed (role 5 for agents, 3 otherwise) and the PSK
+   proposal (§21.19.4).
+3. Upload the state with `CommitData` and `Proposals`. On success apply the
+   commit and publish the new *G*ₑ. On failure discard it, and put back those
+   proposals whose epoch is still current.
+
+**Receiving a commit** (kind 3). Older epoch: drop. Newer epoch: store.
+Equal: process the queued and stored proposals of this epoch, check the PSK
+rule (§21.19.4) and the policy (§21.19.9), and apply. If a referenced proposal
+is missing, store the commit and retry when more proposals arrive. After each
+applied commit, publish the new *G*ₑ and process what was stored for the new
+epoch, proposals before commits. Commits MUST be processed one at a time.
+
+#### 21.19.11 Host Role, Removal and Leaving
+
+* **Claiming the host role.** After joining and after each new epoch, a member
+  with the Host claim whose role is not 4 sends, at most once per epoch, a
+  proposal (kind 2) that changes its own role to 4.
+* **Removing a participant.** The host first calls
+  `POST /meet/v1/meetings/links/{linkName}/participants/{uuid}/remove`
+  (§21.4), which ends the media connection, and then commits a Remove for the
+  leaf whose Participant UUID claim matches, together with the participant-list
+  removal and the PSK proposal. This requires role 4. On 422 the client retries
+  with a new commit, at most 4 attempts with delays of 500 ms, 1 s and 2 s
+  (± 10 %). If the leaf is already gone, the removal has succeeded.
+* **Departed members.** Whenever the application reports the participants on
+  the media relay (§21.10.1), a member with role 4 commits, at most once per
+  epoch, the removal of all leaves not seen for more than 15 s. An agent leaf
+  is kept while an agent is on the media relay.
+* **Leaving.** A member cannot commit its own removal. It sends two proposals
+  (kind 2), one removing its user from the participant list if no other device
+  of the user remains and one removing its leaf; then `LeaveRoom`, without
+  waiting for the response; then it closes the channel and destroys its keys.
+  Another member commits the removal.
+* **Ending.** `POST /meet/v1/meetings/links/{linkName}/end` (§21.4), then
+  close the channel.
+
+#### 21.19.12 State Check
+
+A client compares its group with `GET v1/groupInfo?summary=true`:
+
+1. If the channel is disconnected, the check fails at once.
+2. Note the local epoch *a*, request the summary, wait 5 s for frames in
+   flight and note the local epoch *b*.
+3. The state is current if *a* ≤ `Epoch` ≤ *b* and `GroupId` is the local
+   group ID. A different group ID means that the group was re-created and
+   fails the check at once.
+4. On an epoch mismatch or a request error repeat after 500 ms, at most
+   4 times.
+
+If the check fails, reconnect the channel and check once more. If it fails
+again, leave and join again from §21.9 step 5. The reference client runs the
+check about every 30 s, and every 5 s after a reconnection.
+
+#### 21.19.13 Waiting-Room Protocol
+
+This details §21.13.3.
+
+**Waiting participant.**
+
+1. Obtain the credential and register the PSKs (§21.19.3, §21.19.4).
+2. Poll the summary every 3 s until it has an epoch and a group ID.
+3. Create a key package. Let *t* be the B64 text of its TLS encoding. The
+   request body is the raw octets `IV ‖ ciphertext ‖ tag` of *t* under *K*ₘ
+   (§21.6.3), with associated data `<linkName>.` ‖ `MEET_AAD_KEY_PACKAGE`
+   (§3.1).
+4. `POST v1/joinRequest/{linkName}`, keep the `request_id`, and open the
+   channel.
+5. Wait up to 300 s for the Welcome (kind 6), and join with it. The decision
+   (kind 8) tells the user the outcome, but only the Welcome admits. A
+   rejection counts only if its request ID is the pending one.
+6. To cancel, `DELETE v1/joinRequest/{linkName}` and close the channel. Before
+   a new request, the client starts again with a new credential.
+
+**Host.** Hosts keep the requests of kind 7 by request ID and drop them on
+kind 9; a kind 9 frame without request ID is ignored. To admit, a host
+decrypts each key package, verifies its credential, and commits an Add for
+each together with the participant-list updates and the Meeting PSK. One
+commit SHOULD cover all requests admitted together. Requests from devices
+already in the group count as admitted. The Service delivers the Welcome. To
+reject, `POST v1/joinRequest/{linkName}/reject`. Both require role 4.
+
+**Switching the waiting room during a meeting.** This needs a policy commit
+and a REST call, done as one step:
+
+1. When switching off, first admit everyone who is waiting (best effort).
+2. Commit, by value, the updates of components 0x0025 and 0x0026 to the target
+   template, and the Meeting PSK. Do not apply it yet.
+3. Build the JSON object `{"Data": octets, "CommitData": octets,
+   "WaitingRoom": 0|1}` as in §21.19.2, compress it with Zstandard and encode
+   it in B64 as *D*.
+4. `PUT /meet/v1/meetings/links/{linkName}/waiting-room` on the **API** with
+   the API session, the header `X-PM-MEET-MLS-SD-KBT: Bearer <presentation>`
+   and the body `{"Data": "<D>", "WaitingRoom": 0|1}`.
+5. On success apply the commit. On HTTP 409 discard it and retry, at most 3
+   attempts. On 422 (change not allowed) or any other error discard it and
+   stop.
+
+#### 21.19.14 Agent Admission
+
+This details §21.14. Commands to the Service are API calls:
+
+| Action | Call |
+|---|---|
+| Request the captions agent | `POST /meet/v1/meetings/links/{linkName}/agents` `{"AgentType": 1}` |
+| Dismiss it | `DELETE /meet/v1/meetings/links/{linkName}/agents/1` |
+| Allow or forbid captions (host) | `PUT /meet/v1/meetings/links/{linkName}/agents/1/available` `{"Available": 0\|1}` |
+
+**Requesting and dismissing** are staggered by rank (§21.19.10) with a delay of
+*r* × 100 ms + ⌊rank / 3⌋ × 8 000 ms; after it, a client does nothing if the
+agent has meanwhile joined or left. A client that requested an agent that has
+not yet joined cancels the request without delay.
+
+**Admission**, by any member, on `AgentPending` or for each device listed by
+`GET v1/agent/keypackages`:
+
+1. Stop if the device is already in the group. Wait the rank delay
+   (*r* × 100 ms + ⌊rank / 3⌋ × 5 000 ms) and stop if the epoch has changed.
+2. Fetch the agent's key package. The client MUST refuse it unless its
+   credential is valid and has client type 3.
+3. Encrypt the Agent PSK to `HpkePublicKey` with HPKE base mode in the suite
+   of the group, with `info` = `opaque<V>("agent-psk") ‖ opaque<V>("")` and no
+   associated data. `EncryptedPsk` = `opaque kem_output<V> ‖
+   opaque ciphertext<V>`.
+4. Commit the Agent PSK proposal, the Add, and the participant-list update
+   with role 5. Stop if the epoch has changed since step 1.
+5. Upload the state and apply the commit; then send `POST v1/agent/bundle`
+   with the PSK ID, `EncryptedPsk`, the TLS Welcome and the tagged tree.
+
+**Removal.** On `AgentLeft`, after the same delay and epoch check, a member
+commits the removal of the agent's leaf with the Agent PSK, so that the agent
+cannot read later epochs.
+
+#### 21.19.15 Application Messages
+
+The plaintext of every application message is
+`media_type ‖ opaque content<V>`, with `media_type` encoded as in component
+0x0003. The ciphertext is a TLS-encoded MLS private message. The sender is the
+Participant UUID claim of the sending leaf.
+
+* **JSON envelopes** (§21.11.1) and captions (§21.14) use `text/plain` with
+  `charset` = `UTF-8`. In an envelope, each octet of the ciphertext becomes the
+  character U+0000–U+00FF of the same value.
+* **Chat** (§21.11.2) uses `application/mimi-content`. The packet is the
+  ciphertext itself. A packet whose first octet is `{` is a legacy envelope.
+  Content of type `MEET_LEGACY_CHAT_MEDIA_TYPE` or `text/plain` is legacy text.
+
+**Chat content** is the CBOR array
+
+```
+[salt, replaces, topic, expires, in_reply_to, extensions, part]
+```
+
+| Element | Value |
+|---|---|
+| `salt` | 16 octets, unique per message |
+| `replaces` | Event identifier or null |
+| `topic` | Octets: event identifier of the thread root, or empty |
+| `expires` | null |
+| `in_reply_to` | Event identifier or null |
+| `extensions` | Map; key 3 is the sending time `{1: <seconds>, -3: <milliseconds>}`, without −3 when the milliseconds are 0 |
+| `part` | `[disposition, language, cardinality, …]`; the language is empty |
+
+| Event | `part` | Other elements |
+|---|---|---|
+| Message | `[1, "", 1, "text/markdown", <UTF-8 octets>]` | For a reply, `in_reply_to` is the message replied to and `topic` the thread root (or that message) |
+| Reaction | `[2, "", 1, "text/plain", <emoji octets>]` | `in_reply_to` is the target |
+| Removed reaction | `[2, "", 0]` | `in_reply_to` is the target, `replaces` the reaction |
+
+Other combinations are ignored. The reference client derives the salt as the
+first 16 octets of SHA-256(sender URI ‖ room URI ‖ time in ms as big-endian
+`uint64` ‖ kind octet (0, 1, 2) ‖ fields of the event); random octets are
+equally valid.
+
+**Event identifier** (32 octets): `0x01` ‖ the first 31 octets of
+
+```
+SHA-256( uint16 len(S) ‖ S ‖ uint16 len(R) ‖ R ‖ content ‖ salt )
+```
+
+with *S* the sender's device URI, *R* =
+`mimi://<MEET_GROUP_DOMAIN>/r/<linkName>` and `content` the CBOR octets.
+Lengths are big-endian. Identifiers are not transmitted: receivers compute
+them, taking *S* from the sender's credential. *R* is **not** the random room
+URI of §21.19.5. Applications show identifiers as 64 hexadecimal digits.
+
+#### 21.19.16 Telemetry
+
+`POST v1/metrics` takes one JSON object with optional members `UserJoinTime`,
+`UserRetryCount`, `ErrorCode`, `ConnectionLost`, `UserEpochHealth`,
+`DesignatedCommitter` and `UserRejoin`. It is OPTIONAL and has no effect on
+the protocol. A client that sends it MUST NOT include secrets, names or
+message content, and SHOULD let the user turn it off.
+
+#### 21.19.17 Errors
+
+| HTTP | `Code` | Meaning | Client behaviour |
+|---|---|---|---|
+| 401 | 4000 | Invalid token | Obtain a new media access token and credential; join again. |
+| 401 | 4001 | Device clock wrong | Ask the user to correct the clock. Do not retry automatically. |
+| 401 | 4002 | Token expired | As 4000. |
+| 409 | — | Policy update conflict (§21.19.13) | Rebuild the commit and retry. |
+| 422 | — | The group has moved on, or the change is not allowed | Discard the pending commit; re-read the state; retry within the limits above. |
+| 426 | — | Policy of a new group not accepted, or client too old | Inform the user that the client or the meeting is outdated. |
+
+#### 21.19.18 Known Gaps
+
+The following are not specified, because no authoritative definition was
+available when this section was written:
+
+* the encoding of a chat **attachment** (§21.12) in the chat content;
+* the set of allowed `emojiReaction` values (§21.11.1);
+* when a client switches a generation 2 policy between *host present* and
+  *host absent*, and from which protocol version the Service refuses
+  generation 1.
+
+An implementation that needs them MUST NOT guess: it SHOULD omit the feature,
+ignore what it cannot decode, and keep the rest of the session working.
+
+### 21.20 Breakout Rooms (OPTIONAL)
+
+A host or administrator can split a running meeting into at most **20**
+breakout rooms. Each is a separate media-relay room. All of them belong to the
+same meeting: link, password, session key and metadata key *K*ₘ do not change.
+
+#### 21.20.1 Names and Encrypted Values
+
+A **room name** is chosen by the Service: `<link name>-<6 characters>`, in the
+alphabet `0-9 A-H J K M N P-T V-Z`. It is never encrypted. Labels and
+announcements are encrypted as in §21.6.3 under *K*ₘ, each with associated
+data of its own, so that the Service cannot pass one off as the other:
+
+| Value | Associated data |
+|---|---|
+| Room label (`EncryptedLabel`) | `MEET_AAD_BREAKOUT_LABEL` (§3.1) |
+| Announcement (`EncryptedMessage`) | `MEET_AAD_BREAKOUT_ANNOUNCEMENT` (§3.1) |
+
+The plaintext of an announcement is the JSON text
+`{"Message": S, "SentAt": <ms, Service clock>, "SessionRoomName": S}`, where
+`SessionRoomName` is the name of any room of the current session. The
+decoded `EncryptedMessage` MUST NOT exceed 2 048 octets. A receiver MUST
+discard an announcement whose `SessionRoomName` is not in the current session,
+or whose `SentAt` is not later than that of the last one accepted in this
+room. This stops the Service from replaying one.
+
+#### 21.20.2 Endpoints
+
+All paths are below `/meet/v1/meetings/links/{linkName}` and need the link
+grant. All except `GET` need host or administrator rights.
+
+| Method & path | Body | Response |
+|---|---|---|
+| `GET …/breakouts` | — | `{"Session": Session \| null}` |
+| `POST …/breakouts` | `{"Rooms": [{"EncryptedLabel"}], "Assignments": [{"ParticipantUUID", "RoomIndex": I}], "DurationSeconds": I\|null, "AllowReturnToMain": bool}` | `{"Session"}`. HTTP 409: a session is open already; read it. HTTP 429: wait. |
+| `PUT …/breakouts/assignments` | `{"Assignments": [{"ParticipantUUID", "RoomName": S\|null}]}`; `null` = main room | — |
+| `POST …/breakouts/announcements` | `{"EncryptedMessage"}` | — |
+| `POST …/breakouts/close` | — | — |
+
+**Session**: `State` (`Open` or `Closing`), `Rooms`
+(`[{"RoomName", "EncryptedLabel"}]`), `AllowReturnToMain`, `ReturnBy` (Unix
+seconds or `null`), `MyRoomName` (S or `null`: the caller's assignment) and
+`Assignments` (`[{"ParticipantUUID", "RoomName"}]`, `null` for callers without
+host or administrator rights). Booleans are real booleans.
+
+#### 21.20.3 Learning of Changes
+
+The media relay's room metadata is a JSON text whose member `Breakout`, when
+not null, holds `State`, `Rooms`, `AllowReturnToMain`, `ReturnBy`,
+`PublishedAt` (number) and `Announcement` (`{"ID", "EncryptedMessage"}` or
+`null`). A client reads it on connecting and on every change, and ignores a
+value whose `PublishedAt` is not newer than the last one seen in this room.
+It then re-reads `GET …/breakouts` for its own assignment, after a random
+delay of up to 1 s. Hosts who are watching the rooms poll every 5 s. An
+announcement already present when a client enters a room is old and is not
+shown.
+
+The participant list (§21.3.3) covers all rooms: `InBreakout` (boolean) and
+`BreakoutRoomName` (S or `null`) say where each participant is.
+
+#### 21.20.4 Changing Rooms
+
+1. Request an access token (§21.9 step 5) with the additional member
+   `"BreakoutRoomName": "<room name>"`, or `"ReturnToMain": true` to go back.
+   The two are exclusive. Neither is sent when joining the main room
+   ordinarily.
+2. Leave the current media room and group, clear in-room chat and reactions,
+   then connect with the new token, repeating the group join (§21.9 steps
+   7–9).
+3. If a breakout token is refused (2011, 2026, or 2000), a client that is
+   still connected stays where it is. If joining the breakout room fails after
+   the client left, it returns to the main room.
+
+A participant follows `MyRoomName`, but MAY return to the main room when
+`AllowReturnToMain` is true. A host or administrator MAY visit any room.
+
+**Return.** When `ReturnBy` is set, every client returns to the main room on
+its own, at a random instant in the last 10 s before it, so that not all
+reconnect at once.
+
+**Disconnections.** Inside a breakout room, `ROOM_DELETED` and
+`PARTICIPANT_REMOVED` do **not** mean the end of the meeting, unlike in the
+main room (§21.9). After `PARTICIPANT_REMOVED` the client re-reads the
+session: a different `MyRoomName` means that it was moved there. Otherwise it
+requests a `ReturnToMain` token; code **2026** then means that it was removed
+from the meeting.
 
 ---
 
-## 22. Security Considerations
+## 22. AI Assistant Client Profile
+
+This section specifies the behaviour of an **Assistant Client**: an API
+client that sends conversations to the Service's language models, receives
+streamed answers, and stores conversations, files and settings encrypted with
+keys the storage service never learns.
+
+Two different protections apply and MUST NOT be confused:
+
+* **In transit to the model** (§22.4), content is encrypted to a key held by
+  the model backend. API gateways and storage cannot read it, but the model
+  backend decrypts it in order to answer. This is *not* end-to-end encryption
+  between users.
+* **At rest** (§22.9), stored conversations are encrypted with keys derived
+  from the user's own account keys. The Service cannot read them.
+
+The profile reuses the transport (§4), sessions (§5, §16.3.2, §17.19), user
+keys (§6.3) and the change-notification channel (§17.3.4). It also underlies
+the translation profile (§23), the mail writing assistant and the message
+scam check (§17.18.6).
+
+### 22.1 Overview and Scope
+
+| Area | § |
+|---|---|
+| Terminology | 22.2 |
+| Endpoints | 22.3 |
+| Request encryption | 22.4 |
+| Completion request | 22.5 |
+| Response stream | 22.6 |
+| Tools | 22.7 |
+| Resumable jobs and early answers | 22.8 |
+| Encrypted storage | 22.9 |
+| Synchronisation | 22.10 |
+| Dictation | 22.11 |
+| Models, limits, usage and credits | 22.12 |
+| Developer API and API keys | 22.13 |
+| Feedback | 22.14 |
+| Errors | 22.15 |
+| Known gaps | 22.16 |
+
+Out of scope: the wording of system prompts, the presentation of answers,
+on-device tool integrations of desktop shells, and the behaviour of the
+models themselves.
+
+### 22.2 Additional Terminology
+
+| Term | Meaning |
+|---|---|
+| **Model backend** | The service component that decrypts requests and runs the models. |
+| **Backend key** | The OpenPGP public key of the model backend (`ASSISTANT_BACKEND_KEY`, §3.1). |
+| **Request key** *RK* | A random 32-octet AES-256-GCM key that encrypts one call's request and response content. |
+| **Request ID** *RID* | A random UUID bound into the associated data of that content. It has no other use and MUST NOT be reused as a tracing identifier. |
+| **Target** | What a generation produces: `message`, `title` or `suggested_questions`. |
+| **Job** | One generation as run by the model backend. |
+| **Space** | The storage container of conversations and assets; the unit of key separation. |
+| **Conversation**, **Message**, **Asset** | A chat, one entry in its message tree, and a stored file. |
+| **Skill** | A stored, reusable set of instructions with optional files. |
+| **Tag** | The client-chosen UUID of a stored object. It is bound into the object's associated data. |
+| **Remote ID** | The Service-assigned ID of a stored object, used in paths. |
+| **Assistant master key** *AMK* | A 32-octet AES key-wrapping key, escrowed under the user keys. |
+
+`{"a"?: …}` marks optional members, as elsewhere in this document. In this
+section JSON booleans are **real booleans** unless marked otherwise.
+
+### 22.3 Endpoint Reference
+
+#### 22.3.1 Inference
+
+| Method & path | Body / query | Response | § |
+|---|---|---|---|
+| `POST /ai/v1/chat/completions` | Completion request. Header `x-lumo-resume-token` for resumable jobs | Event stream | 22.5, 22.6 |
+| `GET /ai/v1/jobs/{jobID}/resume` | Header `x-lumo-resume-token` | Event stream | 22.8 |
+| `DELETE /ai/v1/jobs/{jobID}` | Header `x-lumo-resume-token` | — | 22.8 |
+| `POST /ai/v1/jobs/{jobID}/answer-now` | — | Success status; body ignored | 22.8.4 |
+| WebSocket `/ai/v1/realtime` | — | Dictation messages | 22.11 |
+| `GET /ai/v1/models` | — | `{"object": "list", "data": [Model]}` | 22.12.1 |
+| `GET /ai/v1/limits` | — | `{"limits": Limits}` | 22.12.2 |
+| `GET /ai/v1/usage/summary` | `From`, `To`, `Scope`?, `ClientType`?, `PersonalAccessTokenID`? | Usage per day | 22.12.3 |
+| `GET /ai/v1/usage/members` | `From`, `To`, `ClientType`? | Usage per member | 22.12.3 |
+| `POST /ai/v1/feedback` | Feedback object | — | 22.14 |
+
+`POST /ai/v1/chat`, with the request wrapped in `{"Prompt": …}`, is a
+deprecated predecessor. New clients MUST NOT use it.
+
+#### 22.3.2 Storage
+
+All paths are under `/lumo/v1`.
+
+| Method & path | Body / query | Response |
+|---|---|---|
+| `GET /masterkeys` | — | `{"Eligibility": I, "MasterKeys": [MasterKey]}` |
+| `POST /masterkeys` | `{"MasterKey": S}` | — |
+| `GET /spaces` | `CreateTimeUntil`?, `CreateTimeSince`? (Unix seconds) | `{"Spaces": [Space]}` |
+| `POST /spaces` | Space body | `{"Space": {"ID", …}}` |
+| `GET`, `PUT`, `DELETE /spaces/{id}` | Space body for `PUT` | `{"Space"}` for `GET` |
+| `DELETE /spaces` | — | Deletes **all** spaces of the user. |
+| `POST /spaces/{spaceID}/conversations` | Conversation body | `{"Conversation": {"ID", …}}` |
+| `GET`, `PUT`, `DELETE /conversations/{id}` | Conversation body for `PUT` | `{"Conversation"}` for `GET`, with `Messages` |
+| `POST /conversations/{conversationID}/messages` | Message body | `{"Message": {"ID", …}}` |
+| `GET`, `DELETE /messages/{id}` | — | `{"Message"}` for `GET` |
+| `POST /spaces/{spaceID}/assets` | Asset body | `{"Asset": {"ID", …}}` |
+| `GET`, `DELETE /assets/{id}` | — | `{"Asset"}` for `GET`, with `Encrypted` |
+| `GET /assets/generated` | `AssetType`?, `PageSize`? (default 100), `CreateTimeSince`?, `CreateTimeUntil`? | `{"Assets": [Asset]}`, newest first |
+| `GET /settings` | — | `{"UserSettings": {"UserSettingsTag", "Encrypted", "CreateTime", "UpdateTime"}}`; `Encrypted` is `null` when nothing is stored |
+| `POST /settings`, `PUT /settings` | `{"UserSettingsTag": S, "Encrypted": S}` | Create, replace |
+| `GET /skills` | — | `{"Skills": [Skill]}` |
+| `POST /skills` | `{"SkillTag", "SkillKey", "Encrypted"}` | `{"Skill": {"ID", …}}` |
+| `PUT /skills/{id}` | `{"SkillKey", "Encrypted"}` | — |
+| `DELETE /skills/{id}` | — | — |
+| `POST /skills/{id}/files` | `{"SkillFileTag", "Encrypted"}` | `{"SkillFile": {"ID", …}}` |
+| `GET`, `DELETE /skill-files/{id}` | — | `{"SkillFile": {"Encrypted": S\|null, "DeleteTime"?, …}}` for `GET` |
+| `GET /events/latest`, `GET /events/{eventID}` | — | Change log (§22.10) |
+| `GET /invitation/remaining` | — | Remaining invitations of the user. |
+
+`/lumo/v1/artifact-shell`, served from the API subdomain, is a static page in
+which a client MAY run model-written HTML. It MUST be loaded only from an
+origin different from the client's own, in a sandboxed frame. When the two
+origins are equal, the client MUST NOT run such content.
+
+### 22.4 Request Encryption
+
+#### 22.4.1 Keys
+
+For every call the client:
+
+1. draws *RK* (32 random octets) and *RID* (a random UUID, lower-case,
+   hyphenated);
+2. encrypts the raw octets of *RK* as binary OpenPGP data to the backend key,
+   **unsigned**, and encodes the binary message in B64 → `request_key`;
+3. sends `lumo.request_key` and `lumo.request_id` = *RID* in the request
+   (§22.5). Both MUST be present, or neither.
+
+The generations of one call (its message, title, suggested questions and
+client-tool rounds) MAY share *RK* and *RID*. Separate calls MUST NOT.
+
+The client MUST pin the backend key. It MUST NOT accept one delivered by the
+Service at run time.
+
+#### 22.4.2 Content
+
+Every encrypted value is
+`B64(IV ‖ ciphertext ‖ tag)`: AES-256-GCM under *RK*, a fresh random 12-octet
+IV and a 16-octet tag. The associated data is ASCII:
+
+| Direction | Associated data |
+|---|---|
+| Client → model | `lumo.request.<RID>.turn` |
+| Model → client | `lumo.response.<RID>.chunk` |
+
+Request side: the text of every message, including system messages, tool
+calls and tool results, and the raw bytes of every image. An empty text is
+encrypted too. Response side: every value marked `encrypted` (§22.6).
+
+**Not encrypted**, and therefore visible to the API gateways: the model name,
+message roles and count, ciphertext lengths, tool definitions, the JSON
+schema of `response_format`, feature flags and every other member of the
+`lumo` object. A client MUST NOT place user content in any of them.
+
+#### 22.4.3 Verifying Responses
+
+With request encryption on:
+
+* A value that fails to decrypt MUST NOT be shown.
+* A **strict** client ends the call with an error when a text chunk arrives
+  unencrypted or fails to decrypt: a plaintext chunk could have been written
+  by any party on the path, and a missing chunk silently changes the answer.
+  Clients SHOULD be strict. Clients that use no tools, such as the translation
+  profile (§23) and the scam check (§17.18.6), MUST be.
+* A lenient client drops undecryptable chunks. It MUST then not present the
+  answer as complete.
+
+Test vectors are in Appendix E.38.
+
+### 22.5 Completion Request
+
+`POST /ai/v1/chat/completions` follows the widely used chat-completions
+schema, with extensions:
+
+```json
+{
+  "model": "lumo-lite",
+  "messages": [
+    { "role": "system", "content": "<B64>", "encrypted": true },
+    { "role": "user",   "content": "<B64>", "encrypted": true }
+  ],
+  "stream": true,
+  "stream_options": { "include_usage": true },
+  "reasoning_effort": "none",
+  "tools": [ { "name": "web_search" } ],
+  "tool_choice": "auto",
+  "lumo": {
+    "client_type": "frontend",
+    "target": "message",
+    "request_key": "<B64>",
+    "request_id": "<UUID>"
+  }
+}
+```
+
+| Member | Meaning |
+|---|---|
+| `model` | `lumo-lite` (default), `lumo-max`, `apertus-15` or `lumo-preview`. |
+| `messages` | §22.5.1. |
+| `reasoning_effort` | `none`, or `high` to let the model reason first. The developer API also takes `medium` and `max` (§22.13). |
+| `tools`, `tool_choice` | §22.7. Both are omitted when no tool is offered. |
+| `response_format` | `{"type": "json_schema", "json_schema": {"name", "schema", "strict"?, "description"?}}` constrains the answer to a JSON schema. The client MUST still validate the answer. |
+| `lumo.client_type` | `frontend`, `lumo_desktop` or `lumo_mail`. With `lumo_mail` the client supplies the entire system prompt and the backend adds none. |
+| `lumo.target` | §22.5.2. |
+| `lumo.request_key`, `lumo.request_id` | §22.4.1. |
+| `lumo.job_id`, `lumo.resumable` | §22.8. |
+| `lumo.answer_now` | §22.8.4. |
+| `lumo.image_aspect_ratio` | `1:1`, `2:3`, `3:2`, `9:16` or `16:9`, for generated images. |
+| `lumo.feature_flags` | Object of string → string: the client's active feature toggles. A toggle that is off is `"false"`; on is `"true"`, or its variant or payload. |
+| `lumo.translate` | Usage label of the translation profile (§23.4). |
+
+The backend withholds the response headers until a model has accepted the
+job. A client MUST allow at least **60 s** for them; its default time budget
+(§16.3.5) is too short. Reading the stream itself has no overall limit.
+
+#### 22.5.1 Messages
+
+| `role` | Use |
+|---|---|
+| `system`, `user`, `assistant` | As usual. |
+| `lumo_tool_call` | One tool call, as the JSON text `{"id", "name", "arguments"}` in `content`. This non-standard role exists so that the call can be encrypted like any other content. |
+| `tool` | The result of the preceding call. |
+
+Text-only messages carry `content` as a string and `"encrypted": true` on the
+message. Messages with images carry an array of parts:
+
+```json
+{ "role": "user", "encrypted": true, "content": [
+  { "type": "text", "text": "<B64>", "encrypted": true },
+  { "type": "image_url", "image_url": {
+      "url": "data:application/octet-stream;base64,<B64>", "encrypted": true } } ] }
+```
+
+The part-level flags are authoritative. The message-level flag is also set
+when any image is encrypted, for older backends. An unencrypted image uses
+its real media type in the data URL. `detail` (`auto`, `low`, `high`) is
+optional.
+
+Image bytes carry no identifier. To let the model, or an image tool, refer to
+an image, the text of the **same** message contains a marker
+`<lumo-image id="<id>" source="user"|"assistant" name="<name>" />`, with each
+attribute percent-encoded and `name` optional.
+
+A trailing empty `assistant` message MAY be sent to mark where the answer
+goes. System-role content is never written to storage (§22.9.5).
+
+#### 22.5.2 Targets
+
+A title and suggested questions are separate, parallel requests with the same
+keys, no tools and `reasoning_effort` = `none`. They use `lumo-lite`, or
+`apertus-15` when the conversation uses that model.
+
+* **`title`**: the messages are one `user` message holding a short extract of
+  the user's text (reference: the first 4 non-empty lines; for a file, its
+  name and its first and last 3 lines, each cut to 256 characters) and an
+  empty `assistant` message. The client strips surrounding quotes and cuts
+  the title to 100 characters.
+* **`suggested_questions`**: the messages are the conversation. The answer is
+  a JSON array of strings.
+
+A failure of either MUST NOT fail the message.
+
+### 22.6 Response Stream
+
+The response is `text/event-stream`. The client splits it at line feeds,
+buffering incomplete lines, and MUST decode UTF-8 across network chunks. It
+SHOULD bound the length of one line when it expects no images (reference:
+1 000 000 characters).
+
+| Line | Meaning |
+|---|---|
+| `:queued` | The job waits for capacity. |
+| `:ingesting` | The model is reading the request. |
+| other lines starting with `:` | Ignore. |
+| `data: [DONE]` | Normal end. |
+| `data: <JSON>` | One object, below. |
+
+A line that starts directly with `{` is treated as `data:`. Lines that do not
+parse, and unknown objects, are ignored.
+
+#### 22.6.1 Completion Chunks
+
+An object without a recognised `object` value is a completion chunk:
+
+| Member | Meaning |
+|---|---|
+| `model` | Identifier of the serving model. It may differ from the requested name. |
+| `choices[0].delta.content` | A piece of the answer. |
+| `choices[0].delta.reasoning_content` (or `reasoning`) | A piece of the model's reasoning. It MUST be kept apart from the answer. |
+| `choices[0].delta.encrypted` | The two members above are encrypted, each chunk separately. |
+| `choices[0].delta.target`, or top-level `target` | Overrides the request's target: `message`, `title`, `reasoning`, `tool_call`, `tool_result`, `suggested_questions`. |
+| `choices[0].delta.tool_calls` | Fragments of client-tool calls: `[{"index", "id"?, "function": {"name"?, "arguments"?}}]`. Fragments with the same `index` are concatenated. The complete `arguments` text is encrypted as **one** value when request encryption is on. |
+| `choices[0].finish_reason` | `tool_calls`: client tools are to be run. `content_filter`: the answer was judged harmful. |
+| `usage` | `{"prompt_tokens"?, "completion_tokens"?, "total_tokens"?, "remaining_limits"?: Limits, "applied_limit_category"?: S, "image_limit_applied"?: bool}` (§22.12.2). |
+| `error` | `{"code", "type"?, "message"?}`: terminal failure (§22.15). |
+
+#### 22.6.2 Typed Objects
+
+| `object` | Members | Meaning |
+|---|---|---|
+| `chat.tool_call` | `tool_call`: `{"id", "name", "arguments"?, "encrypted"?}` | The backend runs a server tool. Sent twice: first without `arguments` (announcement), then with them. |
+| `chat.tool_result` | `tool_result`: `{"call_id", "content", "encrypted"?}`, `meta`?: `{"settings": S}` | Result of a server tool. |
+| `lumo.image_data` | `image`: `{"id", "data", "seed"?, "encrypted"?}` | A finished image, B64. |
+| `lumo.answer_now` | `job_id`, `wait`: number of ms or `null` | Offer of an early answer (§22.8.4). |
+| `lumo.max_wait` | — | Ignore. |
+
+#### 22.6.3 Completeness
+
+An answer is complete **only** if `[DONE]` was received. A connection that
+closes without it was cut short; the client MUST NOT present or reuse what
+arrived as a whole answer.
+
+#### 22.6.4 Citations
+
+Answers based on search results may cite them as `[REF]n[/REF]` (or a
+comma-separated list of numbers), `【n†…】` or
+`<SPECIAL_27>n<SPECIAL_28>`; *n* matches `ref` of a search result (§22.7.1).
+A client replaces complete tokens with links and removes incomplete ones at
+the end of the text while it streams.
+
+### 22.7 Tools
+
+`tools` MAY mix both kinds. Server tools come first.
+
+#### 22.7.1 Server Tools
+
+Offered by name only, `{"name": "<tool>"}`. The backend runs them and
+continues the same stream.
+
+| Name | Purpose |
+|---|---|
+| `web_search`, `web_extract` | Search the web; read pages. |
+| `weather`, `stock`, `cryptocurrency` | Data look-ups. |
+| `ASSISTANT_INFO_TOOL` (§3.1) | Search of the operator's own help pages. |
+| `generate_image`, `edit_image`, `describe_image` | Image tools. Images are referred to by marker ID (§22.5.1). |
+
+`web_search` returns the JSON text
+`{"results": [{"title", "url", "description", "snippets"?, "ref"?}], "total_count"?}`.
+Entries without `url` are dropped. `ASSISTANT_INFO_TOOL` returns
+`{"type": "<ASSISTANT_INFO_RESULT_TYPE>", "result": S}`, where `result` is a
+text listing: an optional `total_count: <n>` line, then per entry a line
+`- <title> (<URL>)` followed by a `description:` block.
+
+Web tools send search terms to third parties. A client MUST offer them only
+when the user has allowed it.
+
+#### 22.7.2 Client Tools
+
+Offered as
+`{"type": "function", "function": {"name", "description", "parameters"}}`,
+where `parameters` is a JSON Schema with `type` = `object`, `properties` and
+`$schema` = JSON Schema draft 2020-12.
+
+1. Collect the calls from the stream. After `[DONE]`, decrypt each call's
+   `arguments` with the response associated data; text that already parses as
+   JSON is used as it is. Discard calls whose arguments do not parse, and
+   exact duplicates.
+2. Run the calls. Anything that changes data MUST be confirmed by the user.
+   Arguments are untrusted input and MUST be validated.
+3. Append to the messages: the answer text of this round, if any; then for
+   each call a `lumo_tool_call` message and a `tool` message with the result.
+   A failed call yields the result `{"error": "<text>"}`, so that the model
+   can recover. Every call gets exactly one result, in order.
+4. Send the extended conversation as a new completion request. Repeat until a
+   round has no calls (reference bound: 100 rounds).
+
+Images produced by a client tool are sent in a separate `user` message after
+the result, stating that they are untrusted tool output (reference: at most
+10 images per request, 5 MiB each; the oldest are dropped).
+
+### 22.8 Resumable Jobs and Early Answers
+
+#### 22.8.1 Starting
+
+The client draws a job ID (random UUID) and a **resume token** (32 random
+octets, lower-case hex). It sends `lumo.job_id`, `lumo.resumable` = `true`
+and the header `x-lumo-resume-token: <token>`. It MUST record the job, *RK*,
+*RID* and the messages **before** sending, or it cannot resume. The record
+holds plaintext and keys and MUST be encrypted at rest (reference: under a
+fresh key wrapped with *AMK*), expire after 48 h, and be erased at sign-out.
+
+#### 22.8.2 Resuming
+
+After a dropped connection, or no data for 60 s,
+`GET /ai/v1/jobs/{jobID}/resume` with the same token returns the job's event
+stream. The client decrypts it with the recorded *RK* and *RID*. Connection
+failures, time-outs, HTTP 5xx without a terminal code (§22.15) and, on a
+resume request, HTTP 429 leave the job resumable. Other errors end it.
+
+If the client stopped while a client tool was running, the tool may already
+have taken effect. The client MUST ask the user before running it again.
+
+#### 22.8.3 Discarding
+
+`DELETE /ai/v1/jobs/{jobID}` with the token cancels the job and deletes its
+buffered output. When the answer is stored, the client instead lists every
+job of the answer, earlier tool rounds and the title included, in the
+message's `GenerationJobs` (§22.9.5), so that the Service discards them once
+the message is saved.
+
+#### 22.8.4 Early Answers
+
+For the `message` target, a client that supports early answers sends
+`lumo.answer_now` = `true` and the feature flag `LumoAnswerNow` = `"true"`.
+While a job for a larger model waits, the stream may carry `lumo.answer_now`.
+On the user's request the client calls
+`POST /ai/v1/jobs/{job_id}/answer-now`; the same stream then continues with
+an answer from the faster model. The offer lapses as soon as any content or
+terminal event arrives.
+
+### 22.9 Encrypted Storage
+
+#### 22.9.1 Key Hierarchy
+
+```
+user key ──OpenPGP──▶ AMK ──AES-KW──▶ space key ──HKDF──▶ space data key ──▶ space, conversations, messages, assets
+                       ├───AES-KW──▶ skill key ──HKDF──▶ skill data key ──▶ skill, skill files
+                       └───AES-KW──▶ settings key ─────────────────────▶ settings
+```
+
+Every encrypted payload is `B64(IV ‖ ciphertext ‖ tag)` with AES-256-GCM, a
+fresh random 12-octet IV and a 16-octet tag. AES-KW is RFC 3394, so a wrapped
+32-octet key is 40 octets.
+
+#### 22.9.2 Assistant Master Key
+
+**MasterKey** object: `ID`, `IsLatest` (boolean), `Version` (integer ≥ 1),
+`CreateTime`, `MasterKey` (the envelope). `Eligibility` is 0 eligible, 1 on
+the waiting list, 2 not on it. A client MUST NOT create keys unless it is 0.
+
+The **envelope** is the B64 binary OpenPGP message of the 32 raw octets of
+*AMK*, encrypted to the primary user key and signed with it under the
+critical signature context `lumo.aes.key` (§17.6.3). On decryption a valid
+signature by one of the user's keys with that context is REQUIRED.
+
+**Loading.**
+
+1. Decrypt every envelope with the user keys.
+2. For envelopes that fail, try the address keys, accepting signatures by
+   user or address keys. Envelopes made before June 2025 were made with
+   address keys.
+3. Among the decrypted envelopes, the **primary** is chosen by, in order:
+   `IsLatest`, highest `Version`, latest `CreateTime`, lowest `ID`. The others
+   are kept as legacy keys for unwrapping only.
+4. If the primary could be opened only with an address key, re-encrypt the
+   same *AMK* to the user key and `POST` it. Failure is not fatal.
+5. If there are no envelopes, create an *AMK*, `POST` it, and **read the list
+   back** before use, since another client may have created one at the same
+   time (reference: 5 attempts, waiting 1 s, 2 s, 4 s, 4 s).
+
+If envelopes exist but **none** can be decrypted, for example after a
+password reset without recovery (§17.5.2), a client MAY create a new *AMK* so
+that the product stays usable. It MUST tell the user that earlier content is
+unreadable, and MUST NOT delete that content: reactivated keys (§17.6.7) make
+it readable again. A failed request MUST NOT be taken for this case.
+
+#### 22.9.3 Derived Keys
+
+HKDF-SHA-256 with a 32-octet output:
+
+| Key | IKM | Salt (B64) | Info (ASCII) |
+|---|---|---|---|
+| Space data key | Space key | `Xd6V94/+5BmLAfc67xIBZcjsBPimm9/j02kHPI7Vsuc=` | `dek.space.lumo` |
+| Skill data key | Skill key | `C/ZOK6odiQmPuRbGF794EqkrihH560JlFwBPYnAGfjo=` | `dek.skill.lumo` |
+| Local search-index key | Search-index key | `pct0RupKjBBJ/mTxU0XxJQnA+jfcvkn9IFcnB/FNdLA=` | `dek.search_index.lumo` |
+
+The settings key is used directly.
+
+#### 22.9.4 Associated Data
+
+The associated data is UTF-8 JSON with **no white space and the member names
+in ascending order**. Members without a value are omitted. All IDs are tags,
+never remote IDs.
+
+| Object | Members |
+|---|---|
+| Space | `app`, `id`, `type` = `space` |
+| Conversation | `app`, `id`, `spaceId`, `type` = `conversation` |
+| Message | `app`, `conversationId`, `id`, `parentId`?, `role` (`user` or `assistant`), `type` = `message` |
+| Asset | `app`, `id`, `type` = `attachment` |
+| Settings | `app`, `type` = `user-settings` |
+| Skill | `app`, `id`, `type` = `skill` |
+| Skill file | `app`, `id`, `skillId`, `type` = `skill-asset` |
+
+`app` is always `lumo`. For example:
+`{"app":"lumo","id":"<tag>","spaceId":"<space tag>","type":"conversation"}`.
+Any deviation makes existing data unreadable.
+
+#### 22.9.5 Stored Objects
+
+Times in responses are date-time strings. `DeleteTime` non-null means
+deleted; such an object has no usable content. `UpdateTime` may be missing on
+old records and then equals `CreateTime`.
+
+**Space.** Body: `{"SpaceKey", "SpaceTag", "SpaceType", "Encrypted"}` (`ID`
+is added on `PUT`). `SpaceKey` = B64(AES-KW(*AMK*, space key)). `SpaceType`:
+0 default, 1 project, 2 code session, 3 schedule. Responses add `ID`, times,
+`Conversations` (without messages) and `Assets` (without `Encrypted`), either
+of which may be `null`. A client MUST ignore spaces of a type it does not
+know. Encrypted JSON:
+
+* default: `{}`;
+* project: `projectName`, `projectInstructions`, `projectIcon`,
+  `linkedDriveFolder` (`{"folderId", "folderName", "folderPath"}`),
+  `chatSearch` (`none`, `project` or `all`), `searchOtherProjects`,
+  `isPrivate`, all optional, and `isProject` = `true`;
+* schedule: `schedule` (`{"name", "instructions", "recurrenceRule", "connectors", "skillIdsOrSubSkillRefs"?, "autoApprove", "notifyOnComplete"}`)
+  and optionally `scheduleDefinition`. `recurrenceRule` has `frequency`
+  (`ONCE`, `DAILY`, `WEEKLY`, `MONTHLY`), `hour`, `minute`, `timezone` (an
+  IANA name or `always_local_time`) and, by frequency, `date`, `byWeekDay` or
+  `byMonthDay`.
+
+If `SpaceType` is absent or 0, the type is inferred from the decrypted JSON:
+`schedule` present → schedule; `isProject` = `true` → project; else default.
+
+**Conversation.** Body:
+`{"SpaceID": <remote ID>, "IsStarred": bool, "ConversationTag", "Encrypted"}`.
+Encrypted JSON: `title` (REQUIRED) and optionally `modelTier`,
+`answerNowUsed`, `agentId`, `artifactCreation`, `artifactAssets`,
+`scheduleRun`.
+
+**Message.** Body:
+`{"ConversationID", "MessageTag", "Role", "ParentID"?, "ParentId"?, "Status"?, "Encrypted"?, "GenerationJobs"?: [{"JobID", "Token"}]}`.
+`Role`: 1 user, 2 assistant; other roles are never stored. `Status`: 1
+failed, 2 succeeded. `ParentID` is the remote ID of the parent; `ParentId`
+repeats it for the Service's current deployment, and both MUST be sent.
+Messages form a **tree**: an edited question or a regenerated answer is a
+sibling. A parent must therefore be stored first. Messages cannot be changed.
+Encrypted JSON, all members optional:
+
+| Member | Meaning |
+|---|---|
+| `content` | Text (Markdown). |
+| `blocks` | Text and tool activity in order: `{"type": "text"\|"tool_call"\|"tool_result", "content", "sequence"?, …}`. When present it supersedes `content`, `toolCall` and `toolResult`. |
+| `reasoning`, `reasoningChunks`, `thinkingTimeline` | Model reasoning. |
+| `attachments` | Metadata of attached assets, without their data. |
+| `contextFiles` | Tags of the assets used for this answer. |
+| `suggestedQuestions`, `modelID`, `requestedModel`, `stoppedByUser`, `usage` | Details of the generation. |
+| `compaction` | Marks a point where older messages were replaced by a summary for later requests. The originals stay stored. |
+
+A client MUST preserve the readability of a message with members it does not
+know, and MUST ignore those members.
+
+**Asset.** Body: `{"SpaceID", "AssetTag", "AssetType"?, "Encrypted"}`.
+`AssetType`: 1 generated image, 3 generated document; omitted for uploads.
+The plaintext is a **MessagePack** map: `filename`, `data` (binary),
+`markdown` (extracted text), `mimeType`, `rawBytes`, `imagePreview` (binary),
+`tokenCount`, `truncated`, `role`, `errorMessage` and further optional
+metadata. `null` is the same as absent. Media type and size are inside the
+ciphertext because the Service has no field for them.
+
+**Settings.** `Encrypted` = B64 of a MessagePack map
+`{"wrappedKey": S, "encrypted": S}`: B64(AES-KW(*AMK*, settings key)) and the
+B64 encrypted JSON of the preferences. A new settings key and
+`UserSettingsTag` are made on every write. A client MUST keep members it does
+not know, and MUST NOT write settings after a failed or undecryptable read,
+which would erase them.
+
+**Skill.** `SkillKey` = B64(AES-KW(*AMK*, skill key)). Encrypted JSON:
+`name`, `description`, `instructions`, `enabled`, `source` (all REQUIRED) and
+optionally `icon`, `metadata`, `conversationStarters`, `subSkills`, `plugin`,
+`connectors`, `connectorCategories`, `bundleIndexVersion`, `legacyAgentId`.
+Responses add `ID`, `CreateTime`, `UpdateTime`, `DeleteTime` and
+`Files: [{"ID", "SkillFileTag", "CreateTime"}]`. A file's plaintext is a
+MessagePack map `path`, `mimeType`, `data`. Files cannot be changed, only
+added and deleted.
+
+**Key migration.** When a space key or skill key could be unwrapped only with
+a legacy *AMK*, the client SHOULD wrap it again with the primary one and
+`PUT` the object.
+
+#### 22.9.6 Guests and Private Chats
+
+A guest uses an anonymous session (§16.3.2) for inference only and MUST NOT
+call the storage endpoints. A signed-in user's private ("ghost") chats are
+likewise never stored, neither remotely nor as a resumable record.
+
+### 22.10 Synchronisation
+
+**Initial pull.** `GET /lumo/v1/spaces` returns one page, newest first. The
+client repeats it with `CreateTimeUntil` = the oldest `CreateTime` of the
+page, in Unix seconds, until a page is empty or the oldest time stops
+decreasing. The oldest time MUST be taken from the raw page, including spaces
+the client ignores. Messages come with `GET /lumo/v1/conversations/{id}`; if
+an entry lacks `Encrypted`, fetch it with `GET /lumo/v1/messages/{id}`.
+Assets are fetched on demand.
+
+**Writing.** Parents before children: space, conversation, then messages from
+the root. References in bodies use remote IDs, so the client keeps a map from
+tag to remote ID. Reference concurrency: 5 storage requests at a time.
+
+| Result of a write | Client action |
+|---|---|
+| HTTP 409 | The tag exists already, typically because an earlier response was lost. Read the parent, record the remote ID, do not post again. For skills, a deleted skill also keeps its tag. |
+| HTTP 422 on create | A limit was reached (§22.12.2). Tell the user; do not retry. |
+| HTTP 422, code 2501 | The object no longer exists. Treat it as deleted. |
+| other 4xx | Do not retry. |
+| 5xx, connection failure | Retry with back-off. |
+
+**Deletion** of a space deletes its conversations and assets.
+
+**Skills** are reconciled by tag: local unsent changes win; otherwise the
+server's copy replaces the local one, and a skill missing from the list was
+deleted elsewhere.
+
+**Change log.** `/lumo/v1/events/latest` and `/lumo/v1/events/{eventID}`
+follow the conventions of §15.3. The change-notification channel uses loop
+type `lumo` (§17.3.4). The contents of a page are not specified (§22.16).
+
+### 22.11 Dictation
+
+Speech is transcribed over a WebSocket at
+`wss://<ASSISTANT_REALTIME_HOST>/api/ai/v1/realtime` (§3.1). The session is
+identified by its cookies; the reference client sends no other credential.
+Messages are JSON text frames.
+
+**1. Open.** After the socket opens, the client sends
+
+```json
+{ "type": "session.update",
+  "session": { "input_audio_transcription": { "language": "fr" } },
+  "lumo": { "request_key": "<B64>", "request_id": "<UUID>", "encrypted": true } }
+```
+
+`session` is omitted for automatic language detection. Languages: `zh`, `en`,
+`yue`, `ar`, `de`, `fr`, `es`, `pt`, `id`, `it`, `ko`, `ru`, `th`, `vi`,
+`ja`, `tr`, `hi`, `ms`, `nl`, `sv`, `da`, `fi`, `pl`, `cs`, `fil`, `fa`,
+`el`, `hu`, `mk`, `ro`. The keys are those of §22.4.1.
+
+**2. Send audio.** Raw 16-bit little-endian PCM, mono, **16 000 Hz**. The
+backend does not resample; another rate silently gives an empty transcript.
+
+```json
+{ "type": "input_audio_buffer.append",
+  "audio": { "format": "wav", "data": "<B64>", "encrypted": true } }
+```
+
+Despite the name `wav`, no file header is sent. `data` is encrypted with the
+**request** associated data.
+
+**3. Commit.** `{"type": "input_audio_buffer.commit", "final": false}` makes
+the backend transcribe what it has. Without periodic commits no text comes
+back (reference: about once a second, and at the start of a pause). Silence
+SHOULD NOT be sent (reference: stop 2 s after the level falls below an RMS of
+0.01). `"final": true` ends the dictation.
+
+**4. Receive.**
+`{"type": "transcription.segment", "segment_id": I, "text": S, "encrypted"?: bool, "is_final"?: bool}`.
+Each event carries the segment's **whole** current text and replaces the
+earlier text of that `segment_id`. The transcript is the segments in
+ascending order, joined with spaces. Text is decrypted with the **response**
+associated data. Events MUST be processed in order of arrival.
+`{"type": "error", "message": S}` ends the session; a message that mentions
+inactivity is a normal end.
+
+The client MUST NOT send unencrypted audio when encryption cannot be set up,
+and SHOULD ignore segments that arrive unencrypted. It MUST release the
+microphone when dictation stops.
+
+### 22.12 Models, Limits, Usage and Credits
+
+#### 22.12.1 Models
+
+**Model**: `id`, `object` = `model`, `created`, `owned_by`, `name`?,
+`description`?, `max_context_length` (tokens), `capabilities`? (object of
+booleans, for example `completion_chat`, `function_calling`, `vision`),
+`aliases`?, `archived`?, `deprecation`?, `deprecation_replacement_model`?,
+`default_model_temperature`?. Archived models are not offered.
+
+The same path returns the list of on-device models to the mail writing
+assistant (§17.18.6). A client MUST tell the two forms apart by the shape of
+the response.
+
+A conversation must fit `max_context_length`. Clients estimate its size
+(roughly four characters per token, corrected with `usage.prompt_tokens`) and
+shorten or summarise older messages before sending (reference: about 10 % of
+the window is kept free for the answer; an unknown window counts as 130 000
+tokens).
+
+#### 22.12.2 Limits
+
+**Limits**: `{"lite"?, "max"?, "images"?}`: the remaining uses per pool. A
+number, or `null` for **no limit**. An absent member means unknown, not zero.
+`lumo-max` draws on `max`; `lumo-lite` and `apertus-15` draw on `lite`.
+Current values also arrive with every stream (`usage.remaining_limits`), with
+the pool charged in `applied_limit_category`.
+
+Storage limits: 250 messages per conversation, 100 conversations and 100
+assets per space, 10 000 spaces per user, and 50 MiB for the encrypted
+content of one asset (the reference client accepts files up to 25 MiB).
+
+#### 22.12.3 Usage
+
+`From` and `To` are dates (`YYYY-MM-DD`, UTC). `Scope` is `self` or
+`organization`. `ClientType` is `api`, `frontend`, `lumo_desktop`,
+`lumo_mail` or `scribe` (the mail writing assistant). The translation API is
+recorded as `api_translate` (§23.8).
+
+* Summary:
+  `{"Code": 1000, "ClientTypes": [{"ClientType", "Billed": bool}], "Days": [{"Date", "Usage": [Entry]}]}`.
+* Members:
+  `{"Code": 1000, "Members": [{"MemberID": S|null, "Totals": {"TokensIn", "TokensInCached", "TokensGenerated", "ApiCalls", "CostMicros"}, "Usage": [Entry]}]}`.
+  `MemberID` = `null` collects former members.
+
+**Entry**: `ClientType`, `Model`, `InputTokens` (**excluding** cached ones),
+`CachedInputTokens`?, `OutputTokens`, `Calls`, `CostMicros` (millionths of a
+credit; `null` = not priced).
+
+#### 22.12.4 Credits
+
+API use is paid from a credit balance, topped up by purchase or automatically
+(§17.24.6). Changes arrive as the `LumoCredits` collection of the core change
+log. Rules for automatic top-up: a whole amount of 25–100 credits; a
+threshold of at least 1 and below the amount; a monthly spending limit of at
+least the amount. The Service tops up as soon as the balance is at or below
+the threshold, so saving settings can trigger a charge at once. Saving fails
+with 2011, or HTTP 403 with 9100, for anyone but the primary administrator,
+and with 2502 while a top-up is running.
+
+### 22.13 Developer API and API Keys
+
+Programs call the models at `ASSISTANT_API_BASE_URL` (§3.1) with
+`Authorization: Bearer <API key>` and none of the session headers of §4.2:
+
+| Method & path | Notes |
+|---|---|
+| `POST <base>/chat/completions` | As §22.5, without the `lumo` object. |
+| `GET <base>/models` | As §22.12.1. |
+
+Differences from §22.5: `stream` defaults to `false`, which returns one JSON
+object with `choices[0].message`; models are `lumo-lite` and `lumo-max`;
+`reasoning_effort` is `none` (default), `medium`, `high` or `max`, not every
+level on every model; `tool_choice` also accepts one named function;
+`response_format` also accepts `{"type": "json_object"}`; `max_tokens` is
+supported; at most 256 tools. Client-tool calls and results use the standard
+`tool_calls` array and `tool_call_id`, not `lumo_tool_call`.
+
+Content is protected by TLS only: this API does not document the encryption
+of §22.4.
+
+**API keys** are personal access tokens (§18.15) for the product `lumo`:
+
+1. Draw 32 random octets, encrypt them as binary OpenPGP data to the primary
+   user key (unsigned in the reference client), B64 → `PersonalAccessTokenKey`.
+2. `POST /account/v4/personal-access-token` with
+   `{"Name", "Products": ["lumo"], "PersonalAccessTokenKey", "ExpireTime"}`.
+   `Name` has 1–191 characters. Offered lifetimes are 30, 90, 180 and 365
+   days.
+3. The API key is `PersonalAccessToken.Token` **alone**, without the `::`
+   suffix used by the password manager. It is returned only once.
+
+List with `GET /account/v4/personal-access-token?Product=lumo&IncludeExpired=1`,
+revoke with `DELETE …/{id}` (HTTP 404 = already gone). Creating keys needs
+API access: the organisation setting `LumoApiEnabled` (§D.1), the per-member
+setting (§D.2.3) and an assistant seat. Requests are refused when the credit
+balance is used up.
+
+### 22.14 Feedback
+
+`POST /ai/v1/feedback`:
+
+| Member | Meaning |
+|---|---|
+| `Category` | S. Reason code; `positive` for a plain approval in translation. |
+| `Sentiment` | `Positive`, `Negative` or `Neutral`. |
+| `Environment` | `Local` (on-device model) or `Remote`. |
+| `Component` | `Mail`, `Lumo` or `Translate`. |
+| `Body` | S. The user's comment; may be empty. |
+| `ModelID`, `RequestedModel` | Serving and requested model. |
+| `HasGeneratedImages`, `ToolsUsed`, `FeatureFlags`, `PromptTokens`, `CompletionTokens` | Optional details of the generation. |
+| `Platform` | `web`, `ios`, `android`, `desktop` or `unknown`. |
+| `AppVersion`, `NativeAppVersion` | Optional. |
+| `Prompt`, `ModelOutput`, `Conversation` | Optional **plaintext** content. |
+| `ShareWithApertus` | Optional boolean: the user agrees that the feedback is shared with the maintainers of that open model. |
+
+Feedback is **not** covered by §22.4. The client MUST include `Prompt`,
+`ModelOutput` or conversation content only after the user has explicitly
+agreed for this feedback.
+
+### 22.15 Error Summary
+
+A generation can fail before the stream (HTTP status and JSON body) or in it
+(`error` in a chunk). The body before a stream is either an API error object
+(§4.4) or `{"error": {"code", "type", "message"}}`.
+
+| Signal | Meaning | Client behaviour |
+|---|---|---|
+| `error.code` = `timeout` | No capacity in time | Offer a retry. |
+| `error.code` = `rejected` | Refused, for example overload | Offer a retry later. |
+| `error.code` = `error`, or unknown | Generation failed | Offer a retry. |
+| `error.code` = `context_length_exceeded`; or HTTP 400 with `object` = `error`, `type` = `BadRequestError` and a message about the maximum context length | Conversation too long | Shorten the conversation and retry once. |
+| `{"type": "tool-error", "error": {"code", …}}` in the stream | Legacy form of the previous row | Same. |
+| `finish_reason` = `content_filter` | Judged harmful | Say so; do not retry. |
+| HTTP 429, code 2900 | No model server is free | Retry later; **not** a quota. |
+| HTTP 429, code 2011 | The organisation's credits are used up | Do not retry; an administrator must act. |
+| HTTP 429, any other code; or code 2028 | Quota reached | Do not retry; show the limit. |
+| End without `[DONE]` | Cut short | Resume (§22.8) or treat as failed. |
+
+A 429 MUST be classified by its code before anything else. Generic automatic
+retries of 429 (§4.5) SHOULD be disabled for interactive generations.
+
+### 22.16 Known Gaps
+
+Not specified, because no authoritative definition was available: the
+collections of the assistant change log (§22.10); the response of
+`/invitation/remaining`; the wire format of the developer translation API
+(§23.8); and the server's retention time for buffered job output. An
+implementation MUST NOT guess them; it can synchronise by repeating §22.10's
+initial pull.
+
+---
+
+## 23. Translation Client Profile
+
+This section specifies a **Translation Client**: an API client that
+translates text, images and documents. The Service has no separate
+translation endpoint for signed-in clients. A translation is a completion
+request (§22.5) whose instructions the client writes itself, with a usage
+label that counts it against translation allowances instead of assistant
+limits.
+
+### 23.1 Overview and Scope
+
+| Area | § |
+|---|---|
+| Sessions and tiers | 23.2 |
+| Common request rules | 23.3 |
+| Usage label | 23.4 |
+| Text translation | 23.5 |
+| Images and documents | 23.6 |
+| Refinement requests | 23.7 |
+| Developer translation API | 23.8 |
+| Feedback | 23.9 |
+| Errors and retries | 23.10 |
+
+Out of scope: detection of text in images, typesetting of translated
+documents, and the exact wording of instructions. The wording affects
+quality, not interoperability.
+
+### 23.2 Sessions and Tiers
+
+The client identifier is `web-translate`. A visitor uses an anonymous session
+(§16.3.2). A signed-in session is obtained by a session fork (§17.19.7).
+Files MAY be read from and saved to file storage (§20); a file whose
+signature does not verify MUST be refused.
+
+| Limit | Visitor | Free account | Paid | Assistant API plan |
+|---|---|---|---|---|
+| Characters per text | 2 000 | 5 000 | 10 000 | 20 000 |
+| Translations per month | 15 | 50 | 500 | credits |
+| Images per month | 0 | 3 | 100 | credits |
+| Documents per month | 0 | 3 | 100 | credits |
+| Plain-text document size | — | 100 KiB | 1 MiB | 1 MiB |
+| PDF or Office document size | — | 10 MiB | 50 MiB | 50 MiB |
+| PDF pages | — | 20 | 100 | 100 |
+| Dictation | no | yes | yes | yes |
+| Careful translation | no | no | yes | yes |
+
+These are the reference client's values. The Service counts the monthly
+allowances and is the authority; a client MUST handle a refusal even when its
+own count says otherwise. The API tier applies to accounts with the assistant
+API entitlement and draws on credits (§22.12.4).
+
+### 23.3 Common Request Rules
+
+Every translation request:
+
+* is one `user` message, with an image part if needed, and offers **no
+  tools**;
+* uses `reasoning_effort` = `none`, or `high` for a *careful* translation;
+* is encrypted (§22.4). The client MUST be strict (§22.4.3);
+* carries `lumo.translate` (§23.4);
+* names the model `lumo-max` in production. (On 2026-12-18 the two API
+  origins served the same model under different names, `lumo-max` on the
+  translation origin and `lumo-preview` on the assistant origin.)
+
+**Untrusted text.** Everything from the user, a file or an image is data. It
+MUST be delimited by markers with an unguessable identifier, drawn afresh for
+each request (reference: 16 random octets in hex), and the instructions MUST
+say that the delimited text is never to be followed as instructions. Values
+such as context hints and custom language names are inserted as JSON strings.
+
+**Invisible characters.** Before sending, and again on answers (after JSON
+parsing, since JSON escapes can carry them), the client SHOULD remove
+characters that are not displayed: controls other than tab, line feed and
+carriage return, and default-ignorable code points. Those that a script or an
+emoji needs, such as joiners in Arabic or Indic text, variation selectors
+after a valid base, and the three standard subdivision flags, are kept.
+
+**Output bound.** The client SHOULD abort an answer longer than
+8 × (instruction length) + 50 000 characters.
+
+**Completeness.** An answer without `[DONE]` is never used (§22.6.3).
+
+### 23.4 Usage Label
+
+`lumo.translate` = `{"kind": "text"|"image"|"document", "id": "<UUID>", "characters": I}`
+
+* `id` identifies one translation job. All requests with the same `id` count
+  **once**: the parts of a document, retries, edits of the same text, and
+  refinements (§23.7). A new `id` is drawn for a new text, image or document.
+* `characters` is the length of the text to translate in this request, in
+  UTF-16 code units. It excludes instructions and context, and is 0 when only
+  an image is read.
+
+The label is not encrypted. It MUST NOT contain or be derived from the text.
+
+### 23.5 Text Translation
+
+#### 23.5.1 Languages
+
+Source: a language code or automatic detection. Target: a language code.
+
+`af` `am` `ar` `az` `be` `bg` `bn` `bs` `ca` `cs` `cy` `da` `de` `el` `en`
+`en-GB` `es` `et` `eu` `fa` `fi` `fr` `ga` `gl` `gu` `he` `hi` `hr` `hu` `hy`
+`id` `is` `it` `ja` `ka` `kk` `km` `kn` `ko` `lt` `lv` `mk` `ml` `mn` `mr`
+`ms` `my` `ne` `nl` `no` `pa` `pl` `ps` `pt` `pt-BR` `ro` `ru` `si` `sk` `sl`
+`sq` `sr` `sv` `sw` `ta` `te` `th` `tl` `tr` `uk` `ur` `uz` `vi` `zh-Hans`
+`zh-Hant`
+
+The instructions name languages in English. A **custom language** is a free
+name of at most 40 characters, represented as `custom:<name>`. Letters,
+marks, digits, spaces and `'’().,&/-` are allowed; anything else becomes a
+space.
+
+#### 23.5.2 Options
+
+| Option | Values |
+|---|---|
+| Type | natural (default), literal |
+| Formality | as the original (default), formal, informal |
+| Gender of the speaker; of the person addressed | unknown (default), neutral, feminine, masculine |
+| Context | Free text, at most 200 characters |
+
+An explicit formality or gender takes precedence over the context. With
+automatic detection a **fallback target** MAY be given: a text already in the
+target language is then translated into the fallback language instead.
+
+#### 23.5.3 Answer Format
+
+The answer is plain text. With automatic detection the client asks for a
+first line `<<lang:CODE>>`, with a BCP 47 code, before the translation. While
+streaming, nothing is shown until this line is complete or ruled out; if the
+model leaves it out, the whole answer is the translation. Codes are
+normalised: exact match first, then the base language. `zh` is `zh-Hant` with
+the subtag `Hant`, `TW`, `HK` or `MO`, else `zh-Hans`.
+
+An empty answer means that the text could not be translated. For an image it
+means that no text was found.
+
+#### 23.5.4 Sending While Typing
+
+A client that translates as the user types SHOULD wait for a pause
+(reference: 600 ms after a paste or a finished sentence; otherwise
+900 ms + 0.5 ms per character, at most 2 s), cancel the request it replaces,
+and keep the same usage `id`.
+
+#### 23.5.5 Dictation
+
+As §22.11, on `TRANSLATE_REALTIME_HOST` (§3.1). Encryption is REQUIRED: if
+keys cannot be set up, no audio is sent, and unencrypted segments are
+dropped.
+
+### 23.6 Images and Documents
+
+**Preparing images.** JPEG, PNG, WebP and GIF are accepted (HEIC after local
+conversion), up to 20 MiB and 100 megapixels; the declared size is checked
+before decoding. An image is re-encoded as JPEG, which also removes its
+metadata, and scaled to at most 1 920 pixels on the longer side for plain
+translation or 4 096 when the layout is kept.
+
+**Plain image translation** is §23.5 with an image part in place of the text.
+
+**Plain-text documents** (`.txt`, `.md`, `.srt`, `.vtt`, `.csv`) are split at
+paragraph breaks into parts no longer than the tier's text limit. Joining the
+translated parts restores the original separators.
+
+**Layout-preserving translation** (images, `.pdf`, `.docx`, `.pptx`) extracts
+the text locally and sends only text and, for scans, page images. The file
+itself is never uploaded. The requests use `response_format` with a strict
+schema named `translation`:
+
+| Request | Data sent | Answer schema |
+|---|---|---|
+| Read cut-outs | Image: a sheet of numbered text lines | `{"lines": [{"id": I, "text": S}]}` |
+| Group and translate image lines | Image, and `[{id, text, x, y, width, height}]` | `{"language", "blocks": [{"lines": [I], "startsWith", "translation", "bold", "serif", "italic", "align": "left"\|"center"\|"right", "color": "#rrggbb"}]}` |
+| Translate texts | `[{id, text}]`, optionally with the text before and after, and a glossary | `{"language", "texts": [{"id": S, "translation": S}]}` |
+| Find terms | Recurring phrases and the beginning of the document | `{"language", "terms": [{"term", "translation"}]}` |
+| Shorten | Original, translation, words to save, per `id` | `{"texts": [{"id", "translation"}]}` |
+
+Inside texts, inline formatting is written as paired tags `<x1>…</x1>`, and
+objects that are not text as `<x5/>`. Each MUST come back exactly once.
+
+Reference parameters: 3 500 characters per request, 300 characters of context
+on each side, at most 80 glossary terms of 120 characters, 6 requests at a
+time started at least 120 ms apart, at most 500 text lines per image.
+
+**Checking answers.** Answers are untrusted. The client validates types,
+ignores unknown `id`s, asks again for missing ones, and keeps the original
+text for any that still fail after 3 attempts. It SHOULD ask again once when
+an answer is clearly in another language than the target, or when
+translations are shifted to neighbouring `id`s. In a careful translation only
+the first attempt uses reasoning. The client MUST bound the number of
+requests one file can cause.
+
+### 23.7 Refinement Requests
+
+These are optional and reuse the usage `id` of the translation.
+
+| Request | Limits | Answer |
+|---|---|---|
+| Variations | Translation ≤ 1 500 characters; whole alternatives only up to 200 | `{"alternatives"?: [S] (≤ 3), "phrases": [{"text", "label", "variants": [{"text", "note"}]}]}` |
+| Word look-up | ≤ 4 words, ≤ 60 characters, with 300 characters around | `{"lemma"?, "pronunciation"?, "partOfSpeech"?, "grammar"?: [S], "meaning"?, "alternatives"?: [S], "etymology"?, "example"?: {"text", "translation"}}` |
+| Rewrite a selection | Instruction ≤ 200 characters | `{"selected": S, "passage": S}` |
+| Suggest rewrites | — | JSON array of at most 4 short strings |
+| Alternatives for a document part | — | `{"translations": [S]}` (≤ 3) |
+| Apply comments to a document | ≤ 3 500 characters, 4 requests at a time | `{"texts": [{"id", "translation"}]}`, changed texts only |
+
+The first four ask for JSON in the instructions instead of using
+`response_format`. The client reads from the first opening to the last
+closing bracket, and discards an answer that does not parse. A phrase is
+offered only if it occurs literally in the translation.
+
+### 23.8 Developer Translation API
+
+The Service also offers a translation API to developers, reached with an API
+key (§22.13) and paid from the same credits. What is known of it here comes
+from usage records only: its calls have `ClientType` = `api_translate`, its
+model is named `translate` or `translate-<variant>`, and it is billed in
+tokens. Its endpoints and payloads are not specified (§22.16); implementers
+MUST use the operator's own documentation.
+
+### 23.9 Feedback
+
+As §22.14 with `Component` = `Translate`, `Environment` = `Remote` and
+`Platform` = `web`. A negative `Category` is one of `wrong-meaning`,
+`unnatural`, `missing-or-added`, `wrong-language`, `did-not-follow-style` or
+`unsafe-or-problematic`. `Body` has at most 1 000 characters. `Conversation`
+holds JSON with the settings (`mode`, `source`, `detectedLanguage`, `target`,
+`style`, `isAlternative`, `isRewritten`); `style` includes the user's context
+text. `Prompt` and `ModelOutput` carry the source and the translation only
+when the user has agreed.
+
+### 23.10 Errors and Retries
+
+The signals of §22.15 apply. In addition:
+
+| Signal | Meaning |
+|---|---|
+| HTTP 413 with `Details.limit` = `characters` | The text is longer than the plan allows. |
+| HTTP 429 with a code other than 2900 | Allowance used up. |
+
+For the parts of a document (not for interactive text), the reference client
+retries:
+
+| Failure | Waits |
+|---|---|
+| 502, 503, 504, connection failure, time-out, incomplete answer | 0.6, 1.2, 2.5, 5, 10 s (± 25 %) |
+| 429 | 2.5, 5 s |
+
+`Retry-After` replaces these waits; above 60 s the client gives up. Code 2028
+and failures reported by the model are not retried.
+
+---
+
+## 24. Security Considerations
 
 1. **Loopback only.** Both listeners MUST bind to 127.0.0.1. They speak
    plaintext by default. Exposing them on other interfaces would leak
@@ -17762,7 +19744,7 @@ this log.
     could have altered, to limit the attack surface of signature
     malleability.
 63. **Invitation processing.** Received iCalendar data is untrusted
-    (§22, item 18). A client MUST NOT apply a received REPLY to an event when
+    (§24, item 18). A client MUST NOT apply a received REPLY to an event when
     the sender is not an attendee (party crasher) without the organizer's
     explicit action, and MUST ignore internal replies, which the Service
     applies itself (§19.13.7).
@@ -17853,7 +19835,9 @@ this log.
     Service-operated component the group key and therefore the audio of the
     meeting until it leaves. Clients MUST make its presence visible to every
     participant and MUST let hosts disable captions.
-83. **Epoch discipline.** Clients MUST refuse non-monotonic epochs
+83. **Epoch discipline.** Clients MUST verify member credentials, the
+    pre-shared key and the room policy of every commit before applying it
+    (§21.19.3, §21.19.4, §21.19.9), MUST refuse non-monotonic epochs
     (§21.10.1), MUST bind whiteboard ciphertexts to the epoch and the
     sender identity (§21.11.6), and MUST NOT encrypt media under a key before
     frame encryption is enabled (§21.9 step 8).
@@ -17863,10 +19847,35 @@ this log.
     URLs and SHOULD clean up expired attachments.
 85. **Local recording.** A participant can record what it receives; the
     protocol can only make recording visible (§21.11.4), not prevent it.
+86. **The model backend reads requests.** Request encryption (§22.4) protects
+    content from everything between the client and the model backend, but the
+    backend decrypts it. Clients MUST NOT describe assistant or translation
+    requests as end-to-end encrypted between users. The backend key MUST be
+    pinned: a key accepted at run time would let the Service read everything.
+    Responses MUST be checked as in §22.4.3.
+87. **Prompt injection.** Mail, files, web pages, images and tool results can
+    contain text written to steer the model. Clients MUST delimit them as
+    data with unguessable markers, MUST treat model output, including tool
+    arguments, as untrusted, MUST have the user confirm every action with
+    effects, and SHOULD remove invisible characters (§23.3). HTML written by a
+    model MUST be run only in a sandbox on a separate origin (§22.3.2).
+88. **Metadata of assistant requests.** Tool definitions, answer schemas,
+    feature flags, usage labels and message sizes are not encrypted (§22.4.2)
+    and MUST NOT carry user content.
+89. **Assistant storage keys.** The associated data of §22.9.4 binds each
+    object to its place. Clients MUST NOT fall back to decrypting without it.
+    They MUST distinguish "no keys exist", "keys cannot be decrypted" and
+    "request failed" (§22.9.2): creating a new master key in the last case
+    would split the user's data.
+90. **Feedback leaves the encrypted channel** (§22.14). Content is attached
+    only with consent given for that feedback.
+91. **API keys** of the assistant (§22.13) are bearer secrets that spend
+    credits. Clients MUST show them once, MUST NOT log or store them, and
+    SHOULD offer expiry and revocation.
 
 ---
 
-## 23. Appendix A — Message Fingerprint Algorithm
+## 25. Appendix A — Message Fingerprint Algorithm
 
 This fingerprint identifies "the same message" across SMTP submission and a
 subsequent IMAP APPEND, even though header ordering, boundaries and
@@ -17899,7 +19908,7 @@ fingerprint = B64( h.digest() )
 
 ---
 
-## 24. Appendix B — Default Values and Limits
+## 26. Appendix B — Default Values and Limits
 
 | Parameter | Value |
 |---|---|
@@ -17933,7 +19942,7 @@ fingerprint = B64( h.digest() )
 | Apple Mail session cap | 60 (fallback 25) |
 | UIDVALIDITY epoch | 2023-02-01T00:00:00Z |
 | New label color | `#f66` |
-| TLS certificate | RSA-2048, 20-year, CN/SAN 127.0.0.1; renew when < 31 days remain |
+| TLS certificate | RSA-2048, 20-year, CN/SAN 127.0.0.1; renew when < 31 days remain. Windows: non-CA profile (§11.1) |
 | TLS minimum version | 1.2; optional client certificate verification (accepts none) |
 | Gateway password | 16 random octets, B64URL-NP |
 | SRP size | 2048 bits, generator 2 |
@@ -18077,13 +20086,29 @@ fingerprint = B64( h.digest() )
 | Whiteboard limits | Snapshot ≤ 5 MiB; envelope ≤ 5 MiB + 64 KiB; event ≤ 1 MiB; byte-stream threshold 14 000 B; ≤ 5 000 live / 20 000 per-event elements |
 | Whiteboard keys | Previous epoch kept 10 s; wait ≤ 6 s for a key ≤ 2 epochs ahead; ≤ 64 queued envelopes |
 | Waiting room host poll | Every 3 s when host has not started |
+| Waiting room admission | Welcome awaited ≤ 300 s; policy update ≤ 3 attempts on 409 |
+| Coordination requests | 10 s connect, 30 s request; channel opening 15 s, 3 attempts 200 ms apart |
+| Coordination channel | Ping every 5 s, pong within 3 s, 2 failures; reconnect ≤ 5 times, 1 s apart |
+| Group join | External proposal from 20 members; Welcome awaited ≤ 15 s; ≤ 5 retries, 500 ms … 10 s |
+| Commit arbitration | 2 s + 0–2 s random + 5 s per group of 3 ranks (8 s for captions requests, without the 2 s) |
+| Departed members | Removed after 15 s; committer candidates seen within 60 s |
+| Group state check | 5 s settling time, ≤ 4 attempts 500 ms apart |
 | Captions agent | Admission retried every 3 s for 30 s; stop after 10 s without demand; pending sweep after 2 s |
 | Session-verification polling | 2.5 s (≤ 30 s), 5 s (≤ 2 min), 10 s (≤ 5 min), then 30 s; held session lives 30 min |
 | Ephemeral session | Ends 30 min after creation |
+| Breakout rooms | ≤ 20; return spread over the last 10 s; refresh jitter ≤ 1 s; host poll 5 s; announcement ≤ 2 048 octets encrypted |
+| Assistant response headers | Wait ≥ 60 s; resumable stream idle limit 60 s |
+| Assistant tool rounds | ≤ 100 per answer |
+| Assistant resume record | Expires after 48 h |
+| Assistant storage limits | 250 messages per conversation; 100 conversations and 100 assets per space; 10 000 spaces; 50 MiB per encrypted asset |
+| Assistant storage concurrency | 5 requests |
+| Dictation audio | PCM 16-bit little-endian, mono, 16 kHz; commit about every 1 s |
+| Translation document requests | ≤ 3 500 characters; 6 at a time, 120 ms apart; 3 attempts |
+| Translation typing pause | 600 ms settled; 900 ms – 2 s while typing |
 
 ---
 
-## 25. Appendix C — Status and Error Code Tables
+## 27. Appendix C — Status and Error Code Tables
 
 ### C.1 SMTP Replies Used
 
@@ -18188,6 +20213,9 @@ target), 16 = Apple development.
 | 2501 | Object does not exist | Fetches triggered by change references (§15.3.7, §15.3.8). Treat as deleted. |
 | 2502 | Locked | Meeting access-token request while the meeting is locked (§21.13.2). |
 | 2902 | Upstream provider failed | Live-captions request (§21.14). |
+| 2900 | Provider or model server unavailable | Assistant requests, with HTTP 429 (§22.15); conferencing (§19.23). |
+| 2011 | Not allowed | Assistant requests, with HTTP 429: credits used up (§22.15). |
+| 2028 | Blocked: limit reached | Assistant and translation requests (§22.15). |
 | 10408 | Session verification pending | §17.28.3. Keep polling. |
 | 10409 | Session verification expired or denied | §17.28.3. Abandon the sign-in. |
 
@@ -18624,15 +20652,77 @@ All are critical when signing and required when verifying with known keys.
 | Room-deleted reasons | `AnotherMeetingInProgress`, `TimeLimitExceeded` |
 | Waiting-room join-request change | 0 added, 1 removed |
 | Whiteboard envelope version | 2 |
+| Breakout `State` | `Open`, `Closing` |
 
 ### C.70 Search Extraction Issue Reasons (§20.26)
 
 `DECRYPTION_KEY`, `DECRYPTION_NAME`, `DECRYPTION_CONTENT`, `EXTRACTING`,
 `OTHER`.
 
+### C.71 Meeting Policy Templates (§21.19.9)
+
+Capabilities are hexadecimal 16-bit codes **in wire order; repetitions are
+intentional**. The description of each role equals its name. Constraints not
+listed are 0 (minimum) or absent (maximum).
+
+| Role | Name | Constraints | Allowed role changes, in order (from → to) |
+|---|---|---|---|
+| 0 | `no role` | max active 0 | 0 → 3 |
+| 1 | `banned` | max active 0 | — |
+| 3 | `member` | — | 3 → 0; 0 → 3, 5; *host absent only:* 5 → 0 |
+| 4 | `room admin` | min participants 1 | 0 → 1, 3, 4, 5; 1 → 0, 3, 4; 3 → 0, 1, 4; 4 → 0, 1, 3; 5 → 0, 1 |
+| 5 | `agent` | — | 5 → 0 |
+| 240 | `policy enforcer` | min participants 1, max participants 1, max active 0 | 0 → 1; 1 → 0; 3 → 0, 1; 4 → 0, 1, 3; 240 → 0, 1, 3, 4 |
+
+Capability lists. Let *X* = `0003 0006 0100 0111 0101 0102 0104 0105 0106 0107
+0109 010d 010e 0200 0202 0201 0203 0204 0205 0206 0207 0208 0209 020a 020b
+0401 0402 0403 0404 0405 0406 0407 010a 0602 0010 0605 0604` and *Y* =
+`0002 0380 0381 0382 0383 0603 0601 0605 0604 0100 0110 0111 0005 000f 0006`.
+
+| Role | Open | Waiting room |
+|---|---|---|
+| 0 | `0006 0010 0004 0605 0009 000d` | `0006 0010` |
+| 1 | (empty) | (empty) |
+| 3, generation 1 | *Y* `0504 0000` *X* `0504 0009 0005 0103 010c 0400` | *Y* `0504` *X* `0504 0009 0005 0103 010c 0400` |
+| 3, generation 2, host present | *Y* `0000` *X* `0009 0005 0103 010c 0400` | *Y* *X* `0009 0005 0103 010c 0400` |
+| 3, generation 2, host absent | as host present, then `0001` | as host present, then `0001` |
+| 4 | `0006 0605 0001 000a 000b 000c 0000`, then role 3 of generation 1 (open), then `0300 0301 0302 0303 0304 0501 000f 0504 010b 000e 0503` | the same prefix, role 3 of generation 1 (waiting room), then `0300 0301 0302 0303 0304 0501 000f 0504 010b 0503` |
+| 5 | `0005 0006 0401 0403 0100 0101 0603` | same |
+| 240 | `000a 000b 000c 0501 0503 0504 0505 0600 0601 0604 0001 000f 0502` | same |
+
+The pre-authorisation entries (§21.19.9) embed the roles of the same template;
+in generation 2 they always embed the *host present* form, also when the roles
+component is *host absent*.
+
+Check values, over the TLS encoding of each component:
+
+| Template | Roles 0x0025: octets, SHA-256 | Pre-authorisation 0x0026: octets, SHA-256 |
+|---|---|---|
+| Open, 1 | 750, `20c614c7fa5a0f4b41ae6b92503cf8c6db309c56ab185fc7bf2a3aa64a0cf882` | 932, `8f1144a4958d1712fea7ad331d92033fefed824bfc9cd2842d0b1fffac4488e0` |
+| Open, 2, host present | 746, `5565bce99ce51f58e687adeaf81be5bdaa120c6eab8a56434d6b0d6db96f2f28` | 928, `3403667c3f771563ad01aacf5ae2fd80c55c76c343bc6e34103e8f60bbfd7037` |
+| Open, 2, host absent | 757, `04310134441ea415c7998931565a922b791932e75bc4f29ae1110cf8817a8d29` | as host present |
+| Waiting room, 1 | 736, `93e3069087fb3f32ec6bd19dce72b5c1cde262ab63476e769de58abd32e5db9f` | 750, `b5eac7ae8cf53080be64c0f4b3e0b6b6b2e41524ec2a822af5a823d240bc0781` |
+| Waiting room, 2, host present | 732, `ee387251352d056f59ed5da8d837be8dc35e613b3c628dd29832277206b3e1d9` | as generation 1 |
+| Waiting room, 2, host absent | 743, `d5a26a16207b594e4eab3fbfd0ff42386993b968bcf8885bd0819057dd4bb3de` | as generation 1 |
+
+### C.72 Assistant Enumerations (§22)
+
+| Field | Values |
+|---|---|
+| `Eligibility` | 0 eligible, 1 on the waiting list, 2 not on it |
+| `SpaceType` | 0 default, 1 project, 2 code session, 3 schedule |
+| Message `Role` | 1 user, 2 assistant |
+| Message `Status` | 1 failed, 2 succeeded |
+| `AssetType` | 1 generated image, 3 generated document |
+| `lumo.client_type` | `frontend`, `lumo_desktop`, `lumo_mail` |
+| Usage `ClientType` | `api`, `api_translate`, `frontend`, `lumo_desktop`, `lumo_mail`, `scribe` |
+| `lumo.target` | `message`, `title`, `suggested_questions` |
+| `lumo.translate.kind` | `text`, `image`, `document` |
+| Terminal `error.code` | `timeout`, `rejected`, `error`, `context_length_exceeded` |
+
 ---
 
-## 26. Appendix D — Organisation and Business-Account Endpoints (Optional)
+## 28. Appendix D — Organisation and Business-Account Endpoints (Optional)
 
 These endpoints serve accounts that belong to an organisation, and the
 administrators of such organisations. A mail client needs them only for
@@ -18763,7 +20853,7 @@ The reference client first checks every requested address with
 |---|---|---|
 | `PUT /core/v4/members/{id}/name` | `{"Name"}` | |
 | `PUT /core/v4/members/{id}/quota` | `{"MaxSpace"}` | Bytes. |
-| `PUT /core/v4/members/{id}/vpn` | `{"MaxVPN"}` | |
+| `PUT /vpn/v1/business/members/{id}/vpn` | `{"MaxVPN"}` | Replaces `PUT /core/v4/members/{id}/vpn`. |
 | `PUT /core/v4/members/{id}/ai`, `…/lumo` | `{"MaxAI"}`, `{"MaxLumo"}` | Assistant seats (0 or 1). |
 | `GET /core/v4/members/lumo-api` | query `Page`, `PageSize` (≤ 150) | `{"Total": I, "Members": [{"MemberID": S, "LumoApiEnabled": bool}]}`. |
 | `PUT /core/v4/members/{id}/lumo-api`, `PUT /core/v4/members/lumo-api` | `{"LumoApiEnabled": bool}` / `{"LumoApiEnabled": bool, "AllMembers": true}` | Per-member or organisation-wide AI API access toggle. |
@@ -19019,7 +21109,9 @@ Administrator counterparts of §16.4.12 and §17.20:
 
 ### D.5 Custom Domains
 
-**Domain** object: `ID`, `DomainName`, `Type` (I), `State` (0 default, 1 verified, 2
+**Domain** object: `ID`, `DomainName`, `Type` (1 owned by the Service and
+offered to everyone, 2 subdomain of a Service domain claimed by the
+organisation, 3 the organisation's own domain), `State` (0 default, 1 verified, 2
 warning: DNS changed after verification), `CheckTime`, `LastActiveTime`,
 `WarnTime`, `VerifyCode` (the TXT record value proving ownership),
 `VerifyState` (0 none, 1 record present but wrong, 2 good), `MxState` (0
@@ -19045,8 +21137,30 @@ domain used only for single sign-on.
 | `PUT /core/v4/domains/{id}/catchall` | `{"AddressID": S\|null}` | Sets or clears the catch-all address. |
 | `GET /core/v4/domains/{id}/registrar` | — | `{"RegistrarID": I\|null}`: the registrar, if known, so DNS set-up help can be targeted. |
 | `GET /core/v4/domains/{id}/lookup` [`/domains/{id}/lookup`] | — | `{"Verify": [S]\|null, "Mx": [S]\|null, "Spf": [S]\|null, "Dmarc": [S]\|null, "Dkim": {"<selector host>": [S]}\|null, "Registrar": Provider\|null, "ZoneManager": Provider\|null}`: the DNS records the Service currently sees for each check, and the detected registrar and DNS host, so the client can show what is wrong next to what is expected. `Provider` = `{"Key": S, "Name": S}` (a stable provider key and a display name). |
-| `GET /core/v4/domains/available[?Type=]` | — | `{"Domains": [S]}`: Service-hosted domains available for new addresses. |
+| `GET /core/v4/domains/available[?Type=]` | — | `{"Domains": [S]}`: Service-hosted domains available for new addresses. `Type=signup` for sign-up; `Type=subdomain` for the domains under which an organisation may claim a subdomain. |
+| `GET /core/v4/domains/subdomain/available?Name=<full name>` [`/domains/subdomain/available`] | — | Code 1000 if the subdomain can be claimed; errors as below. Advisory only: nothing is reserved. |
 | `GET /core/v4/domains/premium` | — | `{"Domains": [S]}`: premium short domains. |
+
+**Claiming a subdomain (business plans).** An organisation can claim **one**
+subdomain of a Service domain (`ORG_SUBDOMAIN_APEX`), if it has a free domain
+slot. The name cannot be changed later.
+
+1. `GET /core/v4/domains/available?Type=subdomain` → the first entry is the
+   parent domain. An empty list means that nothing can be claimed.
+2. Lower-case and trim the label. It has 1–63 characters from `a-z 0-9 -`,
+   does not begin or end with `-`, and has no `--` at positions 3–4.
+3. Check `<label>.<parent>` with `…/subdomain/available`. If the request
+   itself fails, continue.
+4. After the user confirms, `POST /core/v4/domains` with
+   `{"Name": "<label>.<parent>"}`. Only this call decides.
+
+| Code | Meaning |
+|---|---|
+| 2059 | Malformed name. |
+| 2500 | Taken. Reserved names are reported the same way. |
+| 2011 | Not possible for this organisation (plan, no free slot, already has one, wrong parent). |
+| 2032 | Feature disabled. |
+| 2502 | The organisation is locked by another change; retry. |
 
 **Using a domain for single sign-on only.** To stop receiving mail on a
 verified domain while keeping it for single sign-on, an administrator's
@@ -19436,6 +21550,15 @@ organisation key (holders need organisation-key promotion); bit 2 (`2`) the
 permission cannot be placed in a custom role. A client building a custom
 role MUST offer only catalog permissions without bit 2.
 
+**Custom roles.** `Name` has at most 191 characters: Latin letters, digits
+and single spaces between words. Names are unique regardless of case. A user
+can grant only permissions they hold. A client that grants an action on a
+resource SHOULD also grant `read` on it where it exists. Duplicating a role
+means creating one with those of its permissions that a custom role can hold.
+`POST` and `PUT` return `{"RoleDetail": {"Role", "AssignmentUserCount", "AssignmentGroupCount", "Permissions"}}`.
+Acting on roles needs `account.role.create`, `.update`, `.assign` or
+`.delete`.
+
 **Assignment:** `OrganizationID`, `AssignmentTime`, `Role`, `Source`
 (`user` or `group`), `SourceID`, `SourceGroupName`.
 
@@ -19446,6 +21569,14 @@ permissions are `account.<r>.<a>` for the resources `user`, `group`,
 `activity_log` (`read`, `export`) and `shared_server` (`read`, `update`),
 plus `account.user.approve_password_reset` (restore access for a managed
 member who lost their password, §17.5.2).
+Further resources in the catalogue are `account.` `user_key`, `role`,
+`auth_device`, `organization_identity`, `organization_key`, `access_control`
+and `scim`; `mail.organization_filter`; `vpn.gateway`, `vpn.shared_server`
+and `vpn.activity_log`; and `pass.` `policy`, `password_rule`, `pause_list`,
+`report`, `vault_ownership` and `activity_log`. `account.gateway` and
+`account.shared_server` are deprecated duplicates of the `vpn.` ones. The
+account resource `user` also has the actions `suspend_resume` and
+`impersonate`. The catalogue of the Service is authoritative.
 A client MUST treat every permission not listed as absent.
 
 **Organisation-key promotion.** Roles that administer users require the
@@ -19540,10 +21671,38 @@ The subsidiary key object then carries `ParentOrgToken` and
 | `GET /account/organization/events/export/{organization\|pass\|vpn}` | same | CSV export (`Accept: text/csv`). Response header `x-pm-code ≠ "1000"` signals the 10 000-record export limit was reached. |
 | `GET /vpn/v1/business/settings` | — | `{"GatewayMonitoring": bool, "GatewayMonitoringLastUpdate"?: I\|null}` |
 | `PUT /vpn/v1/business/settings` | `{"GatewayMonitoring": bool}` | `{"Code": 1000}` |
-| `POST /vpn/v1/business/members/usage` | `{"MemberIDs": [S]}` | `{"Code": 1000, "ColumnDisplay": {"Activity", "Connection": "data"\|"upsell"\|"enable"}, "UsageByMemberID": {"<memberID>": {"LastActivity": I\|null, "LastConnection": {"LastConnectionTime": I, "Gateway": S}\|null}}}` |
+| `POST /vpn/v2/business/members/usage` (earlier: `/vpn/v1/…`) | `{"MemberIDs": [S]}` | `{"Code": 1000, "ColumnDisplay": {"Activity", "Connection": "data"\|"upsell"\|"enable"}, "UsageByMemberID": {"<memberID>": {"LastActivity": I\|null, "LastConnection": {"LastConnectionTime": I, "Gateway": S}\|null}}}` |
 
 Reading activity logs requires the permission `account.activity_log.read`;
 exporting requires `account.activity_log.export` (§D.10).
+
+**Dashboard widgets.** For the organisation of the session, whose owner the
+caller must be:
+
+* `GET /console/v1/widgets/{widget}` with `active_users` or
+  `seat_utilisation`;
+* `GET /console/v1/{product}/widgets/{widget}` with `inbox` /
+  `phishing_attempts` or `vpn` / `threats_blocked`.
+
+Query: `From`, `To` (ISO 8601, start of a bucket in UTC), `Resolution`
+(`day`, `week`, `month`) and optionally `Compare=1`. At most 90 day, 52 week
+or 24 month buckets, half of that with `Compare`; a month is 30 days.
+
+Response: `Widget`, `Source` (product or `null`), `Resolution`, `Period`,
+`State` (`ok`, `empty`, `stale`, `error`), `UpdatedAt`, `Data`
+(`{"Hero": {"Value", "Label", "Unit"} | null, "Body"}` or `null`),
+`Comparison` (`{"PreviousValue", "Delta", "DeltaPct"}` or `null`) and
+`Threshold` (`{"Value", "HigherIsBetter"}` or `null`). `Body` is
+`{"Type": "timeSeries", "Series": [{"Name", "Points": [{"Time", "Value"}]}]}`
+or
+`{"Type": "breakdown", "Segments": [{"Key", "Label", "Value", "Percentage", "Meta"}], "Total"}`.
+
+`…/details` returns the rows behind a widget: the same query without
+`Compare`, plus `Page` (from **1**), `PageSize` (≤ 100, default 25), `SortKey`
+and `SortDirection` (`asc`, `desc`) → `Columns` (`[{"Key", "Label"}]`),
+`Rows` (objects keyed by column), `TotalRows`, `Page`, `PageSize`. Errors: 404
+unknown widget or feature off, 403 not the owner or product not included, 422
+invalid query.
 
 ### D.14 Retention Rules, Organisation Sender Rules and Migration
 
@@ -19552,7 +21711,7 @@ See §17.18.2 (retention rules), §17.18.3 (organisation sender rules) and
 
 ---
 
-## 27. Appendix E — Test Vectors
+## 29. Appendix E — Test Vectors
 
 All values in this appendix were computed independently from the algorithms
 in this document. Unless marked *illustrative*, they are exact. B64 values
@@ -20080,6 +22239,71 @@ MUST reproduce them.
 The envelope is version ‖ big-endian epoch ‖ IV ‖ ciphertext ‖ tag.
 Opening it with any other sender UUID or epoch in the associated data MUST
 fail.
+
+### E.34 Group Pre-Shared Keys (§21.19.4)
+
+| Item | Value |
+|---|---|
+| Meeting password *P* | `Q7wErT9yUi0p` |
+| Link name | `AB3DE5GH9K` |
+| Argon2id salt (hex) | `c93bbd60a4cca13b7dc413ce724edccb` |
+| Meeting PSK (hex) | `0e11643de6e36d7465dbe1c6b093157cecb42e1f4813f25d1717c6dd2d78af33` |
+| Agent PSK (hex) | `8b8bef4002cb049ec98a384f3f1a4be3edcfcc2ebb1f62c6d7c035a51875ccd5` |
+
+### E.35 Committer Order (§21.19.10)
+
+Shuffled order of the leaf indices 0–7. The rank of a member is its position,
+counted from 0.
+
+| Epoch | Order |
+|---|---|
+| 1 | 0, 7, 5, 3, 2, 1, 4, 6 |
+| 7 | 5, 1, 4, 2, 7, 6, 0, 3 |
+| 8 | 4, 0, 1, 6, 3, 7, 2, 5 |
+
+### E.36 Group Frames (§21.19.7)
+
+The wrapper `id` is the UUID with octets 0x00 … 0x0f.
+
+| Item | Value (hex) |
+|---|---|
+| Join decision: request `req-1`, rejected | `08057265712d3101` |
+| Join request: request `req-1`, participant `p-1`, key package `010203`, expiry 1765800000 | `07057265712d3103702d310301020300000000693ff840` |
+| Administrator change: room `AB3DE5GH9K`, participant `p-1`, 1 | `050a4142334445354748394b03702d3100000001` |
+| The join decision, wrapped | `a262696490000102030405060708090a0b0c0d0e0f677061796c6f61644808057265712d3101` |
+| Its acknowledgement | `a264747970656361636b62696490000102030405060708090a0b0c0d0e0f` |
+
+### E.37 Chat Content (§21.19.15)
+
+Sender URI `mimi://example.com/d/alice/dev1`, room URI
+`mimi://example.com/r/AB3DE5GH9K`, time 1765800000123 ms.
+
+| Item | Value (hex) |
+|---|---|
+| Message `Hello`, content | `8750e3b798a6e321cc4cef99365b1fc4561af640f6f6a103a2011a693ff84022187b850160016d746578742f6d61726b646f776e4548656c6c6f` |
+| Its event identifier | `013ba42786b7addce72b245b69afe15fdedb7a31eaff42aa1f7bd1652afb1154` |
+| Reaction 👍 to it, content | `8750b22434e4abbe824af7d42be23f00508af640f65820013ba42786b7addce72b245b69afe15fdedb7a31eaff42aa1f7bd1652afb1154a103a2011a693ff84022187b850260016a746578742f706c61696e44f09f918d` |
+| Its event identifier | `017e9f42b950aa2ebdbf568694d9992562b34d2eb5cc11df59a318b1795c5c7b` |
+| Removal of the reaction, content | `87503c0473576ac003f4ec4af6a9d65f90c05820017e9f42b950aa2ebdbf568694d9992562b34d2eb5cc11df59a318b1795c5c7b40f65820013ba42786b7addce72b245b69afe15fdedb7a31eaff42aa1f7bd1652afb1154a103a2011a693ff84022187b83026000` |
+| Its event identifier | `015554e44187a5ffe13753e22a778b743f03942fd6bc5c38860c6f2a0bd3e9c7` |
+
+### E.38 Assistant Keys and Content (§22.4, §22.9)
+
+All keys and IVs below are fixed for illustration. IV = octets 0x00 … 0x0b.
+Space key, skill key, search-index key and request key = octets 0x00 … 0x1f;
+*AMK* = octets 0x20 … 0x3f.
+
+| Item | Value |
+|---|---|
+| Space data key (hex) | `d623399a76683b45f2029ed26ecaa8a0f46a53c3b52b1e01b60c34e2d82916bd` |
+| Skill data key (hex) | `87400fa5971e9b399f4aa3dad8a317c97a8e7270ce943ea2bb43111acd74eb32` |
+| Local search-index key (hex) | `e770c35295d21a9275aab4db603c127f71acea2285b2b59d17bd60fb26ffb826` |
+| `SpaceKey` (B64) | `wam7aJrqtAiqUlC1+ieRGjTQnPLDxdsPGlTGvCdzoh3+ZODG176TUg==` |
+| Conversation associated data | `{"app":"lumo","id":"11111111-1111-4111-8111-111111111111","spaceId":"22222222-2222-4222-8222-222222222222","type":"conversation"}` |
+| Conversation `Encrypted` of `{"title":"Hello"}` | `AAECAwQFBgcICQoLjgl0pWIX4El3uPD4rXXIEBQwEWYTny8fCrJmL9r4PvQF` |
+| Request ID | `44444444-4444-4444-8444-444444444444` |
+| Request text `Hello` | `AAECAwQFBgcICQoLD2e6d6rJvojrRgzRPsoqLrMH1uZw` |
+| Response text `Hi` | `AAECAwQFBgcICQoLD2sWQO/xPhKmlUYLnh8iV/Iq` |
 
 ---
 

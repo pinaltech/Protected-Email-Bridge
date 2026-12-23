@@ -4,11 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Local encrypted-mail gateway library: bridges an end-to-end encrypted mail API to standard mail clients (IMAP backend + SMTP submission), with the mobile push, contacts/calendar and mail client profiles, the account/key/mail-management profile, the password-manager profile, the calendar profile, the file-storage profile and the video-meeting profile."
+description = "Local encrypted-mail gateway library: bridges an end-to-end encrypted mail API to standard mail clients (IMAP backend + SMTP submission), with the mobile push, contacts/calendar and mail client profiles, the account/key/mail-management profile, the password-manager profile, the calendar profile, the file-storage profile, the video-meeting profile, and the AI assistant and translation profiles."
 publish = false
 
 [dependencies]
 aes-gcm.workspace = true
+aes-kw.workspace = true
 argon2.workspace = true
 bip39.workspace = true
 base64.workspace = true
@@ -16,6 +17,7 @@ bcrypt.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 curve25519-dalek.workspace = true
+ed25519-dalek.workspace = true
 crypto-bigint.workspace = true
 encoding_rs.workspace = true
 fcm_receiver_rs.workspace = true
@@ -31,12 +33,17 @@ md-5.workspace = true
 num-bigint.workspace = true
 num-integer.workspace = true
 num-traits.workspace = true
+openmls.workspace = true
+openmls_rust_crypto.workspace = true
+openmls_traits.workspace = true
 percent-encoding.workspace = true
 pgp.workspace = true
 quoted_printable.workspace = true
 rand.workspace = true
+rand_chacha.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
+rmpv.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
 rustls-webpki.workspace = true
@@ -47,6 +54,7 @@ sha2.workspace = true
 smallvec.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+tls_codec.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
@@ -55,6 +63,7 @@ url.workspace = true
 uuid.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
 
 [features]
 # Connection observers (`api::observe`) hear each connection's cipher suite

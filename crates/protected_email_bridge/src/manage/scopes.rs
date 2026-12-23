@@ -341,14 +341,22 @@ impl Manager {
     }
 }
 
+/// The administrator's approval of a managed member's password reset has
+/// expired (§17.28.10): the member must ask for it again.
+pub const CODE_APPROVAL_EXPIRED: i64 = 9101;
+
 /// Codes that MUST be reported and never retried: 9100 (a scope that
-/// re-authentication cannot fix) and 12100 (restricted account).
+/// re-authentication cannot fix), [`CODE_APPROVAL_EXPIRED`] and 12100
+/// (restricted account).
 pub fn restricted(e: &Error) -> Option<Error> {
     match api_code(e) {
         Some(9100) => Some(Error::NotAllowed(format!(
             "missing scope: {}",
             e.api().map(|a| a.message.as_str()).unwrap_or_default()
         ))),
+        Some(CODE_APPROVAL_EXPIRED) => Some(Error::NotAllowed(
+            "the administrator's approval has expired; request it again".into(),
+        )),
         Some(12100) => Some(Error::NotAllowed(
             e.api().map(|a| a.message.clone()).unwrap_or_default(),
         )),
@@ -446,6 +454,7 @@ mod tests {
         );
         assert!(missing_scopes(&err(422, 0, Some(json!({"MissingScopes": []})))).is_none());
         assert!(restricted(&err(403, 9100, None)).is_some());
+        assert!(restricted(&err(403, CODE_APPROVAL_EXPIRED, None)).unwrap().to_string().contains("expired"));
         assert!(restricted(&err(422, 12100, None)).is_some());
         assert!(restricted(&err(422, 2001, None)).is_none());
     }
