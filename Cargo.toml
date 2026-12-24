@@ -86,6 +86,12 @@ zeroize = "1.9.2"
 zstd = { version = "0.14.6", default-features = false }
 time = "0.3.55"
 
+# Upstream's reqwest 0.11 and p256 0.13 bring RUSTSEC-2026-0258 and
+# RUSTSEC-2026-0387. Only this workspace's own builds and tests see this
+# patch: Cargo ignores it in dependents, and Picacho has the same one.
+[patch."https://github.com/agusibrahim/fcm_receiver.rs"]
+fcm_receiver_rs = { git = "https://github.com/pinaltech/Picacho-Patches", rev = "0c885ae4e1db8d6314761c40bc666d98683513f3" }
+
 # Argon2id (offline keys, §17.19.6) is slow without optimisation.
 [profile.dev.package.argon2]
 opt-level = 3
