@@ -199,10 +199,9 @@ impl PendingCommitments {
     /// Append a record (encrypted to `user_key`, the primary user key).
     pub fn add(&self, ring: &KeyRing, group: &str, rec: PendingRecord) -> Result<()> {
         let mut v = self.load(ring, group)?;
-        if !v
-            .iter()
-            .any(|r| r.revision == rec.revision && r.email == rec.email && r.data == rec.data)
-        {
+        if !v.iter().any(|r| {
+            r.revision == rec.revision && r.email == rec.email && r.data == rec.data && r.catch_all == rec.catch_all
+        }) {
             v.push(rec);
         }
         self.save(&ring.primary_public()?, group, &v)
@@ -265,7 +264,10 @@ pub async fn check_record(kt: &KtClient, r: &PendingRecord) -> Result<RecordOutc
             RecordOutcome::Keep
         });
     }
-    let Some(list) = kt.list_revision(&r.email, r.revision).await? else {
+    // A catch-all's list is asked for by its identifier: the address it was
+    // recorded under has none of its own.
+    let asked = if r.catch_all { &ident } else { &r.email };
+    let Some(list) = kt.list_revision(asked, r.revision).await? else {
         return Ok(RecordOutcome::Failed(
             "the recorded revision does not exist".into(),
         ));
@@ -403,6 +405,57 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[tokio::test]
+    async fn a_catch_alls_pending_list_is_asked_for_by_its_identifier() {
+        use super::super::{Epoch, merkle, vrf};
+        use crate::push::test_support::{self, Seen};
+        use curve25519_dalek::scalar::Scalar;
+        use serde_json::json;
+
+        let x = Scalar::from_bytes_mod_order([9u8; 32]);
+        let (pi, pk) = vrf::prove(&x, b"@firm.example");
+        let beta = vrf::verify(&pk, b"@firm.example", &pi).unwrap();
+        let mut neighbors: Vec<Option<String>> = vec![None; 256];
+        neighbors[10] = Some(hex::encode([5u8; 32]));
+        let decoded = merkle::decode_neighbors(&neighbors).unwrap();
+        let leaf = merkle::leaf_key(&beta, 3).unwrap();
+        let tree = hex::encode(merkle::root(&leaf, &merkle::leaf_skl("[1]", 90), &decoded, false).unwrap());
+        let proof = json!({"Neighbors": neighbors, "Verifier": hex::encode(&pi), "Type": proof_type::EXISTENCE});
+        let stub = test_support::start(Arc::new(move |s: &Seen| {
+            if s.path.contains("/proof") {
+                return (200, json!({"Code": 1000, "Proof": proof}).to_string());
+            }
+            if s.path.to_ascii_lowercase().contains("identifier=%40firm.example") {
+                let list = json!({"Data": "[1]", "Signature": "s", "Revision": 3, "MinEpochID": 90});
+                return (200, json!({"Code": 1000, "SignedKeyList": list}).to_string());
+            }
+            (422, json!({"Code": 2501, "Error": "none"}).to_string())
+        }))
+        .await;
+        let cfg = crate::config::KtConfig { vrf_public_key: pk.to_vec(), ..Default::default() };
+        let kt = KtClient::new(test_support::client(&stub.base).await, Arc::new(cfg));
+        *kt.latest.lock().await = Some(Epoch {
+            epoch_id: 100,
+            tree_hash: tree,
+            chain_hash: String::new(),
+            prev_chain_hash: String::new(),
+            certificate: String::new(),
+            certificate_issuer: 0,
+            claimed_time: 0,
+            certificate_time: 0,
+            domain: String::new(),
+        });
+        let record = PendingRecord {
+            creation_time: kt.api.server_now(),
+            email: "sales@firm.example".into(),
+            data: "[1]".into(),
+            revision: 3,
+            expected_min_epoch_id: 90,
+            catch_all: true,
+        };
+        assert_eq!(check_record(&kt, &record).await.unwrap(), RecordOutcome::Verified);
+    }
+
     #[test]
     fn records_are_encrypted_and_grouped() {
         let ring = KeyRing::new(vec![
@@ -422,7 +475,11 @@ mod tests {
         };
         p.add(&ring, &g, rec.clone()).unwrap();
         p.add(&ring, &g, rec.clone()).unwrap();
-        assert_eq!(p.load(&ring, &g).unwrap(), vec![rec]);
+        assert_eq!(p.load(&ring, &g).unwrap(), vec![rec.clone()]);
+        // The same list recorded for the domain's catch-all is another record.
+        let catch_all = PendingRecord { catch_all: true, ..rec.clone() };
+        p.add(&ring, &g, catch_all.clone()).unwrap();
+        assert_eq!(p.load(&ring, &g).unwrap(), vec![rec, catch_all]);
         let blob = store.load("user-1", &g).unwrap();
         assert!(!String::from_utf8_lossy(&blob).contains("alice"));
         assert_eq!(store.groups("user-1"), vec![g]);
