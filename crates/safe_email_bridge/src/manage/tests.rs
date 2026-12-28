@@ -473,6 +473,34 @@ async fn a_trusted_identity_key_must_have_signed_the_sender_key() {
     assert_eq!(status(signed(&identity, &[1; 32])).await, Failed);
 }
 
+/// A status on a mail whose session key the client has not stored yet was
+/// not written by a client.
+#[tokio::test]
+async fn a_status_the_server_could_have_written_is_dropped() {
+    let f = fixture(json!({}));
+    let models = f.entities.models().clone();
+    let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
+    let client = MailClient::new(&f.entities, &blobs);
+    let model = models.require("tutanota", 97).unwrap();
+    f.stub.on(Method::Get, "/rest/sys/group/MG", |_| json_response(json!({"7": "MG", "2271": "0", "13": []})));
+    let (sk, bk) = (AesKey::generate(), AesKey::generate());
+    let wire = |owner_key: bool| {
+        let mut e = Entity::new().with(99, json!(["ML", "m"])).with(105, "hi").with(587, "MG").with(1346, "1");
+        if owner_key {
+            e.set_bytes(102, &wrap_key(&f.mk, &sk));
+        } else {
+            let bucket = json!({"2044": "b", "2045": null, "2046": b64(wrap_key(&f.mk, &bk)), "2158": "0", "2252": "0", "2253": null, "2047": ["MG"],
+                "2048": [{"2038": "i", "2040": "ML", "2041": "m", "2042": b64(wrap_key(&bk, &sk)), "2254": "0", "2039": [{"1870": "t", "1871": "tutanota", "1872": "97"}]}]});
+            e = e.with(1310, json!([bucket]));
+        }
+        encrypt_instance(&models, model, &e, Some(&EncryptionKey::CbcSession(sk.clone()))).unwrap()
+    };
+    for (owner_key, status) in [(true, Some(1)), (false, None)] {
+        let (mail, keys) = client.decrypt_mail(&wire(owner_key)).await.unwrap();
+        assert_eq!((mail.subject.as_str(), keys.bucket.is_some(), mail.encryption_auth_status), ("hi", !owner_key, status));
+    }
+}
+
 /// Only the newest pages of the inbox are read for new mail, and mail left
 /// unprocessed further down is reached while each page has some.
 #[tokio::test]

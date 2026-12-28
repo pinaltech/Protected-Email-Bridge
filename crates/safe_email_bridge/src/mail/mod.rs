@@ -137,6 +137,7 @@ pub struct Mail {
     pub auth_status: Option<u64>,
     /// Appendix A.26.
     pub method: u64,
+    /// The status a client stored (§7.8.6): `None` until one has.
     pub encryption_auth_status: Option<u64>,
     pub processing_state: u64,
     pub process_needed: bool,
@@ -317,7 +318,14 @@ impl<'a> MailClient<'a> {
         let model = self.model(97)?;
         let keys = self.entities.keys().resolve_keys(&model, wire).await?;
         let d = decrypt_instance(self.entities.models(), &model, wire, &keys.material);
-        Ok((Mail::from_entity(&d.entity, d.has_errors())?, keys))
+        let mut mail = Mail::from_entity(&d.entity, d.has_errors())?;
+        // A client stores the status along with the session key under its group
+        // key. On a mail without that, whoever chose the session key (the server
+        // can, with the public key) wrote the status too.
+        if keys.bucket.is_some() || wire.owner_enc_session_key(&model)?.is_none() {
+            mail.encryption_auth_status = None;
+        }
+        Ok((mail, keys))
     }
 
     /// Newest-first mails of a folder: entries range-read in reverse, then the
