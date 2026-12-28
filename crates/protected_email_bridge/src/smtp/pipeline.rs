@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use pgp::composed::SignedPublicKey;
 use tracing::{info, warn};
 
 use super::dedup::{Begin, DedupKey};
@@ -65,6 +66,10 @@ pub enum SubmitError {
         "The sender or recipient address is not valid. Review the addresses and resend the message"
     )]
     InvalidReturnPath,
+    /// The check given to [`submit_checked`] refused the key chosen for this
+    /// recipient.
+    #[error("No email was sent. The key offered for {0} is not the one that was checked")]
+    KeyRefused(String),
     #[error("{0}")]
     Other(String),
 }
@@ -96,11 +101,28 @@ pub struct Submission {
     pub data: Vec<u8>,
 }
 
+/// Told each recipient address and the key the message is about to be
+/// encrypted to (`None`: it goes to them unencrypted); `false` stops the send
+/// before any package is built. The addresses are those of the Service's draft,
+/// which a caller that checked keys beforehand should not assume are its own.
+pub type KeyCheck<'a> = &'a (dyn Fn(&str, Option<&SignedPublicKey>) -> bool + Send + Sync);
+
 /// Run the submission pipeline. Returns the sent Service message ID.
 pub async fn submit(
     ctx: Option<&Arc<AccountContext>>,
     auth_address_id: &str,
     sub: Submission,
+) -> Result<String, SubmitError> {
+    submit_checked(ctx, auth_address_id, sub, &|_, _| true).await
+}
+
+/// [`submit`], sending only with keys `check` accepts (a caller that verified
+/// recipients' keys, §17.7.7, passes those it verified).
+pub async fn submit_checked(
+    ctx: Option<&Arc<AccountContext>>,
+    auth_address_id: &str,
+    sub: Submission,
+    check: KeyCheck<'_>,
 ) -> Result<String, SubmitError> {
     let recipients: Vec<String> = sub
         .recipients
@@ -123,6 +145,7 @@ pub async fn submit(
         &sub.reverse_path,
         &recipients,
         &sub.data,
+        check,
     )
     .await;
     ctx.smtp_throttle
@@ -138,6 +161,7 @@ async fn submit_inner(
     reverse_path: &str,
     recipients: &[String],
     data: &[u8],
+    check: KeyCheck<'_>,
 ) -> Result<String, SubmitError> {
     let mut from = reverse_path.to_string();
     if ctx.owned_address(&from).is_none() {
@@ -152,7 +176,7 @@ async fn submit_inner(
         info!("duplicate submission suppressed");
         return Ok(id);
     }
-    match send(ctx, auth_address_id, &mut from, recipients, parsed).await {
+    match send(ctx, auth_address_id, &mut from, recipients, parsed, check).await {
         Ok(id) => {
             ctx.dedup.mark_sent(&key, &id);
             Ok(id)
@@ -170,6 +194,7 @@ async fn send(
     from: &mut String,
     recipients: &[String],
     parsed: ParsedMessage,
+    check: KeyCheck<'_>,
 ) -> Result<String, SubmitError> {
     // Step 7.
     if let Some(f) = &parsed.from {
@@ -246,6 +271,12 @@ async fn send(
                 return Err(SubmitError::RecipientDoesNotExist(email.clone()));
             }
             Err(e) => return Err(e.into()),
+        }
+    }
+
+    for (email, p) in &recips {
+        if !check(email, p.pub_key.as_ref().filter(|_| p.encrypt)) {
+            return Err(SubmitError::KeyRefused(email.clone()));
         }
     }
 
@@ -513,5 +544,97 @@ mod tests {
             SubmitError::Throttled.smtp_reply(),
             "554 5.0.0 Error: Too many failed send attempts. Try again later"
         );
+    }
+}
+
+#[cfg(test)]
+mod key_check_tests {
+    use std::sync::Mutex;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::account::{EncryptedFileStore, GatewayPassword, PersistedAccount};
+    use crate::api::types::{Key, MailSettings, User};
+    use crate::config::{GatewaySettings, LocalArtifacts};
+    use crate::mobile::account::keysetup;
+    use crate::push::test_support::{self, Seen};
+
+    const PASS: &[u8] = b"passphrase";
+
+    async fn context(base: &str, dir: &std::path::Path) -> Arc<AccountContext> {
+        let user_key = crypto::generate_key("me <me@s.org>", PASS).unwrap();
+        let user = User {
+            id: "u".into(),
+            keys: vec![Key { id: "uk".into(), private_key: user_key, primary: true, active: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let ring = crate::keys::unlock_user_keyring(&user.keys, PASS).unwrap();
+        let ak = keysetup::generate_address_key("a1", "me@s.org", &ring, None).unwrap();
+        let key = Key {
+            id: "ak".into(),
+            private_key: ak.private_key,
+            token: ak.token,
+            signature: ak.signature,
+            primary: true,
+            active: true,
+            flags: 3,
+            ..Default::default()
+        };
+        let address = Address { id: "a1".into(), email: "me@s.org".into(), send: true, receive: true, status: 1, keys: vec![key], ..Default::default() };
+        let mut persisted = PersistedAccount::new("u", "me", "me@s.org", &GatewayPassword::from_bytes(&[1; 16]));
+        persisted.set_salted_key_passphrase(PASS);
+        let ctx = AccountContext::new(
+            test_support::client(base).await,
+            Arc::new(LocalArtifacts::default()),
+            Arc::new(GatewaySettings::default()),
+            Arc::new(EncryptedFileStore::new(dir, [0; 32]).unwrap()),
+            persisted,
+            user,
+            vec![address],
+            ring,
+        );
+        ctx.set_mail_settings(MailSettings::default());
+        ctx
+    }
+
+    #[tokio::test]
+    async fn the_chosen_key_is_checked_before_sending() {
+        let served = crypto::armored_public_key(&crypto::parse_secret_key(crypto::generate_key("b <bob@x.org>", PASS).unwrap().as_bytes()).unwrap().to_public_key()).unwrap();
+        let fingerprint = crypto::fingerprint_hex(&crypto::parse_public_key(served.as_bytes()).unwrap());
+        let stub = test_support::start(Arc::new(move |s: &Seen| {
+            let path = s.path.split('?').next().unwrap_or_default();
+            let body = match (s.method.as_str(), path) {
+                ("GET", "/core/v4/keys") => json!({"Code": 1000, "RecipientType": 1, "Keys": [{"PublicKey": served, "Flags": 3}]}),
+                ("POST", "/mail/v4/messages") => json!({"Code": 1000, "Message": {"ID": "d1", "ToList": [{"Name": "", "Address": "bob@x.org"}]}}),
+                ("POST", "/mail/v4/messages/d1") => json!({"Code": 1000, "Sent": {"ID": "s1"}}),
+                _ => return (422, json!({"Code": 2501, "Error": path}).to_string()),
+            };
+            (200, body.to_string())
+        }))
+        .await;
+        let dir = std::env::temp_dir().join(format!("peb-check-{}", std::process::id()));
+        let ctx = context(&stub.base, &dir).await;
+        let sent = || stub.seen.lock().unwrap().iter().filter(|s| s.path.starts_with("/mail/v4/messages/d1")).count();
+        let submission = Submission {
+            reverse_path: "me@s.org".into(),
+            recipients: vec!["bob@x.org".into()],
+            data: b"From: me@s.org\r\nTo: bob@x.org\r\nSubject: hi\r\n\r\nhello\r\n".to_vec(),
+        };
+        let chosen = Mutex::new(Vec::new());
+        let check = |accept: bool| {
+            let chosen = &chosen;
+            move |email: &str, key: Option<&SignedPublicKey>| {
+                chosen.lock().unwrap().push((email.to_string(), key.map(crypto::fingerprint_hex)));
+                accept
+            }
+        };
+        let refused = submit_checked(Some(&ctx), "a1", submission.clone(), &check(false)).await;
+        assert!(matches!(&refused, Err(SubmitError::KeyRefused(a)) if a == "bob@x.org"), "{refused:?}");
+        assert_eq!(sent(), 0);
+        assert_eq!(chosen.lock().unwrap()[0], ("bob@x.org".to_string(), Some(fingerprint)));
+        assert_eq!(submit_checked(Some(&ctx), "a1", submission, &check(true)).await.unwrap(), "s1");
+        assert_eq!(sent(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
