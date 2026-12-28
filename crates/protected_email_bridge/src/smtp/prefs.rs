@@ -333,6 +333,9 @@ pub enum KeySource {
     /// It is, whole, a key of the address being written to, which is one of
     /// the account's own.
     Account,
+    /// The Service served it, and the person's signed contact card holds keys
+    /// of which it is none, whole: they trusted another one.
+    NotPinned,
 }
 
 fn key_source(key: &SignedPublicKey, contact: &[SignedPublicKey], own: &[SignedPublicKey]) -> KeySource {
@@ -344,6 +347,8 @@ fn key_source(key: &SignedPublicKey, contact: &[SignedPublicKey], own: &[SignedP
         KeySource::Account
     } else if among(contact) {
         KeySource::Contact
+    } else if !contact.is_empty() {
+        KeySource::NotPinned
     } else {
         KeySource::Served
     }
@@ -398,7 +403,9 @@ async fn contact_settings(ctx: &AccountContext, email: &str) -> ContactSettings 
         Ok(e) => e,
         Err(_) => return ContactSettings::default(),
     };
-    let Some(ce) = emails.into_iter().find(|c| c.email == email) else {
+    // Ignoring case: the address is the Service's draft's, and a change of case
+    // there must not lose the contact's keys.
+    let Some(ce) = emails.into_iter().find(|c| c.email.eq_ignore_ascii_case(email)) else {
         return ContactSettings::default();
     };
     match ctx.client.get_contact(&ce.contact_id).await {

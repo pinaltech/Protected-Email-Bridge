@@ -109,7 +109,9 @@ pub struct Submission {
 /// The draft's recipients are the Service's word, so refuse an address that was
 /// not submitted. Compare a [`KeySource::Served`] key with a verified one whole,
 /// by [`crypto::all_fingerprints`]: the primary key's fingerprint stays the same
-/// when a subkey, which is what gets encrypted to, is swapped.
+/// when a subkey, which is what gets encrypted to, is swapped. A
+/// [`KeySource::NotPinned`] key is one the person did not trust: refuse it and
+/// have them trust the new key.
 pub type KeyCheck<'a> = &'a (dyn Fn(&str, Option<(&SignedPublicKey, KeySource)>) -> bool + Send + Sync);
 
 /// Run the submission pipeline. Returns the sent Service message ID.
@@ -644,7 +646,7 @@ mod key_check_tests {
             let stub = test_support::start(Arc::new(move |s: &Seen| {
                 let served = state.lock().unwrap();
                 let (path, query) = s.path.split_once('?').unwrap_or((&s.path, ""));
-                let asked = |who: &str| query.contains(&who.replace('@', "%40"));
+                let asked = |who: &str| query.to_ascii_lowercase().contains(&who.replace('@', "%40"));
                 let body = match (s.method.as_str(), path) {
                     ("GET", "/core/v4/keys") => {
                         let (kind, keys) = served.keys.iter().find(|(who, _)| asked(who)).map(|(_, v)| v.clone()).unwrap_or((2, vec![]));
@@ -728,24 +730,53 @@ mod key_check_tests {
         assert_eq!((t.count("/mail/v4/messages/d1"), t.count("/mail/v4/messages/delete")), (1, 1));
     }
 
+    fn contact_card(t: &Seeing, pinned: &SignedPublicKey) -> (String, String) {
+        let data = format!(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nitem1.EMAIL:carol@x.org\r\nitem1.KEY:data:application/pgp-keys;base64,{}\r\nitem1.X-PM-ENCRYPT:true\r\nEND:VCARD\r\n",
+            crate::util::b64(crypto::dearmor(crypto::armored_public_key(pinned).unwrap().as_bytes()).unwrap())
+        );
+        let signature = t.ctx.user_ring().first().unwrap().sign_detached(data.as_bytes()).unwrap();
+        (data, crypto::armor_signature(&signature).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_served_key_that_is_not_the_pinned_one_is_told_apart() {
+        let user_key = crypto::generate_key("me <me@s.org>", PASS).unwrap();
+        let t = Seeing::new("pinned", &user_key).await;
+        let pinned = new_key("c <carol@x.org>");
+        let mut swapped = pinned.clone();
+        swapped.public_subkeys = new_key("e <eve@x.org>").public_subkeys;
+        t.served.lock().unwrap().card = Some(contact_card(&t, &pinned));
+        // The draft's case is the Service's to choose.
+        for (address, key, source) in [
+            ("carol@x.org", &pinned, KeySource::Contact),
+            ("carol@x.org", &new_key("e <carol@x.org>"), KeySource::NotPinned),
+            ("Carol@X.org", &swapped, KeySource::NotPinned),
+        ] {
+            {
+                let mut served = t.served.lock().unwrap();
+                served.draft = vec![address];
+                served.keys.insert("carol@x.org", (1, vec![key.clone()]));
+            }
+            let (shown, _) = t.send(|_, _| true).await;
+            assert_eq!(shown, [(address.to_string(), Some((crypto::all_fingerprints(key), source)))]);
+        }
+    }
+
     #[tokio::test]
     async fn the_check_tells_the_accounts_and_a_contacts_keys_from_served_ones() {
         let user_key = crypto::generate_key("me <me@s.org>", PASS).unwrap();
         let t = Seeing::new("source", &user_key).await;
         let own = t.ctx.keyring("a1").unwrap().public_keys().remove(0);
         let (bob, carol, evil) = (new_key("b <bob@x.org>"), new_key("c <carol@x.org>"), new_key("e <me@s.org>"));
-        let data = format!(
-            "BEGIN:VCARD\r\nVERSION:4.0\r\nitem1.EMAIL:carol@x.org\r\nitem1.KEY:data:application/pgp-keys;base64,{}\r\nitem1.X-PM-ENCRYPT:true\r\nEND:VCARD\r\n",
-            crate::util::b64(crypto::dearmor(crypto::armored_public_key(&carol).unwrap().as_bytes()).unwrap())
-        );
-        let signature = t.ctx.user_ring().first().unwrap().sign_detached(data.as_bytes()).unwrap();
+        let card = contact_card(&t, &carol);
         {
             let mut served = t.served.lock().unwrap();
             // Two the Service added to what was submitted.
             served.draft = vec!["bob@x.org", "me@s.org", "carol@x.org"];
             served.keys.insert("bob@x.org", (1, vec![bob.clone()]));
             served.keys.insert("me@s.org", (1, vec![own.clone()]));
-            served.card = Some((data, crypto::armor_signature(&signature).unwrap()));
+            served.card = Some(card);
         }
         let fp = crypto::all_fingerprints;
         let (shown, sent) = t.send(|_, _| true).await;
