@@ -242,7 +242,9 @@ fn encryptable(keys: &[ApiPublicKey]) -> Vec<ApiPublicKey> {
 /// every address key has flag 4 and the hosted-MX flag is set, an
 /// external recipient; else `Unverified.Keys` with `Source` = 0; else
 /// `CatchAll.Keys`; else the first other-source unverified key, as an
-/// external recipient.
+/// external recipient. A failed `CatchAll` check travels with any key taken
+/// from outside `Address`, and with none: an answer that leaves the catch-all
+/// out must not pass for that.
 pub fn select_keys(
     resp: &AllPublicKeys,
     address_result: &KtResult,
@@ -271,6 +273,9 @@ pub fn select_keys(
             external: true,
         };
     }
+    let catch_all_failure = catch_all_result.filter(|r| r.is_failure() && !address_result.is_failure());
+    let external_kt = catch_all_failure.cloned().unwrap_or(external_kt);
+    let address_result = catch_all_failure.unwrap_or(address_result);
     let unverified = resp
         .unverified
         .as_ref()
@@ -488,6 +493,15 @@ mod tests {
         let s = select_keys(&resp, &ok, None, false);
         assert_eq!(s.keys, vec![key(3, 1)]);
         assert!(s.external);
+        // The catch-all left out of the answer, and its absence not proven.
+        assert!(select_keys(&resp, &ok, Some(&fail), false).kt.is_failure());
+        resp.unverified = Some(KeySet {
+            keys: vec![key(3, 0)],
+            signed_key_list: None,
+        });
+        assert!(select_keys(&resp, &ok, Some(&fail), false).kt.is_failure());
+        resp.unverified = None;
+        assert!(select_keys(&resp, &ok, Some(&fail), false).kt.is_failure());
         assert!(
             visible(KtMode::Enforced, 1)
                 && !visible(KtMode::LogOnly, 1)
