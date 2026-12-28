@@ -6,17 +6,19 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::crypto::AesKey;
+use crate::crypto::identity::{IdentityKeyPair, SignedPublicKey, sign_public_key};
 use crate::crypto::pq::{PqKeyPair, X25519KeyPair};
 use crate::crypto::sym::{Legacy, decrypt_bytes, unwrap_key};
 use crate::encoding::{b64, b64_decode};
 use crate::entity::codec::{EncryptionKey, KeyMaterial, decrypt_instance, encrypt_instance};
 use crate::ids::{MailSetEntryId, generated_id, root_instance_id};
 use crate::keys::KeyChain;
-use crate::keys::pairs::{PublicKeys, encrypt_pq_key_pair};
+use crate::keys::pairs::{CryptoProtocol, PublicKeys, encrypt_pq_key_pair};
+use crate::keys::resolve::{BucketKeyResolution, BucketKeySource};
 use crate::keys::tests::{membership_json, rest};
 use crate::mail::rules::{ActionType, ConditionType, InboxRule};
 use crate::mail::settings::{OutOfOffice, OutOfOfficeAudience, OutOfOfficeMessage};
-use crate::mail::{EncryptionAuthStatus, MailClient, MailSet, MailSetKind, Mailbox};
+use crate::mail::{EncryptionAuthStatus, Mail, MailClient, MailSet, MailSetKind, Mailbox};
 use crate::push::{PushApp, PushServiceType, register_push_identifier};
 use crate::rest::http::HttpResponse;
 use crate::rest::stub::{StubHttp, crud, json_response, last, record};
@@ -294,10 +296,13 @@ async fn inbox_processing_authenticates_and_applies_rules() {
     f.stub.on(Method::Get, "/rest/sys/group/MG", move |_| json_response(group.clone()));
     let sender = X25519KeyPair::generate();
     let sender_public = sender.public;
+    let identity = IdentityKeyPair::generate();
+    let identity_public = identity.public_bytes();
+    let signature = signed(&identity, &sender_public);
     f.stub.on(Method::Get, "/rest/sys/publickeyservice", move |req| {
         let q: Value = serde_json::from_str(&req.query("_body").unwrap()).unwrap();
         assert_eq!((q["411"].as_str(), q["2244"].as_str()), (Some("boss@example.org"), Some("0")));
-        json_response(json!({"413": "0", "415": "0", "414": null, "2148": b64(sender_public), "2149": b64([0u8; 4])}))
+        json_response(json!({"413": "0", "415": "0", "414": null, "2148": b64(sender_public), "2149": b64([0u8; 4]), "2611": signature}))
     });
     let sessions = record(&f.stub, Method::Post, "/rest/sys/updatesessionkeysservice", Value::Null);
     let processed = record(&f.stub, Method::Post, "/rest/tutanota/processinboxservice", Value::Null);
@@ -357,7 +362,7 @@ async fn inbox_processing_authenticates_and_applies_rules() {
             actions: vec![(ActionType::Move, Some(IdTuple::new("SETS", "W"))), (ActionType::Label, Some(IdTuple::new("SETS", "L")))],
         },
     ];
-    f.entities.keys().update_trust_database(|db| db.verify_manually("Boss@example.org", &[7; 32], 0));
+    f.entities.keys().update_trust_database(|db| db.verify_manually("Boss@example.org", &identity_public, 0));
     let out = client.process_inbox(&mailbox(json!({})), &sets, &rules, None).await.unwrap();
     assert_eq!(out, vec![crate::mail::inbox::Processed { mail: IdTuple::new("ML", id.clone()), target: IdTuple::new("SETS", "W"), auth_status: Some(EncryptionAuthStatus::HybridAuthenticationSucceeded), classifier_type: Some(21) }]);
     let update = last(&sessions);
@@ -422,6 +427,50 @@ async fn administrators_create_users_and_memberships() {
     let users = record(&f.stub, Method::Delete, "/rest/sys/userservice", Value::Null);
     manager.set_user_deleted("NU", true).await.unwrap();
     assert_eq!((last(&users)["406"].as_str(), last(&users)["407"].clone()), (Some("0"), json!(["NU"])));
+}
+
+/// The signature an identity key makes over a sender's post-quantum keys,
+/// as a public-key answer carries it (§7.9.2).
+fn signed(identity: &IdentityKeyPair, x25519: &[u8; 32]) -> Value {
+    let key = SignedPublicKey::Pq { x25519, kem_encoded: &[0; 4] };
+    json!([{"2583": "s", "2584": b64(sign_public_key(identity, &key, 0).unwrap()), "2585": "0", "2586": (key.signature_type() as u8).to_string(), "2587": "0"}])
+}
+
+/// Where the sender's identity key is trusted, the answer naming their
+/// X25519 key has to be signed by it, or the sender is not authenticated.
+#[tokio::test]
+async fn a_trusted_identity_key_must_have_signed_the_sender_key() {
+    let f = fixture(json!({}));
+    let sender = X25519KeyPair::generate().public;
+    let (identity, other) = (IdentityKeyPair::generate(), IdentityKeyPair::generate());
+    let signature = Arc::new(std::sync::Mutex::new(Value::Null));
+    let answer = signature.clone();
+    f.stub.on(Method::Get, "/rest/sys/publickeyservice", move |req| {
+        let q: Value = serde_json::from_str(&req.query("_body").unwrap()).unwrap();
+        assert_eq!(q["2244"].as_str(), Some("3"), "the sender's key version");
+        let mut out = json!({"413": "0", "415": "3", "414": null, "2148": b64(sender), "2149": b64([0u8; 4])});
+        let signature = answer.lock().unwrap().clone();
+        if !signature.is_null() {
+            out["2611"] = signature;
+        }
+        json_response(out)
+    });
+    let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
+    let client = MailClient::new(&f.entities, &blobs);
+    let mail = Mail::from_entity(&Entity::new().with(99, json!(["ML", "m"])).with(426, "1").with(111, json!([{"93": "s", "94": "Boss", "95": "boss@example.org", "96": []}])), false).unwrap();
+    let bucket = BucketKeyResolution { source: BucketKeySource::Public { protocol: CryptoProtocol::Hybrid, sender_x25519: Some(sender), sender_key_version: Some(3) }, session_keys: vec![] };
+    let status = |signed_by: Value| {
+        *signature.lock().unwrap() = signed_by;
+        async { client.encryption_auth_status(&mail, &bucket, None).await.unwrap().unwrap() }
+    };
+    use EncryptionAuthStatus::{HybridAuthenticationFailed as Failed, HybridAuthenticationSucceeded as Succeeded};
+    // Nothing trusted yet: the X25519 key is all there is to compare.
+    assert_eq!(status(Value::Null).await, Succeeded);
+    f.entities.keys().update_trust_database(|db| db.verify_manually("boss@example.org", &identity.public_bytes(), 0));
+    assert_eq!(status(signed(&identity, &sender)).await, Succeeded);
+    assert_eq!(status(Value::Null).await, Failed);
+    assert_eq!(status(signed(&other, &sender)).await, Failed);
+    assert_eq!(status(signed(&identity, &[1; 32])).await, Failed);
 }
 
 /// Only the newest pages of the inbox are read for new mail, and mail left

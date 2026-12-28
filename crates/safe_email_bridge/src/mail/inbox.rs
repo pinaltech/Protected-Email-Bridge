@@ -5,7 +5,6 @@
 //! moves them with their feature vectors. Also the client spam training data.
 
 use super::rules::{ActionType, InboxRule, RuleMail, first_matching};
-use super::send::public_keys_at;
 use super::spam::model::SpamModel;
 use super::spam::{CLASSIFIER_RULES, MailText, Person, Place, SpamFacts, Vectors, decide, rules_apply, server_tuples};
 use super::{EncryptionAuthStatus, Mail, MailClient, MailDetails, MailSet, MailSetKind, Mailbox};
@@ -13,7 +12,8 @@ use crate::crypto::AesKey;
 use crate::crypto::sym::{encrypt_bytes, wrap_key};
 use crate::entity::Entity;
 use crate::ids::IdTuple;
-use crate::keys::pairs::{AsymmetricKeyPair, CryptoProtocol};
+use crate::keys::identity::{RecipientVerification, TrustState, verify_with};
+use crate::keys::pairs::{AsymmetricKeyPair, CryptoProtocol, KeyIdentifier, lookup_public_keys};
 use crate::keys::resolve::{BucketKeyResolution, BucketKeySource, ResolvedKeys, instance_session_key};
 use crate::rest::MAX_BATCH;
 use crate::rest::http::Method;
@@ -102,9 +102,19 @@ impl MailClient<'_> {
             BucketKeySource::Public { protocol: CryptoProtocol::Hybrid, sender_x25519, sender_key_version } => {
                 let identifier = if mail.confidential { Some(mail.sender.address.as_str()) } else { system_sender };
                 let Some(identifier) = identifier else { return Ok(None) };
-                match public_keys_at(self.entities.rest(), identifier, *sender_key_version).await {
-                    Ok(Some((_, keys))) if keys.x25519.is_some() && keys.x25519 == *sender_x25519 => EncryptionAuthStatus::HybridAuthenticationSucceeded,
-                    Ok(_) => EncryptionAuthStatus::HybridAuthenticationFailed,
+                match lookup_public_keys(self.entities.rest(), identifier, KeyIdentifier::MailAddress, *sender_key_version).await {
+                    Ok(Some((_, keys, response))) => {
+                        // Where an identity key is trusted, it must have signed the answer (§7.9.3):
+                        // the X25519 key alone is whatever the server says it is.
+                        let trusted = self.entities.keys().update_trust_database(|db| db.entry(identifier));
+                        let signed = trusted.is_none_or(|t| matches!(verify_with(Some(&t), &keys, &response), RecipientVerification::Verified(_)));
+                        if signed && keys.x25519.is_some() && keys.x25519 == *sender_x25519 {
+                            EncryptionAuthStatus::HybridAuthenticationSucceeded
+                        } else {
+                            EncryptionAuthStatus::HybridAuthenticationFailed
+                        }
+                    }
+                    Ok(None) => EncryptionAuthStatus::HybridAuthenticationFailed,
                     Err(Error::Connection(_)) => return Ok(None),
                     Err(e) if e.status_kind().is_some_and(|k| k.is_retryable()) => return Ok(None),
                     Err(e) => return Err(e),
@@ -162,8 +172,10 @@ impl MailClient<'_> {
                 status = self.encryption_auth_status(&mail, bucket, cx.system_sender).await?;
                 let main = status.map(|s| (s as u8).to_string());
                 // Only an authenticated sender whose identity key the user compared is shown as secure (§7.8.6, A.14).
+                // A non-confidential mail is checked against the system sender's key, not its sender's.
                 let manual = status == Some(EncryptionAuthStatus::HybridAuthenticationSucceeded)
-                    && self.entities.keys().trust_database().state(&mail.sender.address) == Some(crate::keys::identity::TrustState::Manual);
+                    && mail.confidential
+                    && self.entities.keys().trust_database().state(&mail.sender.address) == Some(TrustState::Manual);
                 let verification = manual.then_some("1");
                 self.entities.keys().update_session_keys(&mailbox.mail_group, bucket, main.as_deref().map(|s| (&mail.id, s, verification))).await?;
             }
