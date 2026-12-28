@@ -68,8 +68,8 @@ pub enum SubmitError {
     InvalidReturnPath,
     /// The check given to [`submit_checked`] refused the key chosen for this
     /// recipient.
-    #[error("No email was sent. The key offered for {0} is not the one that was checked")]
-    KeyRefused(String),
+    #[error("No email was sent. The key offered for {address} was refused: {reason}")]
+    KeyRefused { address: String, reason: String },
     #[error("{0}")]
     Other(String),
 }
@@ -103,8 +103,9 @@ pub struct Submission {
 
 /// Told each recipient of the Service's draft and, where the message is to be
 /// encrypted to them, the very key that will be used and where it is from
-/// (`None`: it goes to them unencrypted, and the Service can read it). `false`
-/// stops the send: no package is built and the draft is deleted.
+/// (`None`: it goes to them unencrypted, and the Service can read it). An `Err`
+/// stops the send: no package is built, the draft is deleted and the reason is
+/// returned in [`SubmitError::KeyRefused`].
 ///
 /// The draft's recipients are the Service's word, so refuse an address that was
 /// not submitted. Compare a [`KeySource::Served`] key with a verified one whole,
@@ -112,7 +113,7 @@ pub struct Submission {
 /// when a subkey, which is what gets encrypted to, is swapped. A
 /// [`KeySource::NotPinned`] key is one the person did not trust: refuse it and
 /// have them trust the new key.
-pub type KeyCheck<'a> = &'a (dyn Fn(&str, Option<(&SignedPublicKey, KeySource)>) -> bool + Send + Sync);
+pub type KeyCheck<'a> = &'a (dyn Fn(&str, Option<(&SignedPublicKey, KeySource)>) -> Result<(), String> + Send + Sync);
 
 /// Run the submission pipeline. Returns the sent Service message ID.
 pub async fn submit(
@@ -120,7 +121,7 @@ pub async fn submit(
     auth_address_id: &str,
     sub: Submission,
 ) -> Result<String, SubmitError> {
-    submit_checked(ctx, auth_address_id, sub, &|_, _| true).await
+    submit_checked(ctx, auth_address_id, sub, &|_, _| Ok(())).await
 }
 
 /// [`submit`], sending only with keys `check` accepts (a caller that verified
@@ -276,8 +277,10 @@ async fn send(
         match r {
             Ok((p, source)) => {
                 let key = p.pub_key.as_ref().filter(|_| p.encrypt).map(|k| (k, source));
-                if refused.is_none() && !check(email, key) {
-                    refused = Some(email.clone());
+                if refused.is_none()
+                    && let Err(reason) = check(email, key)
+                {
+                    refused = Some((email.clone(), reason));
                 }
                 recips.push((email.clone(), p));
             }
@@ -288,11 +291,11 @@ async fn send(
         }
     }
 
-    if let Some(email) = refused {
+    if let Some((address, reason)) = refused {
         if let Err(e) = ctx.client.delete_messages(std::slice::from_ref(&draft_id)).await {
             warn!("failed to delete the draft of a refused send: {e}");
         }
-        return Err(SubmitError::KeyRefused(email));
+        return Err(SubmitError::KeyRefused { address, reason });
     }
 
     // Step 18.
@@ -684,7 +687,7 @@ mod key_check_tests {
         /// Sends to `bob@x.org`; what the check was shown, and the outcome.
         async fn send(
             &self,
-            accept: impl Fn(&str, Option<(&SignedPublicKey, KeySource)>) -> bool + Send + Sync,
+            accept: impl Fn(&str, Option<(&SignedPublicKey, KeySource)>) -> Result<(), String> + Send + Sync,
         ) -> (Vec<(String, Option<(Vec<String>, KeySource)>)>, Result<String, SubmitError>) {
             let shown = Mutex::new(Vec::new());
             let check = |email: &str, key: Option<(&SignedPublicKey, KeySource)>| {
@@ -717,11 +720,15 @@ mod key_check_tests {
             served.keys.insert("bob@x.org", (1, vec![swapped.clone()]));
         }
         let want = crypto::all_fingerprints(&verified);
-        let accept = |_: &str, key: Option<(&SignedPublicKey, KeySource)>| {
-            key.is_some_and(|(k, _)| crypto::all_fingerprints(k) == want)
+        let accept = |_: &str, key: Option<(&SignedPublicKey, KeySource)>| match key {
+            Some((k, _)) if crypto::all_fingerprints(k) == want => Ok(()),
+            _ => Err("not verified".to_string()),
         };
         let (shown, refused) = t.send(accept).await;
-        assert!(matches!(&refused, Err(SubmitError::KeyRefused(a)) if a == "bob@x.org"), "{refused:?}");
+        assert!(
+            matches!(&refused, Err(SubmitError::KeyRefused { address, reason }) if address == "bob@x.org" && reason == "not verified"),
+            "{refused:?}"
+        );
         assert_eq!(shown, [("bob@x.org".to_string(), Some((crypto::all_fingerprints(&swapped), KeySource::Served)))]);
         assert_eq!((t.count("/mail/v4/messages/d1"), t.count("/mail/v4/messages/delete")), (0, 1));
 
@@ -758,7 +765,7 @@ mod key_check_tests {
                 served.draft = vec![address];
                 served.keys.insert("carol@x.org", (1, vec![key.clone()]));
             }
-            let (shown, _) = t.send(|_, _| true).await;
+            let (shown, _) = t.send(|_, _| Ok(())).await;
             assert_eq!(shown, [(address.to_string(), Some((crypto::all_fingerprints(key), source)))]);
         }
     }
@@ -779,7 +786,7 @@ mod key_check_tests {
             served.card = Some(card);
         }
         let fp = crypto::all_fingerprints;
-        let (shown, sent) = t.send(|_, _| true).await;
+        let (shown, sent) = t.send(|_, _| Ok(())).await;
         assert_eq!(sent.unwrap(), "s1");
         assert_eq!(shown, [
             ("bob@x.org".to_string(), Some((fp(&bob), KeySource::Served))),
@@ -789,7 +796,7 @@ mod key_check_tests {
 
         // A key of the Service's for one of the account's own addresses.
         t.served.lock().unwrap().keys.insert("me@s.org", (1, vec![evil.clone()]));
-        let (shown, _) = t.send(|_, _| true).await;
+        let (shown, _) = t.send(|_, _| Ok(())).await;
         assert_eq!(shown[1], ("me@s.org".to_string(), Some((fp(&evil), KeySource::Served))));
     }
 }
