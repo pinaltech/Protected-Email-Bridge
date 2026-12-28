@@ -501,8 +501,9 @@ async fn a_status_the_server_could_have_written_is_dropped() {
     }
 }
 
-/// Only the newest pages of the inbox are read for new mail, and mail left
-/// unprocessed further down is reached while each page has some.
+/// Only the newest pages of the inbox are read for new mail; mail left
+/// unprocessed further down is reached while each page has some, or when the
+/// caller has listed it.
 #[tokio::test]
 async fn inbox_processing_reads_only_as_far_as_mail_needs_it() {
     let f = fixture(json!({}));
@@ -524,11 +525,15 @@ async fn inbox_processing_reads_only_as_far_as_mail_needs_it() {
         json_response(Value::Array(entries.iter().filter(|(e, _)| key(e) < start).take(count).map(|(_, v)| v.clone()).collect()))
     });
     let (mk, wanted, total, m) = (f.mk.clone(), needed.clone(), asked.clone(), models.clone());
+    // Entry 420 has been moved out of the inbox.
     f.stub.on(Method::Get, "/rest/tutanota/mail/ML", move |req| {
         let ids = req.query("ids").unwrap();
         *total.lock().unwrap() += ids.split(',').count();
         let mails = ids.split(',').map(|i| {
+            let n = (0..450).find(|n| id(*n) == i).unwrap();
+            let set = if n == 420 { "A" } else { "I" };
             let mut wire = enc_simple(&m, &mk, i.to_string()).0;
+            wire["1465"] = json!([["SETS", set]]);
             if wanted.lock().unwrap().iter().any(|n| id(*n) == i) {
                 wire["1769"] = json!("1");
             }
@@ -539,12 +544,23 @@ async fn inbox_processing_reads_only_as_far_as_mail_needs_it() {
     let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
     let client = MailClient::new(&f.entities, &blobs);
     let inbox = MailSet { id: IdTuple::new("SETS", "I"), name: "I".into(), kind: Some(MailSetKind::Inbox), color: None, parent: None, entries: "EI".into() };
-    for (with, read) in [(vec![], 100), (vec![0], 200), (vec![0, 150], 300), (vec![150], 100)] {
+    let ids = |of: &[usize]| of.iter().map(|n| IdTuple::new("ML", id(*n))).collect::<Vec<_>>();
+    // Which need processing, which the caller listed, which are found, mails read.
+    for (with, listed, found, read) in [
+        (vec![], vec![], vec![], 100),
+        (vec![0], vec![], vec![0], 200),
+        (vec![0, 150], vec![], vec![0, 150], 300),
+        (vec![150], vec![], vec![], 100),
+        (vec![150], vec![150, 150], vec![150], 101),
+        // 420 is listed by the caller from another folder.
+        (vec![0, 150, 420], vec![0, 150, 420], vec![0, 150], 301),
+    ] {
         *needed.lock().unwrap() = with.clone();
         *asked.lock().unwrap() = 0;
-        let found = client.awaiting_processing(&inbox).await.unwrap();
-        let expected = if with == [150] { 0 } else { with.len() };
-        assert_eq!((found.len(), *asked.lock().unwrap()), (expected, read), "{with:?}");
+        let got = client.awaiting_processing(&inbox, &ids(&listed)).await.unwrap();
+        let got: Vec<IdTuple> = got.into_iter().map(|(m, _)| m.id).collect();
+        let want = ids(&found);
+        assert_eq!((got, *asked.lock().unwrap()), (want, read), "{with:?} {listed:?}");
     }
 }
 

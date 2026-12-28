@@ -18,6 +18,7 @@ use crate::keys::resolve::{BucketKeyResolution, BucketKeySource, ResolvedKeys, i
 use crate::rest::MAX_BATCH;
 use crate::rest::http::Method;
 use crate::{Error, Result};
+use std::collections::HashSet;
 
 /// Mails per `processinboxservice` call (§11.11).
 pub const PROCESS_BATCH: usize = 50;
@@ -40,7 +41,7 @@ pub struct InboxContext<'a> {
     /// The user's own addresses: primary, aliases, shared mailboxes.
     pub own_addresses: &'a [String],
     /// Addresses of the user's contacts, lower-cased.
-    pub contacts: Option<&'a std::collections::HashSet<String>>,
+    pub contacts: Option<&'a HashSet<String>>,
     /// The operator's team and system addresses.
     pub operator_addresses: &'a [String],
     /// Without a model the server's spam decision is kept; vectors are sent regardless.
@@ -124,24 +125,35 @@ impl MailClient<'_> {
         Ok(Some(status))
     }
 
-    /// The inbox mails that need processing, read newest first in pages of
-    /// [`MAX_BATCH`] up to the first page with none. New mail is the newest, so
-    /// what was left while no client ran is reached without reading the rest.
-    pub(crate) async fn awaiting_processing(&self, inbox: &MailSet) -> Result<Vec<(Mail, ResolvedKeys)>> {
+    /// The inbox mails that need processing, newest first. The inbox is read in
+    /// pages of [`MAX_BATCH`] up to the first page with none: new mail is the
+    /// newest, so what was left while no client ran is reached without reading
+    /// the rest. Another client can leave mail below processed pages, so the
+    /// inbox mails among `listed` are read too.
+    pub(crate) async fn awaiting_processing(&self, inbox: &MailSet, listed: &[IdTuple]) -> Result<Vec<(Mail, ResolvedKeys)>> {
         let entry_model = self.model(1450)?;
         let mut before = crate::ids::custom_max_id();
-        let mut out = Vec::new();
+        let mut out: Vec<(Mail, ResolvedKeys)> = Vec::new();
+        let mut read = HashSet::new();
         loop {
             let entries = self.entities.rest().load_range(&entry_model, &inbox.entries, &before, MAX_BATCH, true).await?;
             let ids: Vec<IdTuple> = entries.iter().filter_map(|e| e.single_ref_tuple(1456)).collect();
             let page = self.mails(&ids).await?;
             let found = page.iter().any(|(m, _)| m.process_needed);
+            read.extend(ids.iter().cloned());
             out.extend(page.into_iter().filter(|(m, _)| m.process_needed && !m.decryption_errors));
             match entries.last().and_then(|e| e.id_tuple(&entry_model)) {
                 Some(last) if found && entries.len() == MAX_BATCH => before = last.element_id,
-                _ => return Ok(out),
+                _ => break,
             }
         }
+        let below: Vec<IdTuple> = listed.iter().filter(|id| read.insert((*id).clone())).cloned().collect();
+        if !below.is_empty() {
+            let mails = self.mails(&below).await?;
+            out.extend(mails.into_iter().filter(|(m, _)| m.process_needed && !m.decryption_errors && m.sets.contains(&inbox.id)));
+            out.sort_by_key(|(m, _)| std::cmp::Reverse(m.received_ms));
+        }
+        Ok(out)
     }
 
     /// Processes the inbox of a mailbox (§11.11) without contacts or a model:
@@ -156,9 +168,16 @@ impl MailClient<'_> {
     /// apply, and is handed to `processinboxservice` with its target folder
     /// and feature vectors.
     pub async fn process_inbox_with(&self, mailbox: &Mailbox, sets: &[MailSet], rules: &[InboxRule], cx: &InboxContext<'_>) -> Result<Vec<Processed>> {
+        self.process_inbox_listed(mailbox, sets, rules, cx, &[]).await
+    }
+
+    /// [`process_inbox_with`](Self::process_inbox_with), also processing the
+    /// mails of `listed` that are in this inbox and need it, however far down.
+    /// A caller passes those it has seen with `process_needed`.
+    pub async fn process_inbox_listed(&self, mailbox: &Mailbox, sets: &[MailSet], rules: &[InboxRule], cx: &InboxContext<'_>, listed: &[IdTuple]) -> Result<Vec<Processed>> {
         let inbox = sets.iter().find(|s| s.kind == Some(MailSetKind::Inbox)).ok_or_else(|| Error::NotFound("inbox".into()))?;
         let spam_set = sets.iter().find(|s| s.kind == Some(MailSetKind::Spam));
-        let pending = self.awaiting_processing(inbox).await?;
+        let pending = self.awaiting_processing(inbox, listed).await?;
         let rules: Vec<InboxRule> = rules.iter().filter(|r| r.enabled).cloned().collect();
         let current = self.entities.keys().current_group_key(&mailbox.mail_group).await?;
         let strict = self.mailbox_properties(mailbox).await?.and_then(|p| p.unsigned(2256)) == Some(1);
