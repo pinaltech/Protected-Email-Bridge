@@ -27,15 +27,15 @@ ctr = "0.10.1"
 ed25519-dalek = "3.0.0"
 encoding_rs = "0.8.44"
 fcm_receiver_rs = { git = "https://github.com/agusibrahim/fcm_receiver.rs", rev = "fc4309843e7cc8220d382b5fe09b3e7697e08d83" }
-flate2 = "1.1.11"
+flate2 = "1.2.0"
 futures = "0.3.34"
 hex = "0.4.3"
 hkdf = "0.13"
 hmac = "0.13"
 httpdate = "1.0.4"
 imbl = { version = "7.1.0", features = ["serde"] }
-lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
-mail-parser = "1.0.6"
+lz4_flex = { version = "1.0.1", default-features = false, features = ["std"] }
+mail-parser = "1.1.2"
 md-5 = "0.11.0"
 ml-kem = { version = "0.3.8", features = ["hazmat", "zeroize"] }
 num-bigint = "0.5.1"
@@ -47,7 +47,7 @@ openmls = { path = "vendor/openmls", version = "0.10.0", features = ["extensions
 openmls_rust_crypto = { version = "0.7.0", features = ["extensions-draft"] }
 openmls_traits = { version = "0.7.0", features = ["extensions-draft"] }
 percent-encoding = "2.3.2"
-pgp = { version = "0.23.0", features = ["draft-wussler-openpgp-forwarding", "pqc"] }
+pgp = { version = "0.23.1", features = ["draft-wussler-openpgp-forwarding", "pqc"] }
 quoted_printable = "0.5.2"
 rand = "0.10.5"
 rand_chacha = "0.10.1"
@@ -72,15 +72,15 @@ sha1 = "0.11"
 sha2 = "0.11.3"
 smallvec = "1"
 subtle = "2.6.1"
-thiserror = "2.0.21"
-tokio = { version = "1.55.0", features = ["full"] }
+thiserror = "2.0.26"
+tokio = { version = "1.55.1", features = ["full"] }
 tokio-rustls = "0.26.6"
 tokio-rustls-ring = { package = "tokio-rustls", version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
 tls_codec = { version = "0.5.0", features = ["derive", "mls"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }
 tracing = "0.1.45"
 url = "2.5.9"
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.30.0", features = ["v4"] }
 x509-parser = "0.18.1"
 zeroize = "1.9.2"
 zstd = { version = "0.14.6", default-features = false }
