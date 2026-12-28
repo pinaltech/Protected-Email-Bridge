@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 use super::keys::{AddressKey, KeyManager, address_user_id, build_skl, key_passphrase_of};
 use super::kt::KtClient;
 use super::kt::outbound::verify_recipient;
+use super::kt::pending::PendingCommitments;
 use crate::api::ApiClient;
 use crate::api::client::Request;
 use crate::api::types::Key;
@@ -180,6 +181,17 @@ pub async fn internal_keys(
     kt: Option<&KtClient>,
     email: &str,
 ) -> Result<Vec<SignedPublicKey>> {
+    internal_keys_recorded(api, kt, None, email).await
+}
+
+/// [`internal_keys`], recording a key list that is not in the log yet, as
+/// [`verified_keys_recorded`](super::lookup::verified_keys_recorded) does.
+pub async fn internal_keys_recorded(
+    api: &ApiClient,
+    kt: Option<&KtClient>,
+    record: Option<(&PendingCommitments, &KeyRing)>,
+    email: &str,
+) -> Result<Vec<SignedPublicKey>> {
     let resp = all_public_keys(api, email, Some(true)).await?;
     if resp.address.keys.is_empty() {
         return Err(Error::NotFound(format!("{email} has no internal keys")));
@@ -187,7 +199,7 @@ pub async fn internal_keys(
     if let Some(kt) = kt
         && kt.enabled()
     {
-        let sel = verify_recipient(kt, None, email, &resp, false).await?;
+        let sel = verify_recipient(kt, record, email, &resp, false).await?;
         if let super::kt::outbound::KtResult::Failure(why) = sel.kt
             && kt.cfg.mode == crate::config::KtMode::Enforced
         {

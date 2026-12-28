@@ -6,9 +6,10 @@ use pgp::composed::SignedPublicKey;
 
 use super::kt::KtClient;
 use super::kt::outbound::{KtResult, verify_recipient};
+use super::kt::pending::PendingCommitments;
 use crate::api::ApiClient;
 use crate::config::KtMode;
-use crate::crypto;
+use crate::crypto::{self, KeyRing};
 use crate::error::{Error, Result};
 use crate::mobile::mail::api::all_public_keys;
 
@@ -36,6 +37,19 @@ pub async fn verified_keys(
     email: &str,
     internal_only: bool,
 ) -> Result<VerifiedKeys> {
+    verified_keys_recorded(api, kt, None, email, internal_only).await
+}
+
+/// [`verified_keys`], recording a key list that is not in the log yet in
+/// `record` (with the user keys), for the next audit to check. Without it such
+/// a list is taken on the Service's word and never checked (§17.7.6).
+pub async fn verified_keys_recorded(
+    api: &ApiClient,
+    kt: Option<&KtClient>,
+    record: Option<(&PendingCommitments, &KeyRing)>,
+    email: &str,
+    internal_only: bool,
+) -> Result<VerifiedKeys> {
     let resp = all_public_keys(api, email, internal_only.then_some(true)).await?;
     let any = !resp.address.keys.is_empty()
         || resp.unverified.as_ref().is_some_and(|u| !u.keys.is_empty())
@@ -45,7 +59,7 @@ pub async fn verified_keys(
     }
     let selection = match kt.filter(|k| k.enabled()) {
         Some(kt) => {
-            let sel = verify_recipient(kt, None, email, &resp, false).await?;
+            let sel = verify_recipient(kt, record, email, &resp, false).await?;
             if let KtResult::Failure(why) = &sel.kt
                 && kt.cfg.mode == KtMode::Enforced
             {
@@ -85,4 +99,46 @@ pub async fn verified_public_keys(
     internal_only: bool,
 ) -> Result<Vec<SignedPublicKey>> {
     Ok(verified_keys(api, kt, email, internal_only).await?.keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::manage::kt::outbound::served_entries;
+    use crate::manage::kt::pending::MemoryCommitmentStore;
+    use crate::mobile::mail::api::ApiPublicKey;
+    use crate::push::test_support;
+
+    #[tokio::test]
+    async fn a_list_not_yet_in_the_log_is_recorded_by_a_lookup() {
+        let ring = |who: &str| {
+            let armored = crypto::generate_key(who, b"pw").unwrap();
+            KeyRing::new(vec![crypto::UnlockedKey::unlock(&armored, b"pw").unwrap()])
+        };
+        let (user, bob) = (ring("u <u>"), ring("b <bob@x.org>"));
+        let public_key = crypto::armored_public_key(&bob.public_keys()[0]).unwrap();
+        let key = ApiPublicKey { flags: 3, public_key, source: 0, primary: 1 };
+        let data = serde_json::to_string(&served_entries(std::slice::from_ref(&key)).unwrap()).unwrap();
+        let list = json!({"Data": data, "Signature": "s", "Revision": 2, "ExpectedMinEpochID": 9});
+        let answer = json!({"Code": 1000, "Address": {"Keys": [key], "SignedKeyList": list}}).to_string();
+        let stub = test_support::start(Arc::new(move |_: &test_support::Seen| (200, answer.clone()))).await;
+        let api = test_support::client(&stub.base).await;
+        let cfg = crate::config::KtConfig { mode: KtMode::Enforced, ..Default::default() };
+        let kt = KtClient::new(api.clone(), Arc::new(cfg));
+        for forwardee in [false, true] {
+            let pending = PendingCommitments::new(Arc::new(MemoryCommitmentStore::default()), "u1");
+            let record = Some((&pending, &user));
+            if forwardee {
+                crate::manage::forwarding::internal_keys_recorded(&api, Some(&kt), record, "bob@x.org").await.unwrap();
+            } else {
+                verified_keys_recorded(&api, Some(&kt), record, "bob@x.org", true).await.unwrap();
+            }
+            let kept = pending.load(&user, &pending.group(None, "bob@x.org")).unwrap();
+            assert_eq!(kept.iter().map(|r| (r.revision, r.expected_min_epoch_id)).collect::<Vec<_>>(), [(2, 9)]);
+        }
+    }
 }
