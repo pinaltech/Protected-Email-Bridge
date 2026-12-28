@@ -445,9 +445,11 @@ async fn a_trusted_identity_key_must_have_signed_the_sender_key() {
     let (identity, other) = (IdentityKeyPair::generate(), IdentityKeyPair::generate());
     let signature = Arc::new(std::sync::Mutex::new(Value::Null));
     let answer = signature.clone();
+    let version = Arc::new(std::sync::Mutex::new("3"));
+    let asked = version.clone();
     f.stub.on(Method::Get, "/rest/sys/publickeyservice", move |req| {
         let q: Value = serde_json::from_str(&req.query("_body").unwrap()).unwrap();
-        assert_eq!(q["2244"].as_str(), Some("3"), "the sender's key version");
+        assert_eq!(q["2244"].as_str(), Some(*asked.lock().unwrap()), "the sender's key version");
         let mut out = json!({"413": "0", "415": "3", "414": null, "2148": b64(sender), "2149": b64([0u8; 4])});
         let signature = answer.lock().unwrap().clone();
         if !signature.is_null() {
@@ -471,6 +473,12 @@ async fn a_trusted_identity_key_must_have_signed_the_sender_key() {
     assert_eq!(status(Value::Null).await, Failed);
     assert_eq!(status(signed(&other, &sender)).await, Failed);
     assert_eq!(status(signed(&identity, &[1; 32])).await, Failed);
+
+    // The answer is for version 3, not the one asked for.
+    let bucket = BucketKeyResolution { source: BucketKeySource::Public { protocol: CryptoProtocol::Hybrid, sender_x25519: Some(sender), sender_key_version: Some(2) }, session_keys: vec![] };
+    *version.lock().unwrap() = "2";
+    *signature.lock().unwrap() = signed(&identity, &sender);
+    assert_eq!(client.encryption_auth_status(&mail, &bucket, None).await.unwrap(), Some(Failed));
 }
 
 /// A status on a mail whose session key the client has not stored yet was

@@ -104,6 +104,8 @@ impl MailClient<'_> {
                 let identifier = if mail.confidential { Some(mail.sender.address.as_str()) } else { system_sender };
                 let Some(identifier) = identifier else { return Ok(None) };
                 match lookup_public_keys(self.entities.rest(), identifier, KeyIdentifier::MailAddress, *sender_key_version).await {
+                    // Tuta's client refuses another version than it asked for.
+                    Ok(Some((version, ..))) if sender_key_version.is_some_and(|v| v != version) => EncryptionAuthStatus::HybridAuthenticationFailed,
                     Ok(Some((_, keys, response))) => {
                         // Where an identity key is trusted, it must have signed the answer (§7.9.3):
                         // the X25519 key alone is whatever the server says it is.
