@@ -13,7 +13,7 @@ use super::parse::{
     OutAttachment, ParsedMessage, attach_public_key, ensure_text_part, finish_model, parse_message,
     trim_end_of_data,
 };
-use super::prefs;
+use super::prefs::{self, KeySource};
 use crate::account::AddressMode;
 use crate::api::mail::{AttachmentUpload, DraftTemplate, MessageFilter, draft_action};
 use crate::api::types::{Addr, Address, MessageMetadata};
@@ -101,11 +101,16 @@ pub struct Submission {
     pub data: Vec<u8>,
 }
 
-/// Told each recipient address and the key the message is about to be
-/// encrypted to (`None`: it goes to them unencrypted); `false` stops the send
-/// before any package is built. The addresses are those of the Service's draft,
-/// which a caller that checked keys beforehand should not assume are its own.
-pub type KeyCheck<'a> = &'a (dyn Fn(&str, Option<&SignedPublicKey>) -> bool + Send + Sync);
+/// Told each recipient of the Service's draft and, where the message is to be
+/// encrypted to them, the very key that will be used and where it is from
+/// (`None`: it goes to them unencrypted, and the Service can read it). `false`
+/// stops the send: no package is built and the draft is deleted.
+///
+/// The draft's recipients are the Service's word, so refuse an address that was
+/// not submitted. Compare a [`KeySource::Served`] key with a verified one whole,
+/// by [`crypto::all_fingerprints`]: the primary key's fingerprint stays the same
+/// when a subkey, which is what gets encrypted to, is swapped.
+pub type KeyCheck<'a> = &'a (dyn Fn(&str, Option<(&SignedPublicKey, KeySource)>) -> bool + Send + Sync);
 
 /// Run the submission pipeline. Returns the sent Service message ID.
 pub async fn submit(
@@ -261,12 +266,19 @@ async fn send(
     }
     let lookups = all
         .iter()
-        .map(|email| prefs::resolve(ctx, email, &model.mime_type, &settings));
+        .map(|email| prefs::resolve_with_source(ctx, email, &model.mime_type, &settings));
     let resolved = futures::future::join_all(lookups).await;
     let mut recips = Vec::new();
+    let mut refused = None;
     for (email, r) in all.iter().zip(resolved) {
         match r {
-            Ok(p) => recips.push((email.clone(), p)),
+            Ok((p, source)) => {
+                let key = p.pub_key.as_ref().filter(|_| p.encrypt).map(|k| (k, source));
+                if refused.is_none() && !check(email, key) {
+                    refused = Some(email.clone());
+                }
+                recips.push((email.clone(), p));
+            }
             Err(Error::NotFound(s)) if s.starts_with("recipient:") => {
                 return Err(SubmitError::RecipientDoesNotExist(email.clone()));
             }
@@ -274,10 +286,11 @@ async fn send(
         }
     }
 
-    for (email, p) in &recips {
-        if !check(email, p.pub_key.as_ref().filter(|_| p.encrypt)) {
-            return Err(SubmitError::KeyRefused(email.clone()));
+    if let Some(email) = refused {
+        if let Err(e) = ctx.client.delete_messages(std::slice::from_ref(&draft_id)).await {
+            warn!("failed to delete the draft of a refused send: {e}");
         }
+        return Err(SubmitError::KeyRefused(email));
     }
 
     // Step 18.
@@ -562,11 +575,10 @@ mod key_check_tests {
 
     const PASS: &[u8] = b"passphrase";
 
-    async fn context(base: &str, dir: &std::path::Path) -> Arc<AccountContext> {
-        let user_key = crypto::generate_key("me <me@s.org>", PASS).unwrap();
+    async fn context(base: &str, dir: &std::path::Path, user_key: &str) -> Arc<AccountContext> {
         let user = User {
             id: "u".into(),
-            keys: vec![Key { id: "uk".into(), private_key: user_key, primary: true, active: true, ..Default::default() }],
+            keys: vec![Key { id: "uk".into(), private_key: user_key.into(), primary: true, active: true, ..Default::default() }],
             ..Default::default()
         };
         let ring = crate::keys::unlock_user_keyring(&user.keys, PASS).unwrap();
@@ -598,43 +610,155 @@ mod key_check_tests {
         ctx
     }
 
-    #[tokio::test]
-    async fn the_chosen_key_is_checked_before_sending() {
-        let served = crypto::armored_public_key(&crypto::parse_secret_key(crypto::generate_key("b <bob@x.org>", PASS).unwrap().as_bytes()).unwrap().to_public_key()).unwrap();
-        let fingerprint = crypto::fingerprint_hex(&crypto::parse_public_key(served.as_bytes()).unwrap());
-        let stub = test_support::start(Arc::new(move |s: &Seen| {
-            let path = s.path.split('?').next().unwrap_or_default();
-            let body = match (s.method.as_str(), path) {
-                ("GET", "/core/v4/keys") => json!({"Code": 1000, "RecipientType": 1, "Keys": [{"PublicKey": served, "Flags": 3}]}),
-                ("POST", "/mail/v4/messages") => json!({"Code": 1000, "Message": {"ID": "d1", "ToList": [{"Name": "", "Address": "bob@x.org"}]}}),
-                ("POST", "/mail/v4/messages/d1") => json!({"Code": 1000, "Sent": {"ID": "s1"}}),
-                _ => return (422, json!({"Code": 2501, "Error": path}).to_string()),
+    fn new_key(who: &str) -> SignedPublicKey {
+        let armored = crypto::generate_key(who, PASS).unwrap();
+        crypto::parse_secret_key(armored.as_bytes()).unwrap().to_public_key()
+    }
+
+    /// What the stub serves: the draft's recipients, each address's keys and a
+    /// signed contact card for `carol@x.org`.
+    #[derive(Default)]
+    struct Served {
+        draft: Vec<&'static str>,
+        keys: BTreeMap<&'static str, (i64, Vec<SignedPublicKey>)>,
+        card: Option<(String, String)>,
+    }
+
+    struct Seeing {
+        ctx: Arc<AccountContext>,
+        stub: test_support::Stub,
+        served: Arc<Mutex<Served>>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for Seeing {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Seeing {
+        async fn new(name: &str, user_key: &str) -> Self {
+            let served = Arc::new(Mutex::new(Served::default()));
+            let state = served.clone();
+            let stub = test_support::start(Arc::new(move |s: &Seen| {
+                let served = state.lock().unwrap();
+                let (path, query) = s.path.split_once('?').unwrap_or((&s.path, ""));
+                let asked = |who: &str| query.contains(&who.replace('@', "%40"));
+                let body = match (s.method.as_str(), path) {
+                    ("GET", "/core/v4/keys") => {
+                        let (kind, keys) = served.keys.iter().find(|(who, _)| asked(who)).map(|(_, v)| v.clone()).unwrap_or((2, vec![]));
+                        let keys: Vec<_> = keys.iter().map(|k| json!({"PublicKey": crypto::armored_public_key(k).unwrap(), "Flags": 3})).collect();
+                        json!({"Code": 1000, "RecipientType": kind, "Keys": keys})
+                    }
+                    ("GET", "/contacts/v4/emails") if served.card.is_some() && asked("carol@x.org") => {
+                        json!({"Code": 1000, "Total": 1, "ContactEmails": [{"ID": "e", "Email": "carol@x.org", "ContactID": "c"}]})
+                    }
+                    ("GET", "/contacts/v4/emails") => json!({"Code": 1000, "Total": 0, "ContactEmails": []}),
+                    ("GET", "/contacts/v4/c") => {
+                        let (data, signature) = served.card.clone().unwrap();
+                        json!({"Code": 1000, "Contact": {"ID": "c", "Cards": [{"Type": 2, "Data": data, "Signature": signature}]}})
+                    }
+                    ("POST", "/mail/v4/messages") => {
+                        let to: Vec<_> = served.draft.iter().map(|a| json!({"Name": "", "Address": a})).collect();
+                        json!({"Code": 1000, "Message": {"ID": "d1", "ToList": to}})
+                    }
+                    ("POST", "/mail/v4/messages/d1") => json!({"Code": 1000, "Sent": {"ID": "s1"}}),
+                    ("PUT", "/mail/v4/messages/delete") => json!({"Code": 1001, "Responses": []}),
+                    _ => return (422, json!({"Code": 2501, "Error": path}).to_string()),
+                };
+                (200, body.to_string())
+            }))
+            .await;
+            let dir = std::env::temp_dir().join(format!("peb-check-{name}-{}", std::process::id()));
+            let ctx = context(&stub.base, &dir, user_key).await;
+            Self { ctx, stub, served, dir }
+        }
+
+        fn count(&self, path: &str) -> usize {
+            self.stub.seen.lock().unwrap().iter().filter(|s| s.path == path).count()
+        }
+
+        /// Sends to `bob@x.org`; what the check was shown, and the outcome.
+        async fn send(
+            &self,
+            accept: impl Fn(&str, Option<(&SignedPublicKey, KeySource)>) -> bool + Send + Sync,
+        ) -> (Vec<(String, Option<(Vec<String>, KeySource)>)>, Result<String, SubmitError>) {
+            let shown = Mutex::new(Vec::new());
+            let check = |email: &str, key: Option<(&SignedPublicKey, KeySource)>| {
+                shown.lock().unwrap().push((email.to_string(), key.map(|(k, source)| (crypto::all_fingerprints(k), source))));
+                accept(email, key)
             };
-            (200, body.to_string())
-        }))
-        .await;
-        let dir = std::env::temp_dir().join(format!("peb-check-{}", std::process::id()));
-        let ctx = context(&stub.base, &dir).await;
-        let sent = || stub.seen.lock().unwrap().iter().filter(|s| s.path.starts_with("/mail/v4/messages/d1")).count();
-        let submission = Submission {
-            reverse_path: "me@s.org".into(),
-            recipients: vec!["bob@x.org".into()],
-            data: b"From: me@s.org\r\nTo: bob@x.org\r\nSubject: hi\r\n\r\nhello\r\n".to_vec(),
+            let subject = shown.lock().unwrap().len();
+            let submission = Submission {
+                reverse_path: "me@s.org".into(),
+                recipients: vec!["bob@x.org".into()],
+                // Distinct, or the second send of a test is taken for a repeat.
+                data: format!("From: me@s.org\r\nTo: bob@x.org\r\nSubject: {subject} {}\r\n\r\nhello\r\n", self.count("/mail/v4/messages")).into_bytes(),
+            };
+            let sent = submit_checked(Some(&self.ctx), "a1", submission, &check).await;
+            (shown.into_inner().unwrap(), sent)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_with_a_swapped_subkey_is_refused_and_the_draft_deleted() {
+        let user_key = crypto::generate_key("me <me@s.org>", PASS).unwrap();
+        let t = Seeing::new("subkey", &user_key).await;
+        let verified = new_key("b <bob@x.org>");
+        let mut swapped = verified.clone();
+        swapped.public_subkeys = new_key("e <eve@x.org>").public_subkeys;
+        assert_eq!(crypto::fingerprint_hex(&swapped), crypto::fingerprint_hex(&verified));
+        {
+            let mut served = t.served.lock().unwrap();
+            served.draft = vec!["bob@x.org"];
+            served.keys.insert("bob@x.org", (1, vec![swapped.clone()]));
+        }
+        let want = crypto::all_fingerprints(&verified);
+        let accept = |_: &str, key: Option<(&SignedPublicKey, KeySource)>| {
+            key.is_some_and(|(k, _)| crypto::all_fingerprints(k) == want)
         };
-        let chosen = Mutex::new(Vec::new());
-        let check = |accept: bool| {
-            let chosen = &chosen;
-            move |email: &str, key: Option<&SignedPublicKey>| {
-                chosen.lock().unwrap().push((email.to_string(), key.map(crypto::fingerprint_hex)));
-                accept
-            }
-        };
-        let refused = submit_checked(Some(&ctx), "a1", submission.clone(), &check(false)).await;
+        let (shown, refused) = t.send(accept).await;
         assert!(matches!(&refused, Err(SubmitError::KeyRefused(a)) if a == "bob@x.org"), "{refused:?}");
-        assert_eq!(sent(), 0);
-        assert_eq!(chosen.lock().unwrap()[0], ("bob@x.org".to_string(), Some(fingerprint)));
-        assert_eq!(submit_checked(Some(&ctx), "a1", submission, &check(true)).await.unwrap(), "s1");
-        assert_eq!(sent(), 1);
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(shown, [("bob@x.org".to_string(), Some((crypto::all_fingerprints(&swapped), KeySource::Served)))]);
+        assert_eq!((t.count("/mail/v4/messages/d1"), t.count("/mail/v4/messages/delete")), (0, 1));
+
+        t.served.lock().unwrap().keys.insert("bob@x.org", (1, vec![verified.clone()]));
+        assert_eq!(t.send(accept).await.1.unwrap(), "s1");
+        assert_eq!((t.count("/mail/v4/messages/d1"), t.count("/mail/v4/messages/delete")), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn the_check_tells_the_accounts_and_a_contacts_keys_from_served_ones() {
+        let user_key = crypto::generate_key("me <me@s.org>", PASS).unwrap();
+        let t = Seeing::new("source", &user_key).await;
+        let own = t.ctx.keyring("a1").unwrap().public_keys().remove(0);
+        let (bob, carol, evil) = (new_key("b <bob@x.org>"), new_key("c <carol@x.org>"), new_key("e <me@s.org>"));
+        let data = format!(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nitem1.EMAIL:carol@x.org\r\nitem1.KEY:data:application/pgp-keys;base64,{}\r\nitem1.X-PM-ENCRYPT:true\r\nEND:VCARD\r\n",
+            crate::util::b64(crypto::dearmor(crypto::armored_public_key(&carol).unwrap().as_bytes()).unwrap())
+        );
+        let signature = t.ctx.user_ring().first().unwrap().sign_detached(data.as_bytes()).unwrap();
+        {
+            let mut served = t.served.lock().unwrap();
+            // Two the Service added to what was submitted.
+            served.draft = vec!["bob@x.org", "me@s.org", "carol@x.org"];
+            served.keys.insert("bob@x.org", (1, vec![bob.clone()]));
+            served.keys.insert("me@s.org", (1, vec![own.clone()]));
+            served.card = Some((data, crypto::armor_signature(&signature).unwrap()));
+        }
+        let fp = crypto::all_fingerprints;
+        let (shown, sent) = t.send(|_, _| true).await;
+        assert_eq!(sent.unwrap(), "s1");
+        assert_eq!(shown, [
+            ("bob@x.org".to_string(), Some((fp(&bob), KeySource::Served))),
+            ("me@s.org".to_string(), Some((fp(&own), KeySource::Account))),
+            ("carol@x.org".to_string(), Some((fp(&carol), KeySource::Contact))),
+        ]);
+
+        // A key of the Service's for one of the account's own addresses.
+        t.served.lock().unwrap().keys.insert("me@s.org", (1, vec![evil.clone()]));
+        let (shown, _) = t.send(|_, _| true).await;
+        assert_eq!(shown[1], ("me@s.org".to_string(), Some((fp(&evil), KeySource::Served))));
     }
 }

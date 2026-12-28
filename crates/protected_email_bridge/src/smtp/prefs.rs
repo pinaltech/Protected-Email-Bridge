@@ -323,6 +323,32 @@ pub fn compute(
     })
 }
 
+/// Where the key chosen for a recipient comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    /// The Service served it: nothing but its word says whose it is.
+    Served,
+    /// It is, whole, a key in the person's own signed contact card.
+    Contact,
+    /// It is, whole, a key of the address being written to, which is one of
+    /// the account's own.
+    Account,
+}
+
+fn key_source(key: &SignedPublicKey, contact: &[SignedPublicKey], own: &[SignedPublicKey]) -> KeySource {
+    // Subkeys included: they are what is encrypted to, and a key with another
+    // one has the same primary fingerprint.
+    let whole = crypto::all_fingerprints(key);
+    let among = |keys: &[SignedPublicKey]| keys.iter().any(|k| crypto::all_fingerprints(k) == whole);
+    if among(own) {
+        KeySource::Account
+    } else if among(contact) {
+        KeySource::Contact
+    } else {
+        KeySource::Served
+    }
+}
+
 /// Recipient lookup failure: the address does not exist (code 33102).
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("recipient address does not exist: {0}")]
@@ -336,6 +362,16 @@ pub async fn resolve(
     composer_mime: &str,
     settings: &MailSettings,
 ) -> Result<SendPreferences> {
+    Ok(resolve_with_source(ctx, email, composer_mime, settings).await?.0)
+}
+
+/// [`resolve`], saying where `pub_key` comes from (`Served` without one).
+pub async fn resolve_with_source(
+    ctx: &AccountContext,
+    email: &str,
+    composer_mime: &str,
+    settings: &MailSettings,
+) -> Result<(SendPreferences, KeySource)> {
     let keys = match ctx.client.get_public_keys(email).await {
         Ok(k) => k,
         Err(e) if e.api().is_some_and(|a| a.status == 422 && a.code == 33102) => {
@@ -344,7 +380,17 @@ pub async fn resolve(
         Err(e) => return Err(e),
     };
     let contact = contact_settings(ctx, email).await;
-    compute(&keys, &contact, settings, composer_mime)
+    let prefs = compute(&keys, &contact, settings, composer_mime)?;
+    let own = ctx
+        .owned_address(email)
+        .and_then(|a| ctx.keyring(&a.id).ok())
+        .map(|ring| ring.public_keys())
+        .unwrap_or_default();
+    let source = prefs
+        .pub_key
+        .as_ref()
+        .map_or(KeySource::Served, |k| key_source(k, &contact.keys, &own));
+    Ok((prefs, source))
 }
 
 async fn contact_settings(ctx: &AccountContext, email: &str) -> ContactSettings {
