@@ -293,12 +293,13 @@ impl KtClient {
         }
     }
 
-    /// `GET /core/v4/keys/signedkeylists?Identifier=&AfterRevision=`.
+    /// `GET /core/v4/keys/signedkeylists?Identifier=&AfterRevision=`, asked by
+    /// the identifier the log has (§17.7.2), as a proof is.
     pub async fn lists_after(&self, email: &str, after: i64) -> Result<Vec<Skl>> {
         let v = get_json(
             &self.api,
             Request::get("/core/v4/keys/signedkeylists")
-                .query("Identifier", email)
+                .query("Identifier", identifier(email, false))
                 .query("AfterRevision", after),
         )
         .await?;
@@ -311,7 +312,7 @@ impl KtClient {
         match get_json(
             &self.api,
             Request::get("/keys/signedkeylist")
-                .query("Identifier", email)
+                .query("Identifier", identifier(email, false))
                 .query("Revision", revision),
         )
         .await
