@@ -93,9 +93,10 @@ pub enum Error {
     Limit(String),
 
     /// A message that decompresses to more than
-    /// [`crate::crypto::MAX_DECOMPRESSED`], or into more packets than any
-    /// real one has. It will not open later either.
-    #[error("the message is too large once decompressed")]
+    /// [`crate::crypto::MAX_DECOMPRESSED`] or into more packets than any
+    /// real one has, or whose parts come to more than
+    /// [`crate::literal::MAX_MESSAGE`]. It will not open later either.
+    #[error("the message is too large once decrypted")]
     DecompressedTooLarge,
 
     #[error("TLS error: {0}")]

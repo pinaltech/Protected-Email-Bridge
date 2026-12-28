@@ -11,8 +11,10 @@ use super::packet_extent;
 use crate::error::{Error, Result};
 
 /// The most a message may decompress to, packet headers and signatures
-/// included. Far above what the Service carries in one message or block.
-pub const MAX_DECOMPRESSED: usize = 200 * 1024 * 1024;
+/// included. Above what the Service carries compressed: attachments of 25 MiB
+/// a message, assets of 50 MiB, Drive blocks of 4 MiB. Data that was not
+/// compressed does not count.
+pub const MAX_DECOMPRESSED: usize = 64 * 1024 * 1024;
 
 /// Packets other than the data itself (signatures, key packets, padding) in
 /// decompressed data: the parser keeps each, at a cost far above its size.
@@ -37,14 +39,18 @@ fn decompress_within<'a>(mut msg: Message<'a>, limit: usize) -> Result<Message<'
     if plain.len() > limit {
         return Err(Error::DecompressedTooLarge);
     }
-    check_packets(&plain)?;
+    let whole = check_packets(&plain)?;
+    // The parser sees only what was counted.
+    plain.truncate(whole);
     Ok(Message::from_bytes(Cursor::new(plain))?)
 }
 
-fn check_packets(data: &[u8]) -> Result<()> {
+/// The length of the whole packets at the start of `data`: some senders leave
+/// a newline or zeros after the last one.
+fn check_packets(data: &[u8]) -> Result<usize> {
     let (mut pos, mut count, mut bytes) = (0, 0, 0);
     while pos < data.len() {
-        let (tag, len) = packet_extent(data, pos)?;
+        let Ok((tag, len)) = packet_extent(data, pos) else { break };
         // Compressed, literal and encrypted data.
         if !matches!(tag, 8 | 9 | 11 | 18 | 20) {
             count += 1;
@@ -58,7 +64,7 @@ fn check_packets(data: &[u8]) -> Result<()> {
         }
         pos += len;
     }
-    Ok(())
+    Ok(pos)
 }
 
 #[cfg(test)]
@@ -107,6 +113,15 @@ mod tests {
         let bin = wrap(&inner);
         let out = open(&bin, inner.len()).unwrap();
         assert!(out.len() < inner.len() && inner.ends_with(&out), "{} of {}", out.len(), inner.len());
+    }
+
+    #[test]
+    fn what_follows_the_last_packet_is_left_out() {
+        let literal = MessageBuilder::from_bytes("", b"hi".to_vec()).to_vec(&mut rand::rng()).unwrap();
+        for tail in [&[0, 0][..], b"\n", &[0xff, 0xff]] {
+            let packets = [&literal[..], tail].concat();
+            assert_eq!(open(&wrap(&packets), 1 << 20).unwrap(), b"hi", "{tail:?}");
+        }
     }
 
     #[test]

@@ -132,12 +132,9 @@ fn parse_encoded_word(s: &str) -> Option<(String, usize)> {
 
 /// Quoted-printable encode (CRLF line endings, soft breaks at 76 columns).
 pub fn qp_encode(data: &[u8]) -> String {
-    let encoded = quoted_printable::encode_to_str(data);
-    // The crate emits CRLF for hard breaks already; normalise lone LFs.
-    normalize_crlf(encoded.as_bytes())
-        .into_iter()
-        .map(char::from)
-        .collect()
+    // Its only line endings are CRLF (a lone CR or LF is escaped), so nothing
+    // is left to normalise and no copy is made of what may be a large body.
+    quoted_printable::encode_to_str(data)
 }
 
 /// Quoted-printable decode (robust).
@@ -272,6 +269,11 @@ pub fn parse_date(value: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_printable_line_endings_are_crlf() {
+        assert_eq!(qp_encode(b"a\nb\rc\r\nd\n"), "a=0Ab=0Dc\r\nd=0A");
+    }
 
     #[test]
     fn q_roundtrip() {

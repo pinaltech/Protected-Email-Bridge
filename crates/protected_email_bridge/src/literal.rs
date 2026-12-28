@@ -16,6 +16,11 @@ const FALLBACK_DATE: i64 = 397_958_400;
 /// Representation of a zero (unknown) original date.
 const ZERO_DATE: &str = "Mon, 01 Jan 0001 00:00:00 +0000";
 
+/// The most a message's decrypted body and attachments may come to together,
+/// compressed or not: above the Service's largest, an encrypted import of
+/// 70 MiB.
+pub const MAX_MESSAGE: usize = 100 * 1024 * 1024;
+
 /// The decrypted body (or the reason it could not be decrypted).
 pub type BodyResult = std::result::Result<crypto::Decrypted, String>;
 
@@ -29,13 +34,13 @@ pub struct AttachmentData {
 
 /// Decrypt a message body and its attachments with an Address key ring
 /// (§9.2). Failures are recorded per item. Together they may come to
-/// [`crypto::MAX_DECOMPRESSED`] bytes; once past it, the rest is not opened.
+/// [`MAX_MESSAGE`] bytes; once past it, the rest is not opened.
 pub fn decrypt_message(
     msg: &Message,
     ring: &KeyRing,
     data_packets: Vec<Vec<u8>>,
 ) -> (BodyResult, Vec<AttachmentData>) {
-    let mut left = Some(crypto::MAX_DECOMPRESSED);
+    let mut left = Some(MAX_MESSAGE);
     let body = within(&mut left, || ring.decrypt(msg.body.as_bytes()), |d| d.data.len())
         .map_err(|e| e.to_string());
     let atts = msg

@@ -122,7 +122,7 @@ fn packet_extent(data: &[u8], pos: usize) -> Result<(u8, usize)> {
             } else if o1 == 255 {
                 let b = data.get(p + 1..p + 5).ok_or_else(bad)?;
                 let len = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
-                p += 5 + len;
+                p = len.checked_add(p + 5).ok_or_else(bad)?;
                 break;
             } else {
                 // Partial body length: continue with the next length header.
@@ -149,8 +149,8 @@ fn packet_extent(data: &[u8], pos: usize) -> Result<(u8, usize)> {
             }
             _ => (1, data.len() - pos - 1),
         };
-        let total = hlen + blen;
-        if pos + total > data.len() {
+        let total = blen.checked_add(hlen).ok_or_else(bad)?;
+        if total > data.len() - pos {
             return Err(bad());
         }
         Ok((tag, total))

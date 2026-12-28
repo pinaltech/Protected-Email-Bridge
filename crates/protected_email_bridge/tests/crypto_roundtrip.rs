@@ -181,18 +181,43 @@ fn packages() {
     assert!(pk[0].addresses["b@example.org"].body_key_packet.is_some());
 }
 
-#[test]
-fn a_small_message_does_not_decompress_without_end() {
+/// A message to `r`'s first key that decompresses to `n` bytes.
+fn compressed_to(r: &KeyRing, n: usize) -> Vec<u8> {
     use pgp::composed::MessageBuilder;
-    use pgp::types::CompressionAlgorithm;
-    let r = ring("A <a@example.org>", "pw");
     let key = r.first().unwrap().public_key();
-    let mut b = MessageBuilder::from_bytes("", vec![b'a'; crypto::MAX_DECOMPRESSED])
+    let mut b = MessageBuilder::from_bytes("", vec![b'a'; n])
         .seipd_v1(&mut rand::rng(), pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
-    b.compression(CompressionAlgorithm::ZLIB);
+    b.compression(pgp::types::CompressionAlgorithm::ZLIB);
     b.encrypt_to_key(&mut rand::rng(), &key.public_subkeys[0].key).unwrap();
     let bin = b.to_vec(&mut rand::rng()).unwrap();
     assert!(bin.len() < 1 << 20, "{}", bin.len());
+    bin
+}
+
+#[test]
+fn a_small_message_does_not_decompress_without_end() {
+    let r = ring("A <a@example.org>", "pw");
+    let bin = compressed_to(&r, 65 << 20);
     assert!(matches!(r.decrypt(&bin), Err(protected_email_bridge::Error::DecompressedTooLarge)));
     assert!(matches!(r.decrypt_forwarded(&bin), Err(protected_email_bridge::Error::DecompressedTooLarge)));
+    // Above the largest attachments the Service takes.
+    assert_eq!(r.decrypt(&compressed_to(&r, 50 << 20)).unwrap().data.len(), 50 << 20);
+}
+
+#[test]
+fn a_messages_parts_are_limited_together() {
+    use protected_email_bridge::literal::decrypt_message;
+    let r = ring("A <a@example.org>", "pw");
+    let part = compressed_to(&r, 40 << 20);
+    let (kp, data) = crypto::split_message(&part).unwrap();
+    let attachment = Attachment { key_packets: b64(&kp), ..Default::default() };
+    let msg = Message {
+        body: crypto::armor_message(&part, None).unwrap(),
+        attachments: vec![attachment.clone(), attachment],
+        ..Default::default()
+    };
+    let (body, atts) = decrypt_message(&msg, &r, vec![data.clone(), data]);
+    assert_eq!(body.unwrap().data.len(), 40 << 20);
+    assert_eq!(atts[0].decrypted.as_ref().unwrap().len(), 40 << 20);
+    assert!(atts[1].decrypted.as_ref().unwrap_err().contains("too large"));
 }
