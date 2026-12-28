@@ -28,25 +28,32 @@ pub struct AttachmentData {
 }
 
 /// Decrypt a message body and its attachments with an Address key ring
-/// (§9.2). Failures are recorded per item.
+/// (§9.2). Failures are recorded per item. Together they may come to
+/// [`crypto::MAX_DECOMPRESSED`] bytes; once past it, the rest is not opened.
 pub fn decrypt_message(
     msg: &Message,
     ring: &KeyRing,
     data_packets: Vec<Vec<u8>>,
 ) -> (BodyResult, Vec<AttachmentData>) {
-    let body = ring.decrypt(msg.body.as_bytes()).map_err(|e| e.to_string());
+    let mut left = Some(crypto::MAX_DECOMPRESSED);
+    let body = within(&mut left, || ring.decrypt(msg.body.as_bytes()), |d| d.data.len())
+        .map_err(|e| e.to_string());
     let atts = msg
         .attachments
         .iter()
         .cloned()
         .zip(data_packets)
         .map(|(attachment, data_packet)| {
-            let decrypted = b64_decode(&attachment.key_packets)
-                .and_then(|mut kp| {
+            let decrypted = within(
+                &mut left,
+                || {
+                    let mut kp = b64_decode(&attachment.key_packets)?;
                     kp.extend_from_slice(&data_packet);
                     ring.decrypt(&kp).map(|d| d.data)
-                })
-                .map_err(|e| e.to_string());
+                },
+                Vec::len,
+            )
+            .map_err(|e| e.to_string());
             AttachmentData {
                 attachment,
                 data_packet,
@@ -55,6 +62,26 @@ pub fn decrypt_message(
         })
         .collect();
     (body, atts)
+}
+
+/// Runs `open` while `left` has room for what it gives, so that a message of
+/// many parts is held to one limit.
+fn within<T>(
+    left: &mut Option<usize>,
+    open: impl FnOnce() -> Result<T>,
+    len: impl FnOnce(&T) -> usize,
+) -> Result<T> {
+    let room = left.ok_or(Error::DecompressedTooLarge)?;
+    let out = open();
+    *left = match &out {
+        Ok(v) => room.checked_sub(len(v)),
+        Err(Error::DecompressedTooLarge) => None,
+        Err(_) => Some(room),
+    };
+    match left {
+        Some(_) => out,
+        None => Err(Error::DecompressedTooLarge),
+    }
 }
 
 /// Build the literal; on total failure return the build-failure
@@ -579,6 +606,18 @@ mod tests {
         assert_eq!(p.content_type().value, "multipart/mixed");
         assert_eq!(p.children.len(), 2);
         assert_eq!(p.children[1].decoded_body(), b"data");
+    }
+
+    #[test]
+    fn parts_share_one_limit() {
+        let mut left = Some(10);
+        let take = |left: &mut Option<usize>, n: usize| within(left, || Ok(vec![0u8; n]), Vec::len);
+        assert!(take(&mut left, 6).is_ok());
+        assert!(take(&mut left, 4).is_ok());
+        assert!(matches!(take(&mut left, 1), Err(Error::DecompressedTooLarge)));
+        // Nothing more is opened.
+        let r: Result<Vec<u8>> = within(&mut left, || panic!("opened"), Vec::len);
+        assert!(r.is_err());
     }
 
     #[test]

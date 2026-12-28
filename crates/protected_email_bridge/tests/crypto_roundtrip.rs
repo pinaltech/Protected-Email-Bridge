@@ -180,3 +180,19 @@ fn packages() {
     assert!(pk[0].body_key.is_some());
     assert!(pk[0].addresses["b@example.org"].body_key_packet.is_some());
 }
+
+#[test]
+fn a_small_message_does_not_decompress_without_end() {
+    use pgp::composed::MessageBuilder;
+    use pgp::types::CompressionAlgorithm;
+    let r = ring("A <a@example.org>", "pw");
+    let key = r.first().unwrap().public_key();
+    let mut b = MessageBuilder::from_bytes("", vec![b'a'; crypto::MAX_DECOMPRESSED])
+        .seipd_v1(&mut rand::rng(), pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
+    b.compression(CompressionAlgorithm::ZLIB);
+    b.encrypt_to_key(&mut rand::rng(), &key.public_subkeys[0].key).unwrap();
+    let bin = b.to_vec(&mut rand::rng()).unwrap();
+    assert!(bin.len() < 1 << 20, "{}", bin.len());
+    assert!(matches!(r.decrypt(&bin), Err(protected_email_bridge::Error::DecompressedTooLarge)));
+    assert!(matches!(r.decrypt_forwarded(&bin), Err(protected_email_bridge::Error::DecompressedTooLarge)));
+}

@@ -20,6 +20,10 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::util::b64;
 
+mod unpack;
+pub use unpack::MAX_DECOMPRESSED;
+pub(crate) use unpack::decompress;
+
 pub(crate) fn rng() -> rand::rngs::ThreadRng {
     rand::rng()
 }
@@ -419,7 +423,7 @@ impl SessionKey {
         let bin = to_binary(data)?;
         let msg = Message::from_bytes(&bin[..])?;
         let msg = msg.decrypt_with_session_key(self.plain())?;
-        let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
+        let mut msg = decompress(msg)?;
         Ok(msg.as_data_vec()?)
     }
 
@@ -460,7 +464,7 @@ impl SessionKey {
         let bin = to_binary(data)?;
         let msg = Message::from_bytes(&bin[..])?;
         let msg = msg.decrypt_with_session_key(self.plain())?;
-        let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
+        let mut msg = decompress(msg)?;
         let data = msg.as_data_vec()?;
         let signature = match &msg {
             Message::Signed { reader, .. } => reader.signature(0).ok().flatten().and_then(|s| {
@@ -553,7 +557,7 @@ pub fn decrypt_with_password_signed(data: &[u8], password: &[u8]) -> Result<Decr
     let bin = to_binary(data)?;
     let msg = Message::from_bytes(&bin[..])?;
     let msg = msg.decrypt_with_password(&pw(password))?;
-    let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
+    let mut msg = decompress(msg)?;
     let data = msg.as_data_vec()?;
     let signature = match &msg {
         Message::Signed { reader, .. } => reader.signature(0).ok().flatten().and_then(|s| {
@@ -572,7 +576,7 @@ pub fn decrypt_with_password(data: &[u8], password: &[u8]) -> Result<Vec<u8>> {
     let bin = to_binary(data)?;
     let msg = Message::from_bytes(&bin[..])?;
     let msg = msg.decrypt_with_password(&pw(password))?;
-    let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
+    let mut msg = decompress(msg)?;
     Ok(msg.as_data_vec()?)
 }
 
@@ -1002,11 +1006,7 @@ impl KeyRing {
             passwords.iter().collect(),
             self.keys.iter().map(|k| &k.key).collect(),
         )?;
-        let mut msg = if msg.is_compressed() {
-            msg.decompress()?
-        } else {
-            msg
-        };
+        let mut msg = decompress(msg)?;
         let data = msg.as_data_vec()?;
         let signature = match &msg {
             Message::Signed { reader, .. } => reader.signature(0).ok().flatten().and_then(|s| {
@@ -1484,7 +1484,7 @@ impl KeyRing {
             ..Default::default()
         };
         let (msg, _) = msg.decrypt_the_ring(ring, true)?;
-        let mut msg = if msg.is_compressed() { msg.decompress()? } else { msg };
+        let mut msg = decompress(msg)?;
         let data = msg.as_data_vec()?;
         let signature = match &msg {
             Message::Signed { reader, .. } => reader.signature(0).ok().flatten().and_then(|s| {

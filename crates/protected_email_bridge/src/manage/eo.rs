@@ -234,11 +234,7 @@ pub fn decrypt_password_message(
     let bin = crypto::to_binary(data)?;
     let msg = Message::from_bytes(&bin[..])?;
     let msg = msg.decrypt_with_password(&pgp::types::Password::from(password))?;
-    let mut msg = if msg.is_compressed() {
-        msg.decompress()?
-    } else {
-        msg
-    };
+    let mut msg = crypto::decompress(msg)?;
     let plain = msg.as_data_vec()?;
     let sig = match &msg {
         Message::Signed { reader, .. } => reader
