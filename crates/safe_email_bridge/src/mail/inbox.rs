@@ -14,7 +14,8 @@ use crate::crypto::sym::{encrypt_bytes, wrap_key};
 use crate::entity::Entity;
 use crate::ids::IdTuple;
 use crate::keys::pairs::{AsymmetricKeyPair, CryptoProtocol};
-use crate::keys::resolve::{BucketKeyResolution, BucketKeySource, instance_session_key};
+use crate::keys::resolve::{BucketKeyResolution, BucketKeySource, ResolvedKeys, instance_session_key};
+use crate::rest::MAX_BATCH;
 use crate::rest::http::Method;
 use crate::{Error, Result};
 
@@ -113,6 +114,26 @@ impl MailClient<'_> {
         Ok(Some(status))
     }
 
+    /// The inbox mails that need processing, read newest first in pages of
+    /// [`MAX_BATCH`] up to the first page with none. New mail is the newest, so
+    /// what was left while no client ran is reached without reading the rest.
+    pub(crate) async fn awaiting_processing(&self, inbox: &MailSet) -> Result<Vec<(Mail, ResolvedKeys)>> {
+        let entry_model = self.model(1450)?;
+        let mut before = crate::ids::custom_max_id();
+        let mut out = Vec::new();
+        loop {
+            let entries = self.entities.rest().load_range(&entry_model, &inbox.entries, &before, MAX_BATCH, true).await?;
+            let ids: Vec<IdTuple> = entries.iter().filter_map(|e| e.single_ref_tuple(1456)).collect();
+            let page = self.mails(&ids).await?;
+            let found = page.iter().any(|(m, _)| m.process_needed);
+            out.extend(page.into_iter().filter(|(m, _)| m.process_needed && !m.decryption_errors));
+            match entries.last().and_then(|e| e.id_tuple(&entry_model)) {
+                Some(last) if found && entries.len() == MAX_BATCH => before = last.element_id,
+                _ => return Ok(out),
+            }
+        }
+    }
+
     /// Processes the inbox of a mailbox (§11.11) without contacts or a model:
     /// see [`process_inbox_with`](Self::process_inbox_with).
     pub async fn process_inbox(&self, mailbox: &Mailbox, sets: &[MailSet], rules: &[InboxRule], system_sender: Option<&str>) -> Result<Vec<Processed>> {
@@ -120,14 +141,14 @@ impl MailClient<'_> {
     }
 
     /// Processes the inbox of a mailbox (§11.11, §11.11.1): every mail that
-    /// needs it gets its auth status and session keys stored, the spam
+    /// needs it (read newest first, up to a page of 100 with none) gets its auth status and session keys stored, the spam
     /// decision procedure, then the first matching enabled rule where rules
     /// apply, and is handed to `processinboxservice` with its target folder
     /// and feature vectors.
     pub async fn process_inbox_with(&self, mailbox: &Mailbox, sets: &[MailSet], rules: &[InboxRule], cx: &InboxContext<'_>) -> Result<Vec<Processed>> {
         let inbox = sets.iter().find(|s| s.kind == Some(MailSetKind::Inbox)).ok_or_else(|| Error::NotFound("inbox".into()))?;
         let spam_set = sets.iter().find(|s| s.kind == Some(MailSetKind::Spam));
-        let ids = self.mail_set_mail_ids(inbox).await?;
+        let pending = self.awaiting_processing(inbox).await?;
         let rules: Vec<InboxRule> = rules.iter().filter(|r| r.enabled).cloned().collect();
         let current = self.entities.keys().current_group_key(&mailbox.mail_group).await?;
         let strict = self.mailbox_properties(mailbox).await?.and_then(|p| p.unsigned(2256)) == Some(1);
@@ -135,10 +156,7 @@ impl MailClient<'_> {
         let operators: Vec<String> = cx.operator_addresses.iter().map(|a| a.trim().to_lowercase()).collect();
         let mut data = Vec::new();
         let mut out = Vec::new();
-        for (mail, keys) in self.mails(&ids).await? {
-            if !mail.process_needed || mail.decryption_errors {
-                continue;
-            }
+        for (mail, keys) in pending {
             let mut status = None;
             if let Some(bucket) = &keys.bucket {
                 status = self.encryption_auth_status(&mail, bucket, cx.system_sender).await?;
@@ -216,7 +234,9 @@ impl MailClient<'_> {
             out.push(Processed { mail: mail.id.clone(), target, auth_status: status, classifier_type });
         }
         let ns = self.ns().to_string();
-        for chunk in data.chunks(PROCESS_BATCH) {
+        // Oldest first: if a call fails, what is left is the newest mail, where
+        // the next run finds it.
+        for chunk in data.rchunks(PROCESS_BATCH) {
             let mut b = Entity::new().with(1766, mailbox.mail_group.clone());
             b.set_aggregates(1767, chunk.to_vec());
             let rest = self.entities.rest();

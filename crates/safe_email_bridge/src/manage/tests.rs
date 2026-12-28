@@ -424,6 +424,53 @@ async fn administrators_create_users_and_memberships() {
     assert_eq!((last(&users)["406"].as_str(), last(&users)["407"].clone()), (Some("0"), json!(["NU"])));
 }
 
+/// Only the newest pages of the inbox are read for new mail, and mail left
+/// unprocessed further down is reached while each page has some.
+#[tokio::test]
+async fn inbox_processing_reads_only_as_far_as_mail_needs_it() {
+    let f = fixture(json!({}));
+    let models = f.entities.models().clone();
+    let needed = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let asked = Arc::new(std::sync::Mutex::new(0));
+    // Entry `n` is the `n`th newest of 450.
+    let id = |n: usize| generated_id(1_700_000_000_000 - n as u64 * 10_000, 1, 0);
+    let entries: Vec<(String, Value)> = (0..450)
+        .map(|n| {
+            let entry = MailSetEntryId::encode(1_700_000_000_000 - n as u64 * 10_000, &id(n)).unwrap();
+            (entry.clone(), json!({"1452": ["EI", entry], "1456": [["ML", id(n)]]}))
+        })
+        .collect();
+    f.stub.on(Method::Get, "/rest/tutanota/mailsetentry/EI", move |req| {
+        assert_eq!(req.query("reverse").as_deref(), Some("true"));
+        let key = |id: &str| crate::encoding::b64url_decode(id).unwrap();
+        let (start, count) = (key(&req.query("start").unwrap()), req.query("count").unwrap().parse::<usize>().unwrap());
+        json_response(Value::Array(entries.iter().filter(|(e, _)| key(e) < start).take(count).map(|(_, v)| v.clone()).collect()))
+    });
+    let (mk, wanted, total, m) = (f.mk.clone(), needed.clone(), asked.clone(), models.clone());
+    f.stub.on(Method::Get, "/rest/tutanota/mail/ML", move |req| {
+        let ids = req.query("ids").unwrap();
+        *total.lock().unwrap() += ids.split(',').count();
+        let mails = ids.split(',').map(|i| {
+            let mut wire = enc_simple(&m, &mk, i.to_string()).0;
+            if wanted.lock().unwrap().iter().any(|n| id(*n) == i) {
+                wire["1769"] = json!("1");
+            }
+            wire
+        });
+        json_response(Value::Array(mails.collect()))
+    });
+    let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
+    let client = MailClient::new(&f.entities, &blobs);
+    let inbox = MailSet { id: IdTuple::new("SETS", "I"), name: "I".into(), kind: Some(MailSetKind::Inbox), color: None, parent: None, entries: "EI".into() };
+    for (with, read) in [(vec![], 100), (vec![0], 200), (vec![0, 150], 300), (vec![150], 100)] {
+        *needed.lock().unwrap() = with.clone();
+        *asked.lock().unwrap() = 0;
+        let found = client.awaiting_processing(&inbox).await.unwrap();
+        let expected = if with == [150] { 0 } else { with.len() };
+        assert_eq!((found.len(), *asked.lock().unwrap()), (expected, read), "{with:?}");
+    }
+}
+
 /// A plain received mail that needs no processing.
 fn enc_simple(models: &crate::model::TypeModels, mk: &AesKey, id: String) -> (Value, String) {
     let sk = AesKey::generate();
