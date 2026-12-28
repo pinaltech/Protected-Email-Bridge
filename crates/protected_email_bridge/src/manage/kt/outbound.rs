@@ -7,7 +7,7 @@ use pgp::composed::SignedPublicKey;
 use super::pending::{PendingCommitments, PendingRecord};
 use super::{Expect, KtClient, Skl, check_proof, identifier};
 use crate::config::KtMode;
-use crate::crypto::{self, KeyRing};
+use crate::crypto::{self, EncTarget, KeyRing};
 use crate::error::{Error, Result};
 use crate::keyops;
 use crate::manage::keys::{CTX_KEY_LIST, SklEntry, key_flags, parse_skl_data};
@@ -70,12 +70,14 @@ pub fn match_entries(served: &[SklEntry], data: &str) -> Result<()> {
     Ok(())
 }
 
-/// The SKL entries of served public keys, without forwarding keys.
+/// The SKL entries of served public keys, without forwarding keys: those whose
+/// subkey to encrypt to is a forwarding one. A key with a forwarding subkey
+/// beside an ordinary one can be encrypted to, so it has to be in the list.
 pub fn served_entries(keys: &[ApiPublicKey]) -> Result<Vec<SklEntry>> {
     let mut out = Vec::new();
     for k in keys {
         let pk = crypto::parse_public_key(k.public_key.as_bytes())?;
-        if keyops::is_forwarding_key(&pk) {
+        if matches!(crypto::encryption_key(&pk), Ok(EncTarget::Subkey(k)) if k.is_forwardee_key()) {
             continue;
         }
         out.push(SklEntry::of(&pk, k.primary == 1, k.flags));
@@ -406,6 +408,33 @@ mod tests {
         assert!(match_entries(&[entry("aa", 1, 1), entry("bb", 3, 0)], &data).is_err());
         assert!(match_entries(&[entry("aa", 3, 0), entry("bb", 3, 0)], &data).is_err());
         assert!(match_entries(&[], "[]").is_err());
+    }
+
+    #[test]
+    fn a_forwarding_subkey_does_not_hide_a_key_from_the_list() {
+        let ring = |who: &str| {
+            let armored = crypto::generate_key(who, b"pw").unwrap();
+            crypto::UnlockedKey::unlock(&armored, b"pw").unwrap()
+        };
+        let (bob, mallory) = (ring("b <b@x>"), ring("m <m@x>"));
+        let forwardee = keyops::generate_forwardee_key(&mallory, "b <b@x>", b"pw").unwrap();
+        let forwardee = crypto::UnlockedKey::unlock(&forwardee.armored, b"pw").unwrap().public_key();
+        let api = |k: &SignedPublicKey, primary| ApiPublicKey {
+            flags: 3,
+            public_key: crypto::armored_public_key(k).unwrap(),
+            source: 0,
+            primary,
+        };
+        let listed = served_entries(&[api(&bob.public_key(), 1)]).unwrap();
+        let data = serde_json::to_string(&listed).unwrap();
+        let check = |other: &SignedPublicKey| {
+            served_entries(&[api(&bob.public_key(), 1), api(other, 0)]).and_then(|s| match_entries(&s, &data))
+        };
+        check(&forwardee).unwrap();
+        // An ordinary key with a forwarding subkey after the one encrypted to.
+        let mut mixed = mallory.public_key();
+        mixed.public_subkeys.extend(forwardee.public_subkeys);
+        assert!(check(&mixed).is_err());
     }
 
     fn key(flags: i64, source: i64) -> ApiPublicKey {
