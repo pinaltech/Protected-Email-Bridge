@@ -201,8 +201,9 @@ mod tests {
     #[test]
     fn nothing_the_sender_writes_starts_a_header() {
         let mail = ExportMail {
-            from: Address { name: "boss@bank.example\r\nReply-To: r@evil.example\r\nX: ".into(), address: "eve@tutanota.com\r\nX-A: 1".into() },
+            from: Address { name: "boss@bank.example\r\nReply-To: r@evil.example\r\nX: ".into(), address: "eve@tutanota.com\r\n".into() },
             to: vec![Address { name: "boss@bank.example (".into(), address: "a@example.org".into() }],
+            cc: vec![Address { name: "".into(), address: "c@example.org\r\nX-A: 1".into() }],
             attachments: vec![ExportAttachment { content_id: Some("c>\r\nX-B: 1".into()), ..Default::default() }],
             ..Default::default()
         };
