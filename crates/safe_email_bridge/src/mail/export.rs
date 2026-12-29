@@ -37,20 +37,19 @@ pub struct ExportMail {
     pub attachments: Vec<ExportAttachment>,
 }
 
-fn escape_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        if matches!(c, ',' | '<' | '>' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
+/// Without control characters: a line break would start a header of its own.
+pub(crate) fn one_token(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// Names are the sender's (Tuta can't check them), so they are written as
+/// encoded words: nothing in one is read as RFC 5322 syntax.
 fn format_addresses(list: &[Address]) -> String {
     list.iter()
-        .map(|a| if a.name.is_empty() { a.address.clone() } else { format!("{} <{}>", escape_name(&a.name), a.address) })
+        .map(|a| {
+            let address = one_token(&a.address);
+            if a.name.is_empty() { address } else { format!("{} <{address}>", encoded_word(&a.name)) }
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -128,7 +127,7 @@ pub fn export_eml(mail: &ExportMail) -> String {
         lines.push("Content-Transfer-Encoding: base64".into());
         lines.push(format!("Content-Disposition: attachment; filename=\"{name}\""));
         if let Some(cid) = &a.content_id {
-            lines.push(format!("Content-ID: <{cid}>"));
+            lines.push(format!("Content-ID: <{}>", one_token(cid)));
         }
         lines.push(String::new());
         lines.push(base64_lines(&a.data));
@@ -154,7 +153,7 @@ mod tests {
             ..Default::default()
         };
         let eml = export_eml(&mail);
-        assert!(eml.starts_with("From: Doe\\, John \\<x\\> <john@example.org>\r\nMIME-Version: 1.0\r\nTo: a@example.org\r\n"));
+        assert!(eml.starts_with(&format!("From: {} <john@example.org>\r\nMIME-Version: 1.0\r\nTo: a@example.org\r\n", encoded_word("Doe, John <x>"))));
         assert!(eml.contains(&format!("Subject: =?UTF-8?B?{}?=\r\n", b64("Grüße".as_bytes()))));
         assert!(eml.contains("Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n"));
         assert!(eml.contains("Content-Type: text/plain; charset=UTF-8\r\n"));
@@ -163,6 +162,26 @@ mod tests {
         assert!(eml.lines().all(|l| l.trim_end_matches('\r').len() <= 998));
         assert!(eml.split("\r\n").filter(|l| l.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)) && !l.is_empty()).all(|l| l.len() <= 78));
         assert!(!eml.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn nothing_the_sender_writes_starts_a_header() {
+        let mail = ExportMail {
+            from: Address { name: "boss@bank.example\r\nReply-To: r@evil.example\r\nX: ".into(), address: "eve@tutanota.com\r\nX-A: 1".into() },
+            to: vec![Address { name: "boss@bank.example (".into(), address: "a@example.org".into() }],
+            attachments: vec![ExportAttachment { content_id: Some("c>\r\nX-B: 1".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        let eml = export_eml(&mail);
+        for header in ["\nReply-To:", "\nX:", "\nX-A:", "\nX-B:"] {
+            assert!(!eml.contains(header), "{header}");
+        }
+        let root = crate::mime::Part::parse(eml.as_bytes()).unwrap();
+        let from = crate::mime::parse_address_list_lenient(&root.header.get("From").unwrap());
+        assert_eq!(from.len(), 1);
+        assert!(from[0].address.starts_with("eve@tutanota.com"));
+        let to = crate::mime::parse_address_list_lenient(&root.header.get("To").unwrap());
+        assert_eq!(to[0].address, "a@example.org");
     }
 
     #[test]

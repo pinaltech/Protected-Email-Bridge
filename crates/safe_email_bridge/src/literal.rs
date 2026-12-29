@@ -3,7 +3,7 @@
 //! The gateway adds a local-ID header to recognise a re-APPEND; other
 //! clients pass `None`.
 
-use crate::mail::export::{Address, ExportAttachment, ExportMail, encoded_word, export_eml, format_date};
+use crate::mail::export::{Address, ExportAttachment, ExportMail, encoded_word, export_eml, format_date, one_token};
 use crate::mail::{Mail, MailAddress, MailClient, MailDetails};
 use crate::mime::Part;
 use crate::{Error, Result};
@@ -55,7 +55,8 @@ pub fn build_literal(mail: &Mail, details: &MailDetails, attachments: Vec<Export
 
 /// A placeholder for a mail whose content could not be decrypted or loaded.
 pub fn placeholder_literal(mail: &Mail, reason: &str, local_id: Option<&str>) -> Vec<u8> {
-    let from = if mail.sender.name.is_empty() { format!("<{}>", mail.sender.address) } else { format!("{} <{}>", encoded_word(&mail.sender.name), mail.sender.address) };
+    let address = one_token(&mail.sender.address);
+    let from = if mail.sender.name.is_empty() { format!("<{address}>") } else { format!("{} <{address}>", encoded_word(&mail.sender.name)) };
     let text = format!("This message could not be loaded by the gateway.\r\n\r\nReason: {reason}\r\n");
     let eml = format!(
         "From: {from}\r\nSubject: {}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{text}",

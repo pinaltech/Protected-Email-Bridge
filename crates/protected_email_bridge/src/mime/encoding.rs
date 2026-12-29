@@ -184,24 +184,25 @@ pub fn normalize_crlf(data: &[u8]) -> Vec<u8> {
 }
 
 fn needs_quoting(name: &str) -> bool {
-    name.chars()
-        .any(|c| "()<>[]:;@\\,.\"".contains(c) || c.is_control())
+    name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c))
 }
 
 /// Format an address as an RFC 5322 mailbox, encoding the display name per
 /// RFC 2047 when needed.
 pub fn format_address(a: &Addr) -> String {
+    let address: String = a.address.chars().filter(|c| !c.is_control()).collect();
     if a.name.is_empty() {
-        return format!("<{}>", a.address);
+        return format!("<{address}>");
     }
-    let name = if !a.name.is_ascii() {
+    // A line break inside quotes would still end the header.
+    let name = if !a.name.is_ascii() || a.name.chars().any(char::is_control) {
         q_encode(&a.name)
     } else if needs_quoting(&a.name) {
         format!("\"{}\"", a.name.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
         a.name.clone()
     };
-    format!("{name} <{}>", a.address)
+    format!("{name} <{address}>")
 }
 
 /// Comma-join a list of addresses.
@@ -297,6 +298,15 @@ mod tests {
         assert_eq!(l[1].address, "x@y.z");
         assert!(parse_address_list("not an address").is_none());
         assert_eq!(format_address(&l[0]), "\"Doe, J\" <j@d.org>");
+    }
+
+    #[test]
+    fn a_name_or_address_starts_no_header() {
+        let a = Addr::new("x\r\nReply-To: r@evil.example\r\nX: ", "eve@s.org\r\nX-A: 1");
+        let written = format_address(&a);
+        assert!(!written.contains(['\r', '\n']), "{written}");
+        let read = parse_address_list_lenient(&written);
+        assert!(read.iter().all(|r| !r.address.starts_with("r@evil")), "{written}");
     }
 
     #[test]
