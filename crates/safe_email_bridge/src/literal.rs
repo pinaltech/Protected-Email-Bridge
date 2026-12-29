@@ -3,7 +3,9 @@
 //! The gateway adds a local-ID header to recognise a re-APPEND; other
 //! clients pass `None`.
 
-use crate::mail::export::{Address, ExportAttachment, ExportMail, encoded_word, export_eml, format_date, one_token};
+use crate::mail::export::{
+    Address, ExportAttachment, ExportMail, base64_len, close, encoded_word, format_date, header_section, new_boundary, one_token, write_attachment, write_text,
+};
 use crate::mail::{Mail, MailAddress, MailClient, MailDetails};
 use crate::mime::Part;
 use crate::{Error, Result};
@@ -48,9 +50,20 @@ pub fn build_literal(mail: &Mail, details: &MailDetails, attachments: Vec<Export
         sent_date_ms: if details.sent_ms > 0 { details.sent_ms } else { mail.received_ms },
         body_is_html: looks_like_html(&details.body),
         body: details.body.clone(),
-        attachments,
+        attachments: Vec::new(),
     };
-    finish(export_eml(&export).as_bytes(), local_id)
+    // Written into one buffer, each attachment let go once it is in.
+    let boundary = new_boundary();
+    let head = finish(header_section(&export, &boundary).as_bytes(), local_id);
+    let room: usize = attachments.iter().map(|a| base64_len(a.data.len()) + 1024).sum();
+    let mut out = Vec::with_capacity(head.len() + base64_len(export.body.len()) + room + 512);
+    out.extend_from_slice(&head);
+    write_text(&mut out, &export, &boundary);
+    for a in attachments {
+        write_attachment(&mut out, &a, &boundary);
+    }
+    close(&mut out, &boundary);
+    out
 }
 
 /// A placeholder for a mail whose content could not be decrypted or loaded.
@@ -117,6 +130,19 @@ mod tests {
         assert_eq!(root.children[0].content_type().value, "text/html");
         assert_eq!(root.children[1].decoded_body(), b"x");
         assert_eq!(mail().id, IdTuple::new("L", "M"));
+    }
+
+    #[test]
+    fn a_literal_written_part_by_part_parses_as_itself() {
+        let details = MailDetails { body: "x".repeat(100_000), ..Default::default() };
+        let attach = |len: usize| ExportAttachment { name: "a.bin".into(), mime_type: "application/octet-stream".into(), content_id: None, data: (0..len).map(|i| i as u8).collect() };
+        let lit = build_literal(&mail(), &details, vec![attach(117 * 256 * 2 + 5), attach(0)], Some("LID"));
+        let root = Part::parse(&lit).unwrap();
+        assert_eq!(root.to_bytes(), lit);
+        assert_eq!(root.children[0].decoded_body(), details.body.as_bytes());
+        assert_eq!(root.children[1].decoded_body(), attach(117 * 256 * 2 + 5).data);
+        assert!(root.children[2].decoded_body().is_empty());
+        assert!(lit.split(|&b| b == b'\n').all(|l| l.len() <= 998));
     }
 
     #[test]

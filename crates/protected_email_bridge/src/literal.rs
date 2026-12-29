@@ -9,7 +9,7 @@ use crate::mime::{
     ContentType, Header, HeaderField, Part, decode_rfc2047, format_address, format_address_list,
     parse_address_list, parse_date, q_encode, q_encode_if_needed, qp_encode, split_entity,
 };
-use crate::util::{b64_decode, b64_wrapped, mime_boundary, rfc1123z_ts};
+use crate::util::{b64_decode, b64_wrapped, b64_wrapped_into, mime_boundary, rfc1123z_ts};
 
 /// Unix time of 1982-08-13 00:00:00 +0000 (fallback date).
 const FALLBACK_DATE: i64 = 397_958_400;
@@ -25,6 +25,8 @@ pub const MAX_MESSAGE: usize = 100 * 1024 * 1024;
 pub type BodyResult = std::result::Result<crypto::Decrypted, String>;
 
 /// One attachment with its downloaded data packet and decryption outcome.
+/// The packet is let go once decrypted: it is only kept to be armored into
+/// the literal where decrypting failed.
 #[derive(Debug, Clone)]
 pub struct AttachmentData {
     pub attachment: Attachment,
@@ -48,17 +50,26 @@ pub fn decrypt_message(
         .iter()
         .cloned()
         .zip(data_packets)
-        .map(|(attachment, data_packet)| {
+        .map(|(attachment, mut data_packet)| {
             let decrypted = within(
                 &mut left,
                 || {
                     let mut kp = b64_decode(&attachment.key_packets)?;
-                    kp.extend_from_slice(&data_packet);
-                    ring.decrypt(&kp).map(|d| d.data)
+                    let keys = kp.len();
+                    kp.append(&mut data_packet);
+                    data_packet = Vec::new();
+                    let out = ring.decrypt(&kp).map(|d| d.data);
+                    if out.is_err() {
+                        data_packet = kp.split_off(keys);
+                    }
+                    out
                 },
                 Vec::len,
             )
             .map_err(|e| e.to_string());
+            if decrypted.is_ok() {
+                data_packet = Vec::new();
+            }
             AttachmentData {
                 attachment,
                 data_packet,
@@ -146,33 +157,45 @@ pub fn build_literal(
         return Ok(out);
     }
 
-    // Case A — multipart/mixed (also used for body failures in A and C).
+    // Case A — multipart/mixed (also used for body failures in A and C),
+    // written part by part into one buffer, each attachment let go once it
+    // is in.
+    let size = |a: &AttachmentData| {
+        let n = a.decrypted.as_ref().map_or(a.data_packet.len() * 2, Vec::len);
+        n.div_ceil(57) * 78 + 2048
+    };
+    let room = atts.iter().map(size).sum::<usize>() + text_part.body.len() + 16 * 1024;
     let (inline, regular): (Vec<_>, Vec<_>) = atts
         .into_iter()
         .partition(|a| a.attachment.disposition.eq_ignore_ascii_case("inline"));
-    let first = if inline.is_empty() {
-        text_part
-    } else {
-        let mut kids = vec![text_part];
-        for a in &inline {
-            kids.push(attachment_part(a)?);
-        }
-        Part::multipart("related", mime_boundary(), kids)
-    };
-    let mut children = vec![first];
-    for a in &regular {
-        children.push(attachment_part(a)?);
-    }
     let b1 = mime_boundary();
     top.set("Content-Type", &format!("multipart/mixed; boundary={b1}"));
     top.remove("Content-Transfer-Encoding");
-    let root = Part {
-        header: top,
-        children,
-        boundary: Some(b1),
-        ..Default::default()
-    };
-    Ok(root.to_bytes())
+    let mut out = Vec::with_capacity(room);
+    out.extend_from_slice(&top.to_bytes());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(format!("--{b1}\r\n").as_bytes());
+    if inline.is_empty() {
+        out.extend_from_slice(&text_part.to_bytes());
+    } else {
+        let related = mime_boundary();
+        let header = Part::multipart("related", related.clone(), Vec::new()).header;
+        out.extend_from_slice(&header.to_bytes());
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(format!("--{related}\r\n").as_bytes());
+        out.extend_from_slice(&text_part.to_bytes());
+        for a in inline {
+            out.extend_from_slice(format!("\r\n--{related}\r\n").as_bytes());
+            write_attachment(&mut out, a)?;
+        }
+        out.extend_from_slice(format!("\r\n--{related}--\r\n").as_bytes());
+    }
+    for a in regular {
+        out.extend_from_slice(format!("\r\n--{b1}\r\n").as_bytes());
+        write_attachment(&mut out, a)?;
+    }
+    out.extend_from_slice(format!("\r\n--{b1}--\r\n").as_bytes());
+    Ok(out)
 }
 
 fn set_if_differs(h: &mut Header, name: &str, value: &str) {
@@ -341,7 +364,8 @@ fn failed_body_part(msg: &Message, reason: &str) -> Result<Part> {
     ))
 }
 
-fn attachment_part(a: &AttachmentData) -> Result<Part> {
+/// Writes `a`'s part: its header, then its body.
+fn write_attachment(out: &mut Vec<u8>, a: AttachmentData) -> Result<()> {
     let att = &a.attachment;
     let mut h = Header::new();
     for (k, v) in att.headers.fields() {
@@ -372,10 +396,12 @@ fn attachment_part(a: &AttachmentData) -> Result<Part> {
                 .starts_with("message/rfc822")
             {
                 h.remove("Content-Transfer-Encoding");
-                Ok(Part::leaf(h, data.clone()))
+                head(out, &h);
+                out.extend_from_slice(data);
             } else {
                 h.set("Content-Transfer-Encoding", "base64");
-                Ok(Part::leaf(h, b64_wrapped(data).into_bytes()))
+                head(out, &h);
+                b64_wrapped_into(out, data);
             }
         }
         Err(reason) => {
@@ -398,12 +424,16 @@ fn attachment_part(a: &AttachmentData) -> Result<Part> {
             bin.extend_from_slice(&a.data_packet);
             let comment = format!("This attachment could not be decrypted: {reason}");
             let armored = crypto::armor_message(&bin, Some(&comment))?;
-            Ok(Part::leaf(
-                h,
-                crate::mime::normalize_crlf(armored.as_bytes()),
-            ))
+            head(out, &h);
+            out.extend_from_slice(&crate::mime::normalize_crlf(armored.as_bytes()));
         }
     }
+    Ok(())
+}
+
+fn head(out: &mut Vec<u8>, header: &Header) {
+    out.extend_from_slice(&header.to_bytes());
+    out.extend_from_slice(b"\r\n");
 }
 
 /// Case B — PGP/MIME reconstruction.
@@ -611,6 +641,31 @@ mod tests {
         assert_eq!(p.content_type().value, "multipart/mixed");
         assert_eq!(p.children.len(), 2);
         assert_eq!(p.children[1].decoded_body(), b"data");
+    }
+
+    #[test]
+    fn a_large_message_is_the_same_written_part_by_part() {
+        let att = |disposition: &str, len: usize| AttachmentData {
+            attachment: Attachment {
+                name: "f.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                disposition: disposition.into(),
+                ..Default::default()
+            },
+            data_packet: vec![],
+            decrypted: Ok((0..len).map(|i| i as u8).collect()),
+        };
+        let d = crypto::Decrypted {
+            data: b"hello".to_vec(),
+            signature: None,
+        };
+        let atts = vec![att("inline", 100), att("attachment", 57 * 3), att("attachment", 0)];
+        let lit = build_literal(&sample(), Ok(d), atts, &LocalArtifacts::default()).unwrap();
+        let p = Part::parse(&lit).unwrap();
+        assert_eq!(p.to_bytes(), lit);
+        assert_eq!(p.children[0].children[1].decoded_body().len(), 100);
+        assert_eq!(p.children[1].decoded_body().len(), 171);
+        assert!(p.children[2].decoded_body().is_empty());
     }
 
     #[test]

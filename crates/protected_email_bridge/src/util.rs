@@ -54,6 +54,18 @@ pub fn b64_wrapped(data: impl AsRef<[u8]>) -> String {
     out
 }
 
+/// [`b64_wrapped`] written onto `out`, a line at a time.
+pub fn b64_wrapped_into(out: &mut Vec<u8>, data: &[u8]) {
+    let mut line = [0u8; 76];
+    for chunk in data.chunks(57) {
+        let n = STANDARD
+            .encode_slice(chunk, &mut line)
+            .unwrap_or(0);
+        out.extend_from_slice(&line[..n]);
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
 /// `n` octets from a CSPRNG.
 pub fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];

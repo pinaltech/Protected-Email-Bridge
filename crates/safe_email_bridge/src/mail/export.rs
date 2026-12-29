@@ -64,9 +64,25 @@ pub fn format_date(ms: i64) -> String {
     Utc.timestamp_millis_opt(ms).single().unwrap_or_default().format("%a, %-d %b %Y %H:%M:%S +0000").to_string()
 }
 
-fn base64_lines(data: &[u8]) -> String {
-    let encoded = b64(data);
-    encoded.as_bytes().chunks(78).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("\r\n")
+/// Bytes encoded at a time: whole 78-character lines of whole base64 quads.
+const ENCODED_AT_ONCE: usize = 117 * 256;
+
+/// Writes `data` as base64 lines of 78 characters, with no line break after
+/// the last.
+fn base64_lines(out: &mut Vec<u8>, data: &[u8]) {
+    for (i, chunk) in data.chunks(ENCODED_AT_ONCE).enumerate() {
+        for (j, line) in b64(chunk).as_bytes().chunks(78).enumerate() {
+            if i + j > 0 {
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(line);
+        }
+    }
+}
+
+/// How many bytes `base64_lines` writes for `len`.
+pub(crate) fn base64_len(len: usize) -> usize {
+    len.div_ceil(3) * 4 / 78 * 80 + 80
 }
 
 /// Keeps a MIME type token's safe characters only.
@@ -98,7 +114,22 @@ fn reusable_headers(headers: &str) -> Vec<String> {
 
 /// Renders the mail as `message/rfc822` with CRLF line endings (§12.6).
 pub fn export_eml(mail: &ExportMail) -> String {
-    let boundary = format!("------------{}", crate::encoding::b64url(random_bytes(18)));
+    let boundary = new_boundary();
+    let mut out = header_section(mail, &boundary).into_bytes();
+    write_text(&mut out, mail, &boundary);
+    for a in &mail.attachments {
+        write_attachment(&mut out, a, &boundary);
+    }
+    close(&mut out, &boundary);
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+pub(crate) fn new_boundary() -> String {
+    format!("------------{}", crate::encoding::b64url(random_bytes(18)))
+}
+
+/// The header lines, and the empty line that ends them.
+pub(crate) fn header_section(mail: &ExportMail, boundary: &str) -> String {
     let mut lines: Vec<String> = match &mail.headers {
         Some(h) if !h.trim().is_empty() => reusable_headers(h),
         _ => {
@@ -114,27 +145,30 @@ pub fn export_eml(mail: &ExportMail) -> String {
         }
     };
     lines.push(format!("Content-Type: multipart/related; boundary=\"{boundary}\""));
-    lines.push(String::new());
-    lines.push(format!("--{boundary}"));
-    lines.push(format!("Content-Type: {}; charset=UTF-8", if mail.body_is_html { "text/html" } else { "text/plain" }));
-    lines.push("Content-Transfer-Encoding: base64".into());
-    lines.push(String::new());
-    lines.push(base64_lines(mail.body.as_bytes()));
-    for a in &mail.attachments {
-        let name = encoded_word(&a.name);
-        lines.push(format!("--{boundary}"));
-        lines.push(format!("Content-Type: {}; name=\"{name}\"", clean_mime_type(&a.mime_type)));
-        lines.push("Content-Transfer-Encoding: base64".into());
-        lines.push(format!("Content-Disposition: attachment; filename=\"{name}\""));
-        if let Some(cid) = &a.content_id {
-            lines.push(format!("Content-ID: <{}>", one_token(cid)));
-        }
-        lines.push(String::new());
-        lines.push(base64_lines(&a.data));
-    }
-    lines.push(format!("--{boundary}--"));
-    lines.push(String::new());
+    lines.push("\r\n".into());
     lines.join("\r\n")
+}
+
+/// The body's part, the first.
+pub(crate) fn write_text(out: &mut Vec<u8>, mail: &ExportMail, boundary: &str) {
+    let kind = if mail.body_is_html { "text/html" } else { "text/plain" };
+    out.extend_from_slice(format!("--{boundary}\r\nContent-Type: {kind}; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n").as_bytes());
+    base64_lines(out, mail.body.as_bytes());
+}
+
+pub(crate) fn write_attachment(out: &mut Vec<u8>, a: &ExportAttachment, boundary: &str) {
+    let name = encoded_word(&a.name);
+    out.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Type: {}; name=\"{name}\"\r\n", clean_mime_type(&a.mime_type)).as_bytes());
+    out.extend_from_slice(format!("Content-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n").as_bytes());
+    if let Some(cid) = &a.content_id {
+        out.extend_from_slice(format!("Content-ID: <{}>\r\n", one_token(cid)).as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    base64_lines(out, &a.data);
+}
+
+pub(crate) fn close(out: &mut Vec<u8>, boundary: &str) {
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 }
 
 #[cfg(test)]
