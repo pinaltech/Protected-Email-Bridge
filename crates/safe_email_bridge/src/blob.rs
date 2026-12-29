@@ -165,6 +165,13 @@ pub enum ReadScope {
     Instances { archive_id: String, list_id: Option<String>, instance_ids: Vec<String> },
 }
 
+/// Adds a read token, dropping the expired ones: there is one for each
+/// instance read, so they would pile up for as long as the client lives.
+fn keep_token<K: std::hash::Hash + Eq>(tokens: &mut HashMap<K, BlobAccessInfo>, key: K, info: BlobAccessInfo, now_ms: i64) {
+    tokens.retain(|_, t| t.expires_ms > now_ms);
+    tokens.insert(key, info);
+}
+
 /// Blob storage client.
 pub struct BlobClient {
     rest: Arc<RestClient>,
@@ -230,7 +237,7 @@ impl BlobClient {
         let mut data = Entity::new().with(180, (data_type as u8).to_string());
         data.set_aggregates(181, vec![read]);
         let info = self.request_token(data).await?;
-        self.read_tokens.lock().unwrap().insert(key, info.clone());
+        keep_token(&mut self.read_tokens.lock().unwrap(), key, info.clone(), self.rest.clock().now_ms());
         Ok(info)
     }
 
@@ -507,5 +514,20 @@ mod tests {
         body.extend(1i32.to_be_bytes());
         body.push(7);
         assert!(parse_download(&body).is_err());
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    #[test]
+    fn expired_read_tokens_are_dropped() {
+        let token = |expires_ms| BlobAccessInfo { token: "t".into(), expires_ms, kind: 1, servers: Vec::new() };
+        let mut tokens = HashMap::new();
+        for i in 0..100 {
+            keep_token(&mut tokens, i, token(i * 10 + 500), i * 10);
+        }
+        assert_eq!(tokens.len(), 50);
     }
 }
