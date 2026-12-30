@@ -2351,7 +2351,7 @@ The UID index list contains *calendar event UID index* entries ({M}#1093) with c
 
 * Assign a UID if missing, of the form `<calendar-group-id><creation-timestamp-ms>@<service-domain>` (any globally unique string is acceptable to receivers; imported events keep their UID), compute the hashed UID, assign the ID per §13.3, set owner group = calendar group, and encrypt per §5.2.
 * Create via `POST /rest/{M}/calendarevent/{list-id}` (batched creation per §5.3 for imports).
-* In-place updates use PATCH and MUST preserve ID, owner-encrypted session key, owner key version, KDF nonce, permissions, UID and hashed UID. Changes that would alter the event's element ID or list (start time moved, short↔long) MUST be performed as delete + create with the same UID.
+* In-place updates use PATCH and MUST preserve ID, owner-encrypted session key, owner key version, KDF nonce, permissions, UID and hashed UID. Changes that would alter the event's element ID or list (start time moved, short↔long) MUST be performed as delete + create with the same UID. If the server refuses the new one, the old one is created again.
 * On update, the user's own alarm references are removed from the event and recreated (§17.4); alarm references of other users of a shared calendar MUST be preserved.
 * After creating the event, create alarms (§17.4).
 

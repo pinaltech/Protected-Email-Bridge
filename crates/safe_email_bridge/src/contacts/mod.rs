@@ -136,7 +136,7 @@ impl Contact {
         e.set_aggregates(1388, field_entities(&self.relationships, RELATIONSHIP));
         e.set_aggregates(1389, field_entities(&self.messenger_handles, MESSENGER));
         e.set_aggregates(1390, self.pronouns.iter().map(|(l, p)| Entity::new().with(1378, l.clone()).with(1379, p.clone())).collect());
-        // Photos are not supported (§14.2): the reference is always written empty.
+        // Photos are not supported (§14.2): a new contact's reference is empty.
         e.set_null(852);
         e
     }

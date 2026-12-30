@@ -99,7 +99,8 @@ impl<'a> ContactClient<'a> {
     pub async fn update(&self, stored: &StoredContact, contact: &Contact) -> Result<()> {
         let model = self.model(64)?;
         let mut e = self.entities.decrypt(&model, &stored.wire).await?.entity;
-        for (k, v) in contact.to_entity().0 {
+        // The photo (852) isn't part of this model: the stored one stays.
+        for (k, v) in contact.to_entity().0.into_iter().filter(|(k, _)| k != "852") {
             e.0.insert(k, v);
         }
         self.entities.update(&model, &stored.wire, &e).await
@@ -156,14 +157,14 @@ mod tests {
         assert_eq!((birthdays.len(), birthdays[0].summary.as_str()), (1, "Ann Lee"));
         client.update(ann, &Contact { company: "Acme".into(), ..ann.contact.clone() }).await.unwrap();
         assert!(client.contacts().await.unwrap().iter().any(|c| c.contact.company == "Acme"));
-        // A stored photo reference is dropped on the next update (§14.2).
+        // A stored photo reference stays through an update.
         let bo = client.contacts().await.unwrap().into_iter().find(|c| c.contact.last_name == "Kim").unwrap();
         let mut with_photo = bo.wire.clone();
         with_photo.set_ref_tuples(852, &[IdTuple::new("PH", "P1")]);
         store.lock().unwrap().insert(bo.id.element_id.clone(), with_photo.into_value());
         let bo = client.contacts().await.unwrap().into_iter().find(|c| c.contact.last_name == "Kim").unwrap();
         client.update(&bo, &Contact { nickname: "B".into(), ..bo.contact.clone() }).await.unwrap();
-        assert!(store.lock().unwrap()[&bo.id.element_id]["852"].as_array().is_none_or(|a| a.is_empty()));
+        assert_eq!(store.lock().unwrap()[&bo.id.element_id]["852"], json!([["PH", "P1"]]));
 
         client.delete(&ids).await.unwrap();
         assert!(client.contacts().await.unwrap().is_empty());
