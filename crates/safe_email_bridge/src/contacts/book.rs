@@ -54,13 +54,16 @@ impl<'a> ContactClient<'a> {
         let mut out = Vec::new();
         for wire in self.entities.rest().load_all(&model, &list).await? {
             let d = self.entities.decrypt(&model, &wire).await?;
+            if d.has_errors() {
+                return Err(Error::crypto(format!("contact: {}", d.errors.join("; "))));
+            }
             out.push(StoredContact { id: wire.id_tuple(&model).ok_or_else(|| Error::malformed("contact without ID"))?, contact: Contact::from_entity(&d.entity), wire });
         }
         Ok(out)
     }
 
-    /// [`contacts`](Self::contacts), naming the contacts whose keys don't
-    /// open instead of failing: for showing them, never for looking up a
+    /// [`contacts`](Self::contacts), naming the contacts whose keys or values
+    /// don't open instead of failing: for showing them, never for looking up a
     /// password or a recipient. The contacts' own key still has to open.
     pub async fn contacts_listed(&self) -> Result<Listed<StoredContact>> {
         self.entities.keys().current_group_key(&self.contact_group()?).await?;
@@ -70,8 +73,8 @@ impl<'a> ContactClient<'a> {
         for wire in self.entities.rest().load_all(&model, &list).await? {
             let id = wire.id_tuple(&model).ok_or_else(|| Error::malformed("contact without ID"))?;
             match self.entities.decrypt_listed(&model, &wire).await? {
-                Some(d) => items.push(StoredContact { id, contact: Contact::from_entity(&d.entity), wire }),
-                None => left_out.push(id),
+                Some(d) if !d.has_errors() => items.push(StoredContact { id, contact: Contact::from_entity(&d.entity), wire }),
+                _ => left_out.push(id),
             }
         }
         Ok(Listed { items, left_out })
@@ -193,6 +196,12 @@ mod tests {
         assert!(client.contacts().await.is_err());
         let read = client.contacts_listed().await.unwrap();
         assert_eq!((read.items.len(), read.left_out), (1, vec![ids[1].clone()]));
+        // Keys that open and a value (the password) that doesn't.
+        let password = store.lock().unwrap()[&ids[0].element_id].clone();
+        store.lock().unwrap().get_mut(&ids[0].element_id).unwrap()["79"] = json!(crate::encoding::b64([7u8; 65]));
+        assert!(client.contacts().await.is_err());
+        assert_eq!(client.contacts_listed().await.unwrap().left_out, ids);
+        store.lock().unwrap().insert(ids[0].element_id.clone(), password);
         // The contacts' key wrapped with a user key not known here.
         let entities = EntityClient::new(Arc::new(KeyChain::new(rest, &user(1), &pk).unwrap()));
         assert!(ContactClient::new(&entities).contacts_listed().await.is_err());

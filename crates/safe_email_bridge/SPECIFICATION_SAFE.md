@@ -2428,6 +2428,8 @@ The user's own contacts are in a *contact list* ({M}#153), a root instance (§5.
 
 **Contact photos are not supported in this protocol version.** The photo reference [852] and the contact list's photos list [856] exist in the schema, but there is no service to upload photo content, and no current client writes either field. Clients MUST write null when creating a contact, leave a stored value alone when updating one, and SHOULD ignore non-null values. vCard `PHOTO` properties are dropped on import.
 
+A contact with a value that doesn't decrypt MUST NOT be read as one with that field empty, above all where its password is looked for.
+
 Mail recipients referencing a contact carry the contact ID in the mail-address aggregate.
 
 ### 14.3 Contact-List Groups (Shared Address Lists)
