@@ -54,8 +54,26 @@ fn format_addresses(list: &[Address]) -> String {
         .join(", ")
 }
 
-/// RFC 2047 encoded word with UTF-8 and Base64.
+/// RFC 2047 encoded words with UTF-8 and Base64, folded: as many as the text
+/// needs, each within the 75 characters a word may have (§2), whole
+/// characters in each.
 pub fn encoded_word(text: &str) -> String {
+    let mut words = Vec::new();
+    let mut rest = text;
+    loop {
+        let mut end = rest.len().min(45);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        words.push(one_word(&rest[..end]));
+        rest = &rest[end..];
+        if rest.is_empty() {
+            return words.join("\r\n ");
+        }
+    }
+}
+
+fn one_word(text: &str) -> String {
     format!("=?UTF-8?B?{}?=", b64(text.as_bytes()))
 }
 
@@ -157,7 +175,8 @@ pub(crate) fn write_text(out: &mut Vec<u8>, mail: &ExportMail, boundary: &str) {
 }
 
 pub(crate) fn write_attachment(out: &mut Vec<u8>, a: &ExportAttachment, boundary: &str) {
-    let name = encoded_word(&a.name);
+    // A quoted parameter takes no folding.
+    let name = one_word(&a.name);
     out.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Type: {}; name=\"{name}\"\r\n", clean_mime_type(&a.mime_type)).as_bytes());
     out.extend_from_slice(format!("Content-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n").as_bytes());
     if let Some(cid) = &a.content_id {
@@ -196,6 +215,22 @@ mod tests {
         assert!(eml.lines().all(|l| l.trim_end_matches('\r').len() <= 998));
         assert!(eml.split("\r\n").filter(|l| l.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)) && !l.is_empty()).all(|l| l.len() <= 78));
         assert!(!eml.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn a_long_name_is_several_words_read_back_whole() {
+        let name = "Екатерина Великая, императрица всероссийская ".repeat(20);
+        let mail = ExportMail {
+            from: Address { name: name.trim().into(), address: "e@tutanota.com".into() },
+            subject: name.trim().into(),
+            ..Default::default()
+        };
+        let eml = export_eml(&mail);
+        assert!(eml.split("\r\n").all(|l| l.len() <= 100), "folded");
+        let root = crate::mime::Part::parse(eml.as_bytes()).unwrap();
+        let from = crate::mime::parse_address_list_lenient(&root.header.get("From").unwrap());
+        assert_eq!(crate::mime::encoding::decode_rfc2047(&from[0].name), name.trim());
+        assert_eq!(crate::mime::encoding::decode_rfc2047(&root.header.get("Subject").unwrap()), name.trim());
     }
 
     #[test]
