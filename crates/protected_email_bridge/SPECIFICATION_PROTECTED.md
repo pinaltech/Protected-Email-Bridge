@@ -7383,7 +7383,9 @@ the new primary user key can decrypt them:
    decrypt the token's session key with any user key, and encrypt the same
    session key to the new primary key (a new PKESK, binary, then B64).
 2. Make a detached signature over the token plaintext with the new primary
-   key.
+   key. The token is signed anew only where it is 64 hex digits and its
+   former signature verifies with the user keys held before; others are left
+   out (anyone can encrypt to a user key).
 3. `PUT /core/v4/keys/tokens` with
    `{"AddressKeyTokens": [{"AddressKeyID", "KeyPacket", "Signature"}]}`.
 
@@ -12186,6 +12188,8 @@ or to null if there is none. That update MUST NOT block the deletion.
 
 1. **Passphrase**: 32 octets from a CSPRNG, B64-encoded (44 ASCII
    characters). The B64 text, not the raw octets, is the OpenPGP passphrase.
+   A client that accepts a share signs the passphrase it received only where
+   it has this shape.
 2. **Key**: an OpenPGP key with user ID `Calendar key` (name only, no
    email), algorithm Curve25519 (EdDSA primary key with an ECDH subkey).
    The key carries no personal data so that an exported key cannot be

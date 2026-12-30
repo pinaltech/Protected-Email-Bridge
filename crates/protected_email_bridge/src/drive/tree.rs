@@ -441,6 +441,10 @@ impl DriveClient {
                         Error::Invalid("locked share without recovery passphrase".into())
                     })?;
                     let old_pass = crypt::open_message(rec.as_bytes(), &ring_of(&share_key))?;
+                    // Anyone can encrypt it to the share's key; it's signed below.
+                    if !crate::util::is_secret_shaped(&old_pass.data) {
+                        continue;
+                    }
                     let name = folder_name(i);
                     crypt::validate_name(&name)?;
                     let (name_msg, _) = crypt::encrypt_new_name(&name, &root_key.public_key(), ka)?;
@@ -459,7 +463,7 @@ impl DriveClient {
                         "NodePassphraseSignature": crypt::sign_armored(ka, &old_pass.data)?,
                     }));
                 }
-                share_type::DEVICE | share_type::PHOTO => {
+                share_type::DEVICE | share_type::PHOTO if crate::util::is_secret_shaped(&share_pass) => {
                     let item = json!({
                         "LockedShareID": entry.share_id,
                         "ShareKeyPacket": b64(share_sk.encrypt_to(&ka.public_key())?),

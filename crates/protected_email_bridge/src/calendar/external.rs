@@ -267,6 +267,9 @@ impl CalendarClient {
         // The join request carries the detached signature over the
         // passphrase text (§19.18 step 2); the member's passphrase entry
         // then verifies as in §19.6.3.
+        if !crate::util::is_secret_shaped(entry.passphrase.as_bytes()) {
+            return Err(Error::Crypto("the holiday calendar's passphrase isn't a passphrase".into()));
+        }
         let signature = crypto::armor_signature(&a.sign_detached(entry.passphrase.as_bytes())?)?;
         let body = json!({
             "PassphraseKeyPacket": packet,

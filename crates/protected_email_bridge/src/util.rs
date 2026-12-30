@@ -33,6 +33,14 @@ pub fn b64_decode(data: impl AsRef<[u8]>) -> crate::Result<Vec<u8>> {
     Ok(STANDARD.decode(data)?)
 }
 
+/// Whether `text` is shaped like the random secrets the service's clients
+/// make (Base64, hex): without a space or a line, so that a signature over it
+/// vouches for no message, contact card or key list. Ask it of anything from
+/// elsewhere before signing it without a context.
+pub fn is_secret_shaped(text: &[u8]) -> bool {
+    !text.is_empty() && text.len() <= 1024 && text.iter().all(u8::is_ascii_graphic)
+}
+
 /// URL-safe Base64 without padding (B64URL-NP).
 pub fn b64url_np(data: impl AsRef<[u8]>) -> String {
     URL_SAFE_NO_PAD.encode(data)

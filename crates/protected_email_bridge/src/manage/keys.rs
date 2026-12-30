@@ -218,6 +218,14 @@ pub fn address_key_passphrase(
     }
 }
 
+/// An address-key token to sign anew: only one the user keys already signed,
+/// of the 64 hex digits a token is (§16.4.3). Anyone can encrypt a "token" to
+/// the user.
+fn vouched_token(k: &Key, user_ring: &KeyRing) -> Option<Zeroizing<Vec<u8>>> {
+    let token = address_key_passphrase(k, user_ring, b"").ok()?;
+    (token.len() == 2 * mlimits::ADDRESS_KEY_TOKEN_OCTETS && token.iter().all(u8::is_ascii_hexdigit)).then_some(token)
+}
+
 /// The active keys of an address (§17.6.2): its keys with `Active` = 1
 /// that unlock, with primary and flags from the signed key list, ordered
 /// (§17.6.3 step 1).
@@ -1170,7 +1178,8 @@ fn rewrap_entries_lenient(addresses: &[Address], user_ring: &KeyRing) -> Vec<Val
         .flat_map(|a| &a.keys)
         .filter(|k| is_token_based(k) && primary_only.decrypt(k.token.as_bytes()).is_err())
         .filter_map(|k| {
-            let (pkesk, token) = crypto::reencrypt_session_key(user_ring, k.token.as_bytes(), &primary.public_key()).ok()?;
+            let token = vouched_token(k, user_ring)?;
+            let (pkesk, _) = crypto::reencrypt_session_key(user_ring, k.token.as_bytes(), &primary.public_key()).ok()?;
             let sig = crypto::armor_signature(&primary.sign_detached(&token).ok()?).ok()?;
             Some(json!({"AddressKeyID": k.id, "KeyPacket": b64(&pkesk), "Signature": sig}))
         })
@@ -1190,7 +1199,8 @@ pub fn needs_migration(to_migrate: bool, user_has_keys: bool, addresses: &[Addre
     to_migrate && user_has_keys && !addresses.iter().flat_map(|a| &a.keys).any(is_token_based)
 }
 
-/// The `AddressKeyTokens` entries of a token re-wrap (§17.6.6).
+/// The `AddressKeyTokens` entries of a token re-wrap (§17.6.6). A token whose
+/// signature by the user keys doesn't verify is left out.
 pub fn rewrap_entries(addresses: &[Address], user_ring: &KeyRing) -> Result<Vec<Value>> {
     let primary = user_ring.first()?;
     let primary_only = KeyRing::new(vec![primary.duplicate()]);
@@ -1208,7 +1218,9 @@ pub fn rewrap_entries(addresses: &[Address], user_ring: &KeyRing) -> Result<Vec<
         let Ok(sk) = user_ring.decrypt_session_key(&key_packets) else {
             continue;
         };
-        let token = user_ring.decrypt(k.token.as_bytes())?.data;
+        let Some(token) = vouched_token(k, user_ring) else {
+            continue;
+        };
         let pkesk = sk.encrypt_to(&primary.public_key())?;
         let sig = crypto::armor_signature(&primary.sign_detached(&token)?)?;
         out.push(json!({"AddressKeyID": k.id, "KeyPacket": b64(&pkesk), "Signature": sig}));
@@ -1280,6 +1292,37 @@ mod tests {
         );
         assert!(build_skl(&[], "n").unwrap().is_none());
         assert!(build_skl(&[key(6, true)], "n").is_err());
+    }
+
+    /// Anyone can encrypt a "token" to the user: only one the user keys
+    /// signed is signed with the new key.
+    #[test]
+    fn a_token_nobody_signed_is_not_signed_anew() {
+        let unlocked = |p: &[u8]| UnlockedKey::unlock(&crypto::generate_key("u <u>", p).unwrap(), p).unwrap();
+        let (old, new) = (KeyRing::new(vec![unlocked(b"p")]), unlocked(b"q"));
+        let ring = KeyRing::new(vec![new, old.keys[0].duplicate()]);
+        let card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bo\r\nEND:VCARD";
+        let (_, enc, sig) = new_token(&old).unwrap();
+        let key = |token: String, signature: String| Address {
+            keys: vec![Key { id: "k".into(), token, signature, ..Default::default() }],
+            ..Default::default()
+        };
+        let text = old.encrypt_armored(card.as_bytes(), false).unwrap();
+        let signed = crypto::armor_signature(&old.first().unwrap().sign_detached(card.as_bytes()).unwrap()).unwrap();
+        for address in [
+            key(text.clone(), "not a signature".into()),
+            // Another token's signature.
+            key(enc.clone(), signed.clone()),
+            key(text.clone(), sig),
+            // Signed by the user, and no token.
+            key(text, signed),
+        ] {
+            let addresses = std::slice::from_ref(&address);
+            assert!(rewrap_entries(addresses, &ring).unwrap().is_empty());
+            assert!(rewrap_entries_lenient(addresses, &ring).is_empty());
+        }
+        let (_, enc, sig) = new_token(&old).unwrap();
+        assert_eq!(rewrap_entries_lenient(&[key(enc, sig)], &ring).len(), 1);
     }
 
     #[test]

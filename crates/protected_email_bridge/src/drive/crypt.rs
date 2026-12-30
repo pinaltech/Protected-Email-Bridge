@@ -257,6 +257,10 @@ pub fn reencrypt_passphrase(
     to: &SignedPublicKey,
     signer: &UnlockedKey,
 ) -> Result<(String, String)> {
+    // The server's node: its passphrase is signed only as one.
+    if !crate::util::is_secret_shaped(passphrase.as_bytes()) {
+        return Err(Error::Crypto("the node's passphrase isn't a passphrase".into()));
+    }
     let (msg, _) = encrypt_armored(
         passphrase.as_bytes(),
         std::slice::from_ref(to),
@@ -615,6 +619,16 @@ mod tests {
             p.as_bytes(),
         )
         .unwrap()
+    }
+
+    /// A node's passphrase is the server's to give: moving it signs no text.
+    #[test]
+    fn text_offered_as_a_node_passphrase_is_not_signed() {
+        let key = node();
+        let sk = SessionKey::generate();
+        for text in ["BEGIN:VCARD\r\nEND:VCARD", "Pay Ana", ""] {
+            assert!(reencrypt_passphrase(text, &sk, &key.public_key(), &key).is_err(), "{text:?}");
+        }
     }
 
     #[test]

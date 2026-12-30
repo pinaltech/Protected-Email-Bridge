@@ -63,6 +63,11 @@ pub fn accept_payload(
     let (keys, data) = crypto::split_message(&bin)?;
     let p = ring.decrypt_session_key(&keys)?;
     let text = p.decrypt_data(&data)?;
+    // What gets signed below is the sender's choice: only the shape a
+    // calendar passphrase has (§19.6.1).
+    if !b64_decode(&text).is_ok_and(|p| p.len() == crate::config::limits::mobile::CALENDAR_PASSPHRASE_OCTETS) {
+        return Err(Error::Crypto("the invitation's passphrase isn't a calendar passphrase".into()));
+    }
     let verified = if pinned.is_empty() {
         None
     } else {
@@ -269,6 +274,19 @@ mod tests {
     use crate::calendar::keys::tests::{bootstrap, ring};
     use crate::calendar::keys::{decrypt_passphrase, unlock_with};
     use std::sync::Arc;
+
+    /// Anyone can encrypt to the invitee: only a passphrase is signed.
+    #[test]
+    fn text_offered_as_a_passphrase_is_not_signed() {
+        let invitee = ring();
+        for text in ["Content-Type: text/plain\r\n\r\nPay Ana\r\n", "BEGIN:VCARD", ""] {
+            let p = SessionKey::generate();
+            let mut joined = p.encrypt_to(&invitee.first().unwrap().public_key()).unwrap();
+            joined.extend(p.encrypt_data(text.as_bytes()).unwrap());
+            let inv = ShareInvitation { passphrase: crypto::armor_message(&joined, None).unwrap(), ..Default::default() };
+            assert!(accept_payload(&inv, &invitee, &[], None, false).is_err(), "{text:?}");
+        }
+    }
 
     #[test]
     fn share_and_accept() {
