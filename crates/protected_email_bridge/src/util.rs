@@ -38,7 +38,7 @@ pub fn b64_decode(data: impl AsRef<[u8]>) -> crate::Result<Vec<u8>> {
 /// vouches for no message, contact card or key list. Ask it of anything from
 /// elsewhere before signing it without a context.
 pub fn is_secret_shaped(text: &[u8]) -> bool {
-    !text.is_empty() && text.len() <= 1024 && text.iter().all(u8::is_ascii_graphic)
+    !text.is_empty() && text.len() <= 1024 && text.iter().all(|b| b.is_ascii_alphanumeric() || b"+/=-_".contains(b))
 }
 
 /// URL-safe Base64 without padding (B64URL-NP).
@@ -281,5 +281,14 @@ mod tests {
     #[test]
     fn date_fmt() {
         assert_eq!(rfc1123z_ts(0), "Thu, 01 Jan 1970 00:00:00 +0000");
+    }
+}
+
+#[cfg(test)]
+mod rev {
+    #[test]
+    fn rev_a_key_list_is_no_secret() {
+        let list = format!(r#"[{{"Primary":1,"Flags":3,"Fingerprint":"{}","SHA256Fingerprints":["{}","{}"]}}]"#, "a".repeat(40), "b".repeat(64), "c".repeat(64));
+        assert!(!super::is_secret_shaped(list.as_bytes()));
     }
 }
