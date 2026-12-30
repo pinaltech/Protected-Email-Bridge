@@ -332,9 +332,14 @@ impl KeyChain {
 
     /// After a mismatch, the user accepts an address's new key: the entry is
     /// replaced by the server's current identity key (trusted on first use).
+    /// Where the server has none, the entry stays and `None` is returned: a
+    /// server must not have a key forgotten by saying there is none.
     pub async fn accept_new_identity_key(&self, address: &str) -> Result<Option<TrustedKey>> {
-        self.trust.lock().unwrap().remove(address);
-        self.identity_key_of(address).await
+        let normalised = address.trim().to_lowercase();
+        let Some((version, key)) = public_identity_key(self.rest(), &normalised, None).await? else { return Ok(None) };
+        let mut db = self.trust.lock().unwrap();
+        db.insert(&normalised, &key, version, TrustState::TrustOnFirstUse);
+        Ok(db.entry(&normalised))
     }
 
     /// Checks a scanned QR code (§7.9.3); a matching fingerprint makes the
@@ -505,6 +510,8 @@ mod tests {
 
         // Without an identity key: unsigned keys are accepted, signed ones are not.
         *identity.lock().unwrap() = None;
+        assert!(chain.accept_new_identity_key("alice@example.org").await.unwrap().is_none());
+        assert_eq!(chain.trust_database().identity_key("alice@example.org"), Some(other.public_bytes()), "saying there is none forgets nothing");
         chain.update_trust_database(|db| db.remove("alice@example.org"));
         assert_eq!(verify("alice@example.org").await, RecipientVerification::Mismatch);
         keys_out.lock().unwrap()["2611"] = json!([]);
