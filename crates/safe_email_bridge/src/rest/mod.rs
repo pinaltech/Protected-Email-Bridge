@@ -67,6 +67,10 @@ pub struct ClientConfig {
     pub network_debugging: bool,
     /// Timeout for requests without binary bodies (§3.10).
     pub request_timeout: Duration,
+    /// The longest one request waits, all told, where the server asks for a
+    /// pause (§3.7); a longer pause is its 429 or 503 error, with
+    /// [`Error::retry_after`](crate::Error::retry_after). `None`: without end.
+    pub longest_suspension: Option<Duration>,
 }
 
 impl ClientConfig {
@@ -79,6 +83,7 @@ impl ClientConfig {
             client_name: None,
             network_debugging: false,
             request_timeout: Duration::from_secs(40),
+            longest_suspension: None,
         }
     }
 }
@@ -495,6 +500,7 @@ impl RestClient {
         Box::pin(async move {
             let http_req = self.build(&req)?;
             let origin = origin_of(&http_req.url);
+            let mut waited = Duration::ZERO;
             loop {
                 self.wait_for_suspension(&origin).await;
                 let resp = self.http.send(http_req.clone()).await?;
@@ -513,7 +519,13 @@ impl RestClient {
                     if req.on_suspension == OnSuspension::Fail {
                         return Err(status_error(&resp));
                     }
-                    let until = Instant::now() + Duration::from_secs(secs);
+                    let pause = Duration::from_secs(secs);
+                    waited = waited.saturating_add(pause);
+                    // Not noted either: others would wait it out.
+                    if self.config.longest_suspension.is_some_and(|longest| waited > longest) {
+                        return Err(status_error(&resp));
+                    }
+                    let Some(until) = Instant::now().checked_add(pause) else { return Err(status_error(&resp)) };
                     let mut map = self.suspended_until.lock().unwrap();
                     let slot = map.entry(origin.clone()).or_insert(until);
                     *slot = (*slot).max(until);
@@ -857,6 +869,33 @@ mod tests {
         req.on_suspension = OnSuspension::Fail;
         *calls.lock().unwrap() = 0;
         assert_eq!(c.send(req).await.unwrap_err().status(), Some(429));
+    }
+
+    #[tokio::test]
+    async fn a_pause_past_the_longest_wait_is_an_error() {
+        for asked in ["3600", "18446744073709551615"] {
+            let stub = StubHttp::new();
+            stub.on(Method::Get, "/rest/sys/user/U", move |_| HttpResponse::new(429, "").with_header("Retry-After", asked));
+            let mut c = client(&stub);
+            c.config.longest_suspension = Some(Duration::from_secs(10));
+            let user = c.models().require("sys", 84).unwrap().clone();
+            let answer = tokio::time::timeout(Duration::from_secs(5), c.load(&user, None, "U")).await.expect("waited");
+            let e = answer.unwrap_err();
+            assert_eq!((e.status(), e.retry_after()), (Some(429), asked.parse().ok()));
+        }
+    }
+
+    /// Short pauses add up: one request doesn't wait them without end.
+    #[tokio::test(start_paused = true)]
+    async fn short_pauses_together_keep_to_the_longest_wait() {
+        let stub = StubHttp::new();
+        stub.on(Method::Get, "/rest/sys/user/U", |_| HttpResponse::new(503, "").with_header("Retry-After", "4"));
+        let mut c = client(&stub);
+        c.config.longest_suspension = Some(Duration::from_secs(10));
+        let user = c.models().require("sys", 84).unwrap().clone();
+        let answer = tokio::time::timeout(Duration::from_secs(3600), c.load(&user, None, "U")).await.expect("waited");
+        assert_eq!(answer.unwrap_err().status(), Some(503));
+        assert_eq!(stub.requests().len(), 3);
     }
 
     #[tokio::test]
