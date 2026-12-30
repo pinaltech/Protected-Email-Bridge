@@ -247,6 +247,36 @@ async fn events_alarms_and_updates() {
 }
 
 #[tokio::test]
+async fn a_moved_event_whose_new_copy_is_refused_is_made_again() {
+    let f = fixture();
+    let client = CalendarClient::new(&f.entities, &f.blobs);
+    let root = client.root("CAL").await.unwrap();
+    let event = CalendarEvent { summary: "Dentist".into(), start_ms: START, end_ms: START + HOUR, ..Default::default() };
+    let id = client.create_event(&root, &event, &[Trigger::parse("15M").unwrap()], "example.org").await.unwrap();
+    let stored = client.event(&id).await.unwrap();
+    let mut moved = stored.event.clone();
+    moved.start_ms += 24 * HOUR;
+    moved.end_ms += 24 * HOUR;
+    // The service refuses the next event posted, then takes them again.
+    let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = f.server.clone();
+    f.stub.on_prefix(Method::Post, "/rest/tutanota/calendarevent/", move |req| {
+        if !refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return HttpResponse::new(507, "");
+        }
+        let v = body(req);
+        server.events.lock().unwrap().insert(v["935"][1].as_str().unwrap().to_string(), v);
+        json_response(json!({"1": "0", "2": null}))
+    });
+    let failed = client.update_event(&root, &stored, &moved, None).await.unwrap_err();
+    assert_eq!(failed.status(), Some(507));
+    let back = client.lookup_uid(&root, stored.event.uid.as_deref().unwrap()).await.unwrap().unwrap();
+    let back = client.event(&back.progenitor.expect("made again")).await.unwrap();
+    assert_eq!((back.event.start_ms, back.event.summary.as_str()), (START, "Dentist"));
+    assert_eq!(client.user_alarms(&back).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn invitations_request_reply_cancel() {
     let f = fixture();
     let client = CalendarClient::new(&f.entities, &f.blobs);

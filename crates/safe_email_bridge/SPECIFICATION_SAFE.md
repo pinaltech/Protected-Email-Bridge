@@ -2425,7 +2425,7 @@ The user's own contacts are in a *contact list* ({M}#153), a root instance (§5.
 
 *Contact* ({M}#64), all fields encrypted: first/middle/last name, name suffix, phonetic names, nickname, title, company, department, role, comment, birthday (ISO `YYYY-MM-DD` or `--MM-DD`), pre-shared password (for external secure mail §11.10), and repeated aggregates each with type (Appendix A.45), custom type name and value: mail addresses, phone numbers, postal addresses, social IDs, custom dates, websites, relationships, messenger handles, pronouns (language + pronouns).
 
-**Contact photos are not supported in this protocol version.** The photo reference [852] and the contact list's photos list [856] exist in the schema, but there is no service to upload photo content, and no current client writes either field. Clients MUST write null and SHOULD ignore non-null values. vCard `PHOTO` properties are dropped on import.
+**Contact photos are not supported in this protocol version.** The photo reference [852] and the contact list's photos list [856] exist in the schema, but there is no service to upload photo content, and no current client writes either field. Clients MUST write null when creating a contact, leave a stored value alone when updating one, and SHOULD ignore non-null values. vCard `PHOTO` properties are dropped on import.
 
 Mail recipients referencing a contact carry the contact ID in the mail-address aggregate.
 

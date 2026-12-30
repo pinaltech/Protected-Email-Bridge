@@ -281,7 +281,18 @@ impl<'a> CalendarClient<'a> {
         let id = if recreate {
             let model = self.model("M", 933)?;
             self.entities.rest().delete(&model, Some(&stored.id.list_id), &stored.id.element_id).await?;
-            self.insert(root, &event).await?
+            match self.insert(root, &event).await {
+                Ok(id) => id,
+                Err(e) => {
+                    // Refused (with no answer, it may have been made): the old one comes back.
+                    if e.action() != crate::ErrorAction::Offline
+                        && let Err(back) = self.restore(root, stored, &own).await
+                    {
+                        tracing::warn!("calendar event not made again: {back}");
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             let model = self.model("M", 933)?;
             let mut modified = self.entities.decrypt(&model, &stored.wire).await?.entity;
@@ -297,6 +308,14 @@ impl<'a> CalendarClient<'a> {
         self.delete_alarms(stored, &own).await?;
         self.save_alarms(&id, &event, &triggers).await?;
         Ok(id)
+    }
+
+    /// Makes a deleted event again, with the user's alarms.
+    async fn restore(&self, root: &CalendarRoot, stored: &StoredEvent, own: &[UserAlarm]) -> Result<()> {
+        let id = self.insert(root, &stored.event).await?;
+        self.delete_alarms(stored, own).await?;
+        let triggers: Vec<Trigger> = own.iter().filter_map(|a| a.trigger).collect();
+        self.save_alarms(&id, &stored.event, &triggers).await
     }
 
     /// Deletes an event and the user's alarms on it.
