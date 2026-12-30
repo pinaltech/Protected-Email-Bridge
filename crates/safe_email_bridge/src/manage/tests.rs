@@ -744,8 +744,8 @@ async fn an_entity_whose_keys_dont_open_is_left_out_of_its_list() {
     let root = CalendarRoot { group: "CG".into(), id: "R".into(), short_events: "EV".into(), long_events: "EV".into(), uid_index: None };
     let long = CalendarClient::new(&f.entities, &blobs).long_events(&root).await.unwrap();
     assert_eq!(long.iter().map(|e| e.id.element_id.as_str()).collect::<Vec<_>>(), ["c"]);
-    assert_eq!(f.entities.load_all(&model, "EV").await.unwrap().len(), 1);
-    assert_eq!(f.entities.load_multiple(&model, Some("EV"), &["a".into(), "c".into()]).await.unwrap().len(), 1);
+    assert_eq!(f.entities.load_all_listed(&model, "EV").await.unwrap().len(), 1);
+    assert_eq!(f.entities.load_multiple_listed(&model, Some("EV"), &["a".into(), "c".into()]).await.unwrap().len(), 1);
     // The calendar still fails where the server does.
     let f = fixture(json!({}));
     assert!(CalendarClient::new(&f.entities, &blobs).long_events(&root).await.is_err());

@@ -300,7 +300,7 @@ impl<'a> CalendarClient<'a> {
         }
         let model = self.model("sys", 1541)?;
         let mut out = Vec::new();
-        for d in self.entities.load_multiple(&model, Some(&list), &ids).await? {
+        for d in self.entities.load_multiple_listed(&model, Some(&list), &ids).await? {
             let info = d.entity.aggregate(1548).unwrap_or_default();
             out.push(UserAlarm {
                 id: d.entity.id_tuple(&model).ok_or_else(|| Error::malformed("alarm info without ID"))?,
@@ -320,7 +320,7 @@ impl<'a> CalendarClient<'a> {
         let model = self.model("sys", 1541)?;
         let mut out = Vec::new();
         let mut events: std::collections::HashMap<IdTuple, Option<CalendarEvent>> = std::collections::HashMap::new();
-        for d in self.entities.load_all(&model, &list).await? {
+        for d in self.entities.load_all_listed(&model, &list).await? {
             let info = d.entity.aggregate(1548).unwrap_or_default();
             let Some(r) = info.aggregate(1540) else { continue };
             let event_id = IdTuple::new(r.string(1535), r.string(1534));
@@ -444,7 +444,7 @@ impl<'a> CalendarClient<'a> {
         let Some(list) = root.aggregate(1119).and_then(|l| l.single_ref(1115)) else { return Ok(Vec::new()) };
         let model = self.model("M", 1104)?;
         let mut out = Vec::new();
-        for d in self.entities.load_all(&model, &list).await? {
+        for d in self.entities.load_all_listed(&model, &list).await? {
             out.push(EventUpdate {
                 id: d.entity.id_tuple(&model).ok_or_else(|| Error::malformed("event update without ID"))?,
                 sender: d.entity.string(1111),

@@ -99,6 +99,24 @@ impl EntityClient {
         }
     }
 
+    /// [`load_all`](Self::load_all), leaving out instances whose keys don't open.
+    pub async fn load_all_listed(&self, model: &TypeModel, list_id: &str) -> Result<Vec<Decrypted>> {
+        let mut out = Vec::new();
+        for wire in self.rest().load_all(model, list_id).await? {
+            out.extend(self.decrypt_listed(model, &wire).await?);
+        }
+        Ok(out)
+    }
+
+    /// [`load_multiple`](Self::load_multiple), leaving out instances whose keys don't open.
+    pub async fn load_multiple_listed(&self, model: &TypeModel, list_id: Option<&str>, ids: &[String]) -> Result<Vec<Decrypted>> {
+        let mut out = Vec::new();
+        for wire in self.rest().load_multiple(model, list_id, ids).await? {
+            out.extend(self.decrypt_listed(model, &wire).await?);
+        }
+        Ok(out)
+    }
+
     pub async fn load(&self, model: &TypeModel, list_id: Option<&str>, id: &str) -> Result<Decrypted> {
         let wire = self.rest().load(model, list_id, id).await?;
         self.decrypt(model, &wire).await
@@ -115,7 +133,7 @@ impl EntityClient {
     pub async fn load_multiple(&self, model: &TypeModel, list_id: Option<&str>, ids: &[String]) -> Result<Vec<Decrypted>> {
         let mut out = Vec::new();
         for wire in self.rest().load_multiple(model, list_id, ids).await? {
-            out.extend(self.decrypt_listed(model, &wire).await?);
+            out.push(self.decrypt(model, &wire).await?);
         }
         Ok(out)
     }
@@ -199,7 +217,7 @@ impl EntityClient {
     pub async fn load_all(&self, model: &TypeModel, list_id: &str) -> Result<Vec<Decrypted>> {
         let mut out = Vec::new();
         for wire in self.rest().load_all(model, list_id).await? {
-            out.extend(self.decrypt_listed(model, &wire).await?);
+            out.push(self.decrypt(model, &wire).await?);
         }
         Ok(out)
     }
