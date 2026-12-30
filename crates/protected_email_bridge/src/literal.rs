@@ -51,6 +51,9 @@ pub fn decrypt_message(
         .cloned()
         .zip(data_packets)
         .map(|(attachment, mut data_packet)| {
+            // The key packets with the data packet moved behind them, and
+            // where it starts.
+            let mut joined: Option<(Vec<u8>, usize)> = None;
             let decrypted = within(
                 &mut left,
                 || {
@@ -58,17 +61,17 @@ pub fn decrypt_message(
                     let keys = kp.len();
                     kp.append(&mut data_packet);
                     data_packet = Vec::new();
-                    let out = ring.decrypt(&kp).map(|d| d.data);
-                    if out.is_err() {
-                        data_packet = kp.split_off(keys);
-                    }
-                    out
+                    let (kp, _) = joined.insert((kp, keys));
+                    ring.decrypt(kp).map(|d| d.data)
                 },
                 Vec::len,
             )
             .map_err(|e| e.to_string());
+            // Kept for the literal where it wasn't opened, or is too much.
             if decrypted.is_ok() {
                 data_packet = Vec::new();
+            } else if let Some((mut kp, keys)) = joined {
+                data_packet = kp.split_off(keys);
             }
             AttachmentData {
                 attachment,

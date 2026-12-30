@@ -125,6 +125,32 @@ fn literal_from_encrypted_message() {
     assert!(s.contains("a.txt.pgp"));
 }
 
+/// Past the limit for the whole message, an attachment keeps its ciphertext:
+/// it opened, but isn't in the literal otherwise.
+#[test]
+fn an_attachment_past_the_limit_keeps_its_data_packet() {
+    let r = ring("A <a@example.org>", "pw");
+    let (bin, _) = r.encrypt(&vec![0u8; 51 * 1024 * 1024], false, "a").unwrap();
+    let (kp, data) = crypto::split_message(&bin).unwrap();
+    let attachment = Attachment {
+        key_packets: b64(&kp),
+        ..Default::default()
+    };
+    let msg = Message {
+        body: r.encrypt_armored(b"hi", false).unwrap(),
+        attachments: vec![attachment.clone(), attachment],
+        ..Default::default()
+    };
+    let (_, atts) = protected_email_bridge::literal::decrypt_message(
+        &msg,
+        &r,
+        vec![data.clone(), data.clone()],
+    );
+    assert!(atts[0].decrypted.is_ok() && atts[0].data_packet.is_empty());
+    assert!(atts[1].decrypted.is_err());
+    assert_eq!(atts[1].data_packet, data);
+}
+
 #[test]
 fn import_encryption_per_part() {
     let r = ring("A <a@example.org>", "pw");
