@@ -1029,7 +1029,8 @@ impl ApiClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
         let body = match resp.bytes().await {
-            Ok(b) => b.to_vec(),
+            // Takes the buffer over where nothing else holds it.
+            Ok(b) => Vec::from(b),
             Err(e) => {
                 self.set_connected(false);
                 return Err(Error::Network(e.to_string()));

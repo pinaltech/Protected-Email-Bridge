@@ -83,13 +83,15 @@ pub fn dearmor(text: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Accept either armored or binary input and return binary.
-pub fn to_binary(data: &[u8]) -> Result<Vec<u8>> {
+/// Accept either armored or binary input and return binary, without a copy
+/// of input that is binary already.
+pub fn to_binary(data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    use std::borrow::Cow;
     let trimmed = data.trim_ascii_start();
     if trimmed.starts_with(b"-----BEGIN PGP") {
-        dearmor(trimmed)
+        dearmor(trimmed).map(Cow::Owned)
     } else {
-        Ok(data.to_vec())
+        Ok(Cow::Borrowed(data))
     }
 }
 
@@ -450,7 +452,7 @@ impl SessionKey {
     pub fn encrypt_data_with_signatures(&self, data: &[u8], signature_packets: &[u8]) -> Result<Vec<u8>> {
         use pgp::packet::{LiteralData, PacketTrait, SymEncryptedProtectedData};
         let literal = LiteralData::from_bytes("", data.to_vec().into())?;
-        let mut inner = to_binary(signature_packets)?;
+        let mut inner = to_binary(signature_packets)?.into_owned();
         literal.to_writer_with_header(&mut inner)?;
         let edata = SymEncryptedProtectedData::encrypt_seipdv1(&mut rng(), self.algorithm, &self.key, &inner)?;
         let mut out = Vec::new();
@@ -1443,7 +1445,7 @@ pub fn encrypt_with_signatures(
 ) -> Result<Vec<u8>> {
     use pgp::packet::{LiteralData, PacketTrait, SymEncryptedProtectedData};
     let literal = LiteralData::from_bytes("", data.to_vec().into())?;
-    let mut inner = to_binary(signature_packets)?;
+    let mut inner = to_binary(signature_packets)?.into_owned();
     literal.to_writer_with_header(&mut inner)?;
     let sk = SessionKey::generate();
     let mut out = sk.encrypt_to(to)?;
