@@ -5,7 +5,7 @@
 //! recipients' public keys against it, fingerprints and QR codes (§7.9.3,
 //! Appendix A.14).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 
@@ -149,9 +149,6 @@ pub struct TrustedKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustDatabase {
     entries: BTreeMap<String, TrustEntry>,
-    /// Addresses the person wrote themselves: invited, or looked up.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    named: BTreeSet<String>,
     /// The type each group was first listed as, by its number.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     groups: BTreeMap<String, u64>,
@@ -160,9 +157,12 @@ pub struct TrustDatabase {
     admin_group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mail_group: Option<String>,
+    /// Each group's key as first held: its version and SHA-256.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    group_keys: BTreeMap<String, (u64, String)>,
 }
 
-/// The most groups whose types are kept.
+/// The most groups whose types and keys are kept.
 const MAX_KEPT_GROUPS: usize = 1000;
 
 /// The outcome of verifying a recipient's public keys (§7.9.3).
@@ -200,19 +200,6 @@ impl TrustDatabase {
     /// Untrusts an address; its key is looked up afresh next time.
     pub fn remove(&mut self, address: &str) {
         self.entries.remove(&Self::key(address));
-        self.named.remove(&Self::key(address));
-    }
-
-    /// Notes that the person named `address`: it may be given the keys of
-    /// groups it shares with them, also while it has no identity key.
-    pub fn name(&mut self, address: &str) {
-        self.named.insert(Self::key(address));
-    }
-
-    /// Whether the person named `address`, or its identity key is known here.
-    pub fn is_named(&self, address: &str) -> bool {
-        let key = Self::key(address);
-        self.named.contains(&key) || self.entries.contains_key(&key)
     }
 
     /// Notes what `group` is listed as, the first time: the server's later
@@ -228,6 +215,16 @@ impl TrustDatabase {
             self.groups.insert(group.to_string(), group_type as u64);
         }
         self.group_type(group)
+    }
+
+    pub(crate) fn group_key(&self, group: &str) -> Option<(u64, String)> {
+        self.group_keys.get(group).cloned()
+    }
+
+    pub(crate) fn note_group_key(&mut self, group: &str, version: u64, digest: String) {
+        if self.group_keys.len() < MAX_KEPT_GROUPS {
+            self.group_keys.entry(group.to_string()).or_insert((version, digest));
+        }
     }
 
     /// The type `group` was first listed as.

@@ -5,11 +5,15 @@
 //! group key updates, recovery-code re-encryption (§7.10.8) and instance-key
 //! sharing (§7.10.9). Propagation to the user's other clients and admins
 //! reading asymmetrically published keys live in [`KeyChain`].
+//!
+//! [`KeyRotation::process`] rotates only a user-area group that holds nobody
+//! else. The other rotations hand the new key to an administrator or to
+//! members, and rest on keys and records only the server vouches for: they
+//! stay pending, and only tests run them.
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -23,8 +27,7 @@ use crate::crypto::{AesKey, VersionedKey};
 use crate::encoding::b64url;
 use crate::entities::EntityClient;
 use crate::entity::Entity;
-use crate::groups::{GroupClient, ShareCapability};
-use crate::ids::{IdTuple, custom_max_id};
+use crate::ids::custom_max_id;
 use crate::keys::pairs::{AsymmetricKeyPair, CryptoProtocol, KeyIdentifier, PublicKeys, encrypt_pq_key_pair, lookup_public_keys};
 use crate::keys::{GroupType, KeyChain, group_attr, pub_enc, rotation_salt, user_attr};
 use crate::rest::RestClient;
@@ -118,9 +121,6 @@ pub struct RotationReport {
     pub rotated: Vec<String>,
     /// Groups left pending, with the reason.
     pub skipped: Vec<(String, String)>,
-    /// Groups left pending until the person names these addresses, who would
-    /// get the new key ([`TrustDatabase::name`](crate::keys::identity::TrustDatabase::name)).
-    pub waiting: Vec<(String, Vec<String>)>,
     /// A multi-admin rotation waits for other admins' distribution keys (§7.10.5).
     pub waiting_for_admins: bool,
     /// A distribution key pair was published for a multi-admin rotation.
@@ -184,6 +184,9 @@ fn membership_update(user: &str, user_key: &VersionedKey, group_key: &AesKey) ->
     e.set_refs(2429, &[user.to_string()]).set_bytes(2430, &wrap_key(&user_key.key, group_key)).set_number(2431, user_key.version as i64);
     e
 }
+
+/// Why a rotation `process` doesn't run stays pending.
+const LEFT_TO_TUTA: &str = "Picacho leaves it to Tuta's own apps";
 
 fn is_lock_or_auth(e: &Error) -> bool {
     matches!(e.status(), Some(401 | 423))
@@ -325,7 +328,8 @@ impl<'a> KeyRotation<'a> {
 
     /// Rotates the user group key (§7.10.3), as user or, when the record carries
     /// a distribution-encrypted admin key, as admin.
-    pub async fn rotate_user_group(&self, record: &Entity) -> Result<()> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn rotate_user_group(&self, record: &Entity) -> Result<()> {
         let pk = self.passphrase()?;
         let user_group = self.keys().user_group_id().to_string();
         let group = self.group(&user_group).await?;
@@ -440,7 +444,8 @@ impl<'a> KeyRotation<'a> {
     }
 
     /// Rotates the admin group and the rotating admin's user group together (§7.10.4).
-    pub async fn rotate_admin_single(&self, admin: &str) -> Result<()> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn rotate_admin_single(&self, admin: &str) -> Result<()> {
         let (body, _, user_material, _) = self.admin_request(admin).await?;
         self.call(Method::Post, "admingroupkeyrotationservice", 2364, None, Some(body)).await?;
         self.adopt_user_group_key(&user_material)
@@ -448,7 +453,8 @@ impl<'a> KeyRotation<'a> {
 
     /// A multi-admin rotation step (§7.10.5): publish a distribution key pair,
     /// wait for the other admins, or perform the rotation.
-    pub async fn rotate_admin_multi(&self, admin: &str, report: &mut RotationReport) -> Result<bool> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn rotate_admin_multi(&self, admin: &str, report: &mut RotationReport) -> Result<bool> {
         let pk = self.passphrase()?;
         let user_group = self.keys().user_group_id().to_string();
         let state = self.call(Method::Get, "admingroupkeyrotationservice", 2546, Some(2546), None).await?.unwrap_or_default();
@@ -503,7 +509,8 @@ impl<'a> KeyRotation<'a> {
     }
 
     /// Group key rotation data for a team or customer group (§7.10.6).
-    pub async fn team_or_customer_data(&self, group_id: &str) -> Result<Entity> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn team_or_customer_data(&self, group_id: &str) -> Result<Entity> {
         let group = self.group(group_id).await?;
         let current = self.keys().current_group_key(group_id).await?;
         let material = self.new_material(group_id, &group, current.version, false).await?;
@@ -545,80 +552,26 @@ impl<'a> KeyRotation<'a> {
         self.rest().load_all(&self.entities.models().require("sys", 216)?.clone(), &list).await
     }
 
-    /// Group key rotation data for a user-area group (§7.10.7) and the
-    /// invitations to re-send afterwards, by capability.
-    ///
-    /// The member list is the server's, so the new key goes only to addresses
-    /// the person named: with any other listed, nothing is changed and
-    /// [`Error::KeyVerification`] names them.
-    pub async fn user_area_data(&self, group_id: &str) -> Result<(Entity, BTreeMap<u64, Vec<String>>)> {
+    /// Group key rotation data for a user-area group (§7.10.7) that holds
+    /// nobody else. The member list is the server's, so with anybody else or an
+    /// invitation in it nothing is changed.
+    async fn user_area_data(&self, group_id: &str) -> Result<Entity> {
+        if self.keys().membership(group_id).is_none() {
+            return Err(Error::invalid("not a group of this account"));
+        }
         let group = self.group(group_id).await?;
         let current = self.keys().current_group_key(group_id).await?;
         let material = self.new_material(group_id, &group, current.version, false).await?;
-        let me = self.keys().user_id().to_string();
-        let user_group = self.keys().user_group_id().to_string();
-        let memberships = vec![membership_update(&me, &self.keys().user_group_key(), &material.key)];
-        let (sender_version, sender_pair) = self.keys().signing_key_pair(&user_group).await?;
-        let sender = sender_pair.x25519().ok_or_else(|| Error::MissingKey("user X25519 key pair".into()))?;
-        let info_model = self.entities.models().require("sys", 14)?.clone();
-        // Who else the server lists: each member's user, address and deletion.
-        let mut others = Vec::new();
-        for member in self.members(&group).await? {
-            let Some(user_id) = member.single_ref(223).filter(|u| *u != me) else { continue };
-            let Some(info_id) = member.single_ref_tuple(221) else { continue };
-            let info = self.rest().load(&info_model, Some(&info_id.list_id), &info_id.element_id).await?;
-            let deleted = info.str(24).is_some_and(|d| !d.is_empty());
-            others.push((user_id, info.string(22), deleted));
-        }
-        let mut invitations: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let me = self.keys().user_id();
+        let mut shared = self.members(&group).await?.iter().any(|m| m.single_ref(223).is_some_and(|u| u != me));
         if let Some(list) = group.single_ref(group_attr::INVITATIONS) {
-            for inv in self.rest().load_all(&self.entities.models().require("sys", 195)?.clone(), &list).await? {
-                invitations.entry(inv.unsigned(1601).unwrap_or(0)).or_default().push(inv.string(1600));
-            }
+            shared |= !self.rest().load_all(&self.entities.models().require("sys", 195)?.clone(), &list).await?.is_empty();
         }
-        let shareable = matches!(self.keys().membership(group_id).and_then(|m| m.group_type), Some(GroupType::Calendar | GroupType::Template | GroupType::ContactList));
-        if !shareable && (!others.is_empty() || !invitations.is_empty()) {
-            return Err(Error::invalid("the server lists others in a group that is yours alone"));
+        if shared {
+            return Err(Error::invalid(format!("others are in this group; {LEFT_TO_TUTA}")));
         }
-        let trust = self.keys().trust_database();
-        let listed = others.iter().filter(|(_, _, deleted)| !deleted).map(|(_, address, _)| address);
-        let unnamed: BTreeSet<String> = listed.chain(invitations.values().flatten()).filter(|a| !trust.is_named(a)).cloned().collect();
-        if !unnamed.is_empty() {
-            return Err(Error::KeyVerification(unnamed.into_iter().collect()));
-        }
-        let mut updates = Vec::new();
-        for (user_id, address, deleted) in others {
-            let keys = if deleted {
-                None
-            } else {
-                match self.keys().verified_public_keys(&address).await {
-                    Err(Error::KeyVerification(_)) => None,
-                    r => r?,
-                }
-            };
-            let Some((version, keys)) = keys else {
-                // Deleted or unresolvable members leave the group (§7.10.7 steps 2.1 and 2.4).
-                GroupClient::new(self.entities).remove_member(&user_id, group_id).await?;
-                continue;
-            };
-            let bucket_key = AesKey::generate();
-            let session_key = AesKey::generate();
-            let (ciphertext, protocol) = keys.encrypt_key(&bucket_key, Some(sender))?;
-            let mut update = Entity::new();
-            update
-                .set_bytes(2394, &encrypt_bytes(&session_key, material.key.as_bytes()))
-                .set_number(2393, material.version as i64)
-                .set_bytes(2395, &wrap_key(&bucket_key, &session_key))
-                .set_aggregates(2396, vec![{
-                    let mut d = pub_enc_data(&address, KeyIdentifier::MailAddress, version, &ciphertext, protocol, &user_group, sender_version, None);
-                    if protocol != CryptoProtocol::Hybrid {
-                        d.set_null(pub_enc::SENDER_KEY_VERSION);
-                    }
-                    d
-                }]);
-            updates.push(update);
-        }
-        Ok((self.group_data(group_id, &current, &material, None, memberships, updates), invitations))
+        let memberships = vec![membership_update(me, &self.keys().user_group_key(), &material.key)];
+        Ok(self.group_data(group_id, &current, &material, None, memberships, Vec::new()))
     }
 
     /// The group types are the server's word, and the rules of a rotation go by
@@ -644,29 +597,30 @@ impl<'a> KeyRotation<'a> {
         if kept.mail_group().is_some_and(|own| !memberships.iter().any(|m| m.group == own && m.group_type == Some(GroupType::Mail))) {
             return Err(Error::invalid("the server lists another mail group than before"));
         }
-        let mut held: Vec<(Option<GroupType>, String, AesKey)> = Vec::new();
+        let user_group = self.keys().user_group_id().to_string();
+        if memberships.iter().any(|m| m.group == user_group) {
+            return Err(Error::invalid("the server lists the user group as another kind"));
+        }
+        let mut held: Vec<(Option<GroupType>, String, AesKey)> = vec![(Some(GroupType::User), user_group, self.keys().user_group_key().key)];
         for m in memberships {
-            let key = self.keys().current_group_key(&m.group).await?.key;
+            let current = self.keys().current_group_key(&m.group).await?;
+            // Whose key it is: the wrapped keys are the server's to exchange.
+            let digest = |k: &AesKey| hex::encode(Sha256::digest(k.as_bytes()));
+            match kept.group_key(&m.group) {
+                Some((version, first)) => {
+                    if !self.keys().leads_to(&m.group, &current, version, |k| digest(k) == first).await? {
+                        return Err(Error::invalid("the server gives a group another key than before"));
+                    }
+                }
+                None => self.keys().update_trust_database(|db| db.note_group_key(&m.group, current.version, digest(&current.key))),
+            }
+            let key = current.key;
             if held.iter().any(|(kind, group, other)| *kind != m.group_type && (*group == m.group || *other == key)) {
                 return Err(Error::invalid("the server lists a group, or its key, as two kinds"));
             }
             held.push((m.group_type, m.group, key));
         }
         Ok(())
-    }
-
-    fn precondition(&self, kind: RotationType) -> std::result::Result<(), String> {
-        let keys = self.keys();
-        match kind {
-            RotationType::User | RotationType::AdminSingleUser | RotationType::AdminMultiUser | RotationType::AdminMultiAdmin => self.passphrase().map(|_| ()).map_err(|e| e.to_string()),
-            RotationType::UserArea if !keys.user_group_key().key.is_aes256() => Err("the user group key is not AES-256".into()),
-            RotationType::Team | RotationType::Customer => match keys.membership_of_type(GroupType::Admin) {
-                None => Err("not a member of the admin group".into()),
-                Some(_) if !keys.user_group_key().key.is_aes256() => Err("the user group key is not AES-256".into()),
-                Some(_) => Ok(()),
-            },
-            _ => Ok(()),
-        }
     }
 
     /// Processes the pending rotations the listed rollouts allow, in the order
@@ -689,81 +643,40 @@ impl<'a> KeyRotation<'a> {
 
     async fn process_inner(&self, rollouts: &[u64], report: &mut RotationReport) -> Result<()> {
         let pending: Vec<PendingRotation> = self.pending().await?.into_iter().filter(|p| p.kind.is_some_and(|k| rollouts.contains(&k.rollout()))).collect();
-        let mut usable = Vec::new();
-        let refused = match pending.is_empty() {
-            true => None,
-            false => match self.check_memberships().await {
-                Ok(()) => None,
-                Err(e) if is_lock_or_auth(&e) => return Err(e),
-                Err(e) => Some(e.to_string()),
-            },
+        // Also with nothing pending: it notes the keys held.
+        let refused = match self.check_memberships().await {
+            Ok(()) => None,
+            Err(e) if is_lock_or_auth(&e) => return Err(e),
+            Err(e) => Some(e.to_string()),
         };
-        for p in pending {
-            // An admin group named by the record alone may be one whose key the server knows.
-            let admin = matches!(p.kind, Some(RotationType::AdminSingleUser | RotationType::AdminMultiUser | RotationType::AdminMultiAdmin));
-            let checked = match &refused {
-                Some(why) => Err(why.clone()),
-                None if admin && self.keys().membership(&p.group).and_then(|m| m.group_type) != Some(GroupType::Admin) => Err("not this account's admin group".into()),
-                None => self.precondition(p.kind.unwrap()),
-            };
-            match checked {
-                Ok(()) => usable.push(p),
-                Err(reason) => report.skipped.push((p.group.clone(), reason)),
-            }
-        }
-        let user_group = self.keys().user_group_id().to_string();
-        let mut user_group_rotated = false;
-        let first = [RotationType::AdminSingleUser, RotationType::AdminMultiUser, RotationType::AdminMultiAdmin, RotationType::User].iter().find_map(|k| usable.iter().find(|p| p.kind == Some(*k)));
-        if let Some(p) = first {
-            let done = match p.kind.unwrap() {
-                RotationType::User => self.rotate_user_group(&p.record).await.map(|_| true)?,
-                RotationType::AdminMultiAdmin => self.rotate_admin_multi(&p.group, report).await?,
-                _ => self.rotate_admin_single(&p.group).await.map(|_| true)?,
-            };
-            if done {
-                user_group_rotated = true;
-                report.rotated.push(p.group.clone());
-                if p.kind != Some(RotationType::User) {
-                    report.rotated.push(user_group.clone());
-                }
-            }
-        }
-
         let mut batch = Vec::new();
         let mut batch_groups = Vec::new();
-        let mut invitations: Vec<(String, BTreeMap<u64, Vec<String>>)> = Vec::new();
-        for p in usable.iter().filter(|p| matches!(p.kind, Some(RotationType::Team | RotationType::Customer | RotationType::UserArea))) {
-            let prepared = match p.kind.unwrap() {
-                RotationType::UserArea => self.user_area_data(&p.group).await.map(|(data, inv)| {
-                    invitations.push((p.group.clone(), inv));
-                    data
-                }),
-                _ => self.team_or_customer_data(&p.group).await,
+        for p in pending {
+            let why = match (&refused, p.kind) {
+                (Some(why), _) => why.clone(),
+                (None, Some(RotationType::UserArea)) if !self.keys().user_group_key().key.is_aes256() => "the user group key is not AES-256".into(),
+                (None, Some(RotationType::UserArea)) => match self.user_area_data(&p.group).await {
+                    Ok(data) => {
+                        batch.push(data);
+                        batch_groups.push(p.group);
+                        continue;
+                    }
+                    Err(e) if is_lock_or_auth(&e) => return Err(e),
+                    Err(e) => e.to_string(),
+                },
+                (None, _) => LEFT_TO_TUTA.into(),
             };
-            match prepared {
-                Ok(data) => {
-                    batch.push(data);
-                    batch_groups.push(p);
-                }
-                Err(e) if is_lock_or_auth(&e) => return Err(e),
-                Err(Error::KeyVerification(unnamed)) => report.waiting.push((p.group.clone(), unnamed)),
-                Err(e) => report.skipped.push((p.group.clone(), e.to_string())),
-            }
+            report.skipped.push((p.group, why));
         }
         if !batch.is_empty() {
             let mut body = Entity::new();
             body.set_aggregates(2340, batch);
             self.call(Method::Post, "groupkeyrotationservice", 2338, None, Some(body)).await?;
-            report.rotated.extend(batch_groups.iter().map(|p| p.group.clone()));
+            report.rotated.extend(batch_groups.iter().cloned());
         }
-        if !user_group_rotated || !batch_groups.is_empty() {
-            self.keys().refresh_memberships().await?;
-        }
-        if batch_groups.iter().any(|p| p.kind == Some(RotationType::Customer)) {
-            self.share_instance_keys(Some(RotationType::InstanceKeysCustomer), &[]).await?;
-        }
+        self.keys().refresh_memberships().await?;
         let mail_group = self.keys().membership_of_type(GroupType::Mail).map(|m| m.group);
-        if mail_group.is_some_and(|m| batch_groups.iter().any(|p| p.group == m)) {
+        if mail_group.is_some_and(|m| batch_groups.contains(&m)) {
             self.share_instance_keys(Some(RotationType::InstanceKeysMailGroup), &[]).await?;
         }
         for (group, by_capability) in invitations.into_iter().filter(|(g, _)| report.rotated.contains(g)) {
@@ -774,51 +687,30 @@ impl<'a> KeyRotation<'a> {
         Ok(())
     }
 
-    /// Re-issues a user-area group's pending invitations with its new key (§7.10.7 step 3).
-    async fn resend_invitations(&self, group_id: &str, by_capability: BTreeMap<u64, Vec<String>>) -> Result<()> {
-        if by_capability.is_empty() {
-            return Ok(());
-        }
-        let info_model = self.entities.models().require("sys", 14)?.clone();
-        let name_of = async |info: Option<IdTuple>| -> Result<String> {
-            let Some(info) = info else { return Ok(String::new()) };
-            Ok(self.entities.load(&info_model, Some(&info.list_id), &info.element_id).await?.entity.string(21))
-        };
-        let group_name = name_of(self.keys().membership(group_id).and_then(|m| m.group_info)).await?;
-        let inviter_name = name_of(self.keys().user_group_membership().group_info.clone()).await?;
-        let groups = GroupClient::new(self.entities);
-        for (capability, invitees) in by_capability {
-            let capability = ShareCapability::from_number(capability).unwrap_or(ShareCapability::Read);
-            let mut remaining = invitees;
-            // Unresolvable invitees are dropped rather than failing the others.
-            loop {
-                match groups.invite(group_id, capability, &group_name, &inviter_name, &remaining).await {
-                    Err(Error::Recipients(bad)) => remaining.retain(|r| !bad.contains(r)),
-                    other => {
-                        other?;
-                        break;
-                    }
-                }
-                if remaining.is_empty() {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Applies pending asymmetric group key updates (§7.10.7 "Receiving"):
     /// each new key is wrapped with the user group key and sent to
     /// `membershipservice`. Anyone can encrypt an update to the user, so a key
     /// is taken only where its former keys lead to the one held
-    /// ([`KeyChain`]). Returns how many groups were updated.
+    /// ([`KeyChain`]), and none while the memberships are refused as they are
+    /// for a rotation. Returns how many groups were updated.
     pub async fn apply_group_key_updates(&self) -> Result<usize> {
         let root = self.user_group_root().await?;
         let Some(list) = root.aggregate(2383).and_then(|r| r.single_ref(2382)) else { return Ok(0) };
         let model = self.entities.models().require("sys", 2369)?.clone();
+        let updates = self.rest().load_all(&model, &list).await?;
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        if let Err(e) = self.check_memberships().await {
+            if is_lock_or_auth(&e) {
+                return Err(e);
+            }
+            warn!("group key updates wait: {e}");
+            return Ok(0);
+        }
         let ugk = self.keys().user_group_key();
         let mut data = Vec::new();
-        for wire in self.rest().load_all(&model, &list).await? {
+        for wire in updates {
             let Some(id) = wire.id_tuple(&model) else { continue };
             let d = self.entities.decrypt(&model, &wire).await?;
             if d.has_errors() {

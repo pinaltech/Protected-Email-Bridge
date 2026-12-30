@@ -518,25 +518,30 @@ impl KeyChain {
     /// former keys (§7.2.4) ends in `held`, which only someone who had that
     /// key can bring about. Nothing on the way is kept.
     pub(crate) async fn follows(&self, group: &str, new: &VersionedKey, held: &VersionedKey) -> Result<bool> {
-        if new.version <= held.version {
-            return Ok(new.version == held.version && new.key == held.key);
+        self.leads_to(group, new, held.version, |k| *k == held.key).await
+    }
+
+    /// As `follows`, down to the key of `version` that `is_held` knows.
+    pub(crate) async fn leads_to(&self, group: &str, new: &VersionedKey, version: u64, is_held: impl Fn(&AesKey) -> bool) -> Result<bool> {
+        if new.version <= version {
+            return Ok(new.version == version && is_held(&new.key));
         }
-        if new.version - held.version > MOST_VERSIONS_AT_ONCE {
+        if new.version - version > MOST_VERSIONS_AT_ONCE {
             return Ok(false);
         }
-        let records = match self.former_key_records(group, new.version, held.version).await {
+        let records = match self.former_key_records(group, new.version, version).await {
             Ok(r) => r,
             Err(Error::Malformed(_) | Error::MissingKey(_) | Error::Crypto(_)) => return Ok(false),
             Err(e) => return Err(e),
         };
         let mut key = new.key.clone();
-        for v in (held.version..new.version).rev() {
+        for v in (version..new.version).rev() {
             let Some(record) = records.get(&v).filter(|r| r.unsigned(FORMER_KEY_OWNER_KEY_VERSION) == Some(v + 1)) else { return Ok(false) };
             let Some(wrapped) = record.bytes(FORMER_KEY_ENC_KEY)? else { return Ok(false) };
             let Ok(former) = unwrap_key(&key, &wrapped, Legacy::Reject) else { return Ok(false) };
             key = former;
         }
-        Ok(key == held.key)
+        Ok(is_held(&key))
     }
 
     async fn former_key_records(&self, group: &str, current: u64, target: u64) -> Result<HashMap<u64, Entity>> {

@@ -182,10 +182,8 @@ impl AccountContext {
         self.rules_to_migrate.store(job.rollouts.contains(&crate::mail::settings::ROLLOUT_INBOX_RULES), std::sync::atomic::Ordering::Relaxed);
         match job.run(&self.entities).await {
             Ok(report) => {
-                if !report.rotated.is_empty() || !report.skipped.is_empty() || !report.waiting.is_empty() || report.aborted {
-                    // Who it waits for is for the person, not the log.
-                    let waiting: Vec<&String> = report.waiting.iter().map(|(group, _)| group).collect();
-                    info!(rotated = ?report.rotated, skipped = ?report.skipped, ?waiting, aborted = report.aborted, "key rotation");
+                if !report.rotated.is_empty() || !report.skipped.is_empty() || report.aborted {
+                    info!(rotated = ?report.rotated, skipped = ?report.skipped, aborted = report.aborted, "key rotation");
                 }
             }
             Err(e) => warn!("key rotation: {e}"),
