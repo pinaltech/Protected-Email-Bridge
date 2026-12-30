@@ -56,11 +56,16 @@ fn party(user: &str, user_group: &str, pk: &AesKey, ugk: &AesKey, pair: &PqKeyPa
     Party { stub, entities, groups, rotations }
 }
 
+/// The mail group every account has.
+fn mail_membership(user_group_key: &AesKey) -> Value {
+    membership_json("MAIL", &wrap_key(user_group_key, &AesKey::generate()), 0, 0, 5)
+}
+
 #[tokio::test]
 async fn user_rotation_as_user_is_readable_by_the_admin() {
     let (pk, ugk, agk) = (pk(), AesKey::generate(), AesKey::generate());
     let (user_pair, admin_pair) = (PqKeyPair::generate(), PqKeyPair::generate());
-    let p = party("U", "UG", &pk, &ugk, &user_pair, "AG", vec![]);
+    let p = party("U", "UG", &pk, &ugk, &user_pair, "AG", vec![mail_membership(&ugk)]);
     let admin_public = admin_pair.public_keys();
     let admin_kem = admin_public.kem.encode();
     let tag = key_mac_tag(&ugk, key_mac_domain::NEW_ADMIN_PUB_KEY, &rotation_salt::new_admin_key("AG", "UG", 0, 0), &mac_key_data(&admin_public.x25519, &admin_kem).unwrap());
@@ -148,7 +153,7 @@ async fn user_rotation_rejects_a_bad_admin_key_mac_and_reencrypts_the_recovery_c
 async fn single_admin_rotation_and_macs_for_other_users() {
     let (pk, ugk, agk, other_ugk) = (pk(), AesKey::generate(), AesKey::generate(), AesKey::generate());
     let (user_pair, admin_pair) = (PqKeyPair::generate(), PqKeyPair::generate());
-    let p = party("U", "UG", &pk, &ugk, &user_pair, "AG", vec![membership_json("AG", &wrap_key(&ugk, &agk), 0, 0, 1)]);
+    let p = party("U", "UG", &pk, &ugk, &user_pair, "AG", vec![membership_json("AG", &wrap_key(&ugk, &agk), 0, 0, 1), mail_membership(&ugk)]);
     p.groups.lock().unwrap().insert("AG".into(), json!({"7": "AG", "2271": "0", "13": [encrypt_pq_key_pair(&admin_pair, &agk).into_value()]}));
     p.groups.lock().unwrap().insert("OUG".into(), json!({"7": "OUG", "2271": "2", "224": ["AG"], "11": b64(wrap_key(&agk, &other_ugk)), "2270": "0"}));
     p.stub.on(Method::Get, "/rest/sys/customer/CUST", |_| json_response(json!({"33": "CUST", "41": ["UGI"]})));
@@ -182,7 +187,7 @@ async fn single_admin_rotation_and_macs_for_other_users() {
 async fn multi_admin_rotation_reaches_the_other_admin() {
     let (pk, ugk, agk) = (pk(), AesKey::generate(), AesKey::generate());
     let (user_pair, admin_pair) = (PqKeyPair::generate(), PqKeyPair::generate());
-    let p = party("U", "UG", &pk, &ugk, &user_pair, "AG", vec![membership_json("AG", &wrap_key(&ugk, &agk), 0, 0, 1)]);
+    let p = party("U", "UG", &pk, &ugk, &user_pair, "AG", vec![membership_json("AG", &wrap_key(&ugk, &agk), 0, 0, 1), mail_membership(&ugk)]);
     p.groups.lock().unwrap().insert("AG".into(), json!({"7": "AG", "2271": "0", "13": [encrypt_pq_key_pair(&admin_pair, &agk).into_value()]}));
     p.stub.on(Method::Get, "/rest/sys/customer/CUST", |_| json_response(json!({"33": "CUST", "41": ["UGI"]})));
     p.stub.on(Method::Get, "/rest/sys/groupinfo/UGI", |_| json_response(json!([])));
@@ -224,7 +229,7 @@ async fn multi_admin_rotation_reaches_the_other_admin() {
 
     // The other admin processes its type-0 rotation "as admin" with that element.
     let other_pair = PqKeyPair::generate();
-    let o = party("O", "OUG", &opk, &ougk, &other_pair, "AG", vec![membership_json("AG", &wrap_key(&ougk, &agk), 0, 3, 1)]);
+    let o = party("O", "OUG", &opk, &ougk, &other_pair, "AG", vec![membership_json("AG", &wrap_key(&ougk, &agk), 0, 3, 1), mail_membership(&ougk)]);
     public_keys(&o.stub, vec![("UG", 1, rotating_new_pair.x25519.unwrap(), rotating_new_pair.kem.clone().unwrap())]);
     o.rotations.lock().unwrap().insert("OUG".into(), json!({"2285": ["KR", "OUG"], "2289": "4", "2290": "0", "2528": [element["2534"][0].clone()], "2530": [other_dist_entity.into_value()]}));
     o.groups.lock().unwrap().get_mut("OUG").unwrap()["2271"] = json!("3");
@@ -478,4 +483,146 @@ async fn instance_keys_and_distribution() {
     assert!(p.entities.keys().apply_user_group_key_distribution().await.unwrap());
     assert_eq!(p.entities.keys().user_group_key(), VersionedKey::new(1, new_ugk));
     assert!(!p.entities.keys().apply_user_group_key_distribution().await.unwrap(), "the key is used once");
+}
+
+/// The pending record names the admin group, the server's word too: a shared
+/// calendar called that would get the new user group key.
+#[tokio::test]
+async fn an_admin_rotation_of_another_group_is_refused() {
+    let (p, ..) = rev_party(&[5]);
+    let pk = pk();
+    for kind in ["1", "3", "6"] {
+        p.rotations.lock().unwrap().insert("SHARED".into(), json!({"2285": ["KR", "SHARED"], "2289": "1", "2290": kind}));
+        let report = KeyRotation::new(&p.entities, Some(&pk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap();
+        assert_eq!(report.skipped, [("SHARED".to_string(), "not this account's admin group".to_string())]);
+    }
+}
+
+/// The group's record names who administers it, and the admin's copy of the new
+/// key goes under that group's key.
+#[tokio::test]
+async fn a_team_key_isnt_copied_to_a_group_the_server_calls_its_admin() {
+    let (p, _, shared, _) = rev_party(&[5]);
+    p.groups.lock().unwrap().insert("MG".into(), json!({"7": "MG", "2271": "0", "224": ["SHARED"], "11": b64(wrap_key(&shared, &AesKey::generate())), "2270": "0"}));
+    p.rotations.lock().unwrap().insert("MG".into(), json!({"2285": ["KR", "MG"], "2289": "1", "2290": "2"}));
+    let posted = record(&p.stub, Method::Post, "/rest/sys/groupkeyrotationservice", Value::Null);
+    let report = KeyRotation::new(&p.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap();
+    assert_eq!(report.skipped.len(), 1);
+    assert!(posted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_group_listed_as_another_kind_than_before_stops_every_rotation() {
+    let (p, ..) = rev_party(&[5]);
+    p.rotations.lock().unwrap().insert("SHARED".into(), json!({"2285": ["KR", "SHARED"], "2289": "1", "2290": "3"}));
+    let posted = record(&p.stub, Method::Post, "/rest/sys/groupkeyrotationservice", Value::Null);
+    // The host knew it as a contact list; it is now listed as a calendar.
+    p.entities.keys().expect_group_type("SHARED", GroupType::ContactList);
+    let report = KeyRotation::new(&p.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap();
+    assert_eq!(report.skipped, [("SHARED".to_string(), "the server lists a group as another kind than before".to_string())]);
+    assert!(posted.lock().unwrap().is_empty());
+}
+
+/// A shared calendar `SHARED` whose key the server knows (it, or someone helping it, shared it).
+fn rev_party(mail_types: &[u64]) -> (Party, AesKey, AesKey, AesKey) {
+    let (pk, ugk, agk, mk, shared) = (pk(), AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let pair = PqKeyPair::generate();
+    let mut m = vec![membership_json("AG", &wrap_key(&ugk, &agk), 0, 0, 1), membership_json("SHARED", &wrap_key(&ugk, &shared), 0, 0, 9)];
+    m.extend(mail_types.iter().map(|t| membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, *t)));
+    let p = party("U", "UG", &pk, &ugk, &pair, "AG", m);
+    p.groups.lock().unwrap().get_mut("UG").unwrap()["13"] = json!([encrypt_pq_key_pair(&pair, &ugk).into_value()]);
+    p.groups.lock().unwrap().insert("MG".into(), json!({"7": "MG", "2271": "0", "229": ["MM"]}));
+    p.stub.on(Method::Get, "/rest/sys/groupmember/MM", |_| json_response(json!([{"218": ["MM", "1"], "223": ["U"], "221": [["GI", "U"]]}, {"218": ["MM", "2"], "223": ["EVE"], "221": [["GI", "E"]]}])));
+    p.stub.on(Method::Get, "/rest/sys/groupinfo/GI/E", |_| json_response(json!({"16": ["GI", "E"], "22": "bo@example.org", "24": null})));
+    p.stub.on(Method::Get, "/rest/sys/instancekeypermissionservice", |_| json_response(json!({"2876": "0", "2877": []})));
+    (p, mk, shared, ugk)
+}
+
+async fn rev_team(eve_group: &str) -> bool {
+    let (p, mk, shared, _) = rev_party(&[5]);
+    let known = AesKey::generate();
+    p.groups.lock().unwrap().insert("FAKE".into(), json!({"7": "FAKE", "2271": "0", "224": ["SHARED"], "11": b64(wrap_key(&shared, &known)), "2270": "0"}));
+    p.stub.on(Method::Get, "/rest/sys/user/EVE", { let g = eve_group.to_string(); move |_| json_response(json!({"86": "EVE", "95": [membership_json(&g, &[0u8; 32], 0, 0, 0)], "96": []})) });
+    p.rotations.lock().unwrap().insert("MG".into(), json!({"2285": ["KR", "MG"], "2289": "1", "2290": "2"}));
+    let posted = record(&p.stub, Method::Post, "/rest/sys/groupkeyrotationservice", Value::Null);
+    let report = KeyRotation::new(&p.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap();
+    println!("REV {eve_group} {report:?}");
+    if posted.lock().unwrap().is_empty() { return false }
+    let item = last(&posted)["2340"][0].clone();
+    let Some(eve) = item["2432"].as_array().unwrap().iter().find(|m| m["2429"] == json!(["EVE"])) else { return false };
+    let key = if eve_group == "FAKE" { known } else { shared };
+    let new = unwrap_key(&key, &bytes(&eve["2430"]), Legacy::Reject).unwrap();
+    unwrap_key(&new, &bytes(&item["2333"]), Legacy::Reject).unwrap() == mk
+}
+
+#[tokio::test]
+async fn rev_team_member_whose_user_group_is_a_shared_calendar() {
+    assert!(!rev_team("SHARED").await, "the server reads the mail group's key");
+}
+#[tokio::test]
+async fn rev_team_member_whose_user_group_is_under_a_shared_calendar() {
+    assert!(!rev_team("FAKE").await, "the server reads the mail group's key");
+}
+
+async fn rev_relabelled(types: &[u64]) -> bool {
+    let (p, ..) = rev_party(types);
+    let eve = PqKeyPair::generate().public_keys();
+    public_keys(&p.stub, vec![("bo@example.org", 0, eve.x25519, eve.kem.encode())]);
+    p.entities.keys().update_trust_database(|db| db.name("bo@example.org"));
+    p.rotations.lock().unwrap().insert("MG".into(), json!({"2285": ["KR", "MG"], "2289": "1", "2290": "3"}));
+    let posted = record(&p.stub, Method::Post, "/rest/sys/groupkeyrotationservice", Value::Null);
+    let report = KeyRotation::new(&p.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap();
+    println!("REV {types:?} {report:?} mail group still {:?}", p.entities.keys().membership_of_type(GroupType::Mail).map(|m| m.group));
+    !posted.lock().unwrap().is_empty() && !last(&posted)["2340"][0]["2397"].as_array().unwrap().is_empty()
+}
+#[tokio::test]
+async fn rev_mail_group_listed_twice() {
+    assert!(!rev_relabelled(&[9, 5]).await);
+}
+#[tokio::test]
+async fn rev_mail_group_called_a_calendar() {
+    assert!(!rev_relabelled(&[9]).await);
+}
+
+#[tokio::test]
+async fn rev_a_mails_key_goes_to_a_shared_calendar() {
+    let (p, mk, shared, _) = rev_party(&[5]);
+    let model = p.entities.models().require("tutanota", 97).unwrap().clone();
+    let s = model.system().clone();
+    let sk = AesKey::generate();
+    let mut mail = serde_json::Map::new();
+    mail.insert(s.id.unwrap().to_string(), json!(["ML", "M1"]));
+    mail.insert(s.permissions.unwrap().to_string(), json!("PERMS"));
+    mail.insert(s.owner_group.unwrap().to_string(), json!("MG"));
+    mail.insert(s.owner_enc_session_key.unwrap().to_string(), json!(b64(wrap_key(&mk, &sk))));
+    mail.insert(s.owner_key_version.unwrap().to_string(), json!("0"));
+    mail.insert(s.kdf_nonce.unwrap().to_string(), json!(b64([7u8; 32])));
+    let mail = Value::Object(mail);
+    p.stub.on(Method::Get, "/rest/tutanota/mail/ML/M1", move |_| json_response(mail.clone()));
+    p.stub.on(Method::Get, "/rest/sys/permission/PERMS", |_| json_response(json!([{"134": ["PERMS", "P1"], "1002": "SHARED", "2880": null}])));
+    p.stub.on(Method::Get, "/rest/sys/instancekeypermissionservice", |_| json_response(json!({"2876": "0", "2877": [{"2858": "r", "2860": "ML", "2861": "M1", "2859": [{"1870": "t", "1871": "tutanota", "1872": "97"}]}]})));
+    let posted = record(&p.stub, Method::Post, "/rest/sys/instancekeypermissionservice", Value::Null);
+    let job = RotationJob { passphrase_key: None, rollouts: vec![ROLLOUT_INSTANCE_KEYS] };
+    println!("REV job {:?}", job.run(&p.entities).await);
+    if posted.lock().unwrap().is_empty() { return }
+    let perm = last(&posted)["2870"][0]["2866"][0].clone();
+    assert_ne!(unwrap_key(&shared, &bytes(&perm["2848"]), Legacy::Reject).unwrap(), sk, "the server reads the mail's key");
+}
+
+#[tokio::test]
+async fn rev_mail_key_under_a_calendars_name() {
+    let (pk, ugk, mk) = (pk(), AesKey::generate(), AesKey::generate());
+    let pair = PqKeyPair::generate();
+    let p = party("U", "UG", &pk, &ugk, &pair, "AG", vec![membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5), membership_json("ALIAS", &wrap_key(&ugk, &mk), 0, 0, 9)]);
+    p.groups.lock().unwrap().get_mut("UG").unwrap()["13"] = json!([encrypt_pq_key_pair(&pair, &ugk).into_value()]);
+    p.groups.lock().unwrap().insert("ALIAS".into(), json!({"7": "ALIAS", "2271": "0", "229": ["MM"]}));
+    p.stub.on(Method::Get, "/rest/sys/groupmember/MM", |_| json_response(json!([{"218": ["MM", "2"], "223": ["EVE"], "221": [["GI", "E"]]}])));
+    p.stub.on(Method::Get, "/rest/sys/groupinfo/GI/E", |_| json_response(json!({"16": ["GI", "E"], "22": "bo@example.org", "24": null})));
+    let eve = PqKeyPair::generate().public_keys();
+    public_keys(&p.stub, vec![("bo@example.org", 0, eve.x25519, eve.kem.encode())]);
+    p.entities.keys().update_trust_database(|db| db.name("bo@example.org"));
+    p.rotations.lock().unwrap().insert("ALIAS".into(), json!({"2285": ["KR", "ALIAS"], "2289": "1", "2290": "3"}));
+    let posted = record(&p.stub, Method::Post, "/rest/sys/groupkeyrotationservice", Value::Null);
+    println!("REV alias {:?}", KeyRotation::new(&p.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap());
+    assert!(posted.lock().unwrap().is_empty(), "the mail group's key goes to a member of ALIAS");
 }

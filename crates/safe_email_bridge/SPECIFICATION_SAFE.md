@@ -1085,6 +1085,8 @@ Preconditions. If any of these fail, skip the rotation and leave the record pend
 | Current `UGK` is AES-256 | user-area groups (type 3) |
 | User is a member of the admin group, and `UGK` and `AGK` are both AES-256 | team and customer groups (types 2, 4) |
 
+The group types, member lists and the records named here are all the server's. A client MUST leave every rotation pending where its memberships list no mail group (every account has one), list one group or one group key under two types, or list a group under another type than the client knew it by. It MUST take an admin rotation (types 1, 5, 6) only for the admin group it is a member of.
+
 **Processing order:**
 
 1. If there is a rotation of type 1, 5, 6 or 0, take the first such record and perform §7.10.4, §7.10.5 or §7.10.3 respectively. Each sends its own request.
@@ -1213,7 +1215,7 @@ When the admin group has several members, the new AGK is distributed through per
 
 #### 7.10.6 Team and Customer Groups (types 2 and 4)
 
-Performed by an administrator, who need not be a member of the group:
+Performed by an administrator, who need not be a member of the group. The new key MUST only go under keys that open with the administrator's own admin group key: a group whose record names another admin group, or a member whose user group the administrator is a member of or which another group administers, leaves the rotation pending.
 
 1. Current key: from the admin's own membership if present; otherwise via the group's admin-encrypted key at the group's current version.
 2. Build the group key rotation data (§7.10.2) with:
@@ -1259,7 +1261,7 @@ If the user has a recovery code, a user group rotation re-wraps the **same** rec
 
 #### 7.10.9 Instance-Key Sharing
 
-Instances of types that carry a "former instance keys" association (currently group infos) can be read by non-members through permissions holding the **instance key** (§7.7.5). After the owner group rotates, those permissions must receive the new instance key.
+Instances of types that carry a "former instance keys" association (currently group infos) can be read by non-members through permissions holding the **instance key** (§7.7.5). After the owner group rotates, those permissions must receive the new instance key. A client MUST NOT send a permission for any other type, whatever the server lists.
 
 **Finding the instances:**
 

@@ -507,8 +507,16 @@ impl<'a> KeyRotation<'a> {
         let group = self.group(group_id).await?;
         let current = self.keys().current_group_key(group_id).await?;
         let material = self.new_material(group_id, &group, current.version, false).await?;
+        // Every group named here is the server's word, so the new key goes only
+        // under keys that open with this account's admin group.
+        let admin = self.keys().membership_of_type(GroupType::Admin).map(|m| m.group).ok_or_else(|| Error::MissingKey("admin group membership".into()))?;
         let admin_copy = match group.single_ref(group_attr::ADMIN) {
-            Some(admin) if group.bytes(group_attr::ADMIN_ENC_GROUP_KEY)?.is_some_and(|b| !b.is_empty()) || group.aggregate(group_attr::PUBLIC_ADMIN_ENC_GROUP_KEY).is_some() => Some(self.keys().current_group_key(&admin).await?),
+            Some(named) if group.bytes(group_attr::ADMIN_ENC_GROUP_KEY)?.is_some_and(|b| !b.is_empty()) || group.aggregate(group_attr::PUBLIC_ADMIN_ENC_GROUP_KEY).is_some() => {
+                if named != admin {
+                    return Err(Error::crypto("the group's admin group isn't this account's"));
+                }
+                Some(self.keys().current_group_key(&admin).await?)
+            }
             _ => None,
         };
         let mut memberships = Vec::new();
@@ -522,8 +530,11 @@ impl<'a> KeyRotation<'a> {
             let user = self.rest().load(&user_model, None, &user_id).await?;
             let membership = user.aggregate(user_attr::USER_GROUP).ok_or_else(|| Error::malformed("member without user group"))?;
             let their_group = membership.single_ref(29).ok_or_else(|| Error::malformed("member without user group"))?;
-            let version = membership.unsigned(2246).unwrap_or(0);
-            let their = VersionedKey::new(version, self.keys().group_key(&their_group, version).await?);
+            if self.keys().is_member(&their_group) {
+                return Err(Error::crypto("a member's user group is one this account is in"));
+            }
+            let record = self.group(&their_group).await?;
+            let their = self.keys().administered_key(&record, &their_group, &admin).await?;
             memberships.push(membership_update(&user_id, &their, &material.key));
         }
         Ok(self.group_data(group_id, &current, &material, admin_copy.as_ref(), memberships, Vec::new()))
@@ -610,6 +621,27 @@ impl<'a> KeyRotation<'a> {
         Ok((self.group_data(group_id, &current, &material, None, memberships, updates), invitations))
     }
 
+    /// The group types are the server's word, and the rules of a rotation go by
+    /// them: refused where they can't be true.
+    async fn check_memberships(&self) -> Result<()> {
+        let memberships = self.keys().memberships();
+        if !memberships.iter().any(|m| m.group_type == Some(GroupType::Mail)) {
+            return Err(Error::invalid("the server lists no mail group"));
+        }
+        if self.keys().retyped() {
+            return Err(Error::invalid("the server lists a group as another kind than before"));
+        }
+        let mut held: Vec<(Option<GroupType>, String, AesKey)> = Vec::new();
+        for m in memberships {
+            let key = self.keys().current_group_key(&m.group).await?.key;
+            if held.iter().any(|(kind, group, other)| *kind != m.group_type && (*group == m.group || *other == key)) {
+                return Err(Error::invalid("the server lists a group, or its key, as two kinds"));
+            }
+            held.push((m.group_type, m.group, key));
+        }
+        Ok(())
+    }
+
     fn precondition(&self, kind: RotationType) -> std::result::Result<(), String> {
         let keys = self.keys();
         match kind {
@@ -645,8 +677,23 @@ impl<'a> KeyRotation<'a> {
     async fn process_inner(&self, rollouts: &[u64], report: &mut RotationReport) -> Result<()> {
         let pending: Vec<PendingRotation> = self.pending().await?.into_iter().filter(|p| p.kind.is_some_and(|k| rollouts.contains(&k.rollout()))).collect();
         let mut usable = Vec::new();
+        let refused = match pending.is_empty() {
+            true => None,
+            false => match self.check_memberships().await {
+                Ok(()) => None,
+                Err(e) if is_lock_or_auth(&e) => return Err(e),
+                Err(e) => Some(e.to_string()),
+            },
+        };
         for p in pending {
-            match self.precondition(p.kind.unwrap()) {
+            // An admin group named by the record alone may be one whose key the server knows.
+            let admin = matches!(p.kind, Some(RotationType::AdminSingleUser | RotationType::AdminMultiUser | RotationType::AdminMultiAdmin));
+            let checked = match &refused {
+                Some(why) => Err(why.clone()),
+                None if admin && self.keys().membership(&p.group).and_then(|m| m.group_type) != Some(GroupType::Admin) => Err("not this account's admin group".into()),
+                None => self.precondition(p.kind.unwrap()),
+            };
+            match checked {
                 Ok(()) => usable.push(p),
                 Err(reason) => report.skipped.push((p.group.clone(), reason)),
             }
@@ -821,6 +868,11 @@ impl<'a> KeyRotation<'a> {
         let type_info = reference.aggregate(2859).unwrap_or_default();
         let (app, type_id) = (type_info.string(1871), type_info.unsigned(1872).unwrap_or(0));
         let model = self.entities.models().require(&app, type_id)?.clone();
+        // Only types with former instance keys are shared this way (§7.10.9): the
+        // server names the instance and who may read it.
+        if model.system().former_instance_keys.is_none() {
+            return Ok(None);
+        }
         let list = reference.str(2860).filter(|l| !l.is_empty()).map(str::to_string);
         let element = reference.string(2861);
         let wire = self.rest().load(&model, list.as_deref(), &element).await?;

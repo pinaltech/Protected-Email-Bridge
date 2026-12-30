@@ -160,6 +160,10 @@ pub struct KeyChain {
     user_group: Membership,
     user_group_key: RwLock<VersionedKey>,
     memberships: RwLock<Vec<Membership>>,
+    /// The type each group was first seen or expected as, and whether the
+    /// server has since listed one as another.
+    group_types: Mutex<HashMap<String, GroupType>>,
+    retyped: std::sync::atomic::AtomicBool,
     keys: Mutex<HashMap<(String, u64), AesKey>>,
     key_pairs: Mutex<HashMap<(String, u64), Arc<AsymmetricKeyPair>>>,
     /// `Kdist` for the next user group key version (§7.10.10), derived at login.
@@ -191,7 +195,9 @@ impl KeyChain {
             user_id: user.string(user_attr::ID),
             user_group_key: RwLock::new(VersionedKey::new(version, ugk.clone())),
             user_group: ug,
-            memberships: RwLock::new(others),
+            memberships: RwLock::new(Vec::new()),
+            group_types: Mutex::new(HashMap::new()),
+            retyped: std::sync::atomic::AtomicBool::new(false),
             keys: Mutex::new(HashMap::new()),
             key_pairs: Mutex::new(HashMap::new()),
             distribution_key: Mutex::new(None),
@@ -201,6 +207,7 @@ impl KeyChain {
             public_shortcuts: std::sync::atomic::AtomicBool::new(false),
         };
         chain.keys.lock().unwrap().insert((chain.user_group.group.clone(), version), ugk);
+        chain.set_memberships(others);
         chain
     }
 
@@ -228,8 +235,30 @@ impl KeyChain {
     /// Replaces the memberships after the user record changed (e.g. a new shared group).
     pub fn update_memberships(&self, user: &Entity) -> Result<()> {
         let (_, others) = user_memberships(user)?;
-        *self.memberships.write().unwrap() = others;
+        self.set_memberships(others);
         Ok(())
+    }
+
+    fn set_memberships(&self, memberships: Vec<Membership>) {
+        for m in &memberships {
+            if let Some(t) = m.group_type {
+                self.expect_group_type(&m.group, t);
+            }
+        }
+        *self.memberships.write().unwrap() = memberships;
+    }
+
+    /// Says what `group` is, as the host knows it from before. A type is the
+    /// server's word: where it differs from one seen or said before, no key is
+    /// rotated in this session.
+    pub fn expect_group_type(&self, group: &str, group_type: GroupType) {
+        if *self.group_types.lock().unwrap().entry(group.to_string()).or_insert(group_type) != group_type {
+            self.retyped.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn retyped(&self) -> bool {
+        self.retyped.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Loads the user record (sys#84).
@@ -321,6 +350,26 @@ impl KeyChain {
         let key = unwrap_key(&admin_key, &wrapped, Legacy::Reject)?;
         self.remember(group, version, &key);
         Ok(VersionedKey::new(version, key))
+    }
+
+    /// The current key of a group `admin` administers, from the record `g` of it:
+    /// it has to open with the key of `admin`. Nothing cached is taken, as a key
+    /// found another way may be one the server knows.
+    pub(crate) async fn administered_key(&self, g: &Entity, group: &str, admin: &str) -> Result<VersionedKey> {
+        if g.single_ref(group_attr::ADMIN).as_deref() != Some(admin) {
+            return Err(Error::crypto(format!("{group} isn't administered by this account's admin group")));
+        }
+        match g.bytes(group_attr::ADMIN_ENC_GROUP_KEY)?.filter(|w| !w.is_empty()) {
+            Some(wrapped) => {
+                let admin_key = self.group_key(admin, g.unsigned(group_attr::ADMIN_GROUP_KEY_VERSION).unwrap_or(0)).await?;
+                let key = unwrap_key(&admin_key, &wrapped, Legacy::Reject)?;
+                Ok(VersionedKey::new(g.unsigned(group_attr::GROUP_KEY_VERSION).unwrap_or(0), key))
+            }
+            None => {
+                let data = g.aggregate(group_attr::PUBLIC_ADMIN_ENC_GROUP_KEY).ok_or_else(|| Error::MissingKey(format!("admin-encrypted key of {group}")))?;
+                self.public_admin_key(group, admin, &data, 0).await
+            }
+        }
     }
 
     /// A user group key the user published to the admin group's public key after a
