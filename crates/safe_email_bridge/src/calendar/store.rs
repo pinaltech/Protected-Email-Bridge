@@ -284,8 +284,9 @@ impl<'a> CalendarClient<'a> {
             match self.insert(root, &event).await {
                 Ok(id) => id,
                 Err(e) => {
-                    // Refused (with no answer, it may have been made): the old one comes back.
-                    if e.action() != crate::ErrorAction::Offline
+                    // Refused: the old one comes back. With no answer, or a gateway's
+                    // timeout, the new one may have been made.
+                    if !matches!(e.action(), crate::ErrorAction::Offline | crate::ErrorAction::RetryLater)
                         && let Err(back) = self.restore(root, stored, &own).await
                     {
                         tracing::warn!("calendar event not made again: {back}");

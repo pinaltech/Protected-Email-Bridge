@@ -318,3 +318,26 @@ async fn invitations_request_reply_cancel() {
     assert_eq!(out, vec![InvitationOutcome::Deleted(vec![lunch.clone()])]);
     assert!(f.server.events.lock().unwrap().get(&lunch.element_id).is_none());
 }
+
+#[tokio::test]
+async fn rev_a_gateway_timeout_after_the_new_event_was_made() {
+    let f = fixture();
+    let client = CalendarClient::new(&f.entities, &f.blobs);
+    let root = client.root("CAL").await.unwrap();
+    let event = CalendarEvent { summary: "Dentist".into(), start_ms: START, end_ms: START + HOUR, ..Default::default() };
+    let id = client.create_event(&root, &event, &[], "example.org").await.unwrap();
+    let stored = client.event(&id).await.unwrap();
+    let mut moved = stored.event.clone();
+    moved.start_ms += 24 * HOUR;
+    moved.end_ms += 24 * HOUR;
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let server = f.server.clone();
+    f.stub.on_prefix(Method::Post, "/rest/tutanota/calendarevent/", move |req| {
+        let v = body(req);
+        server.events.lock().unwrap().insert(v["935"][1].as_str().unwrap().to_string(), v);
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) { return HttpResponse::new(504, "") }
+        json_response(json!({"1": "0", "2": null}))
+    });
+    println!("REV {:?}", client.update_event(&root, &stored, &moved, None).await);
+    assert_eq!(f.server.events.lock().unwrap().len(), 1, "two events of one UID");
+}
