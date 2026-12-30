@@ -622,14 +622,27 @@ impl<'a> KeyRotation<'a> {
     }
 
     /// The group types are the server's word, and the rules of a rotation go by
-    /// them: refused where they can't be true.
+    /// them: refused where they can't be true, or differ from what was first
+    /// listed ([`TrustDatabase`](crate::keys::identity::TrustDatabase)).
     async fn check_memberships(&self) -> Result<()> {
         let memberships = self.keys().memberships();
         if !memberships.iter().any(|m| m.group_type == Some(GroupType::Mail)) {
             return Err(Error::invalid("the server lists no mail group"));
         }
-        if self.keys().retyped() {
+        let kept = self.keys().trust_database();
+        if self.keys().retyped() || memberships.iter().any(|m| kept.group_type(&m.group).is_some_and(|k| Some(k) != m.group_type)) {
             return Err(Error::invalid("the server lists a group as another kind than before"));
+        }
+        if memberships.iter().any(|m| m.group_type.is_some() && kept.group_type(&m.group).is_none()) {
+            return Err(Error::invalid("the server lists more groups than are kept"));
+        }
+        // One admin group an account; mail groups are added (shared mailboxes),
+        // so the account's own only has to stay one.
+        if memberships.iter().any(|m| m.group_type == Some(GroupType::Admin) && kept.admin_group() != Some(m.group.as_str())) {
+            return Err(Error::invalid("the server lists another admin group than before"));
+        }
+        if kept.mail_group().is_some_and(|own| !memberships.iter().any(|m| m.group == own && m.group_type == Some(GroupType::Mail))) {
+            return Err(Error::invalid("the server lists another mail group than before"));
         }
         let mut held: Vec<(Option<GroupType>, String, AesKey)> = Vec::new();
         for m in memberships {

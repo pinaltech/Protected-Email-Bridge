@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use serde::{Deserialize, Serialize};
 
-use super::KeyChain;
+use super::{GroupType, KeyChain};
 use super::pairs::{KeyIdentifier, PublicKeys, lookup_public_keys};
 use crate::crypto::identity::{IdentityKeyPair, SignedPublicKey, sign_public_key, verify_public_key_signature};
 use crate::crypto::kdf::{identity_key_mac_salt, key_mac_domain, key_mac_tag, verify_key_mac};
@@ -152,7 +152,18 @@ pub struct TrustDatabase {
     /// Addresses the person wrote themselves: invited, or looked up.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     named: BTreeSet<String>,
+    /// The type each group was first listed as, by its number.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    groups: BTreeMap<String, u64>,
+    /// The first admin group and the first mail group listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admin_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mail_group: Option<String>,
 }
+
+/// The most groups whose types are kept.
+const MAX_KEPT_GROUPS: usize = 1000;
 
 /// The outcome of verifying a recipient's public keys (§7.9.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +213,36 @@ impl TrustDatabase {
     pub fn is_named(&self, address: &str) -> bool {
         let key = Self::key(address);
         self.named.contains(&key) || self.entries.contains_key(&key)
+    }
+
+    /// Notes what `group` is listed as, the first time: the server's later
+    /// word never changes what is kept. Returns the kept type, `None` where
+    /// no more are kept.
+    pub(crate) fn note_group(&mut self, group: &str, group_type: GroupType) -> Option<GroupType> {
+        match group_type {
+            GroupType::Admin if self.admin_group.is_none() => self.admin_group = Some(group.to_string()),
+            GroupType::Mail if self.mail_group.is_none() => self.mail_group = Some(group.to_string()),
+            _ => {}
+        }
+        if self.groups.len() < MAX_KEPT_GROUPS && !self.groups.contains_key(group) {
+            self.groups.insert(group.to_string(), group_type as u64);
+        }
+        self.group_type(group)
+    }
+
+    /// The type `group` was first listed as.
+    pub fn group_type(&self, group: &str) -> Option<GroupType> {
+        self.groups.get(group).copied().and_then(GroupType::from_number)
+    }
+
+    /// The account's admin group as first listed.
+    pub fn admin_group(&self) -> Option<&str> {
+        self.admin_group.as_deref()
+    }
+
+    /// The account's mail group as first listed.
+    pub fn mail_group(&self) -> Option<&str> {
+        self.mail_group.as_deref()
     }
 
     pub fn state(&self, address: &str) -> Option<TrustState> {
@@ -283,9 +324,10 @@ impl KeyChain {
         self.trust.lock().unwrap().clone()
     }
 
-    /// Installs a persisted trust database.
+    /// Installs a persisted trust database, which notes the groups it doesn't know yet.
     pub fn set_trust_database(&self, db: TrustDatabase) {
         *self.trust.lock().unwrap() = db;
+        self.note_memberships();
     }
 
     /// Changes the trust database (manual verification, removal).

@@ -160,9 +160,7 @@ pub struct KeyChain {
     user_group: Membership,
     user_group_key: RwLock<VersionedKey>,
     memberships: RwLock<Vec<Membership>>,
-    /// The type each group was first seen or expected as, and whether the
-    /// server has since listed one as another.
-    group_types: Mutex<HashMap<String, GroupType>>,
+    /// Whether the host expected a group to be another kind than is kept.
     retyped: std::sync::atomic::AtomicBool,
     keys: Mutex<HashMap<(String, u64), AesKey>>,
     key_pairs: Mutex<HashMap<(String, u64), Arc<AsymmetricKeyPair>>>,
@@ -196,7 +194,6 @@ impl KeyChain {
             user_group_key: RwLock::new(VersionedKey::new(version, ugk.clone())),
             user_group: ug,
             memberships: RwLock::new(Vec::new()),
-            group_types: Mutex::new(HashMap::new()),
             retyped: std::sync::atomic::AtomicBool::new(false),
             keys: Mutex::new(HashMap::new()),
             key_pairs: Mutex::new(HashMap::new()),
@@ -240,19 +237,26 @@ impl KeyChain {
     }
 
     fn set_memberships(&self, memberships: Vec<Membership>) {
-        for m in &memberships {
-            if let Some(t) = m.group_type {
-                self.expect_group_type(&m.group, t);
-            }
-        }
         *self.memberships.write().unwrap() = memberships;
+        self.note_memberships();
     }
 
-    /// Says what `group` is, as the host knows it from before. A type is the
-    /// server's word: where it differs from one seen or said before, no key is
-    /// rotated in this session.
+    /// Keeps what each group not seen before is listed as, with the trust
+    /// database, which the host saves.
+    fn note_memberships(&self) {
+        let memberships = self.memberships();
+        let mut trust = self.trust.lock().unwrap();
+        for m in memberships {
+            if let Some(t) = m.group_type {
+                trust.note_group(&m.group, t);
+            }
+        }
+    }
+
+    /// Says what `group` is, as the host knows it from before: where another
+    /// type is kept for it, no key is rotated in this session.
     pub fn expect_group_type(&self, group: &str, group_type: GroupType) {
-        if *self.group_types.lock().unwrap().entry(group.to_string()).or_insert(group_type) != group_type {
+        if self.trust.lock().unwrap().note_group(group, group_type).is_some_and(|kept| kept != group_type) {
             self.retyped.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }

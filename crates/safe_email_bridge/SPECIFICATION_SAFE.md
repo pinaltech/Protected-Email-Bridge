@@ -1085,7 +1085,7 @@ Preconditions. If any of these fail, skip the rotation and leave the record pend
 | Current `UGK` is AES-256 | user-area groups (type 3) |
 | User is a member of the admin group, and `UGK` and `AGK` are both AES-256 | team and customer groups (types 2, 4) |
 
-The group types, member lists and the records named here are all the server's. A client MUST leave every rotation pending where its memberships list no mail group (every account has one), list one group or one group key under two types, or list a group under another type than the client knew it by. It MUST take an admin rotation (types 1, 5, 6) only for the admin group it is a member of.
+The group types, member lists and the records named here are all the server's. A client MUST leave every rotation pending where its memberships list no mail group (every account has one), list one group or one group key under two types, or list a group under another type than the client knew it by. The client MUST keep, with the account, the type each group was first listed as and its first admin and mail groups, never changing them on the server's word; while it lists an admin group other than the kept one, or no longer lists the kept mail group as a mail group, every rotation stays pending. The first listing is taken as it is. It MUST take an admin rotation (types 1, 5, 6) only for the admin group it is a member of.
 
 **Processing order:**
 

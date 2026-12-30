@@ -9,6 +9,7 @@ use super::*;
 use crate::crypto::kdf::{KdfType, passphrase_key};
 use crate::encoding::{b64, b64_decode};
 use crate::entity::codec::{EncryptionKey, encrypt_instance};
+use crate::keys::identity::TrustDatabase;
 use crate::keys::tests::{membership_json, rest};
 use crate::rest::http::HttpResponse;
 use crate::rest::stub::{Store, StubHttp, crud, json_response, last, record};
@@ -625,4 +626,113 @@ async fn rev_mail_key_under_a_calendars_name() {
     let posted = record(&p.stub, Method::Post, "/rest/sys/groupkeyrotationservice", Value::Null);
     println!("REV alias {:?}", KeyRotation::new(&p.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap());
     assert!(posted.lock().unwrap().is_empty(), "the mail group's key goes to a member of ALIAS");
+}
+
+/// Memberships under the user group key `ugk`, by group and type.
+fn listed(ugk: &AesKey, groups: &[(&str, &AesKey, u64)]) -> Vec<Value> {
+    groups.iter().map(|(group, key, kind)| membership_json(group, &wrap_key(ugk, key), 0, 0, *kind)).collect()
+}
+
+/// What an account that listed `groups` before has kept, as saved and read again.
+fn kept_after(groups: &[(&str, &AesKey, u64)]) -> TrustDatabase {
+    let (pk, ugk) = (pk(), AesKey::generate());
+    let p = party("U", "UG", &pk, &ugk, &PqKeyPair::generate(), "AG", listed(&ugk, groups));
+    let db = p.entities.keys().trust_database();
+    serde_json::from_str(&serde_json::to_string(&db).unwrap()).unwrap()
+}
+
+/// Whether the mail group's key reaches the server, which drops the admin group
+/// `AG` and lists the shared group `SHARED`, whose key it knows, as Admin.
+async fn shared_group_listed_as_admin(kept: Option<TrustDatabase>) -> (bool, Vec<(String, String)>) {
+    let (pk, ugk, mk, shared, known) = (pk(), AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let pair = PqKeyPair::generate();
+    let p = party("U", "UG", &pk, &ugk, &pair, "SHARED", listed(&ugk, &[("SHARED", &shared, 1), ("MG", &mk, 5)]));
+    if let Some(db) = kept {
+        p.entities.keys().set_trust_database(db);
+    }
+    p.groups.lock().unwrap().insert("MG".into(), json!({"7": "MG", "2271": "0", "229": ["MM"]}));
+    p.groups.lock().unwrap().insert("FAKE".into(), json!({"7": "FAKE", "2271": "0", "224": ["SHARED"], "11": b64(wrap_key(&shared, &known)), "2270": "0"}));
+    p.stub.on(Method::Get, "/rest/sys/groupmember/MM", |_| json_response(json!([{"218": ["MM", "2"], "223": ["EVE"], "221": [["GI", "E"]]}])));
+    p.stub.on(Method::Get, "/rest/sys/user/EVE", |_| json_response(json!({"86": "EVE", "95": [membership_json("FAKE", &[0u8; 32], 0, 0, 0)], "96": []})));
+    p.stub.on(Method::Get, "/rest/sys/instancekeypermissionservice", |_| json_response(json!({"2876": "0", "2877": []})));
+    p.rotations.lock().unwrap().insert("MG".into(), json!({"2285": ["KR", "MG"], "2289": "1", "2290": "2"}));
+    let posted = record(&p.stub, Method::Post, "/rest/sys/groupkeyrotationservice", Value::Null);
+    let report = KeyRotation::new(&p.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap();
+    let sent = !posted.lock().unwrap().is_empty();
+    (sent, report.skipped)
+}
+
+#[tokio::test]
+async fn a_shared_group_listed_as_the_admin_group_is_refused_where_types_are_kept() {
+    let (ag, mk, shared) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
+    // The first look takes the server's word.
+    assert!(shared_group_listed_as_admin(None).await.0);
+    // A contact list seen before.
+    let (sent, skipped) = shared_group_listed_as_admin(Some(kept_after(&[("AG", &ag, 1), ("MG", &mk, 5), ("SHARED", &shared, 11)]))).await;
+    assert!(!sent);
+    assert_eq!(skipped, [("MG".to_string(), "invalid operation: the server lists a group as another kind than before".to_string())]);
+    // A group never seen: the admin group is still another one.
+    let (sent, skipped) = shared_group_listed_as_admin(Some(kept_after(&[("AG", &ag, 1), ("MG", &mk, 5)]))).await;
+    assert!(!sent);
+    assert_eq!(skipped, [("MG".to_string(), "invalid operation: the server lists another admin group than before".to_string())]);
+}
+
+/// Whether the mail group's key reaches a member of the server's choosing: the
+/// server calls the mail group `MG` a calendar and a shared group Mail.
+async fn mail_group_listed_as_a_calendar(kept: Option<TrustDatabase>) -> (bool, Vec<(String, String)>) {
+    let (pk, ugk, mk, shared) = (pk(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let pair = PqKeyPair::generate();
+    let p = party("U", "UG", &pk, &ugk, &pair, "AG", listed(&ugk, &[("SHARED", &shared, 5), ("MG", &mk, 9)]));
+    if let Some(db) = kept {
+        p.entities.keys().set_trust_database(db);
+    }
+    p.groups.lock().unwrap().get_mut("UG").unwrap()["13"] = json!([encrypt_pq_key_pair(&pair, &ugk).into_value()]);
+    p.groups.lock().unwrap().insert("MG".into(), json!({"7": "MG", "2271": "0", "229": ["MM"]}));
+    p.stub.on(Method::Get, "/rest/sys/groupmember/MM", |_| json_response(json!([{"218": ["MM", "2"], "223": ["EVE"], "221": [["GI", "E"]]}])));
+    p.stub.on(Method::Get, "/rest/sys/groupinfo/GI/E", |_| json_response(json!({"16": ["GI", "E"], "22": "bo@example.org", "24": null})));
+    p.stub.on(Method::Get, "/rest/sys/instancekeypermissionservice", |_| json_response(json!({"2876": "0", "2877": []})));
+    let eve = PqKeyPair::generate().public_keys();
+    public_keys(&p.stub, vec![("bo@example.org", 0, eve.x25519, eve.kem.encode())]);
+    p.entities.keys().update_trust_database(|db| db.name("bo@example.org"));
+    p.rotations.lock().unwrap().insert("MG".into(), json!({"2285": ["KR", "MG"], "2289": "1", "2290": "3"}));
+    let posted = record(&p.stub, Method::Post, "/rest/sys/groupkeyrotationservice", Value::Null);
+    let report = KeyRotation::new(&p.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap();
+    let sent = !posted.lock().unwrap().is_empty();
+    (sent, report.skipped)
+}
+
+#[tokio::test]
+async fn the_mail_group_called_a_calendar_is_refused_where_types_are_kept() {
+    let (mk, shared) = (AesKey::generate(), AesKey::generate());
+    assert!(mail_group_listed_as_a_calendar(None).await.0);
+    for kept in [kept_after(&[("MG", &mk, 5), ("SHARED", &shared, 9)]), kept_after(&[("MG", &mk, 5)])] {
+        let (sent, skipped) = mail_group_listed_as_a_calendar(Some(kept)).await;
+        assert!(!sent);
+        assert_eq!(skipped, [("MG".to_string(), "invalid operation: the server lists a group as another kind than before".to_string())]);
+    }
+}
+
+#[tokio::test]
+async fn a_new_shared_mailbox_stops_no_rotation_but_a_second_admin_group_does() {
+    let (ag, mk, other) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let before = kept_after(&[("AG", &ag, 1), ("MG", &mk, 5)]);
+    for (now, why) in [
+        (vec![("AG", &ag, 1), ("MG", &mk, 5), ("MG2", &other, 5)], None),
+        (vec![("AG", &ag, 1), ("AG2", &other, 1), ("MG", &mk, 5)], Some("another admin group than before")),
+        (vec![("AG", &ag, 1), ("MG2", &other, 5)], Some("another mail group than before")),
+    ] {
+        let (pk, ugk) = (pk(), AesKey::generate());
+        let p = party("U", "UG", &pk, &ugk, &PqKeyPair::generate(), "AG", listed(&ugk, &now));
+        p.entities.keys().set_trust_database(before.clone());
+        p.rotations.lock().unwrap().insert("MG".into(), json!({"2285": ["KR", "MG"], "2289": "1", "2290": "3"}));
+        p.groups.lock().unwrap().insert("MG".into(), json!({"7": "MG", "2271": "0", "229": ["MM"]}));
+        p.stub.on(Method::Get, "/rest/sys/groupmember/MM", |_| json_response(json!([])));
+        p.stub.on(Method::Get, "/rest/sys/instancekeypermissionservice", |_| json_response(json!({"2876": "0", "2877": []})));
+        let posted = record(&p.stub, Method::Post, "/rest/sys/groupkeyrotationservice", Value::Null);
+        let report = KeyRotation::new(&p.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap();
+        assert_eq!(posted.lock().unwrap().is_empty(), why.is_some(), "{report:?}");
+        if let Some(why) = why {
+            assert_eq!(report.skipped, [("MG".to_string(), format!("invalid operation: the server lists {why}"))]);
+        }
+    }
 }
