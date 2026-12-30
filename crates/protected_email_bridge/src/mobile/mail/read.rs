@@ -136,7 +136,8 @@ pub fn process_mime(plain: &[u8], out: &mut DecryptedBody) -> Result<()> {
         && let Some(boundary) = ct.param("boundary")
         && let Some(range) = first_subpart_range(plain, boundary)
     {
-        let sig = crypto::to_binary(&root.children[1].decoded_body()).unwrap_or_default();
+        let armored = root.children[1].decoded_body();
+        let sig = crypto::to_binary(&armored).unwrap_or_default().into_owned();
         out.mime_signature = Some((sig, range));
         part = root.children[0].clone();
     }

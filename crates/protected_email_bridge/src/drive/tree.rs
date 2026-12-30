@@ -422,7 +422,7 @@ impl DriveClient {
                 let bin = crate::crypto::to_binary(b.passphrase.as_bytes())?;
                 let data = crate::crypto::split_message(&bin)
                     .map(|(_, d)| d)
-                    .unwrap_or(bin);
+                    .unwrap_or_else(|_| bin.to_vec());
                 let Ok(pass) = sk.decrypt_data(&data) else {
                     continue;
                 };
