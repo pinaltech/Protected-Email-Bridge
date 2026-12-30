@@ -235,6 +235,7 @@ impl<'a> GroupClient<'a> {
         post.set_aggregates(1004, vec![data]).set_aggregates(1005, key_data);
         let ns = self.ns();
         let out = self.call(Method::Post, &ns, "groupinvitationservice", 1002, Some(1006), post).await?.unwrap_or_default();
+        keys.update_trust_database(|db| invitees.iter().for_each(|i| db.name(i)));
         let addresses = |a| out.aggregates(a).iter().map(|e| MailAddress::from_entity(e).address).collect();
         Ok(InvitationResult { existing: addresses(1008), invalid: addresses(1009), invited: addresses(1010) })
     }

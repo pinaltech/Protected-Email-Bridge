@@ -5,7 +5,7 @@
 //! recipients' public keys against it, fingerprints and QR codes (§7.9.3,
 //! Appendix A.14).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 
@@ -149,6 +149,9 @@ pub struct TrustedKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustDatabase {
     entries: BTreeMap<String, TrustEntry>,
+    /// Addresses the person wrote themselves: invited, or looked up.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    named: BTreeSet<String>,
 }
 
 /// The outcome of verifying a recipient's public keys (§7.9.3).
@@ -186,6 +189,19 @@ impl TrustDatabase {
     /// Untrusts an address; its key is looked up afresh next time.
     pub fn remove(&mut self, address: &str) {
         self.entries.remove(&Self::key(address));
+        self.named.remove(&Self::key(address));
+    }
+
+    /// Notes that the person named `address`: it may be given the keys of
+    /// groups it shares with them, also while it has no identity key.
+    pub fn name(&mut self, address: &str) {
+        self.named.insert(Self::key(address));
+    }
+
+    /// Whether the person named `address`, or its identity key is known here.
+    pub fn is_named(&self, address: &str) -> bool {
+        let key = Self::key(address);
+        self.named.contains(&key) || self.entries.contains_key(&key)
     }
 
     pub fn state(&self, address: &str) -> Option<TrustState> {

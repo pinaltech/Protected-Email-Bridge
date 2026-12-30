@@ -1235,12 +1235,13 @@ Performed by a member of the group. No admin copy is produced: [2334] and [2335]
       * its version [2393] = *c+1*;
       * bucket-key encrypted session key [2395] = `BK(SK)`;
       * public encrypted bucket key data [2396] = `BK` encrypted to the member's **mail address** public key (identifier type `0`), with the rotating user's user group as sender, exactly as for mail (§11.9).
-   4. If a member's key cannot be resolved (not found or key-verification mismatch), remove that member and rebuild the list without them.
+   4. The member list and the pending invitations are the server's. A client MUST NOT give the new key to an address the user never named (invited or looked up there, or a kept identity key), and MUST NOT give it to anyone for a group that is not a calendar, template or contact list group: it leaves the rotation pending.
+5. If a member's key cannot be resolved (not found or key-verification mismatch), remove that member and rebuild the list without them.
 3. **Pending invitations.** For each sent invitation of the group ([228], sys#195), grouped by capability, prepare a new group invitation (§14.5) using `GK'`. Invitees that cannot be resolved are dropped. These invitations are sent *after* the rotation request has succeeded.
 
 **Receiving an asymmetric update.** The server creates a *group key update* record (sys#2369) in the member's user group root list [2383]. Its element ID is the group ID, it carries a bucket key [2379], an encrypted group key [2377] and a version [2378]. The member:
 
-1. Decrypts the record through its bucket key (§7.7.2); the decrypted value of [2377] is the raw `GK'`.
+1. Decrypts the record through its bucket key (§7.7.2); the decrypted value of [2377] is the raw `GK'`. Anyone can write such a record, so the member MUST take `GK'` only if its former keys (§7.2.4) lead down to the group key the member holds.
 2. Sends `PUT /rest/sys/membershipservice` (sys#2404) with a list of *group membership key data* (sys#2398): group [2400], `UGK_current(GK')` [2403], group key version [2401], symmetric key version [2402] = current UGK version.
 
 This is done on each CREATE event for that type, and when rollout `4` is listed (processing all pending records).

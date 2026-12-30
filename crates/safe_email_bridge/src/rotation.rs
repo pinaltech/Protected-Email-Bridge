@@ -9,7 +9,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -118,6 +118,9 @@ pub struct RotationReport {
     pub rotated: Vec<String>,
     /// Groups left pending, with the reason.
     pub skipped: Vec<(String, String)>,
+    /// Groups left pending until the person names these addresses, who would
+    /// get the new key ([`TrustDatabase::name`](crate::keys::identity::TrustDatabase::name)).
+    pub waiting: Vec<(String, Vec<String>)>,
     /// A multi-admin rotation waits for other admins' distribution keys (§7.10.5).
     pub waiting_for_admins: bool,
     /// A distribution key pair was published for a multi-admin rotation.
@@ -533,6 +536,10 @@ impl<'a> KeyRotation<'a> {
 
     /// Group key rotation data for a user-area group (§7.10.7) and the
     /// invitations to re-send afterwards, by capability.
+    ///
+    /// The member list is the server's, so the new key goes only to addresses
+    /// the person named: with any other listed, nothing is changed and
+    /// [`Error::KeyVerification`] names them.
     pub async fn user_area_data(&self, group_id: &str) -> Result<(Entity, BTreeMap<u64, Vec<String>>)> {
         let group = self.group(group_id).await?;
         let current = self.keys().current_group_key(group_id).await?;
@@ -543,13 +550,34 @@ impl<'a> KeyRotation<'a> {
         let (sender_version, sender_pair) = self.keys().signing_key_pair(&user_group).await?;
         let sender = sender_pair.x25519().ok_or_else(|| Error::MissingKey("user X25519 key pair".into()))?;
         let info_model = self.entities.models().require("sys", 14)?.clone();
-        let mut updates = Vec::new();
+        // Who else the server lists: each member's user, address and deletion.
+        let mut others = Vec::new();
         for member in self.members(&group).await? {
             let Some(user_id) = member.single_ref(223).filter(|u| *u != me) else { continue };
             let Some(info_id) = member.single_ref_tuple(221) else { continue };
             let info = self.rest().load(&info_model, Some(&info_id.list_id), &info_id.element_id).await?;
-            let address = info.string(22);
-            let keys = if info.str(24).is_some_and(|d| !d.is_empty()) {
+            let deleted = info.str(24).is_some_and(|d| !d.is_empty());
+            others.push((user_id, info.string(22), deleted));
+        }
+        let mut invitations: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        if let Some(list) = group.single_ref(group_attr::INVITATIONS) {
+            for inv in self.rest().load_all(&self.entities.models().require("sys", 195)?.clone(), &list).await? {
+                invitations.entry(inv.unsigned(1601).unwrap_or(0)).or_default().push(inv.string(1600));
+            }
+        }
+        let shareable = matches!(self.keys().membership(group_id).and_then(|m| m.group_type), Some(GroupType::Calendar | GroupType::Template | GroupType::ContactList));
+        if !shareable && (!others.is_empty() || !invitations.is_empty()) {
+            return Err(Error::invalid("the server lists others in a group that is yours alone"));
+        }
+        let trust = self.keys().trust_database();
+        let listed = others.iter().filter(|(_, _, deleted)| !deleted).map(|(_, address, _)| address);
+        let unnamed: BTreeSet<String> = listed.chain(invitations.values().flatten()).filter(|a| !trust.is_named(a)).cloned().collect();
+        if !unnamed.is_empty() {
+            return Err(Error::KeyVerification(unnamed.into_iter().collect()));
+        }
+        let mut updates = Vec::new();
+        for (user_id, address, deleted) in others {
+            let keys = if deleted {
                 None
             } else {
                 match self.keys().verified_public_keys(&address).await {
@@ -578,12 +606,6 @@ impl<'a> KeyRotation<'a> {
                     d
                 }]);
             updates.push(update);
-        }
-        let mut invitations: BTreeMap<u64, Vec<String>> = BTreeMap::new();
-        if let Some(list) = group.single_ref(group_attr::INVITATIONS) {
-            for inv in self.rest().load_all(&self.entities.models().require("sys", 195)?.clone(), &list).await? {
-                invitations.entry(inv.unsigned(1601).unwrap_or(0)).or_default().push(inv.string(1600));
-            }
         }
         Ok((self.group_data(group_id, &current, &material, None, memberships, updates), invitations))
     }
@@ -664,6 +686,7 @@ impl<'a> KeyRotation<'a> {
                     batch_groups.push(p);
                 }
                 Err(e) if is_lock_or_auth(&e) => return Err(e),
+                Err(Error::KeyVerification(unnamed)) => report.waiting.push((p.group.clone(), unnamed)),
                 Err(e) => report.skipped.push((p.group.clone(), e.to_string())),
             }
         }
@@ -726,7 +749,9 @@ impl<'a> KeyRotation<'a> {
 
     /// Applies pending asymmetric group key updates (§7.10.7 "Receiving"):
     /// each new key is wrapped with the user group key and sent to
-    /// `membershipservice`. Returns how many groups were updated.
+    /// `membershipservice`. Anyone can encrypt an update to the user, so a key
+    /// is taken only where its former keys lead to the one held
+    /// ([`KeyChain`]). Returns how many groups were updated.
     pub async fn apply_group_key_updates(&self) -> Result<usize> {
         let root = self.user_group_root().await?;
         let Some(list) = root.aggregate(2383).and_then(|r| r.single_ref(2382)) else { return Ok(0) };
@@ -741,8 +766,19 @@ impl<'a> KeyRotation<'a> {
                 continue;
             }
             let key = AesKey::from_bytes(&d.entity.bytes(2377)?.unwrap_or_default())?;
+            let group = id.element_id;
+            if self.keys().membership(&group).is_none() {
+                warn!(%group, "group key update for a group whose key isn't held");
+                continue;
+            }
+            let held = self.keys().current_group_key(&group).await?;
+            let new = VersionedKey::new(d.entity.unsigned(2378).unwrap_or(0), key);
+            if !self.keys().follows(&group, &new, &held).await? {
+                warn!(%group, "group key update that doesn't follow from the key held");
+                continue;
+            }
             let mut e = Entity::new();
-            e.set_refs(2400, &[id.element_id]).set_bytes(2403, &wrap_key(&ugk.key, &key)).set_number(2401, d.entity.unsigned(2378).unwrap_or(0) as i64).set_number(2402, ugk.version as i64);
+            e.set_refs(2400, &[group]).set_bytes(2403, &wrap_key(&ugk.key, &new.key)).set_number(2401, new.version as i64).set_number(2402, ugk.version as i64);
             data.push(e);
         }
         if data.is_empty() {
