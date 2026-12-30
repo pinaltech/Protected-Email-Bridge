@@ -59,10 +59,9 @@ impl<'a> ContactListClient<'a> {
         let model = self.model(1325)?;
         let mut out = Vec::new();
         for wire in self.entities.rest().load_all(&model, &list).await? {
-            let d = self.entities.decrypt(&model, &wire).await?;
-            if d.has_errors() {
-                return Err(Error::crypto(format!("contact list entry: {}", d.errors.join("; "))));
-            }
+            // Anyone the list is shared with writes entries: one that doesn't
+            // decrypt is left out.
+            let Some(d) = self.entities.decrypt_listed(&model, &wire).await?.filter(|d| !d.has_errors()) else { continue };
             out.push(ContactListEntry { id: wire.id_tuple(&model).ok_or_else(|| Error::malformed("entry without ID"))?, address: d.entity.string(1332), wire });
         }
         Ok(out)

@@ -53,7 +53,7 @@ impl<'a> ContactClient<'a> {
         let model = self.model(64)?;
         let mut out = Vec::new();
         for wire in self.entities.rest().load_all(&model, &list).await? {
-            let d = self.entities.decrypt(&model, &wire).await?;
+            let Some(d) = self.entities.decrypt_listed(&model, &wire).await? else { continue };
             out.push(StoredContact { id: wire.id_tuple(&model).ok_or_else(|| Error::malformed("contact without ID"))?, contact: Contact::from_entity(&d.entity), wire });
         }
         Ok(out)

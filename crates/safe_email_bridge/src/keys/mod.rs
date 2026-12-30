@@ -492,6 +492,10 @@ impl KeyChain {
         }
         let g = self.load_group(group).await?;
         let current_version = g.unsigned(group_attr::GROUP_KEY_VERSION).unwrap_or(0);
+        // The version is what a sender or the server says.
+        if version > current_version {
+            return Err(Error::MissingKey(format!("key version {version} of {group} is newer than the known version {current_version}")));
+        }
         let stored = if version == current_version {
             g.aggregate(group_attr::CURRENT_KEYS)
         } else {

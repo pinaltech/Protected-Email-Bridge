@@ -673,3 +673,80 @@ async fn domains_and_branding() {
     assert_eq!(manager.create_customer_server_properties().await.unwrap(), "CSP");
     unwrap_key(&f.ak, &b64_decode(last(&created)["963"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap();
 }
+
+fn bucket_mail(models: &crate::model::TypeModels, element: &str, bucket_ct: &[u8], recipient_version: &str, wrapped: &[u8], sk: &AesKey) -> Value {
+    let bucket = json!({"2044": "b", "2045": b64(bucket_ct), "2046": null, "2158": "2", "2252": recipient_version, "2253": "0", "2047": ["UG"],
+        "2048": [{"2038": "i", "2040": "ML", "2041": element, "2042": b64(wrapped), "2254": "0", "2039": [{"1870": "t", "1871": "tutanota", "1872": "97"}]}]});
+    let e = Entity::new().with(99, json!(["ML", element])).with(105, "hi").with(587, "MG").with(1310, json!([bucket]));
+    encrypt_instance(models, models.require("tutanota", 97).unwrap(), &e, Some(&EncryptionKey::CbcSession(sk.clone()))).unwrap().into_value()
+}
+
+/// A sender writes the bucket key of their mail: one that doesn't open leaves
+/// that mail unreadable and the others listed.
+#[tokio::test]
+async fn a_mail_whose_keys_dont_open_is_listed_as_unreadable() {
+    let models = crate::model::TypeModels::builtin("tutanota");
+    let sender = X25519KeyPair::generate();
+    let f = fixture(json!({}));
+    let pair = PqKeyPair::generate();
+    let stored = encrypt_pq_key_pair(&pair, &f.ugk).into_value();
+    f.stub.on(Method::Get, "/rest/sys/group/UG", move |_| json_response(json!({"7": "UG", "2271": "0", "13": [stored.clone()]})));
+    let public = PublicKeys::from_key_pair(&encrypt_pq_key_pair(&pair, &f.ugk)).unwrap();
+    let (bk, sk) = (AesKey::generate(), AesKey::generate());
+    let (ct, _) = public.encrypt_key(&bk, Some(&sender)).unwrap();
+    let good = wrap_key(&bk, &sk);
+    let wires = vec![
+        bucket_mail(&models, "key", &[7u8; 64], "0", &good, &sk),
+        bucket_mail(&models, "session", &ct, "0", &[7u8; 65], &sk),
+        bucket_mail(&models, "newer", &ct, "1", &good, &sk),
+        bucket_mail(&models, "fine", &ct, "0", &good, &sk),
+    ];
+    f.stub.on(Method::Get, "/rest/tutanota/mail/ML", move |_| json_response(json!(wires.clone())));
+    let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
+    let client = MailClient::new(&f.entities, &blobs);
+    let ids = ["key", "session", "newer", "fine"].map(|id| IdTuple::new("ML", id));
+    let read = client.mails(&ids).await.unwrap();
+    let got: Vec<_> = read.iter().map(|(m, _)| (m.id.element_id.as_str(), m.subject.as_str(), m.decryption_errors)).collect();
+    assert_eq!(got, [("key", "", true), ("session", "", true), ("newer", "", true), ("fine", "hi", false)]);
+}
+
+/// The server not answering is not a mail that doesn't open.
+#[tokio::test]
+async fn a_failed_key_read_fails_the_listing() {
+    let models = crate::model::TypeModels::builtin("tutanota");
+    for answer in [HttpResponse::new(503, ""), HttpResponse::new(200, "<html>portal</html>")] {
+        let f = fixture(json!({}));
+        let sk = AesKey::generate();
+        f.stub.on(Method::Get, "/rest/sys/group/UG", move |_| answer.clone());
+        let wire = bucket_mail(&models, "m", &[7u8; 64], "0", &[7u8; 65], &sk);
+        f.stub.on(Method::Get, "/rest/tutanota/mail/ML", move |_| json_response(json!([wire.clone()])));
+        let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
+        assert!(MailClient::new(&f.entities, &blobs).mails(&[IdTuple::new("ML", "m")]).await.is_err());
+    }
+}
+
+/// Events, contacts and other lists leave out what doesn't open.
+#[tokio::test]
+async fn an_entity_whose_keys_dont_open_is_left_out_of_its_list() {
+    use crate::calendar::store::{CalendarClient, CalendarRoot};
+    let f = fixture(json!({}));
+    let models = f.entities.models().clone();
+    let model = models.require("tutanota", 933).unwrap().clone();
+    let event = |id: &str, wrapped: Option<Vec<u8>>, version: &str| {
+        let sk = AesKey::generate();
+        let wrapped = wrapped.unwrap_or_else(|| wrap_key(&f.ck, &sk));
+        let e = Entity::new().with(935, json!(["EV", id])).with(940, "standup").with(938, "CG").with(939, b64(wrapped)).with(1401, version);
+        encrypt_instance(&models, &model, &e, Some(&EncryptionKey::CbcSession(sk))).unwrap().into_value()
+    };
+    let wires = vec![event("a", Some(vec![7u8; 65]), "2"), event("b", None, "9"), event("c", None, "2")];
+    f.stub.on(Method::Get, "/rest/tutanota/calendarevent/EV", move |_| json_response(json!(wires.clone())));
+    let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
+    let root = CalendarRoot { group: "CG".into(), id: "R".into(), short_events: "EV".into(), long_events: "EV".into(), uid_index: None };
+    let long = CalendarClient::new(&f.entities, &blobs).long_events(&root).await.unwrap();
+    assert_eq!(long.iter().map(|e| e.id.element_id.as_str()).collect::<Vec<_>>(), ["c"]);
+    assert_eq!(f.entities.load_all(&model, "EV").await.unwrap().len(), 1);
+    assert_eq!(f.entities.load_multiple(&model, Some("EV"), &["a".into(), "c".into()]).await.unwrap().len(), 1);
+    // The calendar still fails where the server does.
+    let f = fixture(json!({}));
+    assert!(CalendarClient::new(&f.entities, &blobs).long_events(&root).await.is_err());
+}

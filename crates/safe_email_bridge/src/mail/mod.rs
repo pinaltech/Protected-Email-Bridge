@@ -316,13 +316,22 @@ impl<'a> MailClient<'a> {
     /// Decrypts a wire mail and returns it with its keys (the session key reads its details and files).
     pub async fn decrypt_mail(&self, wire: &Entity) -> Result<(Mail, ResolvedKeys)> {
         let model = self.model(97)?;
-        let keys = self.entities.keys().resolve_keys(&model, wire).await?;
+        // Whoever sent the mail wrote its bucket key: one that doesn't open
+        // makes this mail unreadable, not the list it is read with.
+        let (keys, unopened) = match self.entities.keys().resolve_keys(&model, wire).await {
+            Ok(keys) => (keys, false),
+            Err(e) if e.of_one_instance() => {
+                tracing::warn!("a mail's keys don't open: {e}");
+                (ResolvedKeys::default(), true)
+            }
+            Err(e) => return Err(e),
+        };
         let d = decrypt_instance(self.entities.models(), &model, wire, &keys.material);
-        let mut mail = Mail::from_entity(&d.entity, d.has_errors())?;
+        let mut mail = Mail::from_entity(&d.entity, unopened || d.has_errors())?;
         // A client stores the status along with the session key under its group
         // key. On a mail without that, whoever chose the session key (the server
         // can, with the public key) wrote the status too.
-        if keys.bucket.is_some() || wire.owner_enc_session_key(&model)?.is_none() {
+        if unopened || keys.bucket.is_some() || wire.owner_enc_session_key(&model)?.is_none() {
             mail.encryption_auth_status = None;
         }
         Ok((mail, keys))
@@ -399,7 +408,11 @@ impl<'a> MailClient<'a> {
         for (list, ids) in by_list {
             for wire in self.entities.rest().load_multiple(&model, Some(&list), &ids).await? {
                 let id = wire.id_tuple(&model).ok_or_else(|| Error::malformed("file without ID"))?;
-                let mut keys = self.entities.keys().resolve_keys(&model, &wire).await?;
+                let mut keys = match self.entities.keys().resolve_keys(&model, &wire).await {
+                    Ok(keys) => keys,
+                    Err(e) if e.of_one_instance() => ResolvedKeys::default(),
+                    Err(e) => return Err(e),
+                };
                 if keys.material.session_key.is_none() {
                     keys.material.session_key = session_keys.get(&id.element_id).cloned();
                 }

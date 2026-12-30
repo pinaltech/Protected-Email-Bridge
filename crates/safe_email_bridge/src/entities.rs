@@ -85,6 +85,20 @@ impl EntityClient {
         Ok(decrypt_instance(self.models(), model, wire, &keys.material))
     }
 
+    /// [`decrypt`](Self::decrypt) for one instance of a list: `None` where its
+    /// keys don't open, as whoever wrote it can arrange, so that it doesn't
+    /// keep the rest from being read.
+    pub async fn decrypt_listed(&self, model: &TypeModel, wire: &Entity) -> Result<Option<Decrypted>> {
+        match self.decrypt(model, wire).await {
+            Ok(d) => Ok(Some(d)),
+            Err(e) if e.of_one_instance() => {
+                tracing::warn!("{} {} left out: {e}", model.app, model.id);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn load(&self, model: &TypeModel, list_id: Option<&str>, id: &str) -> Result<Decrypted> {
         let wire = self.rest().load(model, list_id, id).await?;
         self.decrypt(model, &wire).await
@@ -101,7 +115,7 @@ impl EntityClient {
     pub async fn load_multiple(&self, model: &TypeModel, list_id: Option<&str>, ids: &[String]) -> Result<Vec<Decrypted>> {
         let mut out = Vec::new();
         for wire in self.rest().load_multiple(model, list_id, ids).await? {
-            out.push(self.decrypt(model, &wire).await?);
+            out.extend(self.decrypt_listed(model, &wire).await?);
         }
         Ok(out)
     }
@@ -185,7 +199,7 @@ impl EntityClient {
     pub async fn load_all(&self, model: &TypeModel, list_id: &str) -> Result<Vec<Decrypted>> {
         let mut out = Vec::new();
         for wire in self.rest().load_all(model, list_id).await? {
-            out.push(self.decrypt(model, &wire).await?);
+            out.extend(self.decrypt_listed(model, &wire).await?);
         }
         Ok(out)
     }

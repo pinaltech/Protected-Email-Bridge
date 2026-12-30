@@ -135,6 +135,19 @@ impl<'a> CalendarClient<'a> {
         })
     }
 
+    /// [`stored`](Self::stored) for one event of a list: `None` where its keys
+    /// don't open, so that it doesn't keep the calendar from being read.
+    async fn listed(&self, model: &TypeModel, wire: Entity) -> Result<Option<StoredEvent>> {
+        match self.stored(model, wire).await {
+            Ok(e) => Ok(Some(e)),
+            Err(e) if e.of_one_instance() => {
+                tracing::warn!("calendar event left out: {e}");
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Loads one event.
     pub async fn event(&self, id: &IdTuple) -> Result<StoredEvent> {
         let model = self.model("M", 933)?;
@@ -147,7 +160,7 @@ impl<'a> CalendarClient<'a> {
         let model = self.model("M", 933)?;
         let mut out = Vec::new();
         for wire in self.entities.rest().load_all(&model, &root.long_events).await? {
-            out.push(self.stored(&model, wire).await?);
+            out.extend(self.listed(&model, wire).await?);
         }
         Ok(out)
     }
@@ -170,8 +183,9 @@ impl<'a> CalendarClient<'a> {
                     break;
                 }
                 start = id.element_id.clone();
-                let stored = self.stored(&model, wire).await?;
-                if overlaps(&stored.event, from_ms, to_ms) {
+                if let Some(stored) = self.listed(&model, wire).await?
+                    && overlaps(&stored.event, from_ms, to_ms)
+                {
                     out.push(stored);
                 }
             }
@@ -313,7 +327,7 @@ impl<'a> CalendarClient<'a> {
             if !events.contains_key(&event_id) {
                 let loaded = match self.event(&event_id).await {
                     Ok(e) => Some(e.event),
-                    Err(e) if e.status() == Some(404) => None,
+                    Err(e) if e.status() == Some(404) || e.of_one_instance() => None,
                     Err(e) => return Err(e),
                 };
                 events.insert(event_id.clone(), loaded);

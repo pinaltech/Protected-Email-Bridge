@@ -66,6 +66,12 @@ impl Error {
         Error::Invalid(msg.to_string())
     }
 
+    /// Whether the fault is in one instance (its keys or its shape), so that
+    /// others read along with it still can be.
+    pub fn of_one_instance(&self) -> bool {
+        matches!(self, Error::Crypto(_) | Error::MissingKey(_) | Error::Malformed(_))
+    }
+
     /// The HTTP status, when the server answered with an error status.
     pub fn status(&self) -> Option<u16> {
         match self {

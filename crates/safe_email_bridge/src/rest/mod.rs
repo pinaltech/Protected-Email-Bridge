@@ -530,7 +530,9 @@ impl RestClient {
         if resp.body.is_empty() {
             return Ok(None);
         }
-        serde_json::from_slice(&resp.body).map(Some).map_err(|e| Error::malformed(format!("response JSON: {e}")))
+        // A body that isn't the service's (cut off, a portal's page) is the
+        // connection's fault: never one instance's (`Error::of_one_instance`).
+        serde_json::from_slice(&resp.body).map(Some).map_err(|e| Error::Connection(format!("response JSON: {e}")))
     }
 
     fn versions(&self, model: &TypeModel) -> (Option<u64>, Option<u64>) {
