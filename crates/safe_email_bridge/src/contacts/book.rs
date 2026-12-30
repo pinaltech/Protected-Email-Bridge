@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::{Contact, parse_vcards};
 use crate::calendar::{CalendarEvent, birthday_event};
-use crate::entities::EntityClient;
+use crate::entities::{EntityClient, Listed};
 use crate::entity::Entity;
 use crate::ids::IdTuple;
 use crate::keys::GroupType;
@@ -53,10 +53,28 @@ impl<'a> ContactClient<'a> {
         let model = self.model(64)?;
         let mut out = Vec::new();
         for wire in self.entities.rest().load_all(&model, &list).await? {
-            let Some(d) = self.entities.decrypt_listed(&model, &wire).await? else { continue };
+            let d = self.entities.decrypt(&model, &wire).await?;
             out.push(StoredContact { id: wire.id_tuple(&model).ok_or_else(|| Error::malformed("contact without ID"))?, contact: Contact::from_entity(&d.entity), wire });
         }
         Ok(out)
+    }
+
+    /// [`contacts`](Self::contacts), naming the contacts whose keys don't
+    /// open instead of failing: for showing them, never for looking up a
+    /// password or a recipient. The contacts' own key still has to open.
+    pub async fn contacts_listed(&self) -> Result<Listed<StoredContact>> {
+        self.entities.keys().current_group_key(&self.contact_group()?).await?;
+        let list = self.contacts_list().await?;
+        let model = self.model(64)?;
+        let (mut items, mut left_out) = (Vec::new(), Vec::new());
+        for wire in self.entities.rest().load_all(&model, &list).await? {
+            let id = wire.id_tuple(&model).ok_or_else(|| Error::malformed("contact without ID"))?;
+            match self.entities.decrypt_listed(&model, &wire).await? {
+                Some(d) => items.push(StoredContact { id, contact: Contact::from_entity(&d.entity), wire }),
+                None => left_out.push(id),
+            }
+        }
+        Ok(Listed { items, left_out })
     }
 
     /// Creates contacts (§14.1, batched per §5.3); returns their IDs.
@@ -149,5 +167,33 @@ mod tests {
 
         client.delete(&ids).await.unwrap();
         assert!(client.contacts().await.unwrap().is_empty());
+    }
+
+    /// A contact whose key doesn't open is named by a listing and fails every
+    /// other read; contacts whose own key can't be had fail both.
+    #[tokio::test]
+    async fn a_contact_that_does_not_open_is_named_and_never_skipped() {
+        let stub = StubHttp::new();
+        let (pk, ugk, ck) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
+        let user = |symmetric_version| {
+            Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("CG", &wrap_key(&ugk, &ck), 0, symmetric_version, 6)]})).unwrap()
+        };
+        let rest = rest(&stub);
+        let models = rest.models().clone();
+        let entities = EntityClient::new(Arc::new(KeyChain::new(rest.clone(), &user(0), &pk).unwrap()));
+        let rid = root_instance_id("tutanota", 153);
+        stub.on(Method::Get, &format!("/rest/sys/rootinstance/UG/{rid}"), |_| json_response(json!({"236": "CL"})));
+        stub.on(Method::Get, "/rest/tutanota/contactlist/CL", |_| json_response(json!({"155": "CL", "160": ["CONTACTS"]})));
+        let store = crud(&stub, &models, "tutanota", 64, Some("CONTACTS"));
+        let client = ContactClient::new(&entities);
+        let ids = client.import_vcards("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bo\r\nEND:VCARD\r\n").await.unwrap();
+        let attr = models.require("tutanota", 64).unwrap().system().owner_enc_session_key.unwrap();
+        store.lock().unwrap().get_mut(&ids[1].element_id).unwrap()[attr.to_string()] = json!(crate::encoding::b64([7u8; 65]));
+        assert!(client.contacts().await.is_err());
+        let read = client.contacts_listed().await.unwrap();
+        assert_eq!((read.items.len(), read.left_out), (1, vec![ids[1].clone()]));
+        // The contacts' key wrapped with a user key not known here.
+        let entities = EntityClient::new(Arc::new(KeyChain::new(rest, &user(1), &pk).unwrap()));
+        assert!(ContactClient::new(&entities).contacts_listed().await.is_err());
     }
 }

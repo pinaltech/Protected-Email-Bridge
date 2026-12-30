@@ -13,7 +13,7 @@ use super::{CalendarEvent, RepeatEnd, RepeatRule, Trigger, is_long_event, new_ev
 use crate::blob::{ArchiveDataType, BlobClient, BlobRef};
 use crate::crypto::AesKey;
 use crate::crypto::sym::wrap_key;
-use crate::entities::EntityClient;
+use crate::entities::{EntityClient, Listed};
 use crate::entity::Entity;
 use crate::entity::codec::encrypt_instance;
 use crate::groups::{GroupClient, UserAreaGroup};
@@ -135,16 +135,20 @@ impl<'a> CalendarClient<'a> {
         })
     }
 
-    /// [`stored`](Self::stored) for one event of a list: `None` where its keys
-    /// don't open, so that it doesn't keep the calendar from being read.
-    async fn listed(&self, model: &TypeModel, wire: Entity) -> Result<Option<StoredEvent>> {
+    /// [`stored`](Self::stored) for one event of a list. With `left_out`, one
+    /// whose keys don't open is noted there instead of failing the list.
+    async fn listed(&self, model: &TypeModel, wire: Entity, left_out: &mut Option<&mut Vec<IdTuple>>) -> Result<Option<StoredEvent>> {
+        let id = wire.id_tuple(model);
         match self.stored(model, wire).await {
             Ok(e) => Ok(Some(e)),
-            Err(e) if e.of_one_instance() => {
-                tracing::warn!("calendar event left out: {e}");
-                Ok(None)
-            }
-            Err(e) => Err(e),
+            Err(e) => match (left_out, id) {
+                (Some(left_out), Some(id)) if e.of_one_instance() => {
+                    tracing::warn!("calendar event left out: {e}");
+                    left_out.push(id);
+                    Ok(None)
+                }
+                _ => Err(e),
+            },
         }
     }
 
@@ -157,10 +161,14 @@ impl<'a> CalendarClient<'a> {
 
     /// Every long event (repeating or longer than 15 days, §13.3).
     pub async fn long_events(&self, root: &CalendarRoot) -> Result<Vec<StoredEvent>> {
+        self.long_into(root, None).await
+    }
+
+    async fn long_into(&self, root: &CalendarRoot, mut left_out: Option<&mut Vec<IdTuple>>) -> Result<Vec<StoredEvent>> {
         let model = self.model("M", 933)?;
         let mut out = Vec::new();
         for wire in self.entities.rest().load_all(&model, &root.long_events).await? {
-            out.extend(self.listed(&model, wire).await?);
+            out.extend(self.listed(&model, wire, &mut left_out).await?);
         }
         Ok(out)
     }
@@ -168,6 +176,10 @@ impl<'a> CalendarClient<'a> {
     /// Short events overlapping `[from, to)`: the short-events list is read from
     /// ID(`from − 15 d`) up to ID(`to + 15 d`) and filtered by the decrypted times (§13.3).
     pub async fn short_events(&self, root: &CalendarRoot, from_ms: i64, to_ms: i64) -> Result<Vec<StoredEvent>> {
+        self.short_into(root, from_ms, to_ms, None).await
+    }
+
+    async fn short_into(&self, root: &CalendarRoot, from_ms: i64, to_ms: i64, mut left_out: Option<&mut Vec<IdTuple>>) -> Result<Vec<StoredEvent>> {
         let model = self.model("M", 933)?;
         let (mut start, end) = short_event_range(from_ms, to_ms);
         let end_ms: i64 = custom_id_text(&end)?.parse().map_err(|_| Error::malformed("bad range end"))?;
@@ -183,7 +195,7 @@ impl<'a> CalendarClient<'a> {
                     break;
                 }
                 start = id.element_id.clone();
-                if let Some(stored) = self.listed(&model, wire).await?
+                if let Some(stored) = self.listed(&model, wire, &mut left_out).await?
                     && overlaps(&stored.event, from_ms, to_ms)
                 {
                     out.push(stored);
@@ -201,6 +213,16 @@ impl<'a> CalendarClient<'a> {
         let mut out = self.short_events(root, from_ms, to_ms).await?;
         out.extend(self.long_events(root).await?);
         Ok(out)
+    }
+
+    /// [`events`](Self::events), naming the events whose keys don't open
+    /// instead of failing. The calendar's own key still has to open.
+    pub async fn events_listed(&self, root: &CalendarRoot, from_ms: i64, to_ms: i64) -> Result<Listed<StoredEvent>> {
+        self.entities.keys().current_group_key(&root.group).await?;
+        let mut left_out = Vec::new();
+        let mut items = self.short_into(root, from_ms, to_ms, Some(&mut left_out)).await?;
+        items.extend(self.long_into(root, Some(&mut left_out)).await?);
+        Ok(Listed { items, left_out })
     }
 
     /// Looks up a UID in the calendar's UID index (§13.5); `None` when unknown.
@@ -300,7 +322,7 @@ impl<'a> CalendarClient<'a> {
         }
         let model = self.model("sys", 1541)?;
         let mut out = Vec::new();
-        for d in self.entities.load_multiple_listed(&model, Some(&list), &ids).await? {
+        for d in self.entities.load_multiple(&model, Some(&list), &ids).await? {
             let info = d.entity.aggregate(1548).unwrap_or_default();
             out.push(UserAlarm {
                 id: d.entity.id_tuple(&model).ok_or_else(|| Error::malformed("alarm info without ID"))?,
@@ -320,14 +342,14 @@ impl<'a> CalendarClient<'a> {
         let model = self.model("sys", 1541)?;
         let mut out = Vec::new();
         let mut events: std::collections::HashMap<IdTuple, Option<CalendarEvent>> = std::collections::HashMap::new();
-        for d in self.entities.load_all_listed(&model, &list).await? {
+        for d in self.entities.load_all(&model, &list).await? {
             let info = d.entity.aggregate(1548).unwrap_or_default();
             let Some(r) = info.aggregate(1540) else { continue };
             let event_id = IdTuple::new(r.string(1535), r.string(1534));
             if !events.contains_key(&event_id) {
                 let loaded = match self.event(&event_id).await {
                     Ok(e) => Some(e.event),
-                    Err(e) if e.status() == Some(404) || e.of_one_instance() => None,
+                    Err(e) if e.status() == Some(404) => None,
                     Err(e) => return Err(e),
                 };
                 events.insert(event_id.clone(), loaded);
@@ -444,7 +466,7 @@ impl<'a> CalendarClient<'a> {
         let Some(list) = root.aggregate(1119).and_then(|l| l.single_ref(1115)) else { return Ok(Vec::new()) };
         let model = self.model("M", 1104)?;
         let mut out = Vec::new();
-        for d in self.entities.load_all_listed(&model, &list).await? {
+        for d in self.entities.load_all(&model, &list).await? {
             out.push(EventUpdate {
                 id: d.entity.id_tuple(&model).ok_or_else(|| Error::malformed("event update without ID"))?,
                 sender: d.entity.string(1111),

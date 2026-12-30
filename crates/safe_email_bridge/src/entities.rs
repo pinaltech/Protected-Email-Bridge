@@ -46,6 +46,14 @@ impl ExistingKey {
     }
 }
 
+/// A list as far as it could be read: `left_out` names the instances whose
+/// keys didn't open, which are still there.
+#[derive(Debug, Clone)]
+pub struct Listed<T> {
+    pub items: Vec<T>,
+    pub left_out: Vec<IdTuple>,
+}
+
 /// Encrypted-instance access for a logged-in user.
 pub struct EntityClient {
     keys: Arc<KeyChain>,
@@ -97,24 +105,6 @@ impl EntityClient {
             }
             Err(e) => Err(e),
         }
-    }
-
-    /// [`load_all`](Self::load_all), leaving out instances whose keys don't open.
-    pub async fn load_all_listed(&self, model: &TypeModel, list_id: &str) -> Result<Vec<Decrypted>> {
-        let mut out = Vec::new();
-        for wire in self.rest().load_all(model, list_id).await? {
-            out.extend(self.decrypt_listed(model, &wire).await?);
-        }
-        Ok(out)
-    }
-
-    /// [`load_multiple`](Self::load_multiple), leaving out instances whose keys don't open.
-    pub async fn load_multiple_listed(&self, model: &TypeModel, list_id: Option<&str>, ids: &[String]) -> Result<Vec<Decrypted>> {
-        let mut out = Vec::new();
-        for wire in self.rest().load_multiple(model, list_id, ids).await? {
-            out.extend(self.decrypt_listed(model, &wire).await?);
-        }
-        Ok(out)
     }
 
     pub async fn load(&self, model: &TypeModel, list_id: Option<&str>, id: &str) -> Result<Decrypted> {

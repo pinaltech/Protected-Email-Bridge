@@ -725,9 +725,10 @@ async fn a_failed_key_read_fails_the_listing() {
     }
 }
 
-/// Events, contacts and other lists leave out what doesn't open.
+/// Events and contacts that don't open are named where a listing is asked
+/// for, and fail every other read.
 #[tokio::test]
-async fn an_entity_whose_keys_dont_open_is_left_out_of_its_list() {
+async fn an_entity_whose_keys_dont_open_is_named_as_left_out() {
     use crate::calendar::store::{CalendarClient, CalendarRoot};
     let f = fixture(json!({}));
     let models = f.entities.models().clone();
@@ -741,12 +742,14 @@ async fn an_entity_whose_keys_dont_open_is_left_out_of_its_list() {
     let wires = vec![event("a", Some(vec![7u8; 65]), "2"), event("b", None, "9"), event("c", None, "2")];
     f.stub.on(Method::Get, "/rest/tutanota/calendarevent/EV", move |_| json_response(json!(wires.clone())));
     let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
+    let client = CalendarClient::new(&f.entities, &blobs);
     let root = CalendarRoot { group: "CG".into(), id: "R".into(), short_events: "EV".into(), long_events: "EV".into(), uid_index: None };
-    let long = CalendarClient::new(&f.entities, &blobs).long_events(&root).await.unwrap();
-    assert_eq!(long.iter().map(|e| e.id.element_id.as_str()).collect::<Vec<_>>(), ["c"]);
-    assert_eq!(f.entities.load_all_listed(&model, "EV").await.unwrap().len(), 1);
-    assert_eq!(f.entities.load_multiple_listed(&model, Some("EV"), &["a".into(), "c".into()]).await.unwrap().len(), 1);
-    // The calendar still fails where the server does.
-    let f = fixture(json!({}));
-    assert!(CalendarClient::new(&f.entities, &blobs).long_events(&root).await.is_err());
+    assert!(client.long_events(&root).await.is_err());
+    // The short list, then the long one: the same list here.
+    let read = client.events_listed(&root, 0, 4_000_000_000_000).await.unwrap();
+    assert!(read.items.iter().all(|e| e.id.element_id == "c"));
+    assert!(read.left_out.iter().any(|i| i.element_id == "a") && read.left_out.iter().any(|i| i.element_id == "b"));
+    // A calendar whose own key doesn't open is no calendar without events.
+    let other = CalendarRoot { group: "OTHER".into(), ..root };
+    assert!(client.events_listed(&other, 0, 4_000_000_000_000).await.is_err());
 }
