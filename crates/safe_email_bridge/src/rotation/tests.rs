@@ -491,7 +491,7 @@ async fn instance_keys_and_distribution() {
 async fn an_admin_rotation_of_another_group_is_refused() {
     let (p, ..) = rev_party(&[5]);
     let pk = pk();
-    for kind in ["1", "3", "6"] {
+    for kind in ["1", "5", "6"] {
         p.rotations.lock().unwrap().insert("SHARED".into(), json!({"2285": ["KR", "SHARED"], "2289": "1", "2290": kind}));
         let report = KeyRotation::new(&p.entities, Some(&pk)).process(&[ROLLOUT_ADMIN_OR_USER_GROUP]).await.unwrap();
         assert_eq!(report.skipped, [("SHARED".to_string(), "not this account's admin group".to_string())]);
@@ -519,7 +519,7 @@ async fn a_group_listed_as_another_kind_than_before_stops_every_rotation() {
     // The host knew it as a contact list; it is now listed as a calendar.
     p.entities.keys().expect_group_type("SHARED", GroupType::ContactList);
     let report = KeyRotation::new(&p.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap();
-    assert_eq!(report.skipped, [("SHARED".to_string(), "the server lists a group as another kind than before".to_string())]);
+    assert_eq!(report.skipped, [("SHARED".to_string(), "invalid operation: the server lists a group as another kind than before".to_string())]);
     assert!(posted.lock().unwrap().is_empty());
 }
 
