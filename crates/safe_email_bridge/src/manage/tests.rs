@@ -897,3 +897,37 @@ async fn rev4_a_draft_is_not_written_under_an_exchanged_key() {
     let key = b64_decode(last(&drafts)["515"][0]["2069"][0]["2060"].as_str().unwrap()).unwrap();
     assert!(unwrap_key(&known, &key, Legacy::Reject).is_err(), "the server reads what is written");
 }
+
+/// A group whose key is kept is held to it also where it isn't among the
+/// memberships (any more).
+#[tokio::test]
+async fn a_draft_is_written_only_under_the_groups_kept_key() {
+    let stub = StubHttp::new();
+    let (pk, ugk, mk, known) = (AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let user = |groups: Value, v: u64| Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), v, 0, 0)], "96": groups})).unwrap();
+    let mg = |v: u64| membership_json("MG", &wrap_key(&ugk, &mk), 0, v, 5);
+    let before = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &user(json!([mg(0)]), 0), &pk).unwrap()));
+    crate::rotation::KeyRotation::new(&before, None).check_memberships().await.unwrap();
+    let kept = before.keys().trust_database();
+    let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &user(json!([mg(1)]), 1), &pk).unwrap()));
+    entities.keys().set_trust_database(kept);
+    assert_eq!(entities.keys().current_group_key("MG").await.unwrap().key, mk);
+
+    stub.on(Method::Get, "/rest/sys/group/UG", |_| json_response(json!({"7": "UG", "2271": "1", "2273": [{"2268": "f", "2269": ["FKUG"]}]})));
+    let former = json!([{"2257": crate::ids::key_version_id(0), "2261": b64(wrap_key(&ugk, &mk)), "2262": "1"}]);
+    stub.on(Method::Get, "/rest/sys/groupkey/FKUG", move |_| json_response(former.clone()));
+    use crate::keys::group_attr as g;
+    let mut group = Entity::new().with(7, "MG");
+    group.set_number(g::GROUP_KEY_VERSION, 1).set_refs(g::ADMIN, &["UG".to_string()]).set_bytes(g::ADMIN_ENC_GROUP_KEY, &wrap_key(&mk, &known)).set_number(g::ADMIN_GROUP_KEY_VERSION, 0);
+    let group = group.into_value();
+    stub.on(Method::Get, "/rest/sys/group/MG", move |_| json_response(group.clone()));
+    entities.keys().update_memberships(&user(json!([]), 1)).unwrap();
+
+    let drafts = record(&stub, Method::Post, "/rest/tutanota/draftservice", json!({"517": "0", "518": [["ML", "D"]]}));
+    let blobs = crate::blob::BlobClient::new(entities.rest().clone());
+    let content = crate::mail::send::DraftContent { body: "secret".into(), ..Default::default() };
+    let written = MailClient::new(&entities, &blobs).create_draft("MG", &content, crate::mail::send::ConversationType::New, None).await;
+    if written.is_err() && drafts.lock().unwrap().is_empty() { return }
+    let key = b64_decode(last(&drafts)["515"][0]["2069"][0]["2060"].as_str().unwrap()).unwrap();
+    assert!(unwrap_key(&known, &key, Legacy::Reject).is_err(), "the server reads what is written");
+}

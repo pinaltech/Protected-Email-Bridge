@@ -376,7 +376,12 @@ impl KeyChain {
             self.remember(group, key.version, &key.key);
             return Ok(key);
         }
-        self.admin_group_key(group, 0).await
+        let key = self.admin_group_key(group, 0).await?;
+        // A group whose key is kept is held to it, listed or not.
+        if self.trust.lock().unwrap().group_key(group).is_some() {
+            self.check_held(group, &key).await?;
+        }
+        Ok(key)
     }
 
     /// Refuses `key` for `group` unless it is the one first held or follows from
