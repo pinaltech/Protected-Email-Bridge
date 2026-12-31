@@ -271,10 +271,15 @@ impl<'a> AccountManager<'a> {
         self.call(Method::Delete, "sys", "customerservice", 641, None, b).await.map(|_| ())
     }
 
+    // The four administrator writes that wrap a key the server names (a reset
+    // password, a new shared mailbox, a new user, a membership) are written and
+    // tested but not offered: nothing shows whose key it is.
+
     /// Resets another user's password as their administrator (§8.8): the user
     /// group key, obtained through the admin-encrypted key, is wrapped with the
     /// new Argon2id passphrase key.
-    pub async fn reset_user_password(&self, user_id: &str, new_password: &str) -> Result<()> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn reset_user_password(&self, user_id: &str, new_password: &str) -> Result<()> {
         let user = self.rest().load(&*self.sys(84)?, None, user_id).await?;
         let group = user.aggregate(user_attr::USER_GROUP).and_then(|m| m.single_ref(29)).ok_or_else(|| Error::malformed("user without user group"))?;
         let ugk = self.entities.keys().current_group_key(&group).await?;
@@ -302,7 +307,8 @@ impl<'a> AccountManager<'a> {
     /// group-info session key under the customer key, the name under that,
     /// a mailbox session key, and the identity key encrypted with the admin
     /// key. Returns the mail group; the creator joins it separately.
-    pub async fn create_shared_mailbox(&self, address: &str, name: &str) -> Result<String> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn create_shared_mailbox(&self, address: &str, name: &str) -> Result<String> {
         let keys = self.entities.keys();
         let (admin_group, customer_group) = self.admin_and_customer()?;
         let admin = keys.current_group_key(&admin_group).await?;
@@ -321,7 +327,8 @@ impl<'a> AccountManager<'a> {
     /// Creates a user in the administrator's customer (`useraccountservice`,
     /// §8.11.6): fresh keys for the user, mail, contact and file groups, the
     /// customer's current admin and customer keys, then the user's identity key.
-    pub async fn create_user(&self, address: &str, name: &str, password: &str) -> Result<CreatedUser> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn create_user(&self, address: &str, name: &str, password: &str) -> Result<CreatedUser> {
         let keys = self.entities.keys();
         let (admin_group, customer_group) = self.admin_and_customer()?;
         let admin = keys.current_group_key(&admin_group).await?;
@@ -350,7 +357,8 @@ impl<'a> AccountManager<'a> {
     /// Adds a user to a group (`POST membershipservice`): the group key wrapped
     /// with the user's group key, both through admin-encrypted keys. Making a
     /// user an administrator is adding them to the admin group.
-    pub async fn add_membership(&self, user_id: &str, user_group: &str, group: &str) -> Result<()> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn add_membership(&self, user_id: &str, user_group: &str, group: &str) -> Result<()> {
         let keys = self.entities.keys();
         let ugk = keys.current_group_key(user_group).await?;
         let gk = keys.current_group_key(group).await?;
