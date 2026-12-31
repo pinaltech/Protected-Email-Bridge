@@ -1138,7 +1138,7 @@ async fn only_what_the_account_signed_is_read_as_its_own() {
     let (c, fake, _) = setup().await;
     let r = c.main_root().await.unwrap().node.link_id().to_string();
     let up = c.upload_file("V1", &r, &small("n.ics", b"SUMMARY:mine"), &b"SUMMARY:mine"[..]).await.unwrap();
-    assert_eq!(c.download_own("V1", &up.link_id).await.unwrap(), b"SUMMARY:mine");
+    assert_eq!(c.download_own("V1", &up.link_id, 1 << 20).await.unwrap(), b"SUMMARY:mine");
     let service = stranger();
     served_key(&fake, &service);
     let (_, rep) = c.download("V1", &up.link_id, None).await.unwrap();
@@ -1156,7 +1156,7 @@ async fn only_what_the_account_signed_is_read_as_its_own() {
             ar["SignatureEmail"] = email;
         }
         c.invalidate_all();
-        assert_eq!(refused(c.download_own("V1", &up.link_id).await), Some(false));
+        assert_eq!(refused(c.download_own("V1", &up.link_id, 1 << 20).await), Some(false));
     }
 }
 
@@ -1207,4 +1207,27 @@ async fn listings_without_end_are_given_up() {
     assert!(matches!(done.await.unwrap(), Err(crate::Error::Limit(_))));
     let done = tokio::time::timeout(std::time::Duration::from_secs(60), c.download("V1", &up.link_id, None));
     assert!(matches!(done.await.unwrap(), Err(crate::Error::Invalid(_))));
+}
+
+#[tokio::test]
+async fn a_file_over_the_limit_is_not_fetched() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let big = vec![7u8; 200_000];
+    let up = c.upload_file("V1", &r, &small("big", &big), &big[..]).await.unwrap();
+    // By the size listed: nothing of it is asked for.
+    fake.lock().unwrap().links.get_mut(&up.link_id).unwrap()["File"]["ActiveRevision"]["EncryptedSize"] =
+        json!(500_000);
+    c.invalidate_all();
+    fake.lock().unwrap().log.clear();
+    let done = c.download_own("V1", &up.link_id, 100_000).await;
+    assert!(matches!(done, Err(crate::Error::Limit(_))));
+    assert_eq!(asked(&fake, "/revisions/") + asked(&fake, "/storage/"), 0);
+    // The size listed is the Service's word: what arrives is counted.
+    fake.lock().unwrap().links.get_mut(&up.link_id).unwrap()["File"]["ActiveRevision"]["EncryptedSize"] =
+        json!(10);
+    c.invalidate_all();
+    let done = c.download_own("V1", &up.link_id, 100_000).await;
+    assert!(matches!(done, Err(crate::Error::Limit(_))));
+    assert_eq!(c.download_own("V1", &up.link_id, 200_000).await.unwrap(), big);
 }

@@ -6,9 +6,12 @@
 //! looked-up keys of the signer. A node without a signer (made by a visitor
 //! of a public link) is signed with its parent's key.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use pgp::composed::SignedPublicKey;
+use tokio::io::AsyncWrite;
 
 use super::crypt::{self, Verification, verify};
 use super::tree::Node;
@@ -18,6 +21,39 @@ use crate::error::{Error, Result};
 
 /// The most folders above a node.
 pub(crate) const DEPTH_MAX: usize = 1000;
+
+/// What encryption may add to a file's size as listed.
+const ENCRYPTION_ROOM: u64 = 64 * 1024;
+
+/// Keeps what is written up to `max` octets, and refuses the rest.
+struct Capped {
+    data: Vec<u8>,
+    max: u64,
+    over: bool,
+}
+
+impl AsyncWrite for Capped {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if (self.data.len() + buf.len()) as u64 > self.max {
+            self.over = true;
+            return Poll::Ready(Err(std::io::Error::other("too large")));
+        }
+        self.data.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
 
 fn unverified(keys_unavailable: bool) -> Error {
     Error::Unverified { keys_unavailable }
@@ -226,12 +262,26 @@ impl DriveClient {
 
     /// The content of file `link` as its author wrote it: refused unless the
     /// file, the folders above it and its manifest carry signatures of who
-    /// they are from (see the module).
-    pub async fn download_own(&self, vol: &str, link: &str) -> Result<Vec<u8>> {
+    /// they are from (see the module). A file over `max` octets is refused:
+    /// by its size as listed, before any of it is fetched, and as it arrives.
+    pub async fn download_own(&self, vol: &str, link: &str, max: u64) -> Result<Vec<u8>> {
+        let too_large = || Error::Limit(format!("the file is over {max} octets"));
         let n = self.trusted_node(vol, link).await?;
+        let listed = n.details.active_revision().map_or(0, |r| r.encrypted_size);
+        if u64::try_from(listed).unwrap_or(0) > max.saturating_add(ENCRYPTION_ROOM) {
+            return Err(too_large());
+        }
         let key = n.keys()?.key.clone();
-        let mut out = Vec::new();
-        let (report, manifest, signature) = self.download_signed(vol, link, None, &mut out).await?;
+        let mut out = Capped {
+            data: Vec::new(),
+            max,
+            over: false,
+        };
+        let done = self.download_signed(vol, link, None, &mut out).await;
+        if out.over {
+            return Err(too_large());
+        }
+        let (report, manifest, signature) = done?;
         let own = self.is_own_volume(vol).await?;
         let keys = self
             .author_keys(own, report.signer.as_deref(), &key)
@@ -242,7 +292,7 @@ impl DriveClient {
             signature.as_deref().map(str::as_bytes),
             None,
         ) {
-            Verification::Valid => Ok(out),
+            Verification::Valid => Ok(out.data),
             v => Err(unverified(v == Verification::KeysUnavailable)),
         }
     }
