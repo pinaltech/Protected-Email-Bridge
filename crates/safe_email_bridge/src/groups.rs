@@ -4,7 +4,7 @@
 
 use crate::crypto::AesKey;
 use crate::crypto::kdf::instance_key;
-use crate::crypto::sym::{encrypt_bytes, wrap_key};
+use crate::crypto::sym::{Legacy, encrypt_bytes, unwrap_key, wrap_key};
 use crate::entities::EntityClient;
 use crate::entity::Entity;
 use crate::ids::IdTuple;
@@ -12,7 +12,7 @@ use crate::keys::GroupType;
 use crate::mail::MailAddress;
 use crate::mail::send::internal_recipient_key_data;
 use crate::rest::http::Method;
-use crate::rotation::{KeyRotation, instance_reference};
+use crate::rotation::KeyRotation;
 use crate::{Error, Result};
 
 /// The kinds of group created with the user-area-group pattern (§13.1).
@@ -186,16 +186,17 @@ impl<'a> GroupClient<'a> {
     async fn group_info_keys(&self, id: &IdTuple) -> Result<GroupInfoKeys> {
         let model = self.entities.models().require("sys", 14)?.clone();
         let wire = self.entities.rest().load(&model, Some(&id.list_id), &id.element_id).await?;
-        let resolved = self.entities.keys().resolve_keys(&model, &wire).await?;
+        // What the server puts in a record may be any key wrapped for this
+        // account. Under the customer group's there are only group infos'.
+        let keys = self.entities.keys();
+        KeyRotation::new(self.entities, None).check_memberships().await?;
+        let customer = keys.membership_of_type(GroupType::Customer).map(|m| m.group);
+        let owner = wire.owner_group(&model).filter(|o| Some(o) == customer.as_ref()).ok_or_else(|| Error::crypto("the group info isn't under the customer group's key"))?;
         let version = wire.owner_key_version(&model);
-        let mut instance = resolved.material.instance_keys.get(&version).cloned();
-        if instance.is_none()
-            && let (Some(nonce), Some(owner)) = (wire.kdf_nonce(&model)?, wire.owner_group(&model))
-            && self.entities.keys().is_member(&owner)
-        {
-            instance = Some(instance_key(&self.entities.keys().group_key(&owner, version).await?, &nonce));
-        }
-        Ok(GroupInfoKeys { session_key: resolved.material.session_key, instance_key: instance.map(|k| (version, k)) })
+        let key = keys.group_key(&owner, version).await?;
+        let session_key = wire.owner_enc_session_key(&model)?.map(|k| unwrap_key(&key, &k, Legacy::Reject)).transpose()?;
+        let instance = wire.kdf_nonce(&model)?.map(|nonce| (version, instance_key(&key, &nonce)));
+        Ok(GroupInfoKeys { session_key, instance_key: instance })
     }
 
     /// Invites internal users to a group the user may share (§14.5). The
@@ -208,9 +209,6 @@ impl<'a> GroupClient<'a> {
         let shared = keys.current_group_key(shared_group).await?;
         let shared_info = membership.group_info.as_ref().ok_or_else(|| Error::malformed("membership without group info"))?;
         let inviter_info = keys.user_group_membership().group_info.clone().ok_or_else(|| Error::malformed("user group membership without group info"))?;
-        // Both group infos' permissions must hold their current instance keys before they are shared (§7.10.9).
-        let candidates: Vec<Entity> = [&inviter_info, shared_info].iter().map(|i| instance_reference("sys", 14, Some(&i.list_id), &i.element_id)).collect();
-        KeyRotation::new(self.entities, None).share_instance_keys(None, &candidates).await?;
         let (inviter_sk, inviter_ik) = self.group_info_keys(&inviter_info).await?.wrapped(&shared.key)?;
         let (shared_sk, shared_ik) = self.group_info_keys(shared_info).await?.wrapped(&shared.key)?;
 
@@ -354,7 +352,7 @@ mod tests {
 
     use super::*;
     use crate::crypto::pq::PqKeyPair;
-    use crate::crypto::sym::{Legacy, decrypt_bytes, unwrap_key};
+    use crate::crypto::sym::decrypt_bytes;
     use crate::encoding::{b64, b64_decode};
     use crate::entity::codec::{EncryptionKey, encrypt_instance};
     use crate::keys::KeyChain;
@@ -398,7 +396,7 @@ mod tests {
         ug["30"] = json!([["GIL", "UGI"]]);
         let mut cal = membership_json("CAL", &wrap_key(&ugk, &calendar_key), 1, 0, 9);
         cal["30"] = json!([["GIL", "CALI"]]);
-        let user = Entity::from_wire(json!({"86": "U", "95": [ug], "96": [membership_json("CUST", &wrap_key(&ugk, &customer_key), 0, 0, 3), cal]})).unwrap();
+        let user = Entity::from_wire(json!({"86": "U", "95": [ug], "96": [membership_json("CUST", &wrap_key(&ugk, &customer_key), 0, 0, 3), cal, membership_json("MG", &wrap_key(&ugk, &AesKey::generate()), 0, 0, 5)]})).unwrap();
         let rest = rest(&stub);
         let models = rest.models().clone();
         let entities = EntityClient::new(Arc::new(KeyChain::new(rest, &user, &pk).unwrap()));
@@ -465,18 +463,9 @@ mod tests {
             *p2.lock().unwrap() = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
             json_response(json!({"1007": "0", "1008": [], "1009": [], "1010": [{"93": "a", "94": "", "95": "bob@example.org", "96": []}]}))
         });
-        let candidates = Arc::new(Mutex::new(Value::Null));
-        let c2 = candidates.clone();
-        f.stub.on(Method::Get, "/rest/sys/instancekeypermissionservice", move |req| {
-            *c2.lock().unwrap() = serde_json::from_str(&req.query("_body").unwrap()).unwrap();
-            json_response(json!({"2876": "0", "2877": []}))
-        });
         let groups = GroupClient::new(&f.entities);
         let result = groups.invite("CAL", ShareCapability::Write, "Family", "Alice", &["bob@example.org".into()]).await.unwrap();
         assert_eq!(result.invited, vec!["bob@example.org".to_string()]);
-        let candidates = candidates.lock().unwrap().clone();
-        assert!(candidates["2873"].is_null());
-        assert_eq!(candidates["2874"].as_array().unwrap().iter().map(|r| r["2859"][0]["1872"].as_str()).collect::<Vec<_>>(), vec![Some("14"), Some("14")]);
 
         let body = posted.lock().unwrap().clone();
         let data = &body["1004"][0];
@@ -590,5 +579,35 @@ mod tests {
         assert_eq!(one.shared_group, "TEAM");
         assert!(groups.received_invitation(&IdTuple::new("INV", "GONE")).await.unwrap().is_none(), "404");
         assert!(groups.received_invitation(&IdTuple::new("OTHER", "I1")).await.unwrap().is_none(), "not the user's list");
+    }
+
+    /// The user's own group info as the server gives it, with the wrapped
+    /// `CAL` key of the membership as its session key.
+    fn rev3_lying_info(f: &Fixture) {
+        let info = json!({"16": ["GIL", "UGI"], "17": "P", "983": "UG", "2225": "0", "984": b64(wrap_key(&f.ugk, &f.calendar_key))});
+        f.stub.on(Method::Get, "/rest/sys/groupinfo/GIL/UGI", move |_| json_response(info.clone()));
+    }
+
+    #[tokio::test]
+    async fn rev3_accepting_a_calendar_gives_its_owner_another_groups_key() {
+        let f = fixture();
+        rev3_lying_info(&f);
+        let put = Arc::new(Mutex::new(Value::Null));
+        let p2 = put.clone();
+        f.stub.on(Method::Put, "/rest/tutanota/groupinvitationservice", move |req| {
+            *p2.lock().unwrap() = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+            HttpResponse::new(200, "")
+        });
+        f.stub.on(Method::Get, "/rest/sys/usergrouproot/UG", |_| json_response(json!({"1620": "UG", "1624": ["INV"]})));
+        let models = f.entities.models().clone();
+        let (inv_sk, theirs) = (AesKey::generate(), AesKey::generate());
+        let inv = encrypt_instance(&models, models.require("sys", 1602).unwrap(), &Entity::new().with(1604, json!(["INV", "I1"])).with(1607, "UG").with(1608, b64(wrap_key(&f.ugk, &inv_sk))).with(1609, b64(theirs.as_bytes())).with(1610, "Team").with(1611, "carol@example.org").with(1612, "Carol").with(1613, "alice@example.org").with(1614, "0").with(1868, "9").with(2280, "4").with(1615, json!(["TEAM"])), Some(&EncryptionKey::CbcSession(inv_sk.clone()))).unwrap().into_value();
+        f.stub.on(Method::Get, "/rest/sys/receivedgroupinvitation/INV", move |_| json_response(json!([inv.clone()])));
+        let groups = GroupClient::new(&f.entities);
+        let invitation = groups.received_invitations().await.unwrap().remove(0);
+        println!("REV3 accept {:?}", groups.accept(&invitation).await);
+        let body = put.lock().unwrap().clone();
+        if body.is_null() { return }
+        assert_ne!(unwrap_key(&theirs, &bytes(&body["1014"]), Legacy::Reject).unwrap(), f.calendar_key, "whoever shares TEAM reads another group's key");
     }
 }

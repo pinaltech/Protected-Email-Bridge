@@ -105,11 +105,6 @@ impl RotationJob {
         if self.rollouts.contains(&ROLLOUT_GROUP_KEY_UPDATES) {
             rotation.apply_group_key_updates().await?;
         }
-        if self.rollouts.contains(&ROLLOUT_INSTANCE_KEYS) {
-            for kind in [RotationType::InstanceKeysCustomer, RotationType::InstanceKeysMailGroup] {
-                rotation.share_instance_keys(Some(kind), &[]).await?;
-            }
-        }
         Ok(report)
     }
 }
@@ -577,7 +572,7 @@ impl<'a> KeyRotation<'a> {
     /// The group types are the server's word, and the rules of a rotation go by
     /// them: refused where they can't be true, or differ from what was first
     /// listed ([`TrustDatabase`](crate::keys::identity::TrustDatabase)).
-    async fn check_memberships(&self) -> Result<()> {
+    pub(crate) async fn check_memberships(&self) -> Result<()> {
         let memberships = self.keys().memberships();
         if !memberships.iter().any(|m| m.group_type == Some(GroupType::Mail)) {
             return Err(Error::invalid("the server lists no mail group"));
@@ -675,10 +670,6 @@ impl<'a> KeyRotation<'a> {
             report.rotated.extend(batch_groups.iter().cloned());
         }
         self.keys().refresh_memberships().await?;
-        let mail_group = self.keys().membership_of_type(GroupType::Mail).map(|m| m.group);
-        if mail_group.is_some_and(|m| batch_groups.contains(&m)) {
-            self.share_instance_keys(Some(RotationType::InstanceKeysMailGroup), &[]).await?;
-        }
         Ok(())
     }
 
@@ -745,7 +736,8 @@ impl<'a> KeyRotation<'a> {
     /// user cannot reach are skipped. `candidates` are instance
     /// references to check before an invitation (with `rotation_type` `None`).
     /// Nothing is shared while the memberships are refused as for a rotation.
-    pub async fn share_instance_keys(&self, rotation_type: Option<RotationType>, candidates: &[Entity]) -> Result<usize> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn share_instance_keys(&self, rotation_type: Option<RotationType>, candidates: &[Entity]) -> Result<usize> {
         let mut get = Entity::new();
         get.set_opt_str(2873, rotation_type.map(|t| (t as u8).to_string())).set_aggregates(2874, candidates.to_vec());
         let out = self.call(Method::Get, "instancekeypermissionservice", 2871, Some(2875), Some(get)).await?.unwrap_or_default();
@@ -775,6 +767,7 @@ impl<'a> KeyRotation<'a> {
         Ok(n)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn instance_key_data(&self, reference: &Entity) -> Result<Option<Entity>> {
         let type_info = reference.aggregate(2859).unwrap_or_default();
         let (app, type_id) = (type_info.string(1871), type_info.unsigned(1872).unwrap_or(0));

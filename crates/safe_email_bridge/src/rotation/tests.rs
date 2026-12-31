@@ -830,3 +830,72 @@ async fn no_instance_key_is_shared_while_the_memberships_are_refused() {
     assert_eq!(KeyRotation::new(&p.entities, None).share_instance_keys(None, &[]).await.unwrap(), 0);
     assert!(posted.lock().unwrap().is_empty());
 }
+
+// ---- review 3 ----
+
+/// The group info the server serves: `owner` and `blob` are its choice.
+fn rev3_info(p: &Party, owner: &str, blob: Vec<u8>, nonce: [u8; 32], reader: &str) -> Store {
+    let info = json!({"16": ["GIL", "I1"], "17": "PERMS", "983": owner, "2225": "0", "2703": b64(nonce), "984": b64(blob)});
+    p.stub.on(Method::Get, "/rest/sys/groupinfo/GIL/I1", move |_| json_response(info.clone()));
+    let perm = json!([{"134": ["PERMS", "P1"], "1002": reader, "2880": null}]);
+    p.stub.on(Method::Get, "/rest/sys/permission/PERMS", move |_| json_response(perm.clone()));
+    p.stub.on(Method::Get, "/rest/sys/instancekeypermissionservice", |_| json_response(json!({"2876": "0", "2877": [{"2858": "r", "2860": "GIL", "2861": "I1", "2859": [{"1870": "t", "1871": "sys", "1872": "14"}]}]})));
+    record(&p.stub, Method::Post, "/rest/sys/instancekeypermissionservice", Value::Null)
+}
+
+/// What the server reads with `known` from the permission posted: session key, instance key.
+fn rev3_read(posted: &Store, known: &AesKey) -> Option<(AesKey, AesKey)> {
+    if posted.lock().unwrap().is_empty() {
+        return None;
+    }
+    let perm = last(posted)["2870"][0]["2866"][0].clone();
+    Some((unwrap_key(known, &bytes(&perm["2848"]), Legacy::Reject).unwrap(), unwrap_key(known, &bytes(&perm["2849"]), Legacy::Reject).unwrap()))
+}
+
+async fn rev3_job(p: &Party) {
+    let job = RotationJob { passphrase_key: None, rollouts: vec![ROLLOUT_INSTANCE_KEYS] };
+    println!("REV3 {:?}", job.run(&p.entities).await);
+}
+
+/// The mail group's key as the user's record holds it, served as a group info's session key.
+#[tokio::test]
+async fn rev3_the_mail_groups_key_as_a_group_infos() {
+    let (pk, ugk, mk, shared) = (pk(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let pair = PqKeyPair::generate();
+    let groups: &[(&str, &AesKey, u64)] = &[("MG", &mk, 5), ("SHARED", &shared, 9)];
+    let before = party("U", "UG", &pk, &ugk, &pair, "AG", listed(&ugk, groups));
+    KeyRotation::new(&before.entities, None).process(&[]).await.unwrap();
+    let p = party("U", "UG", &pk, &ugk, &pair, "AG", listed(&ugk, groups));
+    p.entities.keys().set_trust_database(before.entities.keys().trust_database());
+    let posted = rev3_info(&p, "UG", wrap_key(&ugk, &mk), [7; 32], "SHARED");
+    rev3_job(&p).await;
+    assert_ne!(rev3_read(&posted, &shared).map(|k| k.0), Some(mk), "the server reads the mail group's key");
+}
+
+/// No group is shared: the reader is a made-up group "administered" by the mail
+/// group, its key the session key of a mail the server itself encrypted.
+#[tokio::test]
+async fn rev3_the_same_with_nothing_ever_shared() {
+    let (pk, ugk, mk, known) = (pk(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let pair = PqKeyPair::generate();
+    let groups: &[(&str, &AesKey, u64)] = &[("MG", &mk, 5)];
+    let before = party("U", "UG", &pk, &ugk, &pair, "AG", listed(&ugk, groups));
+    KeyRotation::new(&before.entities, None).process(&[]).await.unwrap();
+    let p = party("U", "UG", &pk, &ugk, &pair, "AG", listed(&ugk, groups));
+    p.entities.keys().set_trust_database(before.entities.keys().trust_database());
+    p.groups.lock().unwrap().insert("FAKE".into(), json!({"7": "FAKE", "2271": "0", "224": ["MG"], "11": b64(wrap_key(&mk, &known)), "2270": "0"}));
+    let posted = rev3_info(&p, "UG", wrap_key(&ugk, &mk), [7; 32], "FAKE");
+    rev3_job(&p).await;
+    assert_ne!(rev3_read(&posted, &known).map(|k| k.0), Some(mk), "the server reads the mail group's key");
+}
+
+/// A mail's wrapped session key and nonce, served as a group info's.
+#[tokio::test]
+async fn rev3_a_mails_keys_as_a_group_infos() {
+    let (pk, ugk, mk, shared, sk) = (pk(), AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let p = party("U", "UG", &pk, &ugk, &PqKeyPair::generate(), "AG", listed(&ugk, &[("MG", &mk, 5), ("SHARED", &shared, 9)]));
+    let posted = rev3_info(&p, "MG", wrap_key(&mk, &sk), [9; 32], "SHARED");
+    rev3_job(&p).await;
+    let read = rev3_read(&posted, &shared);
+    assert!(read.as_ref().is_none_or(|k| k.0 != sk && k.1 != instance_key(&mk, &[9; 32])), "the server reads the mail's keys");
+}
