@@ -325,7 +325,9 @@ impl DriveClient {
                     m.email.eq_ignore_ascii_case(&x.inviter_email)
                         && m.permissions == permissions::ADMIN_ROLE
                 });
-            let keys = self.verification_keys(&x.inviter_email).await?;
+            let keys = self
+                .author_keys(false, Some(&x.inviter_email), &share.key)
+                .await?;
             let payload =
                 external_invitation_payload(&x.invitee_email, &share.passphrase_session_key.key);
             let sig = b64_decode(&x.external_invitation_signature).ok();

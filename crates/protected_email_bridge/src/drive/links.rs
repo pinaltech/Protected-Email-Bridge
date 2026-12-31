@@ -321,6 +321,18 @@ impl DriveClient {
                 "legacy links cannot be updated; create a new link".into(),
             ));
         }
+        // The link's password comes unsigned: it must be the one the share's
+        // key is already locked with, or the key would be locked with the server's.
+        let full = Zeroizing::new(format!("{}{}", &*current.generated, &*current.custom));
+        let derived = crypt::share_password_key(full.as_bytes(), &current.url.share_password_salt)?;
+        let locked = b64_decode(&current.url.share_passphrase_key_packet)?;
+        if crypto::session_key_from_password(&locked, &derived)
+            .map_or(true, |k| k.key != share.passphrase_session_key.key)
+        {
+            return Err(Error::Unverified {
+                keys_unavailable: false,
+            });
+        }
         let signer = self.signer_for(vol, link).await?;
         let custom = match &changes.custom_password {
             Some(c) => c.clone().unwrap_or_default(),

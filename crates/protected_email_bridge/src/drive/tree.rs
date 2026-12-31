@@ -1240,8 +1240,8 @@ impl DriveClient {
         // Historical nodes signed with an Address key: re-sign with the
         // node key (§20.10.3 step 4).
         let keys = n.keys()?;
-        let content_key_packet_signature = match (&keys.content_key, n.verification.content_key) {
-            (Some(ck), Some(v)) if v.is_valid() => {
+        let content_key_packet_signature = match &keys.content_key {
+            Some(ck) if self.trust_content_key(&n).await.is_ok() => {
                 let ok_with_node = crypt::verify_content_key(
                     &[keys.key.public_key()],
                     ck,
@@ -1269,7 +1269,7 @@ impl DriveClient {
                         .is_valid()
                     })
                     .unwrap_or(false);
-                (!signed_by_node)
+                (!signed_by_node && self.trust_hash_key(&n).await.is_ok())
                     .then(|| crypt::encrypt_hash_key(h, &keys.key))
                     .transpose()?
             }

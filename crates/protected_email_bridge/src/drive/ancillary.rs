@@ -251,7 +251,7 @@ impl DriveClient {
         for sid in ids {
             let attempt: Result<Value> = async {
                 let s = self.share(&sid).await?;
-                let root = self.node(&s.volume_id, &s.root_link_id).await?;
+                let root = self.trusted_node(&s.volume_id, &s.root_link_id).await?;
                 let k = root.keys()?.key.clone();
                 Ok(json!({
                     "ShareID": sid,
@@ -261,6 +261,8 @@ impl DriveClient {
             .await;
             match attempt {
                 Ok(p) => packets.push(p),
+                // Readable, but not shown to be the account's: left as it is.
+                Err(Error::Unverified { .. }) => {}
                 Err(_) => unreadable.push(sid.clone()),
             }
             if packets.len() + unreadable.len() >= limits::MIGRATION_BATCH {
