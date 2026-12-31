@@ -485,11 +485,14 @@ impl Transport {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?
-            .to_vec();
+        let mut resp = resp;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| Error::Network(e.to_string()))? {
+            if body.len() + chunk.len() > limits::BLOCK_MAX_ENCRYPTED {
+                return Err(Error::Limit("a storage answer larger than a block".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
         if status.as_u16() >= 400 {
             return Err(Error::Api(decode_api_error(status, &body, retry_after)));
         }
