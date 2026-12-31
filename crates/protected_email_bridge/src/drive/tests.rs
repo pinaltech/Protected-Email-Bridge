@@ -339,6 +339,10 @@ impl Fake {
                 self.share = json!({"ShareID": "S0", "CreatorEmail": "me@s.org", "Key": body["ShareKey"],
                     "Passphrase": body["SharePassphrase"], "PassphraseSignature": body["SharePassphraseSignature"],
                     "AddressID": body["AddressID"]});
+                let mut s0 = self.share.clone();
+                (s0["VolumeID"], s0["LinkID"], s0["Type"], s0["Creator"]) =
+                    (json!("V1"), json!("R0"), json!(1), json!("me@s.org"));
+                self.shares.insert("S0".into(), s0);
                 self.links.insert("R0".into(), json!({
                     "Link": {"LinkID": "R0", "Type": 1, "ParentLinkID": null, "State": 1, "CreateTime": 1_800_000_000,
                         "Name": body["FolderName"], "NameHash": null, "NodeKey": body["FolderKey"],
@@ -396,6 +400,11 @@ impl Fake {
                         "ContentKeyPacketSignature": body["ContentKeyPacketSignature"], "MediaType": body["MIMEType"]}}));
                 self.revs.insert(rev.clone(), Rev { link: id.clone(), code: crate::util::random_bytes(32), ..Default::default() });
                 ok(json!({"File": {"ID": id, "RevisionID": rev, "ClientUID": body["ClientUID"]}}))
+            }
+            ("POST", ["drive", "v2", "volumes", _, "files", l, "revisions"]) => {
+                let rev = self.id("RV");
+                self.revs.insert(rev.clone(), Rev { link: l.to_string(), code: crate::util::random_bytes(32), ..Default::default() });
+                ok(json!({"Revision": {"ID": rev}}))
             }
             ("GET", ["drive", "v2", "volumes", _, "links", l, "revisions", rev, "verification"]) => {
                 let code = b64(&self.revs[*rev].code);
@@ -947,7 +956,7 @@ fn plant(
     signer: &crypto::UnlockedKey,
     email: Value,
 ) {
-    let made = crypt::generate_node_key(&[parent.clone()], signer, false).unwrap();
+    let made = crypt::generate_node_key(std::slice::from_ref(parent), signer, false).unwrap();
     let (name, _) = crypt::encrypt_new_name("Planted", parent, signer).unwrap();
     let (_, hash_key) = crypt::generate_hash_key(&made.key).unwrap();
     let mut f = fake.lock().unwrap();
@@ -1028,7 +1037,6 @@ async fn nothing_is_written_to_a_folder_the_account_did_not_make() {
     // A signature of the account's own over words, as a signed mail carries.
     {
         c.invalidate_all();
-        let root = c.main_root().await.unwrap();
         let own = c.address_ring("a1").unwrap();
         let words = b"two words";
         let locked = crypto::generate_key("planted", words).unwrap();
@@ -1045,7 +1053,11 @@ async fn nothing_is_written_to_a_folder_the_account_did_not_make() {
 
     // The share's passphrase signed by another.
     let signature = crypt::sign_armored(&service, b"anything").unwrap();
-    fake.lock().unwrap().share["PassphraseSignature"] = json!(signature);
+    {
+        let mut f = fake.lock().unwrap();
+        f.share["PassphraseSignature"] = json!(signature);
+        f.shares.get_mut("S0").unwrap()["PassphraseSignature"] = json!(signature);
+    }
     nothing_is_written_to(&c, &fake, &r, &file, "share").await;
 }
 
@@ -1174,10 +1186,11 @@ async fn a_lost_block_is_given_up() {
     let r = c.main_root().await.unwrap().node.link_id().to_string();
     let up = c.upload_file("V1", &r, &small("n.ics", b"one"), &b"one"[..]).await.unwrap();
     for no_address in [false, true] {
-        let mut f = fake.lock().unwrap();
-        f.lost = if no_address { "address" } else { "down" };
-        f.log.clear();
-        drop(f);
+        {
+            let mut f = fake.lock().unwrap();
+            f.lost = if no_address { "address" } else { "down" };
+            f.log.clear();
+        }
         let done = c.download("V1", &up.link_id, None);
         let done = tokio::time::timeout(std::time::Duration::from_secs(60), done).await;
         assert!(matches!(done.unwrap(), Err(crate::Error::BlockUnavailable)), "{no_address}");
@@ -1191,7 +1204,8 @@ async fn a_lost_block_is_given_up() {
         f.log.clear();
     }
     let big = vec![7u8; 200_000];
-    let done = c.upload_file("V1", &r, &small("big", &big), &big[..]);
+    let params = small("big", &big);
+    let done = c.upload_file("V1", &r, &params, &big[..]);
     let done = tokio::time::timeout(std::time::Duration::from_secs(60), done).await;
     assert!(matches!(done.unwrap(), Err(crate::Error::BlockUnavailable)));
     assert_eq!(asked(&fake, "/storage/up"), 4);
