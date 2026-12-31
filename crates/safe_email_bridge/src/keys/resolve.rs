@@ -548,7 +548,7 @@ mod tests {
         let model = chain.rest().models().require("tutanota", 97).unwrap().clone();
         // The membership's blob, as a mail of the user group.
         let mail = Entity::from_wire(json!({"99": ["ML", "M"], "587": "UG", "102": b64(wrap_key(&ugk, &mk)), "1395": "0"})).unwrap();
-        let refused = chain.resolve_keys(&model, &mail).await.unwrap_err();
+        let Err(refused) = chain.resolve_keys(&model, &mail).await else { panic!("the mail group's key was taken") };
         assert!(refused.to_string().contains("group's key"), "{refused}");
         let own = Entity::from_wire(json!({"99": ["ML", "M"], "587": "MG", "102": b64(wrap_key(&mk, &AesKey::generate())), "1395": "0"})).unwrap();
         assert!(chain.resolve_keys(&model, &own).await.unwrap().session_key().is_some());
