@@ -340,8 +340,7 @@ impl Fake {
                     "Passphrase": body["SharePassphrase"], "PassphraseSignature": body["SharePassphraseSignature"],
                     "AddressID": body["AddressID"]});
                 let mut s0 = self.share.clone();
-                (s0["VolumeID"], s0["LinkID"], s0["Type"], s0["Creator"]) =
-                    (json!("V1"), json!("R0"), json!(1), json!("me@s.org"));
+                (s0["VolumeID"], s0["LinkID"], s0["Type"]) = (json!("V1"), json!("R0"), json!(1));
                 self.shares.insert("S0".into(), s0);
                 self.links.insert("R0".into(), json!({
                     "Link": {"LinkID": "R0", "Type": 1, "ParentLinkID": null, "State": 1, "CreateTime": 1_800_000_000,
