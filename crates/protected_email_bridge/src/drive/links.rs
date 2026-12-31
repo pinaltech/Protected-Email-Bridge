@@ -323,7 +323,7 @@ impl DriveClient {
         }
         // The link's password comes unsigned: it must be the one the share's
         // key is already locked with, or the key would be locked with the server's.
-        let full = Zeroizing::new(format!("{}{}", &*current.generated, &*current.custom));
+        let full = Zeroizing::new(format!("{}{}", *current.generated, *current.custom));
         let derived = crypt::share_password_key(full.as_bytes(), &current.url.share_password_salt)?;
         let locked = b64_decode(&current.url.share_passphrase_key_packet)?;
         if crypto::session_key_from_password(&locked, &derived)
