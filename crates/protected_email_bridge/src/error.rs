@@ -101,6 +101,10 @@ pub enum Error {
     })]
     Unverified { keys_unavailable: bool },
 
+    /// A block the storage neither gives nor takes, at any address given for it.
+    #[error("a block of the file is unavailable in storage")]
+    BlockUnavailable,
+
     /// A message that decompresses to more than
     /// [`crate::crypto::MAX_DECOMPRESSED`] or into more packets than any
     /// real one has, or whose parts come to more than

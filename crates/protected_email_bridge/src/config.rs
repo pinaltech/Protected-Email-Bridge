@@ -898,6 +898,13 @@ pub mod limits {
         pub const SHARE_INVITATIONS_PAGE: usize = 150;
         pub const PHOTOS_PAGE: usize = 500;
         pub const DOWNLOAD_RAPID_FAILURES: usize = 3;
+        /// New addresses asked for one block before giving it up.
+        pub const BLOCK_NEW_ADDRESSES: usize = 3;
+        /// The most blocks of a revision (1 TiB of 4 MiB blocks).
+        pub const REVISION_BLOCKS_MAX: usize = 1 << 18;
+        /// The most pages and IDs of one folder's listing.
+        pub const CHILDREN_PAGES_MAX: usize = 10_000;
+        pub const CHILDREN_MAX: usize = 1_000_000;
         pub const UPLOAD_BLOCK_RETRIES: usize = 3;
         /// Client-side timeouts of one block upload before giving up; they
         /// do not use up `UPLOAD_BLOCK_RETRIES`.

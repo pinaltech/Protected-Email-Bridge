@@ -365,11 +365,17 @@ impl DriveClient {
         Fut: std::future::Future<Output = Result<(String, String)>>,
     {
         use super::transport::{is_client_timeout, is_server_timeout};
-        let (mut failures, mut client_timeouts) = (0, 0);
+        let (mut failures, mut client_timeouts, mut addresses) = (0, 0, 0);
         loop {
             match self.api.transport.storage_post(&url.0, &url.1, data).await {
                 Ok(()) => return Ok(()),
-                Err(e) if refreshable && e.status() == Some(404) => url = refresh().await?,
+                Err(e) if refreshable && e.status() == Some(404) => {
+                    if addresses >= limits::BLOCK_NEW_ADDRESSES {
+                        return Err(Error::BlockUnavailable);
+                    }
+                    addresses += 1;
+                    url = refresh().await?;
+                }
                 Err(e) => {
                     if is_client_timeout(&e) || is_server_timeout(&e) {
                         parallel.store(1, Ordering::SeqCst);

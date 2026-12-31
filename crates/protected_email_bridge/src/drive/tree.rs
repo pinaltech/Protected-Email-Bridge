@@ -636,12 +636,15 @@ impl DriveClient {
         let parent_key = parent.keys()?.key.clone();
         let mut ids = Vec::new();
         let mut anchor: Option<String> = None;
-        loop {
+        for page in 1.. {
             let p = self
                 .api
                 .children(vol, folder, anchor.as_deref(), folders_only)
                 .await?;
             ids.extend(p.items);
+            if ids.len() > limits::CHILDREN_MAX || page > limits::CHILDREN_PAGES_MAX {
+                return Err(Error::Limit("the folder's listing doesn't end".into()));
+            }
             match p.anchor_id {
                 Some(a) if p.more => anchor = Some(a),
                 _ => break,

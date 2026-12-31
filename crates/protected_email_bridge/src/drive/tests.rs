@@ -246,6 +246,8 @@ struct Fake {
     urls: HashMap<String, Value>,
     srp_b: Option<num_bigint::BigUint>,
     link_uid: String,
+    /// What the Service or its storage has stopped doing right.
+    lost: &'static str,
 }
 
 fn ok(v: Value) -> (u16, Vec<u8>) {
@@ -358,6 +360,9 @@ impl Fake {
                     .filter(|(_, l)| l["Link"]["ParentLinkID"] == *f)
                     .map(|(id, _)| id.clone())
                     .collect();
+                if self.lost == "listing" {
+                    return ok(json!({"LinkIDs": [], "AnchorID": "again", "More": true}));
+                }
                 ok(json!({"LinkIDs": ids, "AnchorID": null, "More": false}))
             }
             ("POST", ["drive", "v2", "volumes", _, "folders"]) => {
@@ -406,6 +411,9 @@ impl Fake {
                 ok(v)
             }
             ("POST", ["storage", "up"]) => {
+                if self.lost == "up" {
+                    return err(404, 2501, Value::Null);
+                }
                 let token = r.header("pm-storage-token").unwrap_or_default().to_string();
                 let Some((rev, idx, ty)) = self.pending_uploads.remove(&token) else {
                     return err(404, 2501, Value::Null);
@@ -443,13 +451,15 @@ impl Fake {
                 let from: i64 = r.query.get("FromBlockIndex").and_then(|v| v.parse().ok()).unwrap_or(1);
                 let size: usize = r.query.get("PageSize").and_then(|v| v.parse().ok()).unwrap_or(20);
                 let mut blocks = Vec::new();
+                let from = if self.lost == "listing" { 1 } else { from };
                 let entries: Vec<(i64, String)> = rv.blocks.range(from..).take(size).map(|(i, s)| (*i, s.clone())).collect();
                 let ar = self.links[*l]["File"]["ActiveRevision"].clone();
                 for (i, s) in entries {
                     let t = self.id("D");
                     self.pending_uploads.insert(t.clone(), (s.clone(), None, None));
+                    let url = if self.lost == "address" { String::new() } else { format!("{}/storage/down", self.base) };
                     blocks.push(json!({"Index": i, "Hash": b64(crypt::sha256(&self.storage[&s])),
-                        "BareURL": format!("{}/storage/down", self.base), "Token": t}));
+                        "BareURL": url, "Token": t}));
                 }
                 ok(json!({"Revision": {"ID": rev, "State": 1, "ManifestSignature": ar["ManifestSignature"],
                     "SignatureEmail": ar["SignatureEmail"], "XAttr": ar["XAttr"],
@@ -493,6 +503,7 @@ impl Fake {
                 let token = r.header("pm-storage-token").unwrap_or_default().to_string();
                 assert!(r.header("authorization").is_none() && r.header("x-pm-uid").is_none(), "no session headers on storage");
                 match self.pending_uploads.remove(&token) {
+                    Some(_) if self.lost == "down" => err(404, 2501, Value::Null),
                     Some((sid, _, _)) => (200, self.storage[&sid].clone()),
                     None => err(404, 2501, Value::Null),
                 }
@@ -1147,4 +1158,53 @@ async fn only_what_the_account_signed_is_read_as_its_own() {
         c.invalidate_all();
         assert_eq!(refused(c.download_own("V1", &up.link_id).await), Some(false));
     }
+}
+
+// ---------------------------------------------------------------------------
+// What a server can't make the client repeat without end
+// ---------------------------------------------------------------------------
+
+fn asked(fake: &Arc<Mutex<Fake>>, part: &str) -> usize {
+    fake.lock().unwrap().log.iter().filter(|l| l.contains(part)).count()
+}
+
+#[tokio::test]
+async fn a_lost_block_is_given_up() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let up = c.upload_file("V1", &r, &small("n.ics", b"one"), &b"one"[..]).await.unwrap();
+    for no_address in [false, true] {
+        let mut f = fake.lock().unwrap();
+        f.lost = if no_address { "address" } else { "down" };
+        f.log.clear();
+        drop(f);
+        let done = c.download("V1", &up.link_id, None);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(60), done).await;
+        assert!(matches!(done.unwrap(), Err(crate::Error::BlockUnavailable)), "{no_address}");
+        assert!(asked(&fake, "/storage/down") <= 4, "{no_address}");
+        // The listing's two pages, then at most three new addresses.
+        assert!(asked(&fake, "/revisions/") <= 5, "{no_address}");
+    }
+    {
+        let mut f = fake.lock().unwrap();
+        f.lost = "up";
+        f.log.clear();
+    }
+    let big = vec![7u8; 200_000];
+    let done = c.upload_file("V1", &r, &small("big", &big), &big[..]);
+    let done = tokio::time::timeout(std::time::Duration::from_secs(60), done).await;
+    assert!(matches!(done.unwrap(), Err(crate::Error::BlockUnavailable)));
+    assert_eq!(asked(&fake, "/storage/up"), 4);
+}
+
+#[tokio::test]
+async fn listings_without_end_are_given_up() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let up = c.upload_file("V1", &r, &small("n.ics", b"one"), &b"one"[..]).await.unwrap();
+    fake.lock().unwrap().lost = "listing";
+    let done = tokio::time::timeout(std::time::Duration::from_secs(600), c.list_children("V1", &r, false));
+    assert!(matches!(done.await.unwrap(), Err(crate::Error::Limit(_))));
+    let done = tokio::time::timeout(std::time::Duration::from_secs(60), c.download("V1", &up.link_id, None));
+    assert!(matches!(done.await.unwrap(), Err(crate::Error::Invalid(_))));
 }

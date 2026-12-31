@@ -51,7 +51,13 @@ impl DriveClient {
             .api
             .get_revision(vol, link, rev, Some(1), Some(limits::REVISION_PAGE), false)
             .await?;
-        let mut next = first.blocks.iter().map(|b| b.index).max().unwrap_or(0) + 1;
+        let mut next = first
+            .blocks
+            .iter()
+            .map(|b| b.index)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         let mut last_len = first.blocks.len();
         while last_len > 0 {
             let p = self
@@ -66,8 +72,17 @@ impl DriveClient {
                 )
                 .await?;
             last_len = p.blocks.len();
-            next = p.blocks.iter().map(|b| b.index).max().unwrap_or(next - 1) + 1;
+            if let Some(max) = p.blocks.iter().map(|b| b.index).max() {
+                // A page that gets no further would be asked for again.
+                if max < next {
+                    return Err(Error::Invalid("the block list doesn't advance".into()));
+                }
+                next = max.saturating_add(1);
+            }
             first.blocks.extend(p.blocks);
+            if first.blocks.len() > limits::REVISION_BLOCKS_MAX {
+                return Err(Error::Limit("the file has too many blocks".into()));
+            }
         }
         first.blocks.sort_by_key(|b| b.index);
         first.blocks.dedup_by_key(|b| b.index);
@@ -84,35 +99,37 @@ impl DriveClient {
         key: &SessionKey,
     ) -> Result<Vec<u8>> {
         let mut desc = b.clone();
-        let mut failures = 0;
+        let (mut failures, mut addresses) = (0, 0);
         loop {
-            let (url, token) = match (&desc.bare_url, &desc.token) {
-                (Some(u), Some(t)) if !u.is_empty() => (u.clone(), t.clone()),
-                _ => {
-                    desc = self.refetch_descriptor(vol, link, rev, b.index).await?;
-                    continue;
-                }
-            };
-            match self.api.transport.storage_get(&url, &token).await {
-                Ok(data) => {
-                    if b64(crypt::sha256(&data)) != desc.hash {
-                        return Err(Error::Crypto(format!(
-                            "block {} integrity error: hash mismatch",
-                            b.index
-                        )));
+            if let (Some(u), Some(t)) = (&desc.bare_url, &desc.token)
+                && !u.is_empty()
+            {
+                match self.api.transport.storage_get(u, t).await {
+                    Ok(data) => {
+                        if b64(crypt::sha256(&data)) != desc.hash {
+                            return Err(Error::Crypto(format!(
+                                "block {} integrity error: hash mismatch",
+                                b.index
+                            )));
+                        }
+                        return crypt::decrypt_content(key, &data);
                     }
-                    return crypt::decrypt_content(key, &data);
-                }
-                Err(e) if e.status() == Some(404) => {
-                    desc = self.refetch_descriptor(vol, link, rev, b.index).await?;
-                }
-                Err(e) => {
-                    failures += 1;
-                    if failures >= limits::DOWNLOAD_RAPID_FAILURES {
-                        return Err(e);
+                    Err(e) if e.status() == Some(404) => {}
+                    Err(e) => {
+                        failures += 1;
+                        if failures >= limits::DOWNLOAD_RAPID_FAILURES {
+                            return Err(e);
+                        }
+                        continue;
                     }
                 }
             }
+            // No address, or one that ran out.
+            if addresses >= limits::BLOCK_NEW_ADDRESSES {
+                return Err(Error::BlockUnavailable);
+            }
+            addresses += 1;
+            desc = self.refetch_descriptor(vol, link, rev, b.index).await?;
         }
     }
 
