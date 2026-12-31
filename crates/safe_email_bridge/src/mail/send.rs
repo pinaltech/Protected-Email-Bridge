@@ -247,6 +247,7 @@ impl MailClient<'_> {
         let mut attachments = Vec::new();
         for a in &content.added_attachments {
             let file_key = AesKey::generate();
+            self.entities.keys().note_made(&file_key);
             let tokens = self.blobs.upload(mail_group, ArchiveDataType::Attachments, &file_key, &a.data).await?;
             let wrapped_file_key = wrap_key(gk, &file_key);
             let mut file = Entity::new().with(2026, a.name.clone()).with(2027, a.mime_type.clone());
@@ -273,21 +274,30 @@ impl MailClient<'_> {
         b.set_opt_str(510, previous_message_id);
         b.set_aggregates(515, vec![draft_data]);
         let out = self.post_service(Method::Post, "draftservice", 508, Some(516), b).await?.ok_or_else(|| Error::malformed("empty draft response"))?;
-        out.single_ref_tuple(518).ok_or_else(|| Error::malformed("draft response without draft"))
+        let id = out.single_ref_tuple(518).ok_or_else(|| Error::malformed("draft response without draft"))?;
+        self.entities.keys().note_draft(&id.element_id, &session_key, mail_group, content.confidential);
+        Ok(id)
     }
 
     /// Updates a draft, reusing its session key and owner key version (§11.7).
+    /// Refused for a draft not made by this client: the server could have put a
+    /// key it knows in its place.
     pub async fn update_draft(&self, draft_wire: &Entity, content: &DraftContent) -> Result<()> {
         let (mail, keys) = self.decrypt_mail(draft_wire).await?;
         let mail_group = mail.owner_group.clone().ok_or_else(|| Error::malformed("draft without owner group"))?;
         let sk = keys.session_key().cloned().ok_or_else(|| Error::MissingKey("draft session key".into()))?;
+        if !self.entities.keys().is_draft(&mail.id.element_id, &sk, &mail_group, None) {
+            return Err(Error::crypto("the draft isn't as it was made here"));
+        }
         let model = self.model(97)?;
         let okv = draft_wire.owner_key_version(&model);
         let gk = self.entities.keys().group_key(&mail_group, okv).await?;
         let draft_data = self.draft_data(&mail_group, content, &sk, (okv, &gk)).await?;
         let mut b = Entity::new();
         b.set_aggregates(521, vec![draft_data]).set_ref_tuples(522, std::slice::from_ref(&mail.id));
-        self.post_service(Method::Put, "draftservice", 519, Some(523), b).await.map(|_| ())
+        self.post_service(Method::Put, "draftservice", 519, Some(523), b).await?;
+        self.entities.keys().note_draft(&mail.id.element_id, &sk, &mail_group, content.confidential);
+        Ok(())
     }
 
     pub(super) async fn post_service(&self, method: Method, service: &str, type_id: u64, response: Option<u64>, body: Entity) -> Result<Option<Entity>> {
@@ -312,7 +322,16 @@ impl MailClient<'_> {
         let wire = self.entities.rest().load(&model, Some(&draft.list_id), &draft.element_id).await?;
         let (mail, keys) = self.decrypt_mail(&wire).await?;
         let sk = keys.session_key().cloned().ok_or_else(|| Error::MissingKey("draft session key".into()))?;
+        // Disclosed below, or given to the recipients: only keys made here for
+        // this draft, not whatever the server put in its place.
+        let mail_group = mail.owner_group.clone().ok_or_else(|| Error::malformed("draft without owner group"))?;
+        if !self.entities.keys().is_draft(&draft.element_id, &sk, &mail_group, Some(mail.confidential)) {
+            return Err(Error::crypto("the draft isn't as it was made here"));
+        }
         let attachments = self.attachments(&mail, &keys).await?;
+        if attachments.iter().any(|a| a.session_key.as_ref().is_some_and(|k| !self.entities.keys().is_made(k))) {
+            return Err(Error::crypto("the draft has an attachment that wasn't made here"));
+        }
         let bucket_key = mail.confidential.then(AesKey::generate);
 
         let mut attachment_data = Vec::new();
@@ -330,7 +349,6 @@ impl MailClient<'_> {
         let keys_data = match &bucket_key {
             Some(bk) => {
                 let addresses: Vec<String> = details.to.iter().chain(&details.cc).chain(&details.bcc).map(|r| r.address.clone()).collect();
-                let mail_group = mail.owner_group.clone().ok_or_else(|| Error::malformed("draft without owner group"))?;
                 recipient_key_data(self.entities, &mail_group, bk, &addresses, &options.external_recipients).await?
             }
             None => RecipientKeyData { all_hybrid: true, ..Default::default() },
@@ -515,5 +533,48 @@ mod tests {
         client.send_draft(&id, &details, &SendOptions::default()).await.unwrap();
         let body = sent.lock().unwrap().clone();
         assert!(body["552"].is_null() && body["1810"][0]["1794"].is_null());
+    }
+
+    /// The draft as the server gives it back: no longer confidential, with the
+    /// mail group's wrapped key as its session key.
+    #[tokio::test]
+    async fn rev3_sending_posts_the_mail_groups_key() {
+        let stub = StubHttp::new();
+        let (pk, ugk, mk) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
+        let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5)]})).unwrap();
+        stub.on(Method::Post, "/rest/tutanota/draftservice", |_| HttpResponse::new(200, r#"{"517":"0","518":[["ML","DRAFT"]]}"#));
+        let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &user, &pk).unwrap()));
+        let blobs = BlobClient::new(entities.rest().clone());
+        let client = MailClient::new(&entities, &blobs);
+        let content = DraftContent { sender: Recipient::new("Alice", "alice@example.org"), to: vec![Recipient::new("Bob", "bob@example.org")], subject: "Secret".into(), body: "hello".into(), confidential: true, ..Default::default() };
+        let id = client.create_draft("MG", &content, ConversationType::New, None).await.unwrap();
+        let draft = json!({"99": ["ML", "DRAFT"], "426": "0", "587": "UG", "102": b64(wrap_key(&ugk, &mk)), "1395": "0", "1120": "0", "111": [{"92": "s", "94": "", "95": "alice@example.org", "96": []}]});
+        stub.on(Method::Get, "/rest/tutanota/mail/ML/DRAFT", move |_| HttpResponse::new(200, serde_json::to_vec(&draft).unwrap()));
+        let sent = Arc::new(Mutex::new(Value::Null));
+        let s2 = sent.clone();
+        stub.on(Method::Post, "/rest/tutanota/senddraftservice", move |req| {
+            *s2.lock().unwrap() = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+            HttpResponse::new(200, r#"{"558":"0","559":"<id@x>","560":"1700000000000","561":[],"562":[["SL","SENT"]]}"#)
+        });
+        let details = MailDetails { to: vec![super::super::MailAddress { name: "Bob".into(), address: "bob@example.org".into(), contact: None }], ..Default::default() };
+        println!("REV3 send {:?}", client.send_draft(&id, &details, &SendOptions::default()).await);
+        let body = sent.lock().unwrap().clone();
+        if body.is_null() { return }
+        assert_ne!(body["550"].as_str(), Some(b64(mk.as_bytes()).as_str()), "the mail group's key is posted in the clear");
+    }
+
+    /// The draft to edit as the server gives it, under a key the server knows.
+    #[tokio::test]
+    async fn an_edit_is_not_encrypted_with_a_key_that_wasnt_made_here() {
+        let stub = StubHttp::new();
+        let (pk, ugk, mk, known) = (AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+        let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5)]})).unwrap();
+        let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &user, &pk).unwrap()));
+        let models = entities.models().clone();
+        let draft = encrypt_instance(&models, models.require("tutanota", 97).unwrap(), &Entity::new().with(99, json!(["ML", "D"])).with(105, "x").with(587, "MG").with(102, b64(wrap_key(&mk, &known))), Some(&EncryptionKey::CbcSession(known.clone()))).unwrap();
+        let blobs = BlobClient::new(entities.rest().clone());
+        let content = DraftContent { sender: Recipient::new("Alice", "alice@example.org"), body: "secret".into(), ..Default::default() };
+        let refused = MailClient::new(&entities, &blobs).update_draft(&draft, &content).await.unwrap_err();
+        assert!(refused.to_string().contains("made here"), "{refused}");
     }
 }

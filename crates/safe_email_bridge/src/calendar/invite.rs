@@ -130,9 +130,11 @@ mod tests {
             d2.lock().unwrap().push(serde_json::from_slice(req.body.as_ref().unwrap()).unwrap());
             json_response(json!({"517": "0", "518": [["ML", "D"]]}))
         });
-        let sk = AesKey::generate();
-        let draft = crate::entity::codec::encrypt_instance(&models, models.require("tutanota", 97).unwrap(), &Entity::new().with(99, json!(["ML", "D"])).with(105, "x").with(587, "MG").with(102, crate::encoding::b64(wrap_key(&mk, &sk))), Some(&crate::entity::codec::EncryptionKey::CbcSession(sk))).unwrap().into_value();
-        stub.on(Method::Get, "/rest/tutanota/mail/ML/D", move |_| json_response(draft.clone()));
+        let d3 = drafts.clone();
+        stub.on(Method::Get, "/rest/tutanota/mail/ML/D", move |_| {
+            let made = d3.lock().unwrap().last().map(|d: &Value| d["515"][0]["2069"][0]["2060"].clone());
+            json_response(json!({"99": ["ML", "D"], "587": "MG", "102": made, "111": []}))
+        });
         stub.on(Method::Get, "/rest/tutanota/file/ML", |_| json_response(json!([])));
         stub.on(Method::Post, "/rest/tutanota/senddraftservice", |_| json_response(json!({"558": "0", "559": "<i@x>", "560": "0", "561": [], "562": [["ML", "S"]]})));
 

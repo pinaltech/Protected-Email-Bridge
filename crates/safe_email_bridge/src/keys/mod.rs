@@ -153,6 +153,21 @@ pub fn user_memberships(user: &Entity) -> Result<(Membership, Vec<Membership>)> 
     Ok((Membership::from_entity(&ug)?, others))
 }
 
+/// What a draft was made with here: its key's digest, its mail group and
+/// whether it was confidential.
+#[derive(Clone, PartialEq, Eq)]
+struct Draft {
+    key: [u8; 32],
+    group: String,
+    confidential: bool,
+}
+
+impl Draft {
+    fn new(key: &AesKey, group: &str, confidential: bool) -> Self {
+        Draft { key: <sha2::Sha256 as sha2::Digest>::digest(key.as_bytes()).into(), group: group.to_string(), confidential }
+    }
+}
+
 /// Holds the logged-in user's keys and resolves group keys and key pairs on demand.
 pub struct KeyChain {
     rest: Arc<RestClient>,
@@ -167,6 +182,9 @@ pub struct KeyChain {
     /// `Kdist` for the next user group key version (§7.10.10), derived at login.
     distribution_key: Mutex<Option<(u64, AesKey)>>,
     rotated_here: Mutex<HashSet<String>>,
+    /// The keys made here for attachments, and what each draft was made with.
+    made: Mutex<HashSet<[u8; 32]>>,
+    drafts: Mutex<HashMap<String, Draft>>,
     trust: Mutex<identity::TrustDatabase>,
     system_sender: Mutex<Option<String>>,
     public_shortcuts: std::sync::atomic::AtomicBool,
@@ -199,6 +217,8 @@ impl KeyChain {
             key_pairs: Mutex::new(HashMap::new()),
             distribution_key: Mutex::new(None),
             rotated_here: Mutex::new(HashSet::new()),
+            made: Mutex::new(HashSet::new()),
+            drafts: Mutex::new(HashMap::new()),
             trust: Mutex::new(identity::TrustDatabase::default()),
             system_sender: Mutex::new(None),
             public_shortcuts: std::sync::atomic::AtomicBool::new(false),
@@ -441,6 +461,26 @@ impl KeyChain {
     /// Records that this client rotated `group`'s key during this login (§7.8.6).
     pub fn note_rotated(&self, group: &str) {
         self.rotated_here.lock().unwrap().insert(group.to_string());
+    }
+
+    pub(crate) fn note_made(&self, key: &AesKey) {
+        self.made.lock().unwrap().insert(<sha2::Sha256 as sha2::Digest>::digest(key.as_bytes()).into());
+    }
+
+    pub(crate) fn is_made(&self, key: &AesKey) -> bool {
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(key.as_bytes()).into();
+        self.made.lock().unwrap().contains(&digest)
+    }
+
+    pub(crate) fn note_draft(&self, draft: &str, key: &AesKey, group: &str, confidential: bool) {
+        self.drafts.lock().unwrap().insert(draft.to_string(), Draft::new(key, group, confidential));
+    }
+
+    /// Whether `draft` was made here with this key, mail group and
+    /// confidentiality; with `None`, whatever it was about the last.
+    pub(crate) fn is_draft(&self, draft: &str, key: &AesKey, group: &str, confidential: Option<bool>) -> bool {
+        let drafts = self.drafts.lock().unwrap();
+        drafts.get(draft).is_some_and(|d| *d == Draft::new(key, group, confidential.unwrap_or(d.confidential)))
     }
 
     /// Whether this client rotated `group`'s key during this login.

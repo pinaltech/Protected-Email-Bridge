@@ -259,6 +259,9 @@ fn routes(stub: &StubHttp, server: &Arc<Server>, models: &Arc<crate::model::Type
     stub.on(Method::Post, "/rest/tutanota/draftservice", move |req| {
         s.record(req);
         add_mail(&s, &m, &key, 60, "draft", &["D"], false);
+        // Under the key the client made for it.
+        let posted: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+        s.mails.lock().unwrap().get_mut(&mail_id(60)).unwrap()["102"] = posted["515"][0]["2069"][0]["2060"].clone();
         json_response(json!({"517": "0", "518": [["ML", mail_id(60)]]}))
     });
     stub.on(Method::Get, "/rest/sys/publickeyservice", |_| HttpResponse::new(404, ""));
