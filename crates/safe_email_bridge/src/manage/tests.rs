@@ -833,6 +833,18 @@ async fn rev4_an_honest_mail_is_still_processed() {
     assert_eq!(rev4_blob(&posted).and_then(|b| unwrap_key(&mk, &b, Legacy::Reject).ok()), Some(sk));
 }
 
+#[tokio::test]
+async fn rev4_a_rule_with_a_part_unknown_here_is_left_alone() {
+    let known = json!({"1996": "c", "1997": "0", "1998": "boss@example.org"});
+    let act = json!({"2000": "a", "2001": "0", "2002": [["SETS", "W"]]});
+    let rule = |conditions: Value, actions: Value| InboxRule::from_entity(&Entity::from_wire(json!({"2012": "r", "2013": "1", "2014": conditions, "2015": actions})).unwrap());
+    let mail = crate::mail::rules::RuleMail { from: "boss@example.org".into(), ..Default::default() };
+    assert!(crate::mail::rules::rule_matches(&rule(json!([known]), json!([act])), &mail));
+    let odd = json!({"1996": "d", "1997": "99", "1998": "x"});
+    assert!(!crate::mail::rules::rule_matches(&rule(json!([known, odd]), json!([act])), &mail), "wider than written");
+    assert!(!crate::mail::rules::rule_matches(&rule(json!([known]), json!([act, {"2000": "b", "2001": "99", "2002": []}])), &mail));
+}
+
 /// A shared mailbox's own mail, opened with its own key pair, is processed as before.
 #[tokio::test]
 async fn rev4_a_shared_mailboxs_own_mail_is_still_processed() {

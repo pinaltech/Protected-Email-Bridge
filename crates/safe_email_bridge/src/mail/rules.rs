@@ -54,15 +54,18 @@ pub struct InboxRule {
 }
 
 impl InboxRule {
-    /// From a decrypted expanded inbox rule; unknown condition or action types are skipped.
+    /// From a decrypted expanded inbox rule. One with a condition or action of
+    /// a type unknown here is off: without that part it would do more than it says.
     pub fn from_entity(e: &Entity) -> Self {
-        InboxRule {
+        let mut rule = InboxRule {
             id: e.raw(2005).and_then(|v| serde_json::from_value(v.clone()).ok()),
             name: e.string(2012),
             enabled: e.bool(2013),
             conditions: e.aggregates(2014).iter().filter_map(|c| Some((ConditionType::from_number(c.str(1997)?.parse().ok()?)?, c.string(1998)))).collect(),
             actions: e.aggregates(2015).iter().filter_map(|a| Some((ActionType::from_number(a.str(2001)?.parse().ok()?)?, a.single_ref_tuple(2002)))).collect(),
-        }
+        };
+        rule.enabled &= rule.conditions.len() == e.aggregates(2014).len() && rule.actions.len() == e.aggregates(2015).len();
+        rule
     }
 
     /// The plaintext rule values ({M}#2003) without system attributes.
