@@ -1231,3 +1231,30 @@ async fn a_file_over_the_limit_is_not_fetched() {
     assert!(matches!(done, Err(crate::Error::Limit(_))));
     assert_eq!(c.download_own("V1", &up.link_id, 200_000).await.unwrap(), big);
 }
+
+#[tokio::test]
+async fn what_is_shared_is_asked_for_together() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let id = c.create_folder("V1", &r, &format!("Shared {i}"), None).await.unwrap();
+        c.create_share("V1", &id).await.unwrap();
+        ids.push(id);
+    }
+    // As the other account sees them: nothing above.
+    {
+        let mut f = fake.lock().unwrap();
+        for id in &ids {
+            f.links.get_mut(id).unwrap()["Link"]["ParentLinkID"] = Value::Null;
+        }
+        f.log.clear();
+    }
+    c.invalidate_all();
+    c.load_shared("V1", &ids).await.unwrap();
+    assert_eq!(asked(&fake, "/volumes/V1/links"), 1);
+    for id in &ids {
+        c.node("V1", id).await.unwrap();
+    }
+    assert_eq!(asked(&fake, "/volumes/V1/links"), 1);
+}

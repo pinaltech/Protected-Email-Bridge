@@ -617,6 +617,27 @@ impl DriveClient {
         last.ok_or_else(|| Error::NotFound(format!("node {link}")))
     }
 
+    /// Loads the items without a parent among `links` (what is shared with
+    /// the account) into the node cache, their details asked for together.
+    /// [`DriveClient::node`] asks for any other, or one that fails here.
+    pub async fn load_shared(&self, vol: &str, links: &[String]) -> Result<()> {
+        let wanted: Vec<String> = links
+            .iter()
+            .filter(|l| self.cached_node(vol, l).is_none())
+            .cloned()
+            .collect();
+        for d in self.details(vol, &wanted).await? {
+            if d.link.parent_link_id.is_some() {
+                continue;
+            }
+            if let Ok(key) = self.root_parent_key(vol, &d).await {
+                let n = self.decrypt_node(vol, d, key).await;
+                self.cache_node(Arc::new(n));
+            }
+        }
+        Ok(())
+    }
+
     /// Re-load a node without the cache.
     pub async fn refresh_node(&self, vol: &str, link: &str) -> Result<Arc<Node>> {
         self.invalidate_node(vol, link);
