@@ -101,6 +101,7 @@ impl DriveClient {
         sha1_of: impl Fn(&str) -> Option<String>,
     ) -> Result<Vec<(String, DuplicateMatch)>> {
         let root = self.photo_root().await?;
+        self.trust(&root.node).await?;
         let h = root.node.hash_key()?.to_vec();
         let hashes: Vec<String> = names.iter().map(|n| crypt::lookup_hash(&h, n)).collect();
         let entries = self.api.photo_duplicates(&root.volume_id, &hashes).await?;
