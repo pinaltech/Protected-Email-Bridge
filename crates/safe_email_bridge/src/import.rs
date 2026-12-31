@@ -239,7 +239,11 @@ impl<'a> Importer<'a> {
             let mut found = None;
             if let Some(file) = files.get(hash).cloned() {
                 match self.entities.rest().load(&model, Some(&file.list_id), &file.element_id).await {
-                    Ok(wire) => found = self.entities.keys().resolve_keys(&model, &wire).await?.material.session_key.map(|sk| (file, sk)),
+                    Ok(wire) => {
+                        let sk = self.entities.keys().resolve_keys(&model, &wire).await?.material.session_key;
+                        // Uploaded anew where the record doesn't show the key is the file's.
+                        found = sk.filter(|sk| self.entities.check_own_key(&model, &wire, sk).is_ok()).map(|sk| (file, sk));
+                    }
                     Err(e) if e.status() == Some(404) => {
                         files.remove(hash);
                     }

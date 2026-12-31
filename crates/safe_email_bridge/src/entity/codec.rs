@@ -236,6 +236,21 @@ impl<'a> Codec<'a> {
         out
     }
 
+    /// Whether a value of `wire` that isn't plain bytes opens under `session_key`
+    /// with its authentication tag, which only who had the key can have made.
+    pub fn opens(&self, model: &TypeModel, wire: &Entity, session_key: &AesKey, prefix: &str) -> bool {
+        let keys = KeyMaterial::session(session_key.clone());
+        let value = model.values.values().filter(|v| v.encrypted && v.value_type != ValueType::Bytes).any(|vm| {
+            let Some(sealed) = wire.str(vm.id).and_then(|s| b64_decode(s).ok()) else { return false };
+            matches!(cipher_version(&sealed), 1 | 3) && self.decrypt_raw(&sealed, &keys, &format!("{prefix}{}", self.value_segment(vm))).is_ok_and(|plain| !plain.is_empty() && std::str::from_utf8(&plain).is_ok())
+        });
+        value
+            || model.associations.values().filter(|a| a.association_type == AssociationType::Aggregation).any(|am| {
+                let Ok(sub) = self.models.resolve(model, am) else { return false };
+                wire.aggregates(am.id).iter().any(|item| self.opens(sub, item, session_key, &self.aggregate_prefix(prefix, model, am.id, &item.element_id(sub).unwrap_or_default())))
+            })
+    }
+
     /// Encrypts a plaintext instance into its wire form, filling absent
     /// attributes (`null`, `[]`, `format = "0"`, fresh aggregate IDs) so that the
     /// body is complete (§5.2). Transfer aggregates nested in a non-transfer root

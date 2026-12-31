@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::crypto::sym::wrap_key;
 use crate::crypto::{AesKey, random_array};
 use crate::entity::Entity;
-use crate::entity::codec::{Decrypted, EncryptionKey, decrypt_instance, encrypt_instance};
+use crate::entity::codec::{Codec, Decrypted, EncryptionKey, decrypt_instance, encrypt_instance};
 use crate::entity::patch::compute_patches;
 use crate::ids::IdTuple;
 use crate::keys::KeyChain;
@@ -85,6 +85,16 @@ impl EntityClient {
     /// Set from the rollout service: AEAD once rollout 5 is listed (§7.5.1).
     pub fn set_aead(&self, aead: bool) {
         self.aead.store(aead, Ordering::Relaxed);
+    }
+
+    /// Refuses to hand out `key` as `wire`'s own unless the record shows it is:
+    /// for a key that goes to someone else.
+    pub(crate) fn check_own_key(&self, model: &TypeModel, wire: &Entity, key: &AesKey) -> Result<()> {
+        self.keys.record_key(key.clone())?;
+        if !Codec::new(self.models(), model).opens(model, wire, key, "") {
+            return Err(Error::crypto("the record doesn't open with the key given as its own"));
+        }
+        Ok(())
     }
 
     /// Resolves the keys of a wire instance and decrypts it.
@@ -363,5 +373,20 @@ mod tests {
         let wire = encrypt_instance(client.models(), &model, &plain, Some(&EncryptionKey::CbcSession(sk))).unwrap();
         let key = client.update_key(&model, &wire).await.unwrap();
         assert!(matches!(key, EncryptionKey::AeadInstance { version: 0, .. }));
+    }
+
+    #[tokio::test]
+    async fn a_key_is_handed_out_only_for_the_record_it_opens() {
+        let (pk, ugk, mk, own) = (AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+        let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5)]})).unwrap();
+        let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&StubHttp::new()), &user, &pk).unwrap()));
+        let model = entities.models().require("tutanota", 13).unwrap().clone();
+        let file = |name: &str, key: &AesKey| encrypt_instance(entities.models(), &model, &Entity::new().with(15, json!(["FL", "F"])).with(580, "MG").with(21, name).with(22, "1"), Some(&EncryptionKey::CbcSession(key.clone()))).unwrap();
+        entities.check_own_key(&model, &file("a.txt", &own), &own).unwrap();
+        assert!(entities.check_own_key(&model, &file("a.txt", &own), &AesKey::generate()).is_err());
+        // Nothing to show it: every value empty, or the wrapped key of a group.
+        let empty = Entity::from_wire(json!({"15": ["FL", "F"], "580": "MG", "21": "", "23": null})).unwrap();
+        assert!(entities.check_own_key(&model, &empty, &own).is_err());
+        assert!(entities.check_own_key(&model, &file("a.txt", &mk), &mk).is_err(), "a group's key");
     }
 }

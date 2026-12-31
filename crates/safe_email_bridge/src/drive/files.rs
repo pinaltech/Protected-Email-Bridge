@@ -512,6 +512,8 @@ impl<'a> DriveClient<'a> {
         let version = file.wire.owner_key_version(&model);
         let fgk = self.entities.keys().group_key(&owner, version).await?;
         let sk = file.session_key.as_ref().ok_or_else(|| Error::MissingKey("file session key".into()))?;
+        // The link gives this key to whoever has it.
+        self.entities.check_own_key(&model, &file.wire, sk)?;
         create_share(self.entities.rest(), &file.id, &fgk, version, sk, password, expiration_ms).await
     }
 

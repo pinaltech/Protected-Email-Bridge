@@ -534,8 +534,12 @@ impl<'a> MailClient<'a> {
         Ok(())
     }
 
-    /// Reports a mail as spam or phishing; this discloses its session key (§11.6, §20).
+    /// Reports a mail as spam or phishing; this discloses its session key
+    /// (§11.6, §20), so only one the mail itself opens with.
     pub async fn report(&self, mail: &IdTuple, session_key: &AesKey, report_type: ReportType) -> Result<()> {
+        let model = self.model(97)?;
+        let wire = self.entities.rest().load(&model, Some(&mail.list_id), &mail.element_id).await?;
+        self.entities.check_own_key(&model, &wire, session_key)?;
         let mut b = Entity::new().with(1082, (report_type as u8).to_string());
         b.set_bytes(1068, session_key.as_bytes()).set_ref_tuples(1069, std::slice::from_ref(mail));
         self.post(Method::Post, "reportmailservice", 1066, None, b).await.map(|_| ())

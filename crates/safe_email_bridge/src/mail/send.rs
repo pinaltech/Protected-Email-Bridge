@@ -577,4 +577,31 @@ mod tests {
         let refused = MailClient::new(&entities, &blobs).update_draft(&draft, &content).await.unwrap_err();
         assert!(refused.to_string().contains("made here"), "{refused}");
     }
+
+    /// A report gives the key away: the mail's own, shown by its own text.
+    #[tokio::test]
+    async fn a_report_posts_only_a_key_the_mail_opens_with() {
+        let stub = StubHttp::new();
+        let (pk, ugk, mk, own, other) = (AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+        let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5)]})).unwrap();
+        let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &user, &pk).unwrap()));
+        let models = entities.models().clone();
+        let mail = encrypt_instance(&models, models.require("tutanota", 97).unwrap(), &Entity::new().with(99, json!(["ML", "M"])).with(105, "x").with(587, "MG").with(102, b64(wrap_key(&mk, &own))), Some(&EncryptionKey::CbcSession(own.clone()))).unwrap().into_value();
+        stub.on(Method::Get, "/rest/tutanota/mail/ML/M", move |_| HttpResponse::new(200, serde_json::to_vec(&mail).unwrap()));
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let p2 = posted.clone();
+        stub.on(Method::Post, "/rest/tutanota/reportmailservice", move |req| {
+            p2.lock().unwrap().push(serde_json::from_slice::<Value>(req.body.as_ref().unwrap()).unwrap());
+            HttpResponse::new(200, "")
+        });
+        let blobs = BlobClient::new(entities.rest().clone());
+        let client = MailClient::new(&entities, &blobs);
+        let id = IdTuple::new("ML", "M");
+        for not_its_own in [&other, &mk] {
+            assert!(client.report(&id, not_its_own, crate::mail::ReportType::Spam).await.is_err());
+        }
+        assert!(posted.lock().unwrap().is_empty());
+        client.report(&id, &own, crate::mail::ReportType::Spam).await.unwrap();
+        assert_eq!(bytes(&posted.lock().unwrap()[0]["1068"]), own.as_bytes());
+    }
 }
