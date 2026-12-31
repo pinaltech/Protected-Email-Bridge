@@ -135,7 +135,7 @@ impl DriveClient {
         name: &str,
         is_folder: bool,
     ) -> Result<String> {
-        let p = self.node(vol, parent).await?;
+        let p = self.trusted_node(vol, parent).await?;
         let h = p.hash_key()?.to_vec();
         let uids: Option<Vec<String>> = self.client_uid.clone().map(|u| vec![u]);
         let mut i = 0;
@@ -294,7 +294,7 @@ impl DriveClient {
         };
         let parent_hash_key = match &n.details.link.parent_link_id {
             Some(p) if params.photo.is_some() => {
-                Some(self.node(vol, p).await?.hash_key()?.to_vec())
+                Some(self.trusted_node(vol, p).await?.hash_key()?.to_vec())
             }
             _ => None,
         };

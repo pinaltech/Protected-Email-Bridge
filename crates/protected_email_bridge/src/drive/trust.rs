@@ -108,6 +108,7 @@ impl DriveClient {
         let own = self.is_own_volume(vol).await?;
         let mut held: Arc<Node>;
         let mut cur = n;
+        self.trust_hash_key(n).await?;
         for _ in 0..DEPTH_MAX {
             let keys = cur.keys()?;
             self.signed_by(
@@ -124,13 +125,21 @@ impl DriveClient {
                 .is_some_and(|l| l.root_link_id == cur.details.link.link_id);
             match cur.details.link.parent_link_id.as_deref() {
                 Some(p) if !link_root => {
+                    let opened_under = cur.parent_key.clone();
                     held = self.node(vol, p).await?;
+                    // `cur` was opened under the key its parent had then.
+                    if opened_under.public_key() != held.keys()?.key.public_key() {
+                        return Err(unverified(false));
+                    }
                     cur = &held;
                 }
                 // The link's password vouches for its share's key.
                 _ if link_root => return Ok(()),
                 _ => {
                     let share = self.top_share(cur).await?;
+                    if share.key.public_key() != cur.parent_key.public_key() {
+                        return Err(unverified(false));
+                    }
                     return self
                         .signed_by(
                             own,
@@ -202,7 +211,7 @@ impl DriveClient {
 
     /// The keys a signature by `signer` is checked with (`own`: in one of the
     /// account's volumes), `parent` standing in for no signer.
-    async fn author_keys(
+    pub(crate) async fn author_keys(
         &self,
         own: bool,
         signer: Option<&str>,
@@ -237,13 +246,90 @@ impl DriveClient {
         signature: &str,
     ) -> Result<()> {
         // A signature over anything else, a mail say, vouches for no key.
-        if !crate::util::is_secret_shaped(secret) {
+        if !passphrase_shaped(secret) {
             return Err(unverified(false));
         }
         let keys = self.author_keys(own, signer, parent).await?;
-        match verify(&keys, secret, Some(signature.as_bytes()), None) {
+        if keys.is_empty() {
+            return Err(unverified(true));
+        }
+        // One made for something else says so in a context notation, which
+        // a passphrase's never has.
+        let context = self.cfg.sig_context_notation.as_bytes();
+        let binary = crate::crypto::to_binary(signature.as_bytes())?;
+        let valid = DetachedSignature::from_bytes_many(&binary[..])?
+            .flatten()
+            .filter(|s| !s.signature.notations().iter().any(|n| n.name.as_ref() == context))
+            .filter_map(|s| s.to_bytes().ok())
+            .any(|s| verify(&keys, secret, Some(&s), None).is_valid());
+        if valid { Ok(()) } else { Err(unverified(false)) }
+    }
+
+    /// Fails where folder `n`'s hash key, which names of what is put in it
+    /// are hashed with, isn't signed by the folder's key or its author (as
+    /// some clients did). The first ones were unsigned.
+    pub(crate) async fn trust_hash_key(&self, n: &Node) -> Result<()> {
+        let keys = n.keys()?;
+        let Some(sealed) = n.details.node_hash_key().filter(|_| keys.hash_key.is_some()) else {
+            return Ok(());
+        };
+        let h = crypt::open_message(sealed.as_bytes(), &ring_of(&keys.key))?;
+        let mut signers = vec![keys.key.public_key()];
+        if let Some(email) = n.details.key_signer() {
+            let own = self.is_own_volume(&n.volume_id).await?;
+            signers.extend(self.author_keys(own, Some(email), &keys.key).await?);
+        }
+        match verify(&signers, &h.data, h.signature.as_deref(), None) {
             Verification::Valid => Ok(()),
-            v => Err(unverified(v == Verification::KeysUnavailable)),
+            Verification::Unsigned if n.details.link.create_time < limits::UNSIGNED_HASH_KEY_BEFORE => {
+                Ok(())
+            }
+            _ => Err(unverified(false)),
+        }
+    }
+
+    /// Fails unless the key `n`'s name is encrypted to is that of the folder
+    /// or share that holds it, and that one is trusted.
+    pub(crate) async fn trust_holder(&self, n: &Node) -> Result<()> {
+        match &n.details.link.parent_link_id {
+            Some(p) => {
+                let holder = self.trusted_node(&n.volume_id, p).await?;
+                if holder.keys()?.key.public_key() == n.parent_key.public_key() {
+                    Ok(())
+                } else {
+                    Err(unverified(false))
+                }
+            }
+            None => self.trust(n).await,
+        }
+    }
+
+    /// Node `n`'s name, or its new one, encrypted to `to`. The old name's
+    /// session key is the server's to choose unless its author signed the
+    /// name, so only then is it used again; an item with a share of its own
+    /// needs it.
+    pub(crate) async fn sealed_name(
+        &self,
+        n: &Node,
+        name: &str,
+        to: &SignedPublicKey,
+        signer: &UnlockedKey,
+    ) -> Result<String> {
+        let old = crypt::decrypt_name(&n.details.link.name, &ring_of(&n.parent_key))?;
+        let own = self.is_own_volume(&n.volume_id).await?;
+        let email = n.details.name_signer();
+        let keys = self.author_keys(own, email, &n.parent_key).await?;
+        let checked = verify(&keys, old.name.as_bytes(), old.signature.as_deref(), None);
+        // Signed again as it stands, a name of a passphrase's shape could
+        // pass for a folder's: then only the account's own session key.
+        let mine = email.is_some_and(|e| own || self.address_for_email(e).is_some());
+        let passable = name == old.name && passphrase_shaped(name.as_bytes()) && !mine;
+        if checked.is_valid() && !passable {
+            crypt::reencrypt_name(name, &old.session_key, to, signer)
+        } else if !n.is_root() && n.details.share_id().is_some() {
+            Err(unverified(checked == Verification::KeysUnavailable))
+        } else {
+            Ok(crypt::encrypt_new_name(name, to, signer)?.0)
         }
     }
 

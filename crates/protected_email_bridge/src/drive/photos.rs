@@ -186,13 +186,13 @@ impl DriveClient {
             .next()
             .ok_or_else(|| Error::NotFound(link.to_string()))?;
         self.trust(&root.node).await?;
-        let e = self.prepare_move(&main, &root.node, &signer)?;
+        let e = self.prepare_move(&main, &root.node, &signer).await?;
         let adopt = e.node_passphrase_signature.is_some();
         let mut data = album_entry(e, &signer, adopt);
         data.as_object_mut().map(|o| o.remove("LinkID"));
         let mut related = Vec::new();
         for r in items {
-            let e = self.prepare_move(&r, &root.node, &signer)?;
+            let e = self.prepare_move(&r, &root.node, &signer).await?;
             let adopt = e.node_passphrase_signature.is_some();
             related.push(album_entry(e, &signer, adopt));
         }
@@ -249,14 +249,14 @@ impl DriveClient {
             Some(nn) => {
                 crypt::validate_name(nn)?;
                 let n = self.node(&vol, album).await?;
+                self.trust_holder(&n).await?;
                 self.trust(&root.node).await?;
-                let sk = n
-                    .name_session_key
-                    .as_ref()
-                    .ok_or_else(|| Error::Crypto("the name session key is unavailable".into()))?;
                 let signer = self.signer_for(&vol, album).await?;
+                let name = self
+                    .sealed_name(&n, nn, &n.parent_key.public_key(), signer.name_key(&n.parent_key))
+                    .await?;
                 Some(json!({
-                    "Name": crypt::reencrypt_name(nn, sk, &n.parent_key.public_key(), signer.name_key(&n.parent_key))?,
+                    "Name": name,
                     "Hash": crypt::lookup_hash(root.node.hash_key()?, nn),
                     "OriginalHash": n.details.link.name_hash,
                     "NameSignatureEmail": signer.email(),
@@ -346,7 +346,7 @@ impl DriveClient {
         for p in photos {
             let mut g = Vec::new();
             for n in self.with_related(vol, p).await? {
-                let e = self.prepare_move(&n, &a, &signer)?;
+                let e = self.prepare_move(&n, &a, &signer).await?;
                 let adopt = e.node_passphrase_signature.is_some();
                 g.push(album_entry(e, &signer, adopt));
             }
@@ -391,7 +391,7 @@ impl DriveClient {
         for p in photos {
             let mut g = Vec::new();
             for n in self.with_related(vol, p).await? {
-                g.push(self.prepare_move(&n, &t, &signer)?);
+                g.push(self.prepare_move(&n, &t, &signer).await?);
             }
             groups.push(g);
         }
@@ -440,10 +440,10 @@ impl DriveClient {
         let main = items
             .next()
             .ok_or_else(|| Error::NotFound(link.to_string()))?;
-        let me = self.prepare_move(&main, &t, &signer)?;
+        let me = self.prepare_move(&main, &t, &signer).await?;
         let mut related = Vec::new();
         for r in items {
-            let e = self.prepare_move(&r, &t, &signer)?;
+            let e = self.prepare_move(&r, &t, &signer).await?;
             related.push(json!({
                 "LinkID": e.link_id,
                 "Name": e.name,

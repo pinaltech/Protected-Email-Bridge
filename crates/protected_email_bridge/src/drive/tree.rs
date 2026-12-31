@@ -1047,21 +1047,11 @@ impl DriveClient {
             return Err(Error::NotAllowed("volume roots cannot be renamed".into()));
         }
         // The new name is encrypted to what holds the node.
-        match &n.details.link.parent_link_id {
-            Some(p) => drop(self.trusted_node(vol, p).await?),
-            None => self.trust(&n).await?,
-        }
-        let sk = n
-            .name_session_key
-            .as_ref()
-            .ok_or_else(|| Error::Crypto("the name session key is unavailable".into()))?;
+        self.trust_holder(&n).await?;
         let signer = self.signer_for(vol, link).await?;
-        let name = crypt::reencrypt_name(
-            new_name,
-            sk,
-            &n.parent_key.public_key(),
-            signer.name_key(&n.parent_key),
-        )?;
+        let name = self
+            .sealed_name(&n, new_name, &n.parent_key.public_key(), signer.name_key(&n.parent_key))
+            .await?;
         let hash = match (&n.details.link.parent_link_id, is_root) {
             (Some(p), false) => {
                 let parent = self.node(vol, p).await?;
@@ -1089,22 +1079,23 @@ impl DriveClient {
 
     /// Prepare the re-wrapped name and passphrase of `n` for target folder
     /// `target` (§20.10.2 steps 2–5).
-    pub(crate) fn prepare_move(
+    pub(crate) async fn prepare_move(
         &self,
         n: &Node,
         target: &Node,
         signer: &Signer,
     ) -> Result<MoveEntry> {
+        // What a visitor made is signed anew below, as the account's own.
+        if n.anonymous {
+            self.trust(n).await?;
+        }
         let name = n.name()?;
         let keys = n.keys()?;
         let tk = target.keys()?.key.clone();
         let th = target.hash_key()?;
-        let name_sk = n
-            .name_session_key
-            .as_ref()
-            .ok_or_else(|| Error::Crypto("the name session key is unavailable".into()))?;
-        let name_msg =
-            crypt::reencrypt_name(name, name_sk, &tk.public_key(), signer.name_key(&tk))?;
+        let name_msg = self
+            .sealed_name(n, name, &tk.public_key(), signer.name_key(&tk))
+            .await?;
         let (pass_msg, pass_sig) = crypt::reencrypt_passphrase(
             &keys.passphrase,
             &keys.passphrase_session_key,
@@ -1145,7 +1136,7 @@ impl DriveClient {
         }
         let t = self.trusted_node(vol, target).await?;
         let signer = self.signer_for(vol, target).await?;
-        let e = self.prepare_move(&n, &t, &signer)?;
+        let e = self.prepare_move(&n, &t, &signer).await?;
         let adopt = e.node_passphrase_signature.is_some();
         let r = self
             .api
@@ -1184,7 +1175,7 @@ impl DriveClient {
             if n.is_root() {
                 return Err(Error::NotAllowed("volume roots cannot be moved".into()));
             }
-            entries.push(self.prepare_move(&n, &t, &signer)?);
+            entries.push(self.prepare_move(&n, &t, &signer).await?);
         }
         // At most 150 links per request.
         let mut all = MultiStatus::default();
@@ -1237,14 +1228,12 @@ impl DriveClient {
         let n = self.node(vol, link).await?;
         let t = self.trusted_node(target_vol, target).await?;
         let signer = self.signer_for(target_vol, target).await?;
-        let mut e = self.prepare_move(&n, &t, &signer)?;
+        let mut e = self.prepare_move(&n, &t, &signer).await?;
         if let Some(nn) = new_name {
             let tk = t.keys()?.key.clone();
-            let sk = n
-                .name_session_key
-                .as_ref()
-                .ok_or_else(|| Error::Crypto("the name session key is unavailable".into()))?;
-            e.name = crypt::reencrypt_name(nn, sk, &tk.public_key(), signer.name_key(&tk))?;
+            e.name = self
+                .sealed_name(&n, nn, &tk.public_key(), signer.name_key(&tk))
+                .await?;
             e.hash = crypt::lookup_hash(t.hash_key()?, nn);
         }
         let adopt = e.node_passphrase_signature.is_some();
