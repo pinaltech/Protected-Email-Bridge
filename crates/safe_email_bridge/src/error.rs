@@ -33,6 +33,10 @@ pub enum Error {
     /// Recipients whose public keys fail key verification (§7.9.3); sending to them is blocked.
     #[error("recipient keys failed verification: {}", .0.join(", "))]
     KeyVerification(Vec<String>),
+    /// An external recipient has a mailbox whose keys this client didn't make,
+    /// so nothing shows that the keys the server names are its keys.
+    #[error("the mailbox of {0} wasn't made by this client; send from Tuta's own apps")]
+    OutsideMailbox(String),
     /// A local I/O failure (listeners, the state store).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -84,7 +88,7 @@ impl Error {
     pub fn action(&self) -> ErrorAction {
         match self {
             Error::Connection(_) | Error::Io(_) => ErrorAction::Offline,
-            Error::Recipients(_) | Error::KeyVerification(_) => ErrorAction::CheckRecipients,
+            Error::Recipients(_) | Error::KeyVerification(_) | Error::OutsideMailbox(_) => ErrorAction::CheckRecipients,
             Error::Status(s) => match s.kind() {
                 k if k.requires_login() => ErrorAction::SignInAgain,
                 k if k.is_retryable() => ErrorAction::RetryLater,

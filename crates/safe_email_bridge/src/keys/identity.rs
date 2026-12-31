@@ -5,7 +5,7 @@
 //! recipients' public keys against it, fingerprints and QR codes (§7.9.3,
 //! Appendix A.14).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 
@@ -160,7 +160,13 @@ pub struct TrustDatabase {
     /// Each group's key as first held: its version and SHA-256.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     group_keys: BTreeMap<String, (u64, String)>,
+    /// Digests of the external mailboxes made here: address and both keys.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    outside: BTreeSet<String>,
 }
+
+/// The most external mailboxes kept.
+const MAX_KEPT_OUTSIDE: usize = 10_000;
 
 /// The most groups whose types and keys are kept.
 const MAX_KEPT_GROUPS: usize = 1000;
@@ -215,6 +221,16 @@ impl TrustDatabase {
             self.groups.insert(group.to_string(), group_type as u64);
         }
         self.group_type(group)
+    }
+
+    pub(crate) fn note_outside(&mut self, digest: String) {
+        if self.outside.len() < MAX_KEPT_OUTSIDE {
+            self.outside.insert(digest);
+        }
+    }
+
+    pub(crate) fn made_outside(&self, digest: &str) -> bool {
+        self.outside.contains(digest)
     }
 
     pub(crate) fn keeps_key(&self, digest: &str) -> bool {

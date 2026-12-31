@@ -72,6 +72,16 @@ async fn find_external_user(entities: &EntityClient, address: &str) -> Result<Op
     Ok(Some(ExternalGroups { user_group: keys.current_group_key(&user_group).await?, mail_group: keys.current_group_key(&mail_group).await? }))
 }
 
+/// What is kept of an external mailbox made here.
+fn made_digest(address: &str, groups: &ExternalGroups) -> String {
+    let mut h = Sha256::new();
+    h.update(clean(address).as_bytes());
+    h.update([0]);
+    h.update(groups.user_group.key.as_bytes());
+    h.update(groups.mail_group.key.as_bytes());
+    hex::encode(h.finalize())
+}
+
 /// Creates the external user (`POST externaluserservice`, {M}#145) with fresh
 /// keys; the group infos are owned by the sender's mail group.
 async fn create_external_user(entities: &EntityClient, mail_group: &str, address: &str, pk: &AesKey, verifier: &[u8]) -> Result<ExternalGroups> {
@@ -106,16 +116,22 @@ async fn create_external_user(entities: &EntityClient, mail_group: &str, address
             .set_number(2106, internal_mail.version as i64)
             .set_bytes(2110, &mail_nonce);
     }
+    let groups = ExternalGroups { user_group: VersionedKey::new(0, ext_user), mail_group: VersionedKey::new(0, ext_mail) };
+    // Before the request: one whose answer is lost has made the mailbox.
+    keys.update_trust_database(|db| db.note_outside(made_digest(address, &groups)));
     let rest = entities.rest();
     let ns = rest.mail_namespace().to_string();
     let body = rest.dto(&ns, 145, d)?;
     rest.service(rest.service_request(Method::Post, &ns, "externaluserservice", Some(145), None), Some(body)).await?;
-    Ok(ExternalGroups { user_group: VersionedKey::new(0, ext_user), mail_group: VersionedKey::new(0, ext_mail) })
+    Ok(groups)
 }
 
 /// Secure external recipient key data ({M}#532) for one recipient (§11.10):
 /// a fresh salt and password key, the external user created when it does not
 /// exist yet, and the bucket key wrapped with the external mail group key.
+/// An existing one is used only where this client made it
+/// ([`Error::OutsideMailbox`]): its keys are what the server says they are,
+/// and they are given to whoever knows the password.
 pub async fn secure_external_key_data(entities: &EntityClient, mail_group: &str, bucket_key: &AesKey, recipient: &ExternalRecipient) -> Result<Entity> {
     if recipient.password.is_empty() {
         return Err(Error::invalid(format!("no password for {}", recipient.address)));
@@ -124,7 +140,8 @@ pub async fn secure_external_key_data(entities: &EntityClient, mail_group: &str,
     let pk = passphrase_key(KdfType::Argon2id, &recipient.password, &salt)?;
     let verifier = auth_verifier(&pk);
     let groups = match find_external_user(entities, &recipient.address).await? {
-        Some(g) => g,
+        Some(g) if entities.keys().trust_database().made_outside(&made_digest(&recipient.address, &g)) => g,
+        Some(_) => return Err(Error::OutsideMailbox(clean(&recipient.address))),
         None => create_external_user(entities, mail_group, &recipient.address, &pk, &verifier).await?,
     };
     let mut e = Entity::new().with(534, clean(&recipient.address));
@@ -221,7 +238,10 @@ mod tests {
         assert_eq!(unwrap_key(&opened_user_key(&data, "correct horse"), &bytes(&group_data["142"]), Legacy::Reject).unwrap(), ext_user, "the new user's group key is under the same password key");
 
         // Next time the reference exists: both keys come through the admin chain and nothing is created.
-        let (ext_user2, ext_mail2) = (AesKey::generate(), AesKey::generate());
+        // Kept through a restart with the trust database.
+        let kept = serde_json::to_string(&entities.keys().trust_database()).unwrap();
+        entities.keys().set_trust_database(serde_json::from_str(&kept).unwrap());
+        let (ext_user2, ext_mail2) = (ext_user.clone(), ext_mail.clone());
         stub.on(Method::Get, &reference, |_| json_response(json!({"105": "x", "108": ["EU"], "109": ["EUG"]})));
         stub.on(Method::Get, "/rest/sys/user/EU", |_| json_response(json!({"86": "EU", "96": [membership_json("EMG", &[0; 24], 1, 0, 5)]})));
         let g = json!({"7": "EUG", "2271": "2", "224": ["UG"], "11": b64(wrap_key(&ugk, &ext_user2)), "2270": "0"});
@@ -231,7 +251,12 @@ mod tests {
         let data = secure_external_key_data(&entities, "MG", &bk, &ExternalRecipient::new(address, "new password")).await.unwrap();
         assert_eq!(created.lock().unwrap().len(), 1);
         assert_eq!((data.unsigned(1445), data.unsigned(1417)), (Some(2), Some(1)));
-        assert_eq!(open(&data, "new password", &ext_mail2), (ext_user2, bk));
+        assert_eq!(open(&data, "new password", &ext_mail2), (ext_user2, bk.clone()));
+
+        // Keys this client didn't make for the address are given to nobody.
+        entities.keys().set_trust_database(Default::default());
+        let refused = secure_external_key_data(&entities, "MG", &bk, &ExternalRecipient::new(address, "new password")).await;
+        assert!(matches!(refused, Err(Error::OutsideMailbox(a)) if a == "carol@example.net"));
     }
 
     fn opened_user_key(data: &Entity, password: &str) -> AesKey {
