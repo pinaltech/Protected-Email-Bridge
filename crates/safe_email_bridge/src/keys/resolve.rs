@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use super::KeyChain;
 use super::pairs::CryptoProtocol;
-use crate::crypto::AesKey;
+use crate::crypto::{AesKey, VersionedKey};
 use crate::crypto::sym::{Legacy, encrypt_bytes, unwrap_key, wrap_key};
 use crate::entity::Entity;
 use crate::entity::codec::{Codec, KeyMaterial};
@@ -100,6 +100,8 @@ pub struct BucketSessionKey {
 /// Everything a bucket key yielded (§7.7.2).
 #[derive(Debug, Clone)]
 pub struct BucketKeyResolution {
+    /// The group, and the version of its key, that opened the bucket key.
+    pub opened_by: (String, u64),
     pub source: BucketKeySource,
     pub session_keys: Vec<BucketSessionKey>,
 }
@@ -182,6 +184,7 @@ impl KeyChain {
     pub async fn resolve_bucket_key(&self, bk: &Entity, instance_owner: Option<&str>) -> Result<BucketKeyResolution> {
         let recipient_version = bk.unsigned(bucket::RECIPIENT_KEY_VERSION).unwrap_or(0);
         let key_group = bk.single_ref(bucket::KEY_GROUP);
+        let opened_by = (key_group.clone().or_else(|| instance_owner.map(str::to_string)).unwrap_or_default(), recipient_version);
         let (bucket_key, source) = if let Some(ct) = bk.bytes(bucket::PUBLIC_ENC_BUCKET_KEY)?.filter(|b| !b.is_empty()) {
             let group = key_group.as_deref().ok_or_else(|| Error::malformed("public bucket key without key group"))?;
             let protocol = CryptoProtocol::from_number(bk.unsigned(bucket::PROTOCOL_VERSION).unwrap_or(0))?;
@@ -206,7 +209,23 @@ impl KeyChain {
                 session_key: self.record_key(unwrap_key(&bucket_key, &wrapped, Legacy::Reject)?)?,
             });
         }
-        Ok(BucketKeyResolution { source, session_keys })
+        Ok(BucketKeyResolution { opened_by, source, session_keys })
+    }
+
+    /// Whether the session keys of `resolution` may go under `current`, the key
+    /// of the mail group `owner`. For the account's own mail group, whose key is
+    /// checked against the one kept, any may; for a shared mailbox's only what
+    /// that very key, or one it leads back to, opened: who has it can read them.
+    pub(crate) async fn may_rewrap(&self, owner: &str, current: &VersionedKey, resolution: &BucketKeyResolution) -> Result<bool> {
+        if self.trust_database().mail_group() == Some(owner) {
+            return Ok(true);
+        }
+        let (group, version) = &resolution.opened_by;
+        if group != owner {
+            return Ok(false);
+        }
+        let used = self.group_key(group, *version).await?;
+        self.leads_to(owner, current, *version, |k| *k == used).await
     }
 
     /// Re-wraps bucket session keys with the owner group's current key and sends

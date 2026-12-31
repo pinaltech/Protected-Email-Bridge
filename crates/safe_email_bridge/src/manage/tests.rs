@@ -460,7 +460,7 @@ async fn a_trusted_identity_key_must_have_signed_the_sender_key() {
     let blobs = crate::blob::BlobClient::new(f.entities.rest().clone());
     let client = MailClient::new(&f.entities, &blobs);
     let mail = Mail::from_entity(&Entity::new().with(99, json!(["ML", "m"])).with(426, "1").with(111, json!([{"93": "s", "94": "Boss", "95": "boss@example.org", "96": []}])), false).unwrap();
-    let bucket = BucketKeyResolution { source: BucketKeySource::Public { protocol: CryptoProtocol::Hybrid, sender_x25519: Some(sender), sender_key_version: Some(3) }, session_keys: vec![] };
+    let bucket = BucketKeyResolution { opened_by: Default::default(), source: BucketKeySource::Public { protocol: CryptoProtocol::Hybrid, sender_x25519: Some(sender), sender_key_version: Some(3) }, session_keys: vec![] };
     let status = |signed_by: Value| {
         *signature.lock().unwrap() = signed_by;
         async { client.encryption_auth_status(&mail, &bucket, None).await.unwrap().unwrap() }
@@ -475,7 +475,7 @@ async fn a_trusted_identity_key_must_have_signed_the_sender_key() {
     assert_eq!(status(signed(&identity, &[1; 32])).await, Failed);
 
     // The answer is for version 3, not the one asked for.
-    let bucket = BucketKeyResolution { source: BucketKeySource::Public { protocol: CryptoProtocol::Hybrid, sender_x25519: Some(sender), sender_key_version: Some(2) }, session_keys: vec![] };
+    let bucket = BucketKeyResolution { opened_by: Default::default(), source: BucketKeySource::Public { protocol: CryptoProtocol::Hybrid, sender_x25519: Some(sender), sender_key_version: Some(2) }, session_keys: vec![] };
     *version.lock().unwrap() = "2";
     *signature.lock().unwrap() = signed(&identity, &sender);
     assert_eq!(client.encryption_auth_status(&mail, &bucket, None).await.unwrap(), Some(Failed));
@@ -752,4 +752,136 @@ async fn an_entity_whose_keys_dont_open_is_named_as_left_out() {
     // A calendar whose own key doesn't open is no calendar without events.
     let other = CalendarRoot { group: "OTHER".into(), ..root };
     assert!(client.events_listed(&other, 0, 4_000_000_000_000).await.is_err());
+}
+
+// ---- review 4 ----
+
+/// A mail Tuta received for the account end to end encrypted, served again as
+/// new mail of `owner`, whose key the server gives as one it knows. The account
+/// was seen before. Returns what was posted.
+async fn rev4_rewrap(owner: &str, honest: bool) -> (Value, AesKey, AesKey, AesKey) {
+    let stub = StubHttp::new();
+    let (pk, ugk, mk, known) = (AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let before = json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5)]});
+    let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &Entity::from_wire(before.clone()).unwrap(), &pk).unwrap()));
+    crate::rotation::KeyRotation::new(&entities, None).check_memberships().await.unwrap();
+    let kept = entities.keys().trust_database();
+
+    // The user group "had" a version 0: the mail group's wrapped key. Under it
+    // opens the key of any mail the server itself encrypted.
+    let pair = PqKeyPair::generate();
+    let ug = json!({"7": "UG", "2271": "1", "13": [encrypt_pq_key_pair(&pair, &ugk).into_value()], "2273": [{"2268": "f", "2269": ["FKUG"]}]});
+    stub.on(Method::Get, "/rest/sys/group/UG", move |_| json_response(ug.clone()));
+    let former = json!([{"2257": crate::ids::key_version_id(0), "2261": b64(wrap_key(&ugk, &mk)), "2262": "1"}]);
+    stub.on(Method::Get, "/rest/sys/groupkey/FKUG", move |_| json_response(former.clone()));
+    let user = if honest { before } else {
+        let mut others = vec![membership_json(owner, &wrap_key(&mk, &known), 0, 0, 5)];
+        if owner != "MG" { others.insert(0, membership_json("MG", &wrap_key(&ugk, &mk), 0, 1, 5)); }
+        json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 1, 0, 0)], "96": others})
+    };
+    let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &Entity::from_wire(user).unwrap(), &pk).unwrap()));
+    entities.keys().set_trust_database(kept);
+    let models = entities.models().clone();
+
+    stub.on(Method::Get, "/rest/sys/publickeyservice", |_| HttpResponse::new(404, ""));
+    let sessions = record(&stub, Method::Post, "/rest/sys/updatesessionkeysservice", Value::Null);
+    record(&stub, Method::Post, "/rest/tutanota/processinboxservice", Value::Null);
+    let (sk, bk) = (AesKey::generate(), AesKey::generate());
+    let public = PublicKeys::from_key_pair(&encrypt_pq_key_pair(&pair, &ugk)).unwrap();
+    let (ct, protocol) = public.encrypt_key(&bk, Some(&X25519KeyPair::generate())).unwrap();
+    let id = generated_id(1_700_000_000_000, 1, 0);
+    let version = if honest { "0" } else { "1" };
+    if honest {
+        let ug = json!({"7": "UG", "2271": "0", "13": [encrypt_pq_key_pair(&pair, &ugk).into_value()]});
+        stub.on(Method::Get, "/rest/sys/group/UG", move |_| json_response(ug.clone()));
+    }
+    let bucket = json!({"2044": "b", "2045": b64(ct), "2046": null, "2158": (protocol as u8).to_string(), "2252": version, "2253": "0", "2047": ["UG"],
+        "2048": [{"2038": "i", "2040": "ML", "2041": id, "2042": b64(wrap_key(&bk, &sk)), "2254": "0", "2039": [{"1870": "t", "1871": "tutanota", "1872": "97"}]}]});
+    let mail = encrypt_instance(&models, models.require("tutanota", 97).unwrap(), &Entity::new().with(99, json!(["ML", id])).with(105, "Quarterly").with(426, "1").with(587, owner).with(1769, "1").with(111, json!([{"93": "s", "94": "Boss", "95": "boss@example.org", "96": []}])).with(1309, json!([["DDL", id]])).with(1310, json!([bucket])), Some(&EncryptionKey::CbcSession(sk.clone()))).unwrap().into_value();
+    stub.on(Method::Get, "/rest/tutanota/mail/ML", move |_| json_response(json!([mail.clone()])));
+    let i1 = id.clone();
+    stub.on(Method::Get, "/rest/tutanota/mailsetentry/EI", move |_| json_response(json!([{"1452": ["EI", MailSetEntryId::encode(1_700_000_000_000, &i1).unwrap()], "1456": [["ML", i1]]}])));
+    let blobs = crate::blob::BlobClient::new(entities.rest().clone());
+    let client = MailClient::new(&entities, &blobs);
+    let sets = vec![MailSet { id: IdTuple::new("SETS", "I"), name: "I".into(), kind: Some(MailSetKind::Inbox), color: None, parent: None, entries: "EI".into() }];
+    let mut mbx = mailbox(json!({}));
+    mbx.mail_group = owner.into();
+    println!("REV4 {owner} {honest} {:?}", client.process_inbox(&mbx, &sets, &[], None).await);
+    let posted = if sessions.lock().unwrap().is_empty() { Value::Null } else { last(&sessions) };
+    (posted, known, mk, sk)
+}
+
+fn rev4_blob(posted: &Value) -> Option<Vec<u8>> {
+    b64_decode(posted["2051"][0]["2042"].as_str()?).ok()
+}
+
+#[tokio::test]
+async fn rev4_a_received_mails_key_under_a_made_up_shared_mailboxs_key() {
+    let (posted, known, _, sk) = rev4_rewrap("SHARED", false).await;
+    assert_ne!(rev4_blob(&posted).and_then(|b| unwrap_key(&known, &b, Legacy::Reject).ok()), Some(sk), "the server reads a mail encrypted end to end");
+}
+
+#[tokio::test]
+async fn rev4_a_received_mails_key_under_a_made_up_mail_group_key() {
+    let (posted, known, _, sk) = rev4_rewrap("MG", false).await;
+    assert_ne!(rev4_blob(&posted).and_then(|b| unwrap_key(&known, &b, Legacy::Reject).ok()), Some(sk), "the server reads a mail encrypted end to end");
+}
+
+#[tokio::test]
+async fn rev4_an_honest_mail_is_still_processed() {
+    let (posted, _, mk, sk) = rev4_rewrap("MG", true).await;
+    assert_eq!(rev4_blob(&posted).and_then(|b| unwrap_key(&mk, &b, Legacy::Reject).ok()), Some(sk));
+}
+
+/// A shared mailbox's own mail, opened with its own key pair, is processed as before.
+#[tokio::test]
+async fn rev4_a_shared_mailboxs_own_mail_is_still_processed() {
+    let stub = StubHttp::new();
+    let (pk, ugk, mk, shared) = (AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let user = json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5), membership_json("SHARED", &wrap_key(&ugk, &shared), 0, 0, 5)]});
+    let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &Entity::from_wire(user).unwrap(), &pk).unwrap()));
+    let pair = PqKeyPair::generate();
+    let group = json!({"7": "SHARED", "2271": "0", "13": [encrypt_pq_key_pair(&pair, &shared).into_value()]});
+    stub.on(Method::Get, "/rest/sys/group/SHARED", move |_| json_response(group.clone()));
+    stub.on(Method::Get, "/rest/sys/publickeyservice", |_| HttpResponse::new(404, ""));
+    let sessions = record(&stub, Method::Post, "/rest/sys/updatesessionkeysservice", Value::Null);
+    let (sk, bk) = (AesKey::generate(), AesKey::generate());
+    let (ct, protocol) = PublicKeys::from_key_pair(&encrypt_pq_key_pair(&pair, &shared)).unwrap().encrypt_key(&bk, Some(&X25519KeyPair::generate())).unwrap();
+    let id = generated_id(1_700_000_000_000, 1, 0);
+    let bucket = json!({"2044": "b", "2045": b64(ct), "2046": null, "2158": (protocol as u8).to_string(), "2252": "0", "2253": "0", "2047": ["SHARED"],
+        "2048": [{"2038": "i", "2040": "ML", "2041": id, "2042": b64(wrap_key(&bk, &sk)), "2254": "0", "2039": [{"1870": "t", "1871": "tutanota", "1872": "97"}]}]});
+    let models = entities.models().clone();
+    let mail = encrypt_instance(&models, models.require("tutanota", 97).unwrap(), &Entity::new().with(99, json!(["ML", id])).with(105, "x").with(426, "1").with(587, "SHARED").with(1769, "1").with(111, json!([{"93": "s", "94": "Boss", "95": "boss@example.org", "96": []}])).with(1309, json!([["DDL", id]])).with(1310, json!([bucket])), Some(&EncryptionKey::CbcSession(sk.clone()))).unwrap().into_value();
+    stub.on(Method::Get, "/rest/tutanota/mail/ML", move |_| json_response(json!([mail.clone()])));
+    stub.on(Method::Get, "/rest/tutanota/mailsetentry/EI", move |_| json_response(json!([{"1452": ["EI", MailSetEntryId::encode(1_700_000_000_000, &id).unwrap()], "1456": [["ML", id]]}])));
+    let blobs = crate::blob::BlobClient::new(entities.rest().clone());
+    let sets = vec![MailSet { id: IdTuple::new("SETS", "I"), name: "I".into(), kind: Some(MailSetKind::Inbox), color: None, parent: None, entries: "EI".into() }];
+    let mut mbx = mailbox(json!({}));
+    mbx.mail_group = "SHARED".into();
+    println!("REV4 own shared {:?}", MailClient::new(&entities, &blobs).process_inbox(&mbx, &sets, &[], None).await);
+    let posted = last(&sessions);
+    assert_eq!(unwrap_key(&shared, &b64_decode(posted["2051"][0]["2042"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), sk);
+}
+
+/// What is written after the server exchanged the mail group's key for one it knows.
+#[tokio::test]
+async fn rev4_a_draft_is_not_written_under_an_exchanged_key() {
+    let stub = StubHttp::new();
+    let (pk, ugk, mk, known) = (AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let user = |ug_version: u64, wrapped: Vec<u8>| Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), ug_version, 0, 0)], "96": [membership_json("MG", &wrapped, 0, 0, 5)]})).unwrap();
+    let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &user(0, wrap_key(&ugk, &mk)), &pk).unwrap()));
+    crate::rotation::KeyRotation::new(&entities, None).check_memberships().await.unwrap();
+    let kept = entities.keys().trust_database();
+    stub.on(Method::Get, "/rest/sys/group/UG", |_| json_response(json!({"7": "UG", "2271": "1", "2273": [{"2268": "f", "2269": ["FKUG"]}]})));
+    let former = json!([{"2257": crate::ids::key_version_id(0), "2261": b64(wrap_key(&ugk, &mk)), "2262": "1"}]);
+    stub.on(Method::Get, "/rest/sys/groupkey/FKUG", move |_| json_response(former.clone()));
+    let drafts = record(&stub, Method::Post, "/rest/tutanota/draftservice", json!({"517": "0", "518": [["ML", "D"]]}));
+    let entities = EntityClient::new(Arc::new(KeyChain::new(rest(&stub), &user(1, wrap_key(&mk, &known)), &pk).unwrap()));
+    entities.keys().set_trust_database(kept);
+    let blobs = crate::blob::BlobClient::new(entities.rest().clone());
+    let content = crate::mail::send::DraftContent { body: "secret".into(), ..Default::default() };
+    println!("REV4 write {:?}", MailClient::new(&entities, &blobs).create_draft("MG", &content, crate::mail::send::ConversationType::New, None).await);
+    if drafts.lock().unwrap().is_empty() { return }
+    let key = b64_decode(last(&drafts)["515"][0]["2069"][0]["2060"].as_str().unwrap()).unwrap();
+    assert!(unwrap_key(&known, &key, Legacy::Reject).is_err(), "the server reads what is written");
 }

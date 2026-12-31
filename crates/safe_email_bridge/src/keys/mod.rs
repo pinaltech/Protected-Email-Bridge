@@ -371,11 +371,27 @@ impl KeyChain {
                 return Ok(VersionedKey::new(m.group_key_version, k));
             }
             let ugk = Box::pin(self.group_key(self.user_group_id(), m.symmetric_key_version)).await?;
-            let key = unwrap_key(&ugk, &m.symmetric_enc_group_key, Legacy::Reject)?;
-            self.remember(group, m.group_key_version, &key);
-            return Ok(VersionedKey::new(m.group_key_version, key));
+            let key = VersionedKey::new(m.group_key_version, unwrap_key(&ugk, &m.symmetric_enc_group_key, Legacy::Reject)?);
+            self.check_held(group, &key).await?;
+            self.remember(group, key.version, &key.key);
+            return Ok(key);
         }
         self.admin_group_key(group, 0).await
+    }
+
+    /// Refuses `key` for `group` unless it is the one first held or follows from
+    /// it: mail keys and all that is written go under it.
+    async fn check_held(&self, group: &str, key: &VersionedKey) -> Result<()> {
+        let kept = self.trust.lock().unwrap().group_key(group);
+        match kept {
+            Some((version, first)) => {
+                if !self.leads_to(group, key, version, |k| key_digest(k) == first).await? {
+                    return Err(Error::crypto(format!("{group} has another key than before")));
+                }
+            }
+            None => self.trust.lock().unwrap().note_group_key(group, key.version, key_digest(&key.key)),
+        }
+        Ok(())
     }
 
     /// Follows admin-encrypted group keys (§7.2.3), e.g. the chain internal user →

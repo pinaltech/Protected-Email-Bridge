@@ -190,6 +190,10 @@ impl MailClient<'_> {
         for (mail, keys) in pending {
             let mut status = None;
             if let Some(bucket) = &keys.bucket {
+                if !self.entities.keys().may_rewrap(&mailbox.mail_group, &current, bucket).await? {
+                    tracing::warn!("a mail of {} left for Tuta's own app: its key isn't that mailbox's", mailbox.mail_group);
+                    continue;
+                }
                 status = self.encryption_auth_status(&mail, bucket, cx.system_sender).await?;
                 let main = status.map(|s| (s as u8).to_string());
                 // Only an authenticated sender whose identity key the user compared is shown as secure (§7.8.6, A.14).
