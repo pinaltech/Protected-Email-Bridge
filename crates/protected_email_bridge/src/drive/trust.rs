@@ -10,12 +10,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use pgp::composed::SignedPublicKey;
+use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
+use pgp::ser::Serialize;
 use tokio::io::AsyncWrite;
 
-use super::crypt::{self, Verification, verify};
+use super::crypt::{self, Verification, ring_of, verify};
 use super::tree::Node;
 use super::{DriveClient, ShareKeys, is_gone};
+use crate::config::limits::drive as limits;
 use crate::crypto::UnlockedKey;
 use crate::error::{Error, Result};
 
@@ -53,6 +55,22 @@ impl AsyncWrite for Capped {
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Poll::Ready(Ok(()))
     }
+}
+
+/// The shortest passphrase clients make is 32 random octets, in Base64.
+const PASSPHRASE_MIN: usize = 32;
+
+fn passphrase_shaped(text: &[u8]) -> bool {
+    text.len() >= PASSPHRASE_MIN && crate::util::is_secret_shaped(text)
+}
+
+/// Only a subkey its primary key bound signs for it.
+fn bound(mut keys: Vec<SignedPublicKey>) -> Vec<SignedPublicKey> {
+    for k in &mut keys {
+        let primary = k.primary_key.clone();
+        k.public_subkeys.retain(|s| s.verify_bindings(&primary).is_ok());
+    }
+    keys
 }
 
 fn unverified(keys_unavailable: bool) -> Error {
@@ -178,7 +196,7 @@ impl DriveClient {
         s.addresses()
             .into_iter()
             .filter_map(|a| s.address_ring(&a.id).ok())
-            .flat_map(|r| r.public_keys())
+            .flat_map(|r| bound(r.public_keys()))
             .collect()
     }
 
@@ -206,7 +224,7 @@ impl DriveClient {
         {
             self.lock().verification_keys.remove(&k);
         }
-        Ok((*self.verification_keys(email).await?).clone())
+        Ok(bound((*self.verification_keys(email).await?).clone()))
     }
 
     /// Fails unless `secret`, a key's passphrase, is signed by its author.

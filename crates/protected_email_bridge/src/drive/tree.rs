@@ -438,7 +438,7 @@ impl DriveClient {
             let Some((share_sk, share_pass)) = signer_key else {
                 continue;
             };
-            let share_key = UnlockedKey::unlock(&b.key, &share_pass)?;
+            let share_key = crypt::unlock_bound(&b.key, &share_pass)?;
             match entry.kind {
                 share_type::MAIN => {
                     let rec = b.root_link_recovery_passphrase.as_deref().ok_or_else(|| {

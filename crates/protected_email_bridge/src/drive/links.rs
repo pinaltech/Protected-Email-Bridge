@@ -421,7 +421,7 @@ impl DriveClient {
         let derived =
             crypt::share_password_key(password.as_bytes(), &auth.share.share_password_salt)?;
         let pass = crypto::decrypt_with_password(auth.share.share_passphrase.as_bytes(), &derived)?;
-        let share_key = UnlockedKey::unlock(&auth.share.share_key, &pass)?;
+        let share_key = crypt::unlock_bound(&auth.share.share_key, &pass)?;
         let ctx = LinkContext {
             session: session.clone(),
             volume_id: auth.share.volume_id.clone(),
@@ -504,7 +504,7 @@ impl DriveClient {
             else {
                 continue;
             };
-            let Ok(share_key) = UnlockedKey::unlock(&b.token.share_key, &pass) else {
+            let Ok(share_key) = crypt::unlock_bound(&b.token.share_key, &pass) else {
                 continue;
             };
             let name = crypt::decrypt_name(&b.token.name, &ring_of(&share_key))

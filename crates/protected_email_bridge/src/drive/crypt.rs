@@ -34,6 +34,14 @@ pub fn new_secret() -> Zeroizing<String> {
     Zeroizing::new(b64(random_bytes(limits::SECRET_OCTETS)))
 }
 
+/// A node or share key, unlocked: its subkeys bound to it, since a
+/// passphrase's signature says nothing about the key it locks.
+pub fn unlock_bound(armored: &str, passphrase: &[u8]) -> Result<UnlockedKey> {
+    let key = UnlockedKey::unlock(armored, passphrase)?;
+    key.key.verify_bindings()?;
+    Ok(key)
+}
+
 /// A key ring holding one key.
 pub fn ring_of(key: &UnlockedKey) -> KeyRing {
     KeyRing::new(vec![key.duplicate()])
@@ -241,7 +249,7 @@ pub fn unlock_node_key(
         String::from_utf8(opened.data.to_vec())
             .map_err(|_| Error::Pgp("passphrase is not UTF-8".into()))?,
     );
-    let key = UnlockedKey::unlock(armored_key, passphrase.as_bytes())?;
+    let key = unlock_bound(armored_key, passphrase.as_bytes())?;
     Ok(OpenedKey {
         key,
         passphrase,

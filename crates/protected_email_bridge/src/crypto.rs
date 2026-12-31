@@ -726,6 +726,11 @@ impl UnlockedKey {
     /// verify against the public key.
     pub fn unlock(armored: &str, passphrase: &[u8]) -> Result<Self> {
         let key = parse_secret_key(armored.as_bytes())?;
+        // A part that isn't locked opens with any passphrase: not one of its owner's.
+        let open = |p: &pgp::types::SecretParams| matches!(p, pgp::types::SecretParams::Plain(_));
+        if open(key.primary_key.secret_params()) || key.secret_subkeys.iter().any(|s| open(s.key.secret_params())) {
+            return Err(Error::KeyUnlock);
+        }
         key.primary_key
             .unlock(&pw(passphrase), |_, _| Ok(()))
             .map_err(|_| Error::KeyUnlock)?
