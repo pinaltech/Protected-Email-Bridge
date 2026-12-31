@@ -95,7 +95,7 @@ impl DriveClient {
     /// Create a standard share on node `link` (§20.15.1). An existing share
     /// (2500 with `ConflictShareID`) is used instead.
     pub async fn create_share(&self, vol: &str, link: &str) -> Result<Arc<ShareKeys>> {
-        let n = self.node(vol, link).await?;
+        let n = self.trusted_node(vol, link).await?;
         if n.is_root() {
             return Err(Error::NotAllowed("volume roots cannot be shared".into()));
         }
