@@ -192,6 +192,7 @@ impl DriveClient {
             creator: b.share.creator_email.clone(),
             editors_can_share: false,
             verification,
+            passphrase_signature: b.share.passphrase_signature.clone(),
         });
         self.cache_share(share.clone());
         let node = Arc::new(
@@ -315,6 +316,7 @@ impl DriveClient {
                         creator: b.creator.clone(),
                         editors_can_share: b.editors_can_share,
                         verification,
+                        passphrase_signature: b.passphrase_signature.clone(),
                     });
                     self.cache_share(s.clone());
                     return Ok(s);
@@ -333,7 +335,7 @@ impl DriveClient {
     /// The membership share of a node's details (`Membership` with
     /// `ShareKey` and `SharePassphrase`), decrypted with the membership
     /// address keys.
-    async fn membership_share(&self, vol: &str, d: &Details) -> Result<Option<Arc<ShareKeys>>> {
+    pub(crate) async fn membership_share(&self, vol: &str, d: &Details) -> Result<Option<Arc<ShareKeys>>> {
         let Some(m) = &d.membership else {
             return Ok(None);
         };
@@ -366,6 +368,7 @@ impl DriveClient {
             creator,
             editors_can_share: false,
             verification,
+            passphrase_signature: m.share_passphrase_signature.clone().unwrap_or_default(),
         });
         self.cache_share(s.clone());
         Ok(Some(s))
@@ -390,6 +393,7 @@ impl DriveClient {
             .filter(|s| s.volume_id == locked_volume_id && s.locked && share_type::is_root(s.kind))
             .collect();
         let main = self.main_root().await?;
+        self.trust(&main.node).await?;
         let signer = self.address_signer(main.share.address_id.as_deref().unwrap_or_default())?;
         let Signer::Address {
             email,
@@ -575,6 +579,9 @@ impl DriveClient {
         let mut chain: Vec<Details> = Vec::new();
         let mut cur = link.to_string();
         let base: Arc<UnlockedKey> = loop {
+            if chain.len() >= super::trust::DEPTH_MAX {
+                return Err(Error::Limit("folders nested too deeply".into()));
+            }
             let d = self.one_details(vol, &cur).await?;
             let is_link_root = self
                 .link
@@ -959,7 +966,7 @@ impl DriveClient {
         modification_time: Option<i64>,
     ) -> Result<String> {
         crypt::validate_name(name)?;
-        let p = self.node(vol, parent).await?;
+        let p = self.trusted_node(vol, parent).await?;
         let pk = p.keys()?.key.clone();
         let hash_key = p.hash_key()?.to_vec();
         let signer = self.signer_for(vol, parent).await?;
@@ -1014,6 +1021,11 @@ impl DriveClient {
         let is_root = n.is_root();
         if is_root && !allow_root {
             return Err(Error::NotAllowed("volume roots cannot be renamed".into()));
+        }
+        // The new name is encrypted to what holds the node.
+        match &n.details.link.parent_link_id {
+            Some(p) => drop(self.trusted_node(vol, p).await?),
+            None => self.trust(&n).await?,
         }
         let sk = n
             .name_session_key
@@ -1107,7 +1119,7 @@ impl DriveClient {
         if n.is_root() {
             return Err(Error::NotAllowed("volume roots cannot be moved".into()));
         }
-        let t = self.node(vol, target).await?;
+        let t = self.trusted_node(vol, target).await?;
         let signer = self.signer_for(vol, target).await?;
         let e = self.prepare_move(&n, &t, &signer)?;
         let adopt = e.node_passphrase_signature.is_some();
@@ -1140,7 +1152,7 @@ impl DriveClient {
         links: &[String],
         target: &str,
     ) -> Result<MultiStatus> {
-        let t = self.node(vol, target).await?;
+        let t = self.trusted_node(vol, target).await?;
         let signer = self.signer_for(vol, target).await?;
         let mut entries = Vec::new();
         for l in links {
@@ -1199,7 +1211,7 @@ impl DriveClient {
             crypt::validate_name(n)?;
         }
         let n = self.node(vol, link).await?;
-        let t = self.node(target_vol, target).await?;
+        let t = self.trusted_node(target_vol, target).await?;
         let signer = self.signer_for(target_vol, target).await?;
         let mut e = self.prepare_move(&n, &t, &signer)?;
         if let Some(nn) = new_name {

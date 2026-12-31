@@ -185,6 +185,7 @@ impl DriveClient {
         let main = items
             .next()
             .ok_or_else(|| Error::NotFound(link.to_string()))?;
+        self.trust(&root.node).await?;
         let e = self.prepare_move(&main, &root.node, &signer)?;
         let adopt = e.node_passphrase_signature.is_some();
         let mut data = album_entry(e, &signer, adopt);
@@ -205,6 +206,7 @@ impl DriveClient {
     pub async fn create_album(&self, name: &str) -> Result<String> {
         crypt::validate_name(name)?;
         let root = self.photo_root().await?;
+        self.trust(&root.node).await?;
         let rk = root.node.keys()?.key.clone();
         let h = root.node.hash_key()?.to_vec();
         let signer = self
@@ -247,6 +249,7 @@ impl DriveClient {
             Some(nn) => {
                 crypt::validate_name(nn)?;
                 let n = self.node(&vol, album).await?;
+                self.trust(&root.node).await?;
                 let sk = n
                     .name_session_key
                     .as_ref()
@@ -337,7 +340,7 @@ impl DriveClient {
         album: &str,
         photos: &[String],
     ) -> Result<MultiStatus> {
-        let a = self.node(vol, album).await?;
+        let a = self.trusted_node(vol, album).await?;
         let signer = self.signer_for(vol, album).await?;
         let mut groups = Vec::new();
         for p in photos {
@@ -382,7 +385,7 @@ impl DriveClient {
         photos: &[String],
         target: &str,
     ) -> Result<MultiStatus> {
-        let t = self.node(vol, target).await?;
+        let t = self.trusted_node(vol, target).await?;
         let signer = self.signer_for(vol, target).await?;
         let mut groups = Vec::new();
         for p in photos {
@@ -431,7 +434,7 @@ impl DriveClient {
         target_vol: &str,
         target: &str,
     ) -> Result<String> {
-        let t = self.node(target_vol, target).await?;
+        let t = self.trusted_node(target_vol, target).await?;
         let signer = self.signer_for(target_vol, target).await?;
         let mut items = self.with_related(vol, link).await?.into_iter();
         let main = items

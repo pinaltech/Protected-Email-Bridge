@@ -142,6 +142,17 @@ impl DriveClient {
         revision: Option<&str>,
         out: &mut W,
     ) -> Result<DownloadReport> {
+        Ok(self.download_signed(vol, link, revision, out).await?.0)
+    }
+
+    /// [`DriveClient::download_to`], with the manifest and its signature.
+    pub(crate) async fn download_signed<W: AsyncWrite + Unpin>(
+        &self,
+        vol: &str,
+        link: &str,
+        revision: Option<&str>,
+        out: &mut W,
+    ) -> Result<(DownloadReport, Vec<u8>, Option<String>)> {
         let n = self.node(vol, link).await?;
         let keys = n.keys()?.clone();
         let ck = keys
@@ -213,7 +224,7 @@ impl DriveClient {
             .as_ref()
             .and_then(|x| x.sha1.as_ref())
             .map(|h| h.eq_ignore_ascii_case(&sha1));
-        Ok(DownloadReport {
+        let report = DownloadReport {
             revision_id: rev_id,
             size,
             manifest: mv,
@@ -221,7 +232,8 @@ impl DriveClient {
             sha1_matches,
             sha1,
             xattr,
-        })
+        };
+        Ok((report, manifest.to_vec(), rev.manifest_signature.clone()))
     }
 
     /// Download into memory.

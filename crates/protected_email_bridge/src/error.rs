@@ -92,6 +92,15 @@ pub enum Error {
     #[error("limit exceeded: {0}")]
     Limit(String),
 
+    /// A folder or file of Drive that isn't shown to be from whoever it
+    /// should be: nothing is written to it, and it isn't taken as theirs.
+    #[error("{}", if *keys_unavailable {
+        "who signed this Drive item couldn't be checked: no keys were found"
+    } else {
+        "this Drive item isn't signed by whoever it should be from"
+    })]
+    Unverified { keys_unavailable: bool },
+
     /// A message that decompresses to more than
     /// [`crate::crypto::MAX_DECOMPRESSED`] or into more packets than any
     /// real one has, or whose parts come to more than

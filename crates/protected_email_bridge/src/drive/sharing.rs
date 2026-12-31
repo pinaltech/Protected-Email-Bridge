@@ -141,6 +141,7 @@ impl DriveClient {
                     creator: email.clone(),
                     editors_can_share,
                     verification: Verification::Valid,
+                    passphrase_signature: share.passphrase_signature.clone(),
                 });
                 self.cache_share(s.clone());
                 Ok(s)

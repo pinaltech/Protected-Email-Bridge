@@ -323,6 +323,7 @@ impl Fake {
             return self.unauth_details(&body);
         }
         match (r.method.as_str(), p.as_slice()) {
+            ("GET", ["drive", "v2", "shares", "photos"]) => err(422, 2501, Value::Null),
             ("GET", ["drive", "v2", "shares", "my-files"]) => {
                 if !self.volume_created {
                     return err(422, 2501, Value::Null);
@@ -909,4 +910,241 @@ impl DriveClient {
             .unwrap()
     }
 
+}
+
+// ---------------------------------------------------------------------------
+// Who a folder is from, before anything is written to it
+// ---------------------------------------------------------------------------
+
+/// A key the account doesn't hold.
+fn stranger() -> crypto::UnlockedKey {
+    let k = crypto::generate_key("stranger", b"s").unwrap();
+    crypto::UnlockedKey::unlock(&k, b"s").unwrap()
+}
+
+fn public_of(fake: &Arc<Mutex<Fake>>, link: &str) -> pgp::composed::SignedPublicKey {
+    let key = fake.lock().unwrap().links[link]["Link"]["NodeKey"].as_str().unwrap().to_string();
+    crypto::parse_secret_key(key.as_bytes()).unwrap().to_public_key()
+}
+
+/// Puts a folder of `signer`'s making in `link`'s place, under `parent`'s key,
+/// said to be signed by `email`.
+fn plant(
+    fake: &Arc<Mutex<Fake>>,
+    link: &str,
+    parent: &pgp::composed::SignedPublicKey,
+    signer: &crypto::UnlockedKey,
+    email: Value,
+) {
+    let made = crypt::generate_node_key(&[parent.clone()], signer, false).unwrap();
+    let (name, _) = crypt::encrypt_new_name("Planted", parent, signer).unwrap();
+    let (_, hash_key) = crypt::generate_hash_key(&made.key).unwrap();
+    let mut f = fake.lock().unwrap();
+    let l = f.links.get_mut(link).unwrap();
+    l["Link"]["NodeKey"] = json!(made.armored_key);
+    l["Link"]["NodePassphrase"] = json!(made.passphrase_message);
+    l["Link"]["NodePassphraseSignature"] = json!(made.passphrase_signature);
+    l["Link"]["Name"] = json!(name);
+    l["Link"]["SignatureEmail"] = email.clone();
+    l["Link"]["NameSignatureEmail"] = email;
+    l["Folder"]["NodeHashKey"] = json!(hash_key);
+}
+
+fn served_key(fake: &Arc<Mutex<Fake>>, key: &crypto::UnlockedKey) {
+    fake.lock().unwrap().friend_key = crypto::armored_public_key(&key.public_key()).unwrap();
+}
+
+fn small(name: &str, content: &[u8]) -> UploadParams {
+    UploadParams { name: name.into(), size: Some(content.len() as u64), ..Default::default() }
+}
+
+fn refused<T>(r: crate::error::Result<T>) -> Option<bool> {
+    match r {
+        Err(crate::Error::Unverified { keys_unavailable }) => Some(keys_unavailable),
+        Err(e) => panic!("another error: {e}"),
+        Ok(_) => None,
+    }
+}
+
+/// Everything that would encrypt something to `folder` is refused, and none of
+/// it leaves.
+async fn nothing_is_written_to(c: &DriveClient, fake: &Arc<Mutex<Fake>>, folder: &str, file: &str, how: &str) {
+    c.invalidate_all();
+    fake.lock().unwrap().log.clear();
+    let p = small("n.ics", b"secret");
+    assert_eq!(refused(c.upload_file("V1", folder, &p, &b"secret"[..]).await), Some(false), "{how}: upload");
+    assert_eq!(refused(c.upload_small_file("V1", folder, &p, b"secret").await), Some(false), "{how}: small upload");
+    assert_eq!(refused(c.create_folder("V1", folder, "Sub", None).await), Some(false), "{how}: folder");
+    assert_eq!(refused(c.move_node("V1", file, folder).await), Some(false), "{how}: move");
+    assert_eq!(refused(c.move_nodes("V1", &[file.to_string()], folder).await), Some(false), "{how}: moves");
+    assert_eq!(refused(c.copy_node("V1", file, "V1", folder, None, None).await), Some(false), "{how}: copy");
+    let log = fake.lock().unwrap().log.clone();
+    let written: Vec<&String> = log
+        .iter()
+        .filter(|l| l.ends_with("/files") || l.ends_with("/folders") || l.contains("/storage/") || l.ends_with("/move") || l.ends_with("/copy") || l.ends_with("/move-multiple"))
+        .collect();
+    assert!(written.is_empty(), "{how}: {written:?}");
+}
+
+#[tokio::test]
+async fn nothing_is_written_to_a_folder_the_account_did_not_make() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let file = c.upload_file("V1", &r, &small("mine", b"x"), &b"x"[..]).await.unwrap().link_id;
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    let inner = c.create_folder("V1", &notes, "Inner", None).await.unwrap();
+    let root_public = public_of(&fake, &r);
+    let service = stranger();
+    served_key(&fake, &service);
+    let genuine = fake.lock().unwrap().links[&notes].clone();
+
+    // Under its own name, and under one whose looked-up key is the service's.
+    for email in ["me@s.org", "friend@s.org"] {
+        plant(&fake, &notes, &root_public, &service, json!(email));
+        nothing_is_written_to(&c, &fake, &notes, &file, email).await;
+    }
+    // Said to be a visitor's, who would sign with the parent's key.
+    plant(&fake, &notes, &root_public, &service, Value::Null);
+    nothing_is_written_to(&c, &fake, &notes, &file, "no signer").await;
+    // The folder above is the planted one.
+    let notes_public = public_of(&fake, &notes);
+    let made = fake.lock().unwrap().links[&inner].clone();
+    plant(&fake, &inner, &notes_public, &service, json!("me@s.org"));
+    nothing_is_written_to(&c, &fake, &inner, &file, "inner").await;
+    fake.lock().unwrap().links.insert(inner.clone(), made);
+    fake.lock().unwrap().links.insert(notes.clone(), genuine);
+
+    // A signature of the account's own over words, as a signed mail carries.
+    {
+        c.invalidate_all();
+        let root = c.main_root().await.unwrap();
+        let own = c.address_ring("a1").unwrap();
+        let words = b"two words";
+        let locked = crypto::generate_key("planted", words).unwrap();
+        let (message, _) = crypt::encrypt_armored(words, std::slice::from_ref(&root_public), None, None, false).unwrap();
+        let signature = crypt::sign_armored(own.first().unwrap(), words).unwrap();
+        let mut f = fake.lock().unwrap();
+        let l = f.links.get_mut(&notes).unwrap();
+        l["Link"]["NodeKey"] = json!(locked);
+        l["Link"]["NodePassphrase"] = json!(message);
+        l["Link"]["NodePassphraseSignature"] = json!(signature);
+    }
+    c.invalidate_all();
+    assert_eq!(refused(c.create_folder("V1", &notes, "Sub", None).await), Some(false), "words");
+
+    // The share's passphrase signed by another.
+    let signature = crypt::sign_armored(&service, b"anything").unwrap();
+    fake.lock().unwrap().share["PassphraseSignature"] = json!(signature);
+    nothing_is_written_to(&c, &fake, &r, &file, "share").await;
+}
+
+#[tokio::test]
+async fn folders_of_honest_accounts_are_written_to() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let old = c.create_folder("V1", &r, "Old", None).await.unwrap();
+    // The address's key replaced since: the old one is still held.
+    let session = c.session().unwrap().clone();
+    let ring = session.user_ring().unwrap();
+    let ak = keysetup::generate_address_key("a1", "me@s.org", &ring, None).unwrap();
+    session
+        .replica
+        .transaction(|st| {
+            let keys = &mut st.core.addresses.get_mut("a1").unwrap().keys;
+            keys[0].primary = false;
+            keys.push(Key {
+                id: "ak2".into(),
+                private_key: ak.private_key.clone(),
+                token: ak.token.clone(),
+                signature: ak.signature.clone(),
+                primary: true,
+                active: true,
+                flags: 3,
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    session.invalidate_keys();
+    c.invalidate_all();
+    c.create_folder("V1", &old, "After a new key", None).await.unwrap();
+
+    // A visitor of a public link made it: signed with its parent's key.
+    let visited = c.create_folder("V1", &old, "Visited", None).await.unwrap();
+    c.invalidate_all();
+    let parent = c.node("V1", &old).await.unwrap().keys().unwrap().key.clone();
+    plant(&fake, &visited, &parent.public_key(), &parent, Value::Null);
+    c.invalidate_all();
+    c.upload_file("V1", &visited, &small("v", b"x"), &b"x"[..]).await.unwrap();
+
+    // Another's volume: the signer's looked-up key, not so in one's own.
+    let friend = stranger();
+    served_key(&fake, &friend);
+    let theirs = c.create_folder("V1", &r, "Theirs", None).await.unwrap();
+    let root_public = public_of(&fake, &r);
+    c.invalidate_all();
+    c.main_root().await.unwrap();
+    plant(&fake, &theirs, &root_public, &friend, json!("friend@s.org"));
+    c.create_folder("V2", &theirs, "Shared", None).await.unwrap();
+    assert_eq!(refused(c.create_folder("V1", &theirs, "Own", None).await), Some(false));
+
+    // No keys found for the signer: refused, and asked again next time.
+    let blind = c.create_folder("V1", &r, "Blind", None).await.unwrap();
+    c.invalidate_all();
+    c.main_root().await.unwrap();
+    plant(&fake, &blind, &root_public, &friend, json!("gone@s.org"));
+    assert_eq!(refused(c.create_folder("V2", &blind, "Sub", None).await), Some(true));
+    fake.lock().unwrap().links.get_mut(&blind).unwrap()["Link"]["SignatureEmail"] = json!("friend@s.org");
+    c.invalidate_node("V2", &blind);
+    c.create_folder("V2", &blind, "Sub 2", None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_content_key_the_account_did_not_sign_gets_no_revision() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let up = c.upload_file("V1", &r, &small("n.ics", b"one"), &b"one"[..]).await.unwrap();
+    c.upload_revision("V1", &up.link_id, &small("", b"two"), &b"two"[..]).await.unwrap();
+    // The service's own content key, packed for the file's key.
+    let service = stranger();
+    let (mine, _, _) = crypt::generate_content_key(&service).unwrap();
+    let file = public_of(&fake, &up.link_id);
+    {
+        let mut f = fake.lock().unwrap();
+        let l = f.links.get_mut(&up.link_id).unwrap();
+        l["File"]["ContentKeyPacket"] = json!(b64(mine.encrypt_to(&file).unwrap()));
+        l["File"]["ContentKeyPacketSignature"] = json!(crypt::sign_armored(&service, &mine.key).unwrap());
+    }
+    c.invalidate_all();
+    fake.lock().unwrap().log.clear();
+    let again = c.upload_revision("V1", &up.link_id, &small("", b"three"), &b"three"[..]).await;
+    assert_eq!(refused(again), Some(false));
+    assert!(!fake.lock().unwrap().log.iter().any(|l| l.contains("/storage/") || l.contains("/revisions")));
+}
+
+#[tokio::test]
+async fn only_what_the_account_signed_is_read_as_its_own() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let up = c.upload_file("V1", &r, &small("n.ics", b"SUMMARY:mine"), &b"SUMMARY:mine"[..]).await.unwrap();
+    assert_eq!(c.download_own("V1", &up.link_id).await.unwrap(), b"SUMMARY:mine");
+    let service = stranger();
+    served_key(&fake, &service);
+    let (_, rep) = c.download("V1", &up.link_id, None).await.unwrap();
+    assert_eq!(rep.manifest, Verification::Valid);
+    // The manifest signed by the service, under a name whose looked-up key is
+    // its own, and as a visitor's.
+    for email in [json!("friend@s.org"), Value::Null] {
+        let block = fake.lock().unwrap().revs.values().flat_map(|v| v.blocks.values().cloned()).next().unwrap();
+        let hash = crypt::sha256(&fake.lock().unwrap().storage[&block]);
+        let signature = crypt::sign_armored(&service, &crypt::manifest(&[], &[(1, hash)])).unwrap();
+        {
+            let mut f = fake.lock().unwrap();
+            let ar = &mut f.links.get_mut(&up.link_id).unwrap()["File"]["ActiveRevision"];
+            ar["ManifestSignature"] = json!(signature);
+            ar["SignatureEmail"] = email;
+        }
+        c.invalidate_all();
+        assert_eq!(refused(c.download_own("V1", &up.link_id).await), Some(false));
+    }
 }

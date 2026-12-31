@@ -173,7 +173,7 @@ impl DriveClient {
         content: R,
     ) -> Result<Uploaded> {
         crypt::validate_name(&params.name)?;
-        let p = self.node(vol, parent).await?;
+        let p = self.trusted_node(vol, parent).await?;
         let pk = p.keys()?.key.clone();
         let parent_hash = p.hash_key()?.to_vec();
         let signer = self.signer_for(vol, parent).await?;
@@ -258,7 +258,8 @@ impl DriveClient {
         params: &UploadParams,
         content: R,
     ) -> Result<Uploaded> {
-        let n = self.node(vol, link).await?;
+        let n = self.trusted_node(vol, link).await?;
+        self.trust_content_key(&n).await?;
         let keys = n.keys()?.clone();
         let content_key = keys
             .content_key
@@ -781,7 +782,7 @@ impl DriveClient {
         if content.len() >= limits::SMALL_UPLOAD_MAX {
             return Err(Error::Limit("small uploads are below 128 KiB".into()));
         }
-        let p = self.node(vol, parent).await?;
+        let p = self.trusted_node(vol, parent).await?;
         let pk = p.keys()?.key.clone();
         let ph = p.hash_key()?.to_vec();
         let signer = self.signer_for(vol, parent).await?;
@@ -855,7 +856,8 @@ impl DriveClient {
         if content.len() >= limits::SMALL_UPLOAD_MAX {
             return Err(Error::Limit("small uploads are below 128 KiB".into()));
         }
-        let n = self.node(vol, link).await?;
+        let n = self.trusted_node(vol, link).await?;
+        self.trust_content_key(&n).await?;
         let keys = n.keys()?.clone();
         let ck = keys
             .content_key

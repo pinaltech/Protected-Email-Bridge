@@ -32,7 +32,7 @@ impl DriveClient {
             return Err(Error::Invalid("document type must be 1 or 2".into()));
         }
         super::crypt::validate_name(name)?;
-        let p = self.node(vol, parent).await?;
+        let p = self.trusted_node(vol, parent).await?;
         let pk = p.keys()?.key.clone();
         let h = p.hash_key()?.to_vec();
         let signer = self.signer_for(vol, parent).await?;

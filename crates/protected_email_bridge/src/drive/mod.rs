@@ -48,6 +48,7 @@ pub mod photos;
 pub mod search;
 pub mod sharing;
 pub mod transport;
+mod trust;
 pub mod tree;
 pub mod upload;
 pub mod xattr;
@@ -234,6 +235,9 @@ pub struct ShareKeys {
     pub editors_can_share: bool,
     /// `PassphraseSignature` verified against the creator's keys.
     pub verification: Verification,
+    /// `PassphraseSignature` itself, checked again before anything is
+    /// written below the share.
+    pub passphrase_signature: String,
 }
 
 /// The public-link context of a client opened through a link (§20.16.4).
