@@ -22,7 +22,7 @@ use tracing::warn;
 use crate::crypto::identity::{IdentityKeyPair, SignedPublicKey, sign_public_key};
 use crate::crypto::kdf::{auth_verifier, hkdf_sha256, instance_key, key_mac_domain, key_mac_tag, user_distribution_key, verify_key_mac};
 use crate::crypto::pq::{KemPublicKey, PqKeyPair, X25519KeyPair};
-use crate::crypto::sym::{Legacy, decrypt_bytes, encrypt_bytes, unwrap_key, wrap_key};
+use crate::crypto::sym::{Legacy, decrypt_bytes, unwrap_key, wrap_key};
 use crate::crypto::{AesKey, VersionedKey};
 use crate::encoding::b64url;
 use crate::entities::EntityClient;
@@ -678,11 +678,6 @@ impl<'a> KeyRotation<'a> {
         let mail_group = self.keys().membership_of_type(GroupType::Mail).map(|m| m.group);
         if mail_group.is_some_and(|m| batch_groups.contains(&m)) {
             self.share_instance_keys(Some(RotationType::InstanceKeysMailGroup), &[]).await?;
-        }
-        for (group, by_capability) in invitations.into_iter().filter(|(g, _)| report.rotated.contains(g)) {
-            if let Err(e) = self.resend_invitations(&group, by_capability).await {
-                warn!(%group, "re-sending invitations after rotation: {e}");
-            }
         }
         Ok(())
     }
