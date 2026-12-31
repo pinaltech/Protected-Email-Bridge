@@ -149,7 +149,7 @@ impl KeyChain {
         }
         if let (Some(owner), Some(oesk)) = (owner.as_deref().filter(|_| member), wire.owner_enc_session_key(model)?) {
             let gk = self.group_key(owner, wire.owner_key_version(model)).await?;
-            out.material.session_key = Some(unwrap_key(&gk, &oesk, Legacy::Reject)?);
+            out.material.session_key = Some(self.record_key(unwrap_key(&gk, &oesk, Legacy::Reject)?)?);
             return Ok(out);
         }
         if let Some(bk) = model.system().bucket_key.and_then(|a| wire.aggregate(a)) {
@@ -167,7 +167,7 @@ impl KeyChain {
             // §7.7.6: decrypted with the owner group's current key pair, no sender authentication.
             let protocol = CryptoProtocol::from_number(wire.unsigned(proto_attr).unwrap_or(0))?;
             let (_, pair) = self.current_key_pair(owner).await?;
-            out.material.session_key = Some(pair.decrypt_key(protocol, &ct)?.0);
+            out.material.session_key = Some(self.record_key(pair.decrypt_key(protocol, &ct)?.0)?);
             return Ok(out);
         }
         if (versions.is_empty() || out.material.instance_keys.is_empty())
@@ -195,6 +195,7 @@ impl KeyChain {
             let gk = self.group_key(group, recipient_version).await?;
             (unwrap_key(&gk, &ct, Legacy::Reject)?, BucketKeySource::Group)
         };
+        let bucket_key = self.record_key(bucket_key)?;
         let mut session_keys = Vec::new();
         for isk in bk.aggregates(bucket::SESSION_KEYS) {
             let wrapped = isk.bytes(instance_session_key::SYMMETRIC_ENC_SESSION_KEY)?.ok_or_else(|| Error::malformed("instance session key without key"))?;
@@ -202,7 +203,7 @@ impl KeyChain {
             session_keys.push(BucketSessionKey {
                 instance: IdTuple::new(isk.string(instance_session_key::INSTANCE_LIST), isk.string(instance_session_key::INSTANCE_ID)),
                 type_info: (type_info.string(1871), type_info.unsigned(1872).unwrap_or(0)),
-                session_key: unwrap_key(&bucket_key, &wrapped, Legacy::Reject)?,
+                session_key: self.record_key(unwrap_key(&bucket_key, &wrapped, Legacy::Reject)?)?,
             });
         }
         Ok(BucketKeyResolution { source, session_keys })
@@ -266,11 +267,11 @@ impl KeyChain {
             if (t == PermissionType::Symmetric as u64 || t == PermissionType::PublicSymmetric as u64) && self.is_member(&owner) {
                 if let Some(oesk) = p.bytes(permission::OWNER_ENC_SESSION_KEY)?.filter(|b| !b.is_empty()) {
                     let gk = self.group_key(&owner, p.unsigned(permission::OWNER_KEY_VERSION).unwrap_or(0)).await?;
-                    return Ok(Some(unwrap_key(&gk, &oesk, Legacy::Reject)?));
+                    return Ok(Some(self.record_key(unwrap_key(&gk, &oesk, Legacy::Reject)?)?));
                 }
                 if let Some(sesk) = p.bytes(permission::SYMMETRIC_ENC_SESSION_KEY)?.filter(|b| !b.is_empty()) {
                     let gk = self.group_key(&owner, p.unsigned(permission::SYMMETRIC_KEY_VERSION).unwrap_or(0)).await?;
-                    return Ok(Some(unwrap_key(&gk, &sesk, Legacy::Reject)?));
+                    return Ok(Some(self.record_key(unwrap_key(&gk, &sesk, Legacy::Reject)?)?));
                 }
             }
         }
@@ -285,8 +286,8 @@ impl KeyChain {
             let bps = self.rest().load_range(&bucket_model, &bucket_list, GENERATED_MIN_ID, MAX_RANGE_COUNT, false).await?;
             let owner = p.string(permission::OWNER_GROUP);
             let Some(bp) = bps.iter().find(|bp| bp.string(bucket_permission::OWNER_GROUP) == owner) else { continue };
-            let bucket_key = self.bucket_permission_key(bp, t == PermissionType::External as u64).await?;
-            let sk = unwrap_key(&bucket_key, &besk, Legacy::Reject)?;
+            let bucket_key = self.record_key(self.bucket_permission_key(bp, t == PermissionType::External as u64).await?)?;
+            let sk = self.record_key(unwrap_key(&bucket_key, &besk, Legacy::Reject)?)?;
             if t == PermissionType::Public as u64
                 && self.persists_public_shortcuts()
                 && let Err(e) = self.persist_public_shortcut(p, bp, &owner, &sk).await
@@ -537,5 +538,19 @@ mod tests {
         let body = posted.lock().unwrap()[0].clone();
         assert_eq!((body["450"].clone(), body["451"].clone(), body["2245"].as_str()), (json!([["P", "p1"]]), json!([["BP", "b1"]]), Some("0")));
         assert_eq!(unwrap_key(&mk, &crate::encoding::b64_decode(body["1031"].as_str().unwrap()).unwrap(), Legacy::Reject).unwrap(), sk);
+    }
+
+    #[tokio::test]
+    async fn a_groups_key_is_no_records_key() {
+        let (pk, ugk, mk) = (AesKey::generate(), AesKey::generate(), AesKey::generate());
+        let user = Entity::from_wire(json!({"86": "U", "95": [membership_json("UG", &wrap_key(&pk, &ugk), 0, 0, 0)], "96": [membership_json("MG", &wrap_key(&ugk, &mk), 0, 0, 5)]})).unwrap();
+        let chain = KeyChain::new(rest(&StubHttp::new()), &user, &pk).unwrap();
+        let model = chain.rest().models().require("tutanota", 97).unwrap().clone();
+        // The membership's blob, as a mail of the user group.
+        let mail = Entity::from_wire(json!({"99": ["ML", "M"], "587": "UG", "102": b64(wrap_key(&ugk, &mk)), "1395": "0"})).unwrap();
+        let refused = chain.resolve_keys(&model, &mail).await.unwrap_err();
+        assert!(refused.to_string().contains("group's key"), "{refused}");
+        let own = Entity::from_wire(json!({"99": ["ML", "M"], "587": "MG", "102": b64(wrap_key(&mk, &AesKey::generate())), "1395": "0"})).unwrap();
+        assert!(chain.resolve_keys(&model, &own).await.unwrap().session_key().is_some());
     }
 }

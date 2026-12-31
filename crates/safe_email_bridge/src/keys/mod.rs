@@ -168,6 +168,10 @@ impl Draft {
     }
 }
 
+pub(crate) fn key_digest(key: &AesKey) -> String {
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(key.as_bytes()))
+}
+
 /// Holds the logged-in user's keys and resolves group keys and key pairs on demand.
 pub struct KeyChain {
     rest: Arc<RestClient>,
@@ -178,6 +182,8 @@ pub struct KeyChain {
     /// Whether the host expected a group to be another kind than is kept.
     retyped: std::sync::atomic::AtomicBool,
     keys: Mutex<HashMap<(String, u64), AesKey>>,
+    /// The digest of every group key this client has opened.
+    held: Mutex<HashSet<String>>,
     key_pairs: Mutex<HashMap<(String, u64), Arc<AsymmetricKeyPair>>>,
     /// `Kdist` for the next user group key version (§7.10.10), derived at login.
     distribution_key: Mutex<Option<(u64, AesKey)>>,
@@ -214,6 +220,7 @@ impl KeyChain {
             memberships: RwLock::new(Vec::new()),
             retyped: std::sync::atomic::AtomicBool::new(false),
             keys: Mutex::new(HashMap::new()),
+            held: Mutex::new(HashSet::new()),
             key_pairs: Mutex::new(HashMap::new()),
             distribution_key: Mutex::new(None),
             rotated_here: Mutex::new(HashSet::new()),
@@ -223,7 +230,7 @@ impl KeyChain {
             system_sender: Mutex::new(None),
             public_shortcuts: std::sync::atomic::AtomicBool::new(false),
         };
-        chain.keys.lock().unwrap().insert((chain.user_group.group.clone(), version), ugk);
+        chain.remember(&chain.user_group.group, version, &ugk);
         chain.set_memberships(others);
         chain
     }
@@ -265,6 +272,14 @@ impl KeyChain {
     /// database, which the host saves.
     fn note_memberships(&self) {
         let memberships = self.memberships();
+        for m in &memberships {
+            // Under an older user group key they are opened when first used.
+            if let Some(ugk) = self.cached(&self.user_group.group, m.symmetric_key_version)
+                && let Ok(key) = unwrap_key(&ugk, &m.symmetric_enc_group_key, Legacy::Reject)
+            {
+                self.held.lock().unwrap().insert(key_digest(&key));
+            }
+        }
         let mut trust = self.trust.lock().unwrap();
         for m in memberships {
             if let Some(t) = m.group_type {
@@ -320,7 +335,24 @@ impl KeyChain {
     }
 
     fn remember(&self, group: &str, version: u64, key: &AesKey) {
+        self.held.lock().unwrap().insert(key_digest(key));
         self.keys.lock().unwrap().insert((group.to_string(), version), key.clone());
+    }
+
+    /// Whether `key` is a group's: one opened here, or one kept for a group of
+    /// this account, also one it has left.
+    pub(crate) fn is_group_key(&self, key: &AesKey) -> bool {
+        let digest = key_digest(key);
+        self.held.lock().unwrap().contains(&digest) || self.trust.lock().unwrap().keeps_key(&digest)
+    }
+
+    /// `key` as the session or bucket key of a record. The record is the
+    /// server's word, and the wrapped key of a group would open there too.
+    pub(crate) fn record_key(&self, key: AesKey) -> Result<AesKey> {
+        if self.is_group_key(&key) {
+            return Err(Error::crypto("a record gives a group's key as its own"));
+        }
+        Ok(key)
     }
 
     async fn load_group(&self, group: &str) -> Result<Entity> {

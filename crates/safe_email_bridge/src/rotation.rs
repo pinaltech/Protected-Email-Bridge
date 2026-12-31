@@ -600,7 +600,7 @@ impl<'a> KeyRotation<'a> {
         for m in memberships {
             let current = self.keys().current_group_key(&m.group).await?;
             // Whose key it is: the wrapped keys are the server's to exchange.
-            let digest = |k: &AesKey| hex::encode(Sha256::digest(k.as_bytes()));
+            use crate::keys::key_digest as digest;
             match kept.group_key(&m.group) {
                 Some((version, first)) => {
                     if !self.keys().leads_to(&m.group, &current, version, |k| digest(k) == first).await? {

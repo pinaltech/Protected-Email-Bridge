@@ -217,6 +217,10 @@ impl TrustDatabase {
         self.group_type(group)
     }
 
+    pub(crate) fn keeps_key(&self, digest: &str) -> bool {
+        self.group_keys.values().any(|(_, kept)| kept == digest)
+    }
+
     pub(crate) fn group_key(&self, group: &str) -> Option<(u64, String)> {
         self.group_keys.get(group).cloned()
     }

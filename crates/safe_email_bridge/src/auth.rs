@@ -461,7 +461,8 @@ impl Session {
         let req = self.rest.resource_request(Method::Get, &model, None, Some(recovery_code_id)).header("authVerifier", b64url(auth_verifier(&self.passphrase_key)));
         let record = self.rest.load_with(req).await?;
         let ugk = self.keys.group_key(self.keys.user_group_id(), record.unsigned(2281).unwrap_or(0)).await?;
-        let r = unwrap_key(&ugk, &record.bytes(1413)?.unwrap_or_default(), Legacy::Reject)?;
+        // Not a group key under the record's name, to be written down.
+        let r = self.keys.record_key(unwrap_key(&ugk, &record.bytes(1413)?.unwrap_or_default(), Legacy::Reject)?)?;
         Ok(Zeroizing::new(hex(r.as_bytes())))
     }
 }
