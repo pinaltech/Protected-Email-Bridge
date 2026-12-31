@@ -723,8 +723,7 @@ pub struct UnlockedKey {
 }
 
 /// The subkeys of `key` without a binding signature of its primary key.
-/// Whoever stores a key can put such a subkey beside the locked ones.
-fn unbound_subkeys(key: &SignedSecretKey) -> Vec<pgp::types::Fingerprint> {
+pub(crate) fn unbound_subkeys(key: &SignedSecretKey) -> Vec<pgp::types::Fingerprint> {
     let primary = key.primary_key.public_key();
     let bound = |sub: &pgp::packet::PublicSubkey, signatures: &[pgp::packet::Signature]| {
         signatures.iter().any(|s| {

@@ -174,8 +174,14 @@ pub fn reformat_key(
     let sig = cfg.sign_certification_third_party(primary, &password, public, Tag::UserId, &uid)?;
     let users = vec![SignedUser::new(uid, vec![sig])];
 
+    let unbound = crypto::unbound_subkeys(key);
     let mut subkeys = Vec::new();
     for sk in &key.secret_subkeys {
+        // Kept as it is: a new binding would vouch for it.
+        if unbound.contains(&sk.key.fingerprint()) {
+            subkeys.push(sk.clone());
+            continue;
+        }
         let mut cfg = SignatureConfig::from_key(&mut rng(), primary, SignatureType::SubkeyBinding)?;
         let mut hashed = vec![
             Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))?,
@@ -446,6 +452,20 @@ mod tests {
         let sha1 = sha1::Sha1::digest(fingerprint_preimage(KeyVersion::V4, &body));
         assert_eq!(sha1.as_slice(), key.primary_key.fingerprint().as_bytes());
         assert_eq!(sha256_fingerprints(&key).len(), 2);
+    }
+
+    #[test]
+    fn reformat_binds_no_subkey_the_key_had_not_bound() {
+        let other = crypto::parse_secret_key(crypto::generate_key("o <o@x>", b"pw").unwrap().as_bytes()).unwrap();
+        let mut own = crypto::parse_secret_key(crypto::generate_key("a <a@x>", b"pw").unwrap().as_bytes()).unwrap();
+        own.secret_subkeys.insert(0, other.secret_subkeys[0].clone());
+        let re = reformat_key(&own, b"pw", "new@x <new@x>").unwrap();
+        // Kept, but no part of the public key.
+        assert_eq!(re.secret_subkeys.len(), 2);
+        let k = UnlockedKey::unlock(&crypto::armored_secret_key(&re, b"pw").unwrap(), b"pw").unwrap();
+        let public = k.public_key();
+        assert_eq!(public.public_subkeys.len(), 1);
+        assert_eq!(public.public_subkeys[0].key.fingerprint(), own.secret_subkeys[1].key.fingerprint());
     }
 
     #[test]
