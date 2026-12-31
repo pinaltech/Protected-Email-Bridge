@@ -1635,6 +1635,20 @@ fn listed_not_held(c: &DriveClient) -> crypto::UnlockedKey {
 }
 
 #[tokio::test]
+async fn a_copy_under_a_new_name_gets_a_new_session_key() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    let up = c.upload_file("V1", &r, &small("n.ics", b"one"), &b"one"[..]).await.unwrap().link_id;
+    let name = fake.lock().unwrap().links[&up]["Link"]["Name"].as_str().unwrap().to_string();
+    let root = c.main_root().await.unwrap().node.keys().unwrap().key.clone();
+    let before = crypt::decrypt_name(&name, &crypt::ring_of(&root)).unwrap().session_key;
+    c.copy_node("V1", &up, "V1", &notes, Some("Divorce papers"), None).await.unwrap();
+    let sent = fake.lock().unwrap().sent["Name"].as_str().unwrap().to_string();
+    assert!(!service_reads(&before, &sent));
+}
+
+#[tokio::test]
 async fn a_links_password_is_locked_with_the_accounts_own_subkey() {
     let (c, fake, _) = setup().await;
     let r = c.main_root().await.unwrap().node.link_id().to_string();

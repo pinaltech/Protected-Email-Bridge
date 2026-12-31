@@ -1231,9 +1231,9 @@ impl DriveClient {
         let mut e = self.prepare_move(&n, &t, &signer).await?;
         if let Some(nn) = new_name {
             let tk = t.keys()?.key.clone();
-            e.name = self
-                .sealed_name(&n, nn, &tk.public_key(), signer.name_key(&tk))
-                .await?;
+            // A copy has no share, so nothing ties its name to the old
+            // session key, which others may hold.
+            e.name = crypt::encrypt_new_name(nn, &tk.public_key(), signer.name_key(&tk))?.0;
             e.hash = crypt::lookup_hash(t.hash_key()?, nn);
         }
         let adopt = e.node_passphrase_signature.is_some();
