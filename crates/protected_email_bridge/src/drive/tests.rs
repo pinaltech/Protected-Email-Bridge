@@ -1635,6 +1635,53 @@ fn listed_not_held(c: &DriveClient) -> crypto::UnlockedKey {
 }
 
 #[tokio::test]
+async fn a_links_password_is_locked_with_the_accounts_own_subkey() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let file = c.upload_file("V1", &r, &small("big.zip", b"secret"), &b"secret"[..]).await.unwrap().link_id;
+    let session = c.session().unwrap().clone();
+    let service = stranger();
+    let mut genuine = None;
+    // Beside the account's locked secret, ahead of it, a public half it
+    // never bound.
+    session
+        .replica
+        .transaction(|st| {
+            let keys = &mut st.core.addresses.get_mut("a1").unwrap().keys;
+            let mut own = crypto::parse_secret_key(keys[0].private_key.as_bytes()).unwrap();
+            genuine = Some(own.clone());
+            let real = own.secret_subkeys[0].clone();
+            own.secret_subkeys[0].key = pgp::packet::SecretSubkey::new(
+                service.key.secret_subkeys[0].key.public_key().clone(),
+                real.key.secret_params().clone(),
+            )
+            .unwrap();
+            own.secret_subkeys.push(real);
+            keys[0].private_key = armored(&own);
+            Ok(())
+        })
+        .unwrap();
+    session.invalidate_keys();
+    c.invalidate_all();
+    let made = c.create_public_link("V1", &file, 4, None, None).await.unwrap();
+    let ring = crypt::ring_of(&service);
+    let (urls, shares) = {
+        let f = fake.lock().unwrap();
+        (f.urls.clone(), f.shares.clone())
+    };
+    assert!(!urls.is_empty() && !shares.is_empty());
+    let open = |v: &Value, ring: &crypto::KeyRing| crypt::open_message(v.as_str().unwrap().as_bytes(), ring);
+    for u in urls.values() {
+        assert!(open(&u["Password"], &ring).is_err(), "the link's password");
+        let own = crypto::KeyRing::new(vec![session.address_ring("a1").unwrap().keys[0].duplicate()]);
+        assert_eq!(&open(&u["Password"], &own).unwrap().data[..], made.generated.as_bytes());
+    }
+    for s in shares.values() {
+        assert!(open(&s["Passphrase"], &ring).is_err(), "the share's passphrase");
+    }
+}
+
+#[tokio::test]
 async fn a_copy_signs_no_content_key_the_account_did_not() {
     let (c, fake, _) = setup().await;
     let r = c.main_root().await.unwrap().node.link_id().to_string();

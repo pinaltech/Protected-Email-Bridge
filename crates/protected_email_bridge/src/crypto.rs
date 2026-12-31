@@ -718,12 +718,38 @@ pub struct UnlockedKey {
     pub key: SignedSecretKey,
     passphrase: Zeroizing<Vec<u8>>,
     primary: bool,
+    /// Subkeys the primary key didn't bind: not part of the public key.
+    unbound: Vec<pgp::types::Fingerprint>,
+}
+
+/// The subkeys of `key` without a binding signature of its primary key.
+/// Whoever stores a key can put such a subkey beside the locked ones.
+fn unbound_subkeys(key: &SignedSecretKey) -> Vec<pgp::types::Fingerprint> {
+    let primary = key.primary_key.public_key();
+    let bound = |sub: &pgp::packet::PublicSubkey, signatures: &[pgp::packet::Signature]| {
+        signatures.iter().any(|s| {
+            s.typ() == Some(pgp::packet::SignatureType::SubkeyBinding)
+                && s.verify_subkey_binding(primary, sub).is_ok()
+        })
+    };
+    let secret = key
+        .secret_subkeys
+        .iter()
+        .filter(|s| !bound(s.key.public_key(), &s.signatures))
+        .map(|s| s.key.fingerprint());
+    let public = key
+        .public_subkeys
+        .iter()
+        .filter(|s| !bound(&s.key, &s.signatures))
+        .map(|s| s.key.fingerprint());
+    secret.chain(public).collect()
 }
 
 impl UnlockedKey {
     /// Unlock and integrity-check a key (§6.3): the passphrase must decrypt
     /// the secret material, and a test signature produced with it must
-    /// verify against the public key.
+    /// verify against the public key. Only subkeys the primary key bound are
+    /// encrypted to or verified with.
     pub fn unlock(armored: &str, passphrase: &[u8]) -> Result<Self> {
         let key = parse_secret_key(armored.as_bytes())?;
         // A part that isn't locked opens with any passphrase: not one of its owner's.
@@ -742,6 +768,7 @@ impl UnlockedKey {
                 .map_err(|_| Error::KeyUnlock)?;
         }
         let k = Self {
+            unbound: unbound_subkeys(&key),
             key,
             passphrase: Zeroizing::new(passphrase.to_vec()),
             primary: false,
@@ -757,6 +784,7 @@ impl UnlockedKey {
     /// (the push device key, §14.2.1).
     pub fn from_unprotected(key: SignedSecretKey) -> Self {
         Self {
+            unbound: unbound_subkeys(&key),
             key,
             passphrase: Zeroizing::new(Vec::new()),
             primary: false,
@@ -777,7 +805,9 @@ impl UnlockedKey {
     }
 
     pub fn public_key(&self) -> SignedPublicKey {
-        self.key.to_public_key()
+        let mut public = self.key.to_public_key();
+        public.public_subkeys.retain(|s| !self.unbound.contains(&s.key.fingerprint()));
+        public
     }
 
     /// A copy of this unlocked key.
@@ -786,6 +816,7 @@ impl UnlockedKey {
             key: self.key.clone(),
             passphrase: self.passphrase.clone(),
             primary: self.primary,
+            unbound: self.unbound.clone(),
         }
     }
 
@@ -807,7 +838,7 @@ impl UnlockedKey {
 
     pub(crate) fn encryption_key(&self) -> Result<EncTarget<'_>> {
         for sk in &self.key.secret_subkeys {
-            if sk.key.algorithm().can_encrypt() {
+            if sk.key.algorithm().can_encrypt() && !self.unbound.contains(&sk.key.fingerprint()) {
                 return Ok(EncTarget::Subkey(sk.key.public_key()));
             }
         }
@@ -1541,6 +1572,46 @@ mod tests {
         let (k, d) = split_message(&data).unwrap();
         assert_eq!(k, vec![0xC1, 3, 1, 2, 3]);
         assert_eq!(d, vec![0xD2, 2, 9, 9]);
+    }
+
+    /// Drafts, sent copies and whatever else is encrypted to one's own key.
+    #[test]
+    fn only_a_subkey_the_primary_bound_is_encrypted_to() {
+        let other = UnlockedKey::unlock(&generate_key("o <o@x>", b"o").unwrap(), b"o").unwrap();
+        for aead in [false, true] {
+            let mut own =
+                parse_secret_key(generate_key_with("a <a@x>", b"p", aead).unwrap().as_bytes()).unwrap();
+            let armored = |k: &SignedSecretKey| k.to_armored_string(Default::default()).unwrap();
+            let genuine = own.secret_subkeys[0].clone();
+            // A genuine key keeps its subkey, also beside a signature that fails.
+            let mut extra = own.clone();
+            extra.secret_subkeys[0].signatures.extend(other.key.secret_subkeys[0].signatures.clone());
+            for k in [&own, &extra] {
+                let k = UnlockedKey::unlock(&armored(k), b"p").unwrap();
+                assert_eq!(k.public_key().public_subkeys.len(), 1);
+            }
+            // Ahead of the locked secret, a public half the key never bound.
+            own.secret_subkeys[0].key = pgp::packet::SecretSubkey::new(
+                other.key.secret_subkeys[0].key.public_key().clone(),
+                genuine.key.secret_params().clone(),
+            )
+            .unwrap();
+            own.secret_subkeys.push(genuine);
+            let ring = KeyRing::new(vec![UnlockedKey::unlock(&armored(&own), b"p").unwrap()]);
+            let theirs = KeyRing::new(vec![other.duplicate()]);
+            assert_eq!(ring.public_keys()[0].public_subkeys.len(), 1);
+            let (sent, _) = ring.encrypt_to_self(b"draft", false, "").unwrap();
+            let armored_copy = ring.encrypt_armored(b"draft", false).unwrap();
+            for m in [&sent[..], armored_copy.as_bytes()] {
+                assert!(theirs.decrypt(m).is_err());
+                assert_eq!(&ring.decrypt(m).unwrap().data[..], b"draft");
+            }
+            // The session key of a draft's attachments.
+            let sk = SessionKey::generate();
+            let packet = sk.encrypt_to(&ring.self_encryption_key().unwrap().public_key()).unwrap();
+            assert!(theirs.decrypt_session_key(&packet).is_err());
+            ring.decrypt_session_key(&packet).unwrap();
+        }
     }
 
     #[test]
