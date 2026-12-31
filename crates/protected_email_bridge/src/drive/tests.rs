@@ -109,6 +109,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::upload::UploadParams;
+use pgp::types::KeyDetails as _;
 use super::{DriveClient, Verification};
 use crate::api::types::Key;
 use crate::config::DriveConfig;
@@ -227,6 +228,11 @@ struct Rev {
 
 #[derive(Default)]
 struct Fake {
+    externals: Vec<Value>,
+    /// The key looked up for the account's own address.
+    my_key: String,
+    /// The body of the last request a test looks into.
+    sent: Value,
     base: String,
     n: usize,
     volume_created: bool,
@@ -527,8 +533,13 @@ impl Fake {
                 ok(json!({}))
             }
             ("PUT", ["drive", "v2", "volumes", _, "links", l, "move"]) => {
-                assert!(body.get("NodePassphraseSignature").is_none(), "non-anonymous nodes keep their signature");
                 let link = self.links.get_mut(*l).unwrap();
+                // Only what a visitor made is signed anew.
+                if body["NodePassphraseSignature"].is_string() {
+                    assert!(link["Link"]["SignatureEmail"].is_null(), "non-anonymous nodes keep their signature");
+                    link["Link"]["NodePassphraseSignature"] = body["NodePassphraseSignature"].clone();
+                    link["Link"]["SignatureEmail"] = body["SignatureEmail"].clone();
+                }
                 link["Link"]["ParentLinkID"] = body["ParentLinkID"].clone();
                 link["Link"]["Name"] = body["Name"].clone();
                 link["Link"]["NameHash"] = body["Hash"].clone();
@@ -567,7 +578,18 @@ impl Fake {
             },
             ("GET", ["drive", "v2", "shares", _, "members"]) => ok(json!({"Members": []})),
             ("GET", ["drive", "v2", "shares", _, "invitations"]) => ok(json!({"Invitations": self.invitations})),
-            ("GET", ["drive", "v2", "shares", _, "external-invitations"]) => ok(json!({"ExternalInvitations": []})),
+            ("GET", ["drive", "v2", "shares", _, "external-invitations"]) => ok(json!({"ExternalInvitations": self.externals})),
+            ("DELETE", ["drive", "v2", "shares", _, "external-invitations", _]) => ok(json!({})),
+            ("GET", ["drive", "migrations", "shareaccesswithnode", "unmigrated"]) => ok(json!({"ShareIDs": self.shares.keys().collect::<Vec<_>>()})),
+            ("POST", ["drive", "migrations", "shareaccesswithnode"]) => {
+                self.sent = r.json();
+                ok(json!({"ShareIDs": []}))
+            }
+            ("POST", ["drive", "volumes", _, "links", _, "copy"]) => {
+                self.sent = r.json();
+                ok(json!({"LinkID": "copied"}))
+            }
+            ("PUT", ["drive", "shares", _, "urls", _]) => ok(json!({"ShareURL": self.urls.values().next()})),
             ("POST", ["drive", "v2", "shares", _, "invitations"]) => {
                 let mut inv = body["Invitation"].clone();
                 inv["InvitationID"] = json!(self.id("I"));
@@ -578,6 +600,8 @@ impl Fake {
             ("GET", ["core", "v4", "keys", "all"]) => {
                 if r.query.get("Email").map(String::as_str) == Some("friend@s.org") {
                     ok(json!({"Address": {"Keys": [{"Flags": 3, "PublicKey": self.friend_key, "Primary": 1}]}}))
+                } else if r.query.get("Email").map(String::as_str) == Some("me@s.org") && !self.my_key.is_empty() {
+                    ok(json!({"Address": {"Keys": [{"Flags": 3, "PublicKey": self.my_key, "Primary": 1}]}}))
                 } else {
                     err(422, 33102, Value::Null)
                 }
@@ -897,13 +921,17 @@ async fn public_link_create_open_and_read() {
     // Visitors verify with public-key lookup only; none is served here.
     assert_eq!(rep.manifest, Verification::KeysUnavailable);
 
+    // What the account signed is checked with its looked-up key.
+    let mine = c.address_ring("a1").unwrap().first().unwrap().public_key();
+    _fake.lock().unwrap().my_key = crypto::armored_public_key(&mine).unwrap();
+
     // An anonymous visitor moving an anonymous node signs with the new
     // parent's key (§20.10.2 step 4).
     let held = v.node("V1", &up.link_id).await.unwrap();
     let mut note = v.decrypt_node("V1", held.details.clone(), held.parent_key.clone()).await;
     note.anonymous = true;
     let target = v.node("V1", &sub).await.unwrap();
-    let e = v.prepare_move(&note, &target, &super::Signer::Anonymous).unwrap();
+    let e = v.prepare_move(&note, &target, &super::Signer::Anonymous).await.unwrap();
     let parent = target.keys().unwrap().key.clone();
     let ring = crate::crypto::KeyRing::new(vec![parent.duplicate()]);
     let name = crypt::decrypt_name(&e.name, &ring).unwrap();
@@ -912,7 +940,7 @@ async fn public_link_create_open_and_read() {
     let opened = crypt::unlock_node_key(&note.details.link.node_key, &e.node_passphrase, &ring).unwrap();
     assert!(signed(opened.passphrase.as_bytes(), Some(e.node_passphrase_signature.unwrap().as_bytes())));
     note.anonymous = false;
-    let e = v.prepare_move(&note, &target, &super::Signer::Anonymous).unwrap();
+    let e = v.prepare_move(&note, &target, &super::Signer::Anonymous).await.unwrap();
     assert!(e.node_passphrase_signature.is_none());
     let sent = super::api::Move { signature_email: Some(None), ..Default::default() };
     assert_eq!(serde_json::to_value(sent).unwrap().get("SignatureEmail"), Some(&Value::Null));
@@ -1270,4 +1298,427 @@ async fn what_is_shared_is_asked_for_together() {
         c.node("V1", id).await.unwrap();
     }
     assert_eq!(asked(&fake, "/volumes/V1/links"), 1);
+}
+
+// ---------------------------------------------------------------------------
+// What a signature doesn't cover
+// ---------------------------------------------------------------------------
+
+/// `key` with no part of it locked.
+fn unprotected(key: &crypto::UnlockedKey) -> pgp::composed::SignedSecretKey {
+    let mut k = key.key.clone();
+    k.primary_key.remove_password(&key.password()).unwrap();
+    for s in &mut k.secret_subkeys {
+        s.key.remove_password(&key.password()).unwrap();
+    }
+    k
+}
+
+fn armored(k: &pgp::composed::SignedSecretKey) -> String {
+    k.to_armored_string(Default::default()).unwrap()
+}
+
+/// Whether the message `armored_message` is readable with the session key the
+/// service chose.
+fn service_reads(session_key: &crypto::SessionKey, armored_message: &str) -> bool {
+    let bin = crypto::to_binary(armored_message.as_bytes()).unwrap();
+    let (_, data) = crypto::split_message(&bin).unwrap();
+    session_key.decrypt_data(&data).is_ok()
+}
+
+async fn folder_refused(c: &DriveClient, folder: &str) -> Option<bool> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    c.invalidate_all();
+    let name = format!("Sub {}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    match c.create_folder("V1", folder, &name, None).await {
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            Some(true)
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_folder_key_the_passphrase_does_not_vouch_for_is_refused() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    assert_eq!(folder_refused(&c, &notes).await, None);
+    let genuine = fake.lock().unwrap().links[&notes].clone();
+    let own = crypto::parse_secret_key(genuine["Link"]["NodeKey"].as_str().unwrap().as_bytes()).unwrap();
+    let service = stranger();
+    let open = unprotected(&service);
+    let mut subkey = own.clone();
+    subkey.secret_subkeys = open.secret_subkeys.clone();
+    let mut half = own.clone();
+    half.secret_subkeys[0].key = pgp::packet::SecretSubkey::new(
+        service.key.secret_subkeys[0].key.public_key().clone(),
+        own.secret_subkeys[0].key.secret_params().clone(),
+    )
+    .unwrap();
+    half.secret_subkeys.push(own.secret_subkeys[0].clone());
+    for (how, key) in [("a whole key unlocked", &open), ("a subkey unlocked", &subkey), ("a public half", &half)] {
+        {
+            let mut f = fake.lock().unwrap();
+            let l = f.links.get_mut(&notes).unwrap();
+            l["Link"]["NodeKey"] = json!(armored(key));
+        }
+        assert_eq!(folder_refused(&c, &notes).await, Some(true), "{how}");
+    }
+}
+
+#[tokio::test]
+async fn an_address_key_the_account_did_not_lock_signs_for_no_folder() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    let root_public = public_of(&fake, &r);
+    let session = c.session().unwrap().clone();
+    let service = stranger();
+    let added = armored(&unprotected(&service));
+    for token in [true, false] {
+        session
+            .replica
+            .transaction(|st| {
+                let keys = &mut st.core.addresses.get_mut("a1").unwrap().keys;
+                keys.truncate(1);
+                let (token, signature) = if token { (keys[0].token.clone(), keys[0].signature.clone()) } else { Default::default() };
+                keys.push(Key { id: "ak2".into(), private_key: added.clone(), token, signature, active: true, flags: 3, ..Default::default() });
+                Ok(())
+            })
+            .unwrap();
+        session.invalidate_keys();
+        plant(&fake, &notes, &root_public, &service, json!("me@s.org"));
+        assert_eq!(folder_refused(&c, &notes).await, Some(true), "token {token}");
+    }
+    // The account's own key with a subkey nobody bound to it, which signs.
+    session
+        .replica
+        .transaction(|st| {
+            let keys = &mut st.core.addresses.get_mut("a1").unwrap().keys;
+            keys.truncate(1);
+            let mut own = crypto::parse_secret_key(keys[0].private_key.as_bytes()).unwrap();
+            let theirs = service.key.primary_key.public_key();
+            let public = pgp::packet::PublicSubkey::new(
+                theirs.version(),
+                theirs.algorithm(),
+                theirs.created_at(),
+                None,
+                theirs.public_params().clone(),
+            )
+            .unwrap();
+            let mut extra = own.secret_subkeys[0].clone();
+            extra.key = pgp::packet::SecretSubkey::new(public, extra.key.secret_params().clone()).unwrap();
+            own.secret_subkeys.push(extra);
+            keys[0].private_key = armored(&own);
+            Ok(())
+        })
+        .unwrap();
+    session.invalidate_keys();
+    plant(&fake, &notes, &root_public, &service, json!("me@s.org"));
+    assert_eq!(folder_refused(&c, &notes).await, Some(true), "subkey");
+}
+
+#[tokio::test]
+async fn a_visitors_folder_is_signed_as_ones_own_only_where_trusted() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let target = c.create_folder("V1", &r, "Target", None).await.unwrap();
+    let visited = c.create_folder("V1", &r, "Visited", None).await.unwrap();
+    let planted = c.create_folder("V1", &r, "X", None).await.unwrap();
+    c.invalidate_all();
+    let root = c.node("V1", &r).await.unwrap().keys().unwrap().key.clone();
+    plant(&fake, &visited, &root.public_key(), &root, Value::Null);
+    c.invalidate_all();
+    c.move_node("V1", &visited, &target).await.unwrap();
+    c.invalidate_all();
+    c.create_folder("V1", &visited, "Sub", None).await.unwrap();
+
+    let service = stranger();
+    plant(&fake, &planted, &public_of(&fake, &r), &service, Value::Null);
+    c.invalidate_all();
+    fake.lock().unwrap().log.clear();
+    assert_eq!(refused(c.move_node("V1", &planted, &target).await), Some(false));
+    assert_eq!(refused(c.move_nodes("V1", std::slice::from_ref(&planted), &target).await), Some(false));
+    assert_eq!(refused(c.copy_node("V1", &planted, "V1", &target, None, None).await), Some(false));
+    assert!(!fake.lock().unwrap().log.iter().any(|l| l.ends_with("/move") || l.ends_with("/copy") || l.ends_with("-multiple")));
+}
+
+#[tokio::test]
+async fn a_file_the_account_did_not_make_gets_no_share() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let mine = c.upload_file("V1", &r, &small("big.zip", b"x"), &b"x"[..]).await.unwrap().link_id;
+    let other = c.upload_file("V1", &r, &small("other.zip", b"x"), &b"x"[..]).await.unwrap().link_id;
+    c.create_public_link("V1", &mine, 4, None, None).await.unwrap();
+    let service = stranger();
+    let made = crypt::generate_node_key(&[public_of(&fake, &r)], &service, false).unwrap();
+    {
+        let mut f = fake.lock().unwrap();
+        let l = f.links.get_mut(&other).unwrap();
+        l["Link"]["NodeKey"] = json!(made.armored_key);
+        l["Link"]["NodePassphrase"] = json!(made.passphrase_message);
+        l["Link"]["NodePassphraseSignature"] = json!(made.passphrase_signature);
+    }
+    c.invalidate_all();
+    fake.lock().unwrap().log.clear();
+    assert_eq!(refused(c.create_public_link("V1", &other, 4, None, None).await), Some(false));
+    let log = fake.lock().unwrap().log.clone();
+    assert!(!log.iter().any(|l| l.starts_with("POST") && (l.ends_with("/shares") || l.ends_with("/urls"))), "{log:?}");
+}
+
+/// Puts a folder locked with `pass` in `link`'s place, carrying `signature`.
+fn locked_with(fake: &Arc<Mutex<Fake>>, link: &str, root: &pgp::composed::SignedPublicKey, pass: &[u8], signature: &str) {
+    let locked = crypto::generate_key("planted", pass).unwrap();
+    let key = crypto::UnlockedKey::unlock(&locked, pass).unwrap();
+    let (message, _) = crypt::encrypt_armored(pass, std::slice::from_ref(root), None, None, false).unwrap();
+    let mut f = fake.lock().unwrap();
+    let l = f.links.get_mut(link).unwrap();
+    l["Link"]["NodeKey"] = json!(locked);
+    l["Link"]["NodePassphrase"] = json!(message);
+    l["Link"]["NodePassphraseSignature"] = json!(signature);
+    l["Folder"]["NodeHashKey"] = json!(crypt::generate_hash_key(&key).unwrap().1);
+}
+
+#[tokio::test]
+async fn the_accounts_signature_over_something_else_vouches_for_no_folder() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    let root_public = public_of(&fake, &r);
+    let ring = c.address_ring("a1").unwrap();
+    let own = ring.first().unwrap();
+    let pass = b"abcdefghijklmnopqrstuvwxyz012345";
+    // As the account's own passphrases are signed, and as older ones of 32.
+    locked_with(&fake, &notes, &root_public, pass, &crypt::sign_armored(own, pass).unwrap());
+    assert_eq!(folder_refused(&c, &notes).await, None);
+    // A one-word signed mail.
+    locked_with(&fake, &notes, &root_public, b"Thanks", &crypt::sign_armored(own, b"Thanks").unwrap());
+    assert_eq!(folder_refused(&c, &notes).await, Some(true), "a word");
+    // An accepted invitation: the inviter chose what was signed.
+    let context = c.ctx(super::context::SHARE_MEMBER_MEMBER);
+    let signature = own.sign_detached_ctx(pass, false, Some(&context)).unwrap();
+    locked_with(&fake, &notes, &root_public, pass, &crypto::armor_signature(&signature).unwrap());
+    assert_eq!(folder_refused(&c, &notes).await, Some(true), "an invitation");
+}
+
+#[tokio::test]
+async fn a_folder_opened_under_a_key_no_longer_its_parents_is_refused() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    let inner = c.create_folder("V1", &notes, "Inner", None).await.unwrap();
+    let genuine = fake.lock().unwrap().links[&notes].clone();
+    let service = stranger();
+    plant(&fake, &notes, &public_of(&fake, &r), &service, json!("me@s.org"));
+    let parent = public_of(&fake, &notes);
+    // The child without a signer, so signed with the parent's key, which the
+    // service holds: its key is the planted parent's signer's stand-in.
+    let planted = crypt::generate_node_key(std::slice::from_ref(&parent), &service, false).unwrap();
+    let (message, _) = crypt::encrypt_armored(planted.passphrase.as_bytes(), &[public_of(&fake, &r)], None, None, false).unwrap();
+    {
+        let mut f = fake.lock().unwrap();
+        let l = f.links.get_mut(&notes).unwrap();
+        l["Link"]["NodeKey"] = json!(planted.armored_key);
+        l["Link"]["NodePassphrase"] = json!(message);
+    }
+    let parent = planted.key;
+    plant(&fake, &inner, &parent.public_key(), &parent, Value::Null);
+    c.invalidate_all();
+    c.main_root().await.unwrap();
+    c.list_children("V1", &notes, false).await.unwrap();
+    fake.lock().unwrap().links.insert(notes.clone(), genuine);
+    c.list_children("V1", &r, false).await.unwrap();
+    fake.lock().unwrap().log.clear();
+    assert_eq!(refused(c.create_folder("V1", &inner, "Sub", None).await), Some(false));
+    assert_eq!(refused(c.rename("V1", &inner, "Divorce papers", None, false).await), Some(false));
+    assert!(!fake.lock().unwrap().log.iter().any(|l| l.starts_with("POST") || l.starts_with("PUT")));
+}
+
+#[tokio::test]
+async fn a_new_name_is_not_locked_with_a_key_the_service_chose() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    let other = c.create_folder("V1", &r, "Other", None).await.unwrap();
+    let root_public = public_of(&fake, &r);
+    let name_of = |f: &Arc<Mutex<Fake>>, l: &str| f.lock().unwrap().links[l]["Link"]["Name"].as_str().unwrap().to_string();
+    let session_key_of = |c: &DriveClient, name: &str| {
+        let ring = crate::crypto::KeyRing::new(vec![c.cached_node("V1", &r).unwrap().keys().unwrap().key.duplicate()]);
+        crypt::decrypt_name(name, &ring).unwrap().session_key
+    };
+    // A name the account signed keeps its session key, as Proton's clients do.
+    c.invalidate_all();
+    c.node("V1", &notes).await.unwrap();
+    let before = session_key_of(&c, &name_of(&fake, &notes));
+    c.rename("V1", &notes, "Journal", None, false).await.unwrap();
+    assert!(service_reads(&before, &name_of(&fake, &notes)));
+
+    // Unsigned, and signed by another under the account's name.
+    let service = stranger();
+    let genuine = fake.lock().unwrap().links[&notes].clone();
+    for signer in [None, Some(&service)] {
+        let (name, key) = crypt::encrypt_armored(b"Notes", std::slice::from_ref(&root_public), None, signer.map(|s| (s, None)), false).unwrap();
+        fake.lock().unwrap().links.get_mut(&notes).unwrap()["Link"]["Name"] = json!(name);
+        c.invalidate_all();
+        c.rename("V1", &notes, "Divorce papers", None, false).await.unwrap();
+        assert!(!service_reads(&key, &name_of(&fake, &notes)));
+        fake.lock().unwrap().links.get_mut(&notes).unwrap()["Link"]["Name"] = json!(name);
+        c.invalidate_all();
+        c.move_node("V1", &notes, &other).await.unwrap();
+        assert!(!service_reads(&key, &name_of(&fake, &notes)));
+        fake.lock().unwrap().links.insert(notes.clone(), genuine.clone());
+    }
+
+    // Signed again as it stands, a name of a passphrase's shape would be the
+    // account's signature over what another's key signed for: a fresh key.
+    let friend = stranger();
+    served_key(&fake, &friend);
+    let shaped = "abcdefghijklmnopqrstuvwxyz012345";
+    let (name, key) = crypt::encrypt_armored(shaped.as_bytes(), std::slice::from_ref(&root_public), None, Some((&friend, None)), false).unwrap();
+    {
+        let mut f = fake.lock().unwrap();
+        let l = f.links.get_mut(&other).unwrap();
+        l["Link"]["Name"] = json!(name);
+        l["Link"]["NameSignatureEmail"] = json!("friend@s.org");
+    }
+    c.invalidate_all();
+    c.move_node("V1", &other, &notes).await.unwrap();
+    assert!(!service_reads(&key, &name_of(&fake, &other)));
+}
+
+#[tokio::test]
+async fn names_are_hashed_only_with_a_hash_key_the_folder_signed() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    let key = public_of(&fake, &notes);
+    let set = |hash_key: String, created: Option<i64>| {
+        let mut f = fake.lock().unwrap();
+        let l = f.links.get_mut(&notes).unwrap();
+        l["Folder"]["NodeHashKey"] = json!(hash_key);
+        if let Some(t) = created {
+            l["Link"]["CreateTime"] = json!(t);
+        }
+    };
+    let sealed = |signer: Option<&crypto::UnlockedKey>| {
+        crypt::encrypt_armored(b"a hash key of 32 octets, or so..", std::slice::from_ref(&key), None, signer.map(|s| (s, None)), false).unwrap().0
+    };
+    // Some clients signed it with the address key; the first ones not at all.
+    let ring = c.address_ring("a1").unwrap();
+    set(sealed(Some(ring.first().unwrap())), None);
+    assert_eq!(folder_refused(&c, &notes).await, None);
+    set(sealed(None), Some(1_600_000_000));
+    assert_eq!(folder_refused(&c, &notes).await, None);
+    set(sealed(None), Some(1_750_000_000));
+    assert_eq!(folder_refused(&c, &notes).await, Some(true));
+    set(sealed(Some(&stranger())), None);
+    assert_eq!(folder_refused(&c, &notes).await, Some(true));
+}
+
+/// A key listed for the address that the account can't unlock.
+fn listed_not_held(c: &DriveClient) -> crypto::UnlockedKey {
+    let k = crypto::generate_key("listed", b"unknown").unwrap();
+    let session = c.session().unwrap().clone();
+    session
+        .replica
+        .transaction(|st| {
+            let keys = &mut st.core.addresses.get_mut("a1").unwrap().keys;
+            keys.push(Key { id: "listed".into(), private_key: k.clone(), active: true, flags: 3, ..Default::default() });
+            Ok(())
+        })
+        .unwrap();
+    session.invalidate_keys();
+    c.invalidate_all();
+    crypto::UnlockedKey::unlock(&k, b"unknown").unwrap()
+}
+
+#[tokio::test]
+async fn a_copy_signs_no_content_key_the_account_did_not() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let up = c.upload_file("V1", &r, &small("n.ics", b"one"), &b"one"[..]).await.unwrap().link_id;
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    let service = listed_not_held(&c);
+    let (theirs, _, _) = crypt::generate_content_key(&service).unwrap();
+    {
+        let packet = b64(theirs.encrypt_to(&public_of(&fake, &up)).unwrap());
+        let mut f = fake.lock().unwrap();
+        let l = f.links.get_mut(&up).unwrap();
+        l["File"]["ContentKeyPacket"] = json!(packet);
+        l["File"]["ContentKeyPacketSignature"] = json!(crypt::sign_armored(&service, &theirs.key).unwrap());
+    }
+    c.invalidate_all();
+    c.copy_node("V1", &up, "V1", &notes, None, None).await.unwrap();
+    let sent = fake.lock().unwrap().sent.clone();
+    assert!(sent["ContentKeyPacketSignature"].is_null(), "{sent}");
+}
+
+#[tokio::test]
+async fn a_share_is_migrated_only_to_a_key_the_account_made() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    c.create_share("V1", &notes).await.unwrap();
+    // The share of the folder, beside the root's own.
+    let migrated = |sent: &Value| {
+        sent["PassphraseNodeKeyPackets"].as_array().is_some_and(|p| p.iter().any(|p| p["ShareID"] != "S0"))
+    };
+    c.invalidate_all();
+    c.migrate_share_key_packets().await.unwrap();
+    let sent = fake.lock().unwrap().sent.clone();
+    assert!(migrated(&sent), "{sent}");
+    plant(&fake, &notes, &public_of(&fake, &r), &stranger(), json!("me@s.org"));
+    c.invalidate_all();
+    fake.lock().unwrap().sent = Value::Null;
+    c.migrate_share_key_packets().await.unwrap();
+    let sent = fake.lock().unwrap().sent.clone();
+    assert!(!migrated(&sent) && !sent["UnreadableShareIDs"].to_string().contains("SH"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_link_is_updated_only_with_the_password_it_has() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    c.create_public_link("V1", &notes, 4, None, None).await.unwrap();
+    let change = super::links::LinkChanges { permissions: Some(4), ..Default::default() };
+    c.update_public_link("V1", &notes, &change).await.unwrap();
+    // A password of the service's, encrypted to the address's public key.
+    let own = c.address_ring("a1").unwrap().first().unwrap().public_key();
+    let (password, _) = crypt::encrypt_armored(b"knownknownkn", &[own], None, None, false).unwrap();
+    for u in fake.lock().unwrap().urls.values_mut() {
+        u["Password"] = json!(password);
+    }
+    fake.lock().unwrap().log.clear();
+    assert_eq!(refused(c.update_public_link("V1", &notes, &change).await), Some(false));
+    assert!(!fake.lock().unwrap().log.iter().any(|l| l.starts_with("PUT")));
+}
+
+#[tokio::test]
+async fn an_external_invitation_needs_a_key_the_account_holds() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let notes = c.create_folder("V1", &r, "Notes", None).await.unwrap();
+    let share = c.share_of("V1", &notes).await.unwrap();
+    let service = listed_not_held(&c);
+    let payload = external_invitation_payload("friend@s.org", &share.passphrase_session_key.key);
+    let context = c.ctx(super::context::SHARE_MEMBER_EXTERNAL_INVITATION);
+    let signature = service.sign_detached_ctx(&payload, false, Some(&context)).unwrap();
+    fake.lock().unwrap().externals.push(json!({"ExternalInvitationID": "X1", "InviterEmail": "me@s.org",
+        "InviteeEmail": "friend@s.org", "State": 2, "Permissions": 6, "ExternalInvitationSignature": b64(signature)}));
+    assert!(c.convert_external_invitations("V1", &notes).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_storage_answer_is_read_up_to_a_block() {
+    let (c, fake, _) = setup().await;
+    let r = c.main_root().await.unwrap().node.link_id().to_string();
+    let up = c.upload_file("V1", &r, &small("n.ics", b"one"), &b"one"[..]).await.unwrap();
+    for block in fake.lock().unwrap().storage.values_mut() {
+        *block = vec![0; 8 << 20];
+    }
+    let done = c.download("V1", &up.link_id, None).await;
+    assert!(matches!(done, Err(crate::Error::Limit(_))), "{:?}", done.map(|d| d.0.len()));
 }
