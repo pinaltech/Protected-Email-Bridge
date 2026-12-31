@@ -744,10 +744,21 @@ impl<'a> KeyRotation<'a> {
     /// permissions re-keyed symmetrically; permissions of groups whose key the
     /// user cannot reach are skipped. `candidates` are instance
     /// references to check before an invitation (with `rotation_type` `None`).
+    /// Nothing is shared while the memberships are refused as for a rotation.
     pub async fn share_instance_keys(&self, rotation_type: Option<RotationType>, candidates: &[Entity]) -> Result<usize> {
         let mut get = Entity::new();
         get.set_opt_str(2873, rotation_type.map(|t| (t as u8).to_string())).set_aggregates(2874, candidates.to_vec());
         let out = self.call(Method::Get, "instancekeypermissionservice", 2871, Some(2875), Some(get)).await?.unwrap_or_default();
+        if out.aggregates(2877).is_empty() {
+            return Ok(0);
+        }
+        if let Err(e) = self.check_memberships().await {
+            if is_lock_or_auth(&e) {
+                return Err(e);
+            }
+            warn!("instance keys wait: {e}");
+            return Ok(0);
+        }
         let mut instances = Vec::new();
         for reference in out.aggregates(2877) {
             if let Some(data) = self.instance_key_data(&reference).await? {

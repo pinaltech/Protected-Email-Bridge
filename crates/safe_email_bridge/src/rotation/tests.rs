@@ -811,3 +811,22 @@ async fn only_a_group_of_ones_own_is_rotated() {
     let items = last(&posted)["2340"].as_array().unwrap().clone();
     assert_eq!((items.len(), items[0]["2397"].as_array().unwrap().len()), (1, 0));
 }
+
+/// A group info's keys go under the key of each group allowed to read it: not
+/// where the server lists another key for one than the account held.
+#[tokio::test]
+async fn no_instance_key_is_shared_while_the_memberships_are_refused() {
+    let (pk, ugk, mk, shared, made_up) = (pk(), AesKey::generate(), AesKey::generate(), AesKey::generate(), AesKey::generate());
+    let pair = PqKeyPair::generate();
+    let before = party("U", "UG", &pk, &ugk, &pair, "AG", listed(&ugk, &[("MG", &mk, 5), ("SHARED", &shared, 9)]));
+    KeyRotation::new(&before.entities, None).process(&[ROLLOUT_OTHER_GROUPS]).await.unwrap();
+    let p = party("U", "UG", &pk, &ugk, &pair, "AG", listed(&ugk, &[("MG", &mk, 5), ("SHARED", &made_up, 9)]));
+    p.entities.keys().set_trust_database(before.entities.keys().trust_database());
+    let info = json!({"16": ["GIL", "I1"], "17": "PERMS", "983": "MG", "2225": "0", "2703": b64([7u8; 32]), "984": b64(wrap_key(&mk, &AesKey::generate()))});
+    p.stub.on(Method::Get, "/rest/sys/groupinfo/GIL/I1", move |_| json_response(info.clone()));
+    p.stub.on(Method::Get, "/rest/sys/permission/PERMS", |_| json_response(json!([{"134": ["PERMS", "P1"], "1002": "SHARED", "2880": null}])));
+    p.stub.on(Method::Get, "/rest/sys/instancekeypermissionservice", |_| json_response(json!({"2876": "0", "2877": [{"2858": "r", "2860": "GIL", "2861": "I1", "2859": [{"1870": "t", "1871": "sys", "1872": "14"}]}]})));
+    let posted = record(&p.stub, Method::Post, "/rest/sys/instancekeypermissionservice", Value::Null);
+    assert_eq!(KeyRotation::new(&p.entities, None).share_instance_keys(None, &[]).await.unwrap(), 0);
+    assert!(posted.lock().unwrap().is_empty());
+}
