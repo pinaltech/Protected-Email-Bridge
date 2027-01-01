@@ -336,7 +336,11 @@ impl CalendarClient {
         Ok(())
     }
 
-    /// The events of a window (§19.9.1): all four types, every page.
+    /// The events of a window (§19.9.1): all four types, every page, each
+    /// event once. A window longer than the Service takes is read in parts.
+    /// Any part that fails fails the whole, and so do more pages, parts or
+    /// events than the limits allow, as a part of a calendar would pass for
+    /// all of it.
     pub async fn window(
         &self,
         cal: &str,
@@ -345,29 +349,45 @@ impl CalendarClient {
         timezone: &str,
         metadata_only: bool,
     ) -> Result<Vec<Event>> {
-        let mut out = Vec::new();
-        for kind in 0..4 {
-            let mut page = 0;
-            loop {
-                let q = api::WindowQuery {
-                    start,
-                    end,
-                    timezone: timezone.to_string(),
-                    kind,
-                    page,
-                    page_size: limits::PAGE_SIZE,
-                    metadata_only,
-                };
-                let p = api::events_window(self.api(), cal, &q).await?;
-                out.extend(p.events);
-                if !p.more {
-                    break;
-                }
-                page += 1;
-            }
+        let too_much = |what: &str| Error::Limit(format!("calendar window: too many {what}"));
+        // The Service takes nothing before 1970.
+        let (mut at, end) = (start.max(0), end.max(0));
+        if end.saturating_sub(at) > limits::WINDOW_MAX_SECS * limits::WINDOWS_MAX as i64 {
+            return Err(too_much("days"));
         }
+        let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        out.retain(|e| seen.insert(e.id.clone()));
+        loop {
+            let to = end.min(at.saturating_add(limits::WINDOW_MAX_SECS));
+            for kind in 0..4 {
+                for page in 0.. {
+                    if page >= limits::WINDOW_PAGES_MAX {
+                        return Err(too_much("pages"));
+                    }
+                    let q = api::WindowQuery {
+                        start: at,
+                        end: to,
+                        timezone: timezone.to_string(),
+                        kind,
+                        page,
+                        page_size: limits::PAGE_SIZE,
+                        metadata_only,
+                    };
+                    let p = api::events_window(self.api(), cal, &q).await?;
+                    out.extend(p.events.into_iter().filter(|e| seen.insert(e.id.clone())));
+                    if out.len() > limits::WINDOW_EVENTS_MAX {
+                        return Err(too_much("events"));
+                    }
+                    if !p.more {
+                        break;
+                    }
+                }
+            }
+            if to >= end {
+                break;
+            }
+            at = to;
+        }
         if !metadata_only {
             for e in &mut out {
                 self.complete_attendees(e).await?;

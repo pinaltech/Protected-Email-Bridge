@@ -12632,6 +12632,12 @@ replaces the local copy. See also §15.5.5.
 | `Page`, `PageSize` | `PageSize` = 100. Pages start at 0. |
 | `MetaDataOnly` | 1 = return events without blobs. |
 
+One query spans at most **42 days** (`End` − `Start`): the Service refuses a
+much longer one (400, code 2000, "Time window is too big"). Read a longer
+window in consecutive parts `[Start, End)` of at most that length, drop the
+events already seen by ID, and fail the whole read when any part fails.
+Bound the pages of a type: never take an incomplete read for a complete one.
+
 A complete window needs **all four** types. For each type, fetch pages until
 the response has `More` = 0. Types 1 and 3 return long or recurring events
 that started before the window and may still overlap it. The client MUST
@@ -13754,7 +13760,8 @@ seconds), `Timezone`, `Type` (0–3, as in §19.9.1), `Page` (from 0) and
 ```
 
 * All four types are needed for a complete window; page while `More` is
-  true.
+  true, up to a bound.
+* Ask for at most 42 days at once, as for events (§19.9.1).
 * `IsDataAccessible` false means that the requester may not see this
   user's busy time. `BusyTimeSlots` is then null.
 * Only events in calendars whose `MakesUserBusy` is 1 are counted.

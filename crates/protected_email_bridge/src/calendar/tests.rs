@@ -302,6 +302,81 @@ async fn stub(svc: Arc<Mutex<Service>>) -> test_support::Stub {
     .await
 }
 
+/// A Service whose every window has the event `long` and one of its own,
+/// answering as `answer` says for the window's start, type and page.
+async fn windows(
+    answer: impl Fn(i64, i64, usize) -> (u16, Value) + Send + Sync + 'static,
+) -> (Arc<CalendarClient>, test_support::Stub) {
+    let stub = test_support::start(Arc::new(move |s: &Seen| {
+        let q = |name: &str| {
+            let (_, query) = s.path.split_once('?').unwrap();
+            query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('=')).unwrap().parse::<i64>().unwrap()
+        };
+        let (code, body) = answer(q("Start"), q("Type"), q("Page") as usize);
+        (code, body.to_string())
+    }))
+    .await;
+    (client(&stub.base).await, stub)
+}
+
+fn page(ids: &[String], more: bool) -> (u16, Value) {
+    let events: Vec<Value> = ids.iter().map(|id| json!({"ID": id})).collect();
+    (200, json!({"Code": 1000, "Events": events, "More": i64::from(more)}))
+}
+
+fn asked(stub: &test_support::Stub) -> Vec<(i64, i64)> {
+    let seen = stub.seen.lock().unwrap();
+    let of = |path: &str, name: &str| path.split(['?', '&']).find_map(|p| p.strip_prefix(name)).unwrap().parse().unwrap();
+    seen.iter().map(|s| (of(&s.path, "Start="), of(&s.path, "End="))).collect()
+}
+
+const DAY: i64 = 86_400;
+
+#[tokio::test]
+async fn a_long_window_is_read_in_parts_of_42_days() {
+    let (c, stub) = windows(|start, kind, _| page(&["long".into(), format!("{start}-{kind}")], false)).await;
+    let from = 1_700_000_000;
+    let events = c.window("c1", from, from + 100 * DAY, "UTC", true).await.unwrap();
+    let parts = [(from, from + 42 * DAY), (from + 42 * DAY, from + 84 * DAY), (from + 84 * DAY, from + 100 * DAY)];
+    assert_eq!(asked(&stub), parts.iter().flat_map(|p| [*p; 4]).collect::<Vec<_>>());
+    // `long`, and one of each type in each part.
+    assert_eq!(events.len(), 13);
+    assert_eq!(events.iter().filter(|e| e.id == "long").count(), 1);
+    // A window short enough goes as it is, before 1970 clamped.
+    stub.seen.lock().unwrap().clear();
+    c.window("c1", -5, 42 * DAY, "UTC", true).await.unwrap();
+    assert_eq!(asked(&stub), [(0, 42 * DAY); 4]);
+}
+
+#[tokio::test]
+async fn a_window_that_fails_in_part_or_never_ends_fails_whole() {
+    let from = 1_700_000_000;
+    let (c, _stub) = windows(move |start, _, _| match start == from {
+        true => page(&["a".into()], false),
+        false => (400, json!({"Code": 2000, "Error": "Time window is too big"})),
+    })
+    .await;
+    assert!(c.window("c1", from, from + 50 * DAY, "UTC", true).await.is_err());
+
+    let (c, stub) = windows(|_, _, page_| page(&[page_.to_string()], true)).await;
+    let error = c.window("c1", from, from + DAY, "UTC", true).await.unwrap_err();
+    assert!(matches!(error, Error::Limit(_)), "{error}");
+    assert_eq!(stub.seen.lock().unwrap().len(), 50);
+
+    let (c, stub) = windows(|_, _, _| page(&[], false)).await;
+    let error = c.window("c1", 0, i64::MAX, "UTC", true).await.unwrap_err();
+    assert!(matches!(error, Error::Limit(_)), "{error}");
+    assert!(stub.seen.lock().unwrap().is_empty());
+
+    let (c, _stub) = windows(|_, kind, n| {
+        let ids: Vec<String> = (0..1000).map(|i| format!("{kind}-{n}-{i}")).collect();
+        page(&ids, true)
+    })
+    .await;
+    let error = c.window("c1", from, from + DAY, "UTC", true).await.unwrap_err();
+    assert!(error.to_string().contains("events"), "{error}");
+}
+
 fn decrypt_ics(client: &CalendarClient, mail: &Value) -> String {
     let contents = b64_decode(
         mail["Message"]["Attachments"][0]["Contents"]

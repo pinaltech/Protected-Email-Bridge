@@ -808,6 +808,14 @@ pub mod limits {
         pub const IMPORT_MIN_DELAY: Duration = Duration::from_millis(300);
         pub const IMPORT_BACKOFF_FACTOR: f64 = 1.5;
         pub const PAGE_SIZE: usize = 100;
+        /// The longest window the Service takes in one query (§19.9.1).
+        pub const WINDOW_MAX_SECS: i64 = 42 * 86_400;
+        /// The windows one read may be split into: the representable years.
+        pub const WINDOWS_MAX: usize = 600;
+        /// The pages of one type read in a window.
+        pub const WINDOW_PAGES_MAX: usize = 50;
+        /// The events one window read gives.
+        pub const WINDOW_EVENTS_MAX: usize = 20_000;
         pub const ID_PAGE: usize = 100;
         pub const ALARM_PAGE: usize = 100;
         pub const ALARM_MAX_ITERATIONS: usize = 100;
