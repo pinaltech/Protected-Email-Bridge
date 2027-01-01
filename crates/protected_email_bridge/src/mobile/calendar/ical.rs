@@ -202,7 +202,7 @@ impl IcalTime {
             .any(|x| x.eq_ignore_ascii_case("DATE"))
             || (v.len() == 8 && !v.contains('T'));
         if is_date {
-            return dates::read(&v[..v.len().min(8)], "%Y%m%d").map(|t| IcalTime::Date(t.date()));
+            return dates::read(v.get(..8).unwrap_or(v), "%Y%m%d").map(|t| IcalTime::Date(t.date()));
         }
         let (s, utc) = match v.strip_suffix('Z') {
             Some(s) => (s, true),
@@ -288,5 +288,7 @@ mod tests {
             IcalTime::parse(&parse_line("DTSTART;TZID=Custom Zone:20250101T100000").unwrap())
                 .unwrap();
         assert!(unknown.unix().is_none());
+        let split = parse_line("DTSTART;VALUE=DATE:2025010\u{e9}").unwrap();
+        assert!(IcalTime::parse(&split).is_none());
     }
 }

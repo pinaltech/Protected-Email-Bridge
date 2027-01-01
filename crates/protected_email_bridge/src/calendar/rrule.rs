@@ -177,10 +177,11 @@ impl RRule {
                 "BYDAY" => {
                     for d in v.split(',') {
                         let d = d.trim();
-                        if d.len() < 2 {
-                            return Err(bad("BYDAY"));
-                        }
-                        let (n, w) = d.split_at(d.len() - 2);
+                        let (n, w) = d
+                            .len()
+                            .checked_sub(2)
+                            .and_then(|at| d.split_at_checked(at))
+                            .ok_or_else(|| bad("BYDAY"))?;
                         let w = weekday(w).ok_or_else(|| bad("BYDAY"))?;
                         let n = if n.is_empty() {
                             None
@@ -880,6 +881,7 @@ mod tests {
         assert_eq!(r.to_value(), "FREQ=MONTHLY;COUNT=3;BYDAY=-1FR;X-FOO=1");
         assert!(RRule::parse("COUNT=3").is_err());
         assert!(RRule::parse("FREQ=DAILY;BYMONTH=13").is_err());
+        assert!(RRule::parse("FREQ=WEEKLY;BYDAY=\u{2212}O").is_err());
         let u = RRule::parse("FREQ=DAILY;UNTIL=20250105T235959Z").unwrap();
         assert_eq!(
             u.until,
