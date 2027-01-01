@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::api::ApiClient;
 use crate::api::client::Request;
+use crate::config::limits::assistant as limits;
 use crate::error::{Error, Result};
 use crate::manage::notifier::SseParser;
 use crate::mobile::get_json;
@@ -121,7 +122,8 @@ pub type CompletionEvent = (String, String);
 fn events(
     stream: impl Stream<Item = Result<Vec<u8>>> + Send + 'static,
 ) -> impl Stream<Item = Result<CompletionEvent>> + Send {
-    let parser = SseParser::new();
+    // A generated image is one event.
+    let parser = SseParser::with_limit(limits::LINE_MAX_IMAGES);
     stream
         .scan(parser, |parser, chunk| {
             // One event past the limit ends the stream, with an error.
@@ -230,4 +232,19 @@ pub fn delta_text(data: &str) -> Option<String> {
     v.pointer("/choices/0/delta/content")
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_generated_image_fits_in_an_event() {
+        // §22.6.2: a finished image is one line of Base64.
+        let data = "A".repeat(3 << 20);
+        let event = format!("data: {{\"object\":\"lumo.image_data\",\"image\":{{\"id\":\"i\",\"data\":\"{data}\"}}}}\n\n");
+        let chunks: Vec<Result<Vec<u8>>> = event.as_bytes().chunks(16 * 1024).map(|c| Ok(c.to_vec())).collect();
+        let got: Vec<Result<CompletionEvent>> = events(futures::stream::iter(chunks)).collect().await;
+        assert!(matches!(&got[..], [Ok((_, d))] if d.contains(&data)), "{} items, first ok: {}", got.len(), got.first().is_some_and(Result::is_ok));
+    }
 }

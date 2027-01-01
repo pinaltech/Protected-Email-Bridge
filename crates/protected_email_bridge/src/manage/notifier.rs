@@ -305,6 +305,8 @@ pub struct ChangeNotifier {
     event_base_url: Option<String>,
     /// The longest the open stream may send nothing.
     silence: Duration,
+    /// The longest the stream may take to open.
+    open_within: Duration,
 }
 
 impl ChangeNotifier {
@@ -323,6 +325,7 @@ impl ChangeNotifier {
             wake: Arc::new(Notify::new()),
             event_base_url: None,
             silence: limits::NOTIFIER_SILENCE_MAX,
+            open_within: OPEN_TIMEOUT,
         }
     }
 
@@ -378,19 +381,27 @@ impl ChangeNotifier {
             .filter(|_| !self.api.on_alternative_route())
     }
 
+    /// A fresh token, asked for on a task of its own: given up in the middle
+    /// of a session refresh, the request would lose the new refresh token and
+    /// with it the session.
+    async fn token(&self) -> Result<String> {
+        let api = self.api.clone();
+        tokio::spawn(async move { connection_token(&api).await }).await.map_err(|e| Error::Network(e.to_string()))?
+    }
+
     /// Open the stream on the event host, else on the API.
     async fn open<S, F>(&self, open: impl Fn(Option<String>) -> F) -> Result<S>
     where
         F: Future<Output = Result<S>>,
     {
         if let Some(host) = self.event_host() {
-            match tokio::time::timeout(OPEN_TIMEOUT, open(Some(host.to_string()))).await {
+            match tokio::time::timeout(self.open_within, open(Some(host.to_string()))).await {
                 Ok(Ok(s)) => return Ok(s),
                 Ok(Err(e)) => debug!("change-notification host: {e}"),
                 Err(_) => debug!("change-notification host: no answer"),
             }
         }
-        tokio::time::timeout(OPEN_TIMEOUT, open(None)).await.map_err(|_| Error::Network("no answer".into()))?
+        tokio::time::timeout(self.open_within, open(None)).await.map_err(|_| Error::Network("no answer".into()))?
     }
 
     /// One connection: fetch a fresh token, open the stream, process frames
@@ -402,7 +413,7 @@ impl ChangeNotifier {
         }
         let stream = self
             .open(|host| async move {
-                let token = connection_token(&self.api).await?;
+                let token = self.token().await?;
                 let req = match &host {
                     Some(h) => Request::get(EVENT_HOST_PATH).base_url(h),
                     None => Request::get(API_EVENTS_PATH),
@@ -438,7 +449,7 @@ impl ChangeNotifier {
         use tokio_tungstenite::tungstenite::Message;
         let mut ws = self
             .open(|host| async move {
-                let token = connection_token(&self.api).await?;
+                let token = self.token().await?;
                 let enc = percent_encoding::utf8_percent_encode(&token, percent_encoding::NON_ALPHANUMERIC);
                 let path = if host.is_some() { EVENT_HOST_PATH } else { API_EVENTS_PATH };
                 open_websocket(&self.api, host.as_deref(), &format!("{path}?ConnectionToken={enc}")).await
@@ -578,6 +589,24 @@ mod tests {
         let ping = "event: Ping\ndata: {\"type\":\"mail\",\"identifier\":\"u\"}\n\n";
         assert!(left(ping.repeat(10_001).into_bytes(), 30_000).await.contains("frames"));
         assert_eq!(pings.0.lock().unwrap().len(), 10_000);
+    }
+
+    #[tokio::test]
+    async fn giving_up_on_a_connection_keeps_a_token_refresh() {
+        use crate::push::test_support::{self, Seen};
+        // The session's access token has expired, and every answer takes 600 ms.
+        let respond = |s: &Seen| match s.path.as_str() {
+            "/auth/v4/refresh" => (200, r#"{"Code":1000,"AccessToken":"new","RefreshToken":"rt2","UID":"uid-1"}"#.into()),
+            _ => (401, r#"{"Code":401}"#.into()),
+        };
+        let stub = test_support::start_with_delay(Arc::new(respond), Duration::from_millis(600)).await;
+        let api = test_support::client(&stub.base).await;
+        let mut notifier = ChangeNotifier::new(api.clone(), vec![], Arc::new(Pings::default()), Duration::from_secs(30));
+        notifier.open_within = Duration::from_millis(900);
+        assert!(notifier.connect_once().await.is_err());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(stub.seen.lock().unwrap().iter().any(|s| s.path == "/auth/v4/refresh"));
+        assert_eq!(api.tokens().await.refresh_token, "rt2", "the service has replaced the old one");
     }
 
     #[tokio::test]
