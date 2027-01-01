@@ -16,7 +16,11 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Months, Utc};
+use jiff::Span;
+use jiff::civil::Date;
+
+use crate::dates;
+use crate::util::now_unix;
 use rcgen::{
     CertificateParams, CustomExtension, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType, date_time_ymd,
@@ -49,9 +53,10 @@ fn tls_err(e: impl std::fmt::Display) -> Error {
 /// The end of a Windows certificate that starts at `not_before` (Unix
 /// seconds): 20 years after its creation.
 fn windows_not_after(not_before: i64) -> Option<i64> {
-    DateTime::from_timestamp(not_before + WINDOWS_BACKDATE_SECS, 0)?
-        .checked_add_months(Months::new(12 * TLS_CERT_VALIDITY_YEARS as u32))
-        .map(|d| d.timestamp())
+    dates::utc(not_before.checked_add(WINDOWS_BACKDATE_SECS)?)?
+        .checked_add(Span::new().years(TLS_CERT_VALIDITY_YEARS))
+        .ok()
+        .map(dates::unix)
 }
 
 /// A verifier that requests a client certificate without requiring one,
@@ -108,15 +113,16 @@ impl TlsIdentity {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        let now = Utc::now();
-        let (y, m, d) = (now.year(), now.month() as u8, now.day().min(28) as u8);
+        let now = dates::utc(now_unix()).unwrap_or(dates::EPOCH);
+        let (y, m, d) = (i32::from(now.year()), now.month() as u8, now.day().min(28) as u8);
         params.not_before = date_time_ymd(y, m, d);
         let end_year = y + TLS_CERT_VALIDITY_YEARS;
         params.not_after = date_time_ymd(end_year, m, d);
         let cert = params.self_signed(&key).map_err(tls_err)?;
-        let not_after_unix = chrono::NaiveDate::from_ymd_opt(end_year, m as u32, d as u32)
-            .and_then(|nd| nd.and_hms_opt(0, 0, 0))
-            .map(|ndt| ndt.and_utc().timestamp())
+        let not_after_unix = i16::try_from(end_year)
+            .ok()
+            .and_then(|y| Date::new(y, m as i8, d as i8).ok())
+            .map(|nd| dates::unix(nd.at(0, 0, 0, 0)))
             .unwrap_or(i64::MAX);
         Ok(Self {
             cert_der: cert.der().to_vec(),
@@ -131,7 +137,7 @@ impl TlsIdentity {
     /// server authentication only. `product_name` is what the system's
     /// trust prompt shows.
     pub fn generate_windows(product_name: &str) -> Result<Self> {
-        Self::generate_windows_at(product_name, Utc::now().timestamp())
+        Self::generate_windows_at(product_name, now_unix())
     }
 
     fn generate_windows_at(product_name: &str, now: i64) -> Result<Self> {
@@ -223,7 +229,7 @@ impl TlsIdentity {
     /// clock may be wrong, and a new certificate would lose the trust the
     /// user granted. Store the result apart from the other settings.
     pub fn load_or_generate_windows(existing: Option<TlsIdentity>, product_name: &str) -> Result<Self> {
-        Self::load_windows_at(existing, product_name, Utc::now().timestamp())
+        Self::load_windows_at(existing, product_name, now_unix())
     }
 
     fn load_windows_at(existing: Option<TlsIdentity>, product_name: &str, now: i64) -> Result<Self> {
@@ -280,7 +286,7 @@ impl TlsIdentity {
 
     /// True if the certificate expires within 31 days.
     pub fn needs_renewal(&self) -> bool {
-        self.expires_soon(Utc::now().timestamp())
+        self.expires_soon(now_unix())
     }
 
     /// Return `existing` unless it must be renewed.
@@ -469,8 +475,8 @@ mod tests {
         assert_eq!(cert.validity().not_before.timestamp(), now - 49 * 86_400);
         assert_eq!(cert.extensions().len(), 4);
         assert_eq!(
-            DateTime::from_timestamp(now, 0).unwrap().year() + 20,
-            DateTime::from_timestamp(id.not_after_unix, 0).unwrap().year()
+            dates::utc(now).unwrap().year() + 20,
+            dates::utc(id.not_after_unix).unwrap().year()
         );
         assert_eq!(handshake(&id, &[&version::TLS13], false).await.unwrap(), ProtocolVersion::TLSv1_3);
 

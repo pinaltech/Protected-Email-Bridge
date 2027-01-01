@@ -2,7 +2,7 @@
 //! tolerance rules (wrong-typed members ignored, invalid JSON ignored,
 //! non-positive block sizes ignored, historical unordered block sizes).
 
-use chrono::{DateTime, FixedOffset, SecondsFormat, TimeZone, Utc};
+use crate::dates;
 use serde_json::{Map, Value, json};
 
 use crate::config::limits::drive as limits;
@@ -97,9 +97,7 @@ pub struct XAttr {
 
 /// Format Unix seconds as `2025-03-01T10:20:30.000Z`.
 pub fn iso_utc(ts: i64) -> Option<String> {
-    Utc.timestamp_opt(ts, 0)
-        .single()
-        .map(|d| d.to_rfc3339_opts(SecondsFormat::Millis, true))
+    dates::utc(ts).map(|d| d.strftime("%Y-%m-%dT%H:%M:%S.000Z").to_string())
 }
 
 /// The largest UTC offset of a modification time: 14 h.
@@ -108,10 +106,12 @@ const MAX_OFFSET_SECS: i32 = 14 * 3600;
 /// Format a modification time (§20.4.7), with the UTC offset if one of
 /// whole minutes is known. `None` for a time that cannot be written.
 fn format_modification_time(ts: i64, offset: Option<i32>) -> Option<String> {
-    let utc = Utc.timestamp_opt(ts, 0).single()?;
+    dates::utc(ts)?;
     let s = match offset {
         Some(o) if o % 60 == 0 && o.abs() <= MAX_OFFSET_SECS => {
-            utc.with_timezone(&FixedOffset::east_opt(o)?).to_rfc3339_opts(SecondsFormat::Secs, false)
+            let local = dates::utc(ts.checked_add(o.into())?)?;
+            let sign = if o < 0 { '-' } else { '+' };
+            format!("{}{sign}{:02}:{:02}", local.strftime("%Y-%m-%dT%H:%M:%S"), o.abs() / 3600, o.abs() % 3600 / 60)
         }
         _ => iso_utc(ts)?,
     };
@@ -132,12 +132,11 @@ fn parse_modification_time(s: &str) -> Option<(i64, Option<i32>)> {
         }
         None => rest,
     };
-    let d = DateTime::parse_from_rfc3339(s).ok()?;
-    let offset = d.offset().local_minus_utc();
-    if !shape || (zone != "Z" && zone.len() != 6) || offset.abs() > MAX_OFFSET_SECS {
+    let d = dates::rfc3339(s)?;
+    if !shape || (zone != "Z" && zone.len() != 6) || d.offset.abs() > MAX_OFFSET_SECS {
         return None;
     }
-    Some((d.timestamp(), (zone != "Z").then_some(offset)))
+    Some((d.secs, (zone != "Z").then_some(d.offset)))
 }
 
 impl XAttr {

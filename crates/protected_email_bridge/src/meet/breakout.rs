@@ -152,7 +152,7 @@ fn open_announcement(encrypted: &str, km: &MetadataKey, cfg: &BreakoutConfig) ->
 fn announcement_time(api: &ApiClient) -> i64 {
     static LAST: Mutex<i64> = Mutex::new(0);
     let offset = api.server_now() - crate::util::now_unix();
-    let now = chrono::Utc::now().timestamp_millis() + offset * 1000;
+    let now = jiff::Timestamp::now().as_millisecond() + offset * 1000;
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     *last = now.max(*last + 1);
     *last

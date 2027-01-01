@@ -1,7 +1,7 @@
 //! The event part model (§19.7): property placement, part serialisation,
 //! attendee parts, the organizer, attendee tokens and event UIDs.
 
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use jiff::civil::DateTime;
 use sha1::{Digest, Sha1};
 
 use super::ical::{self, Component};
@@ -499,7 +499,7 @@ fn strip_recurrence_suffix(pre: &str) -> &str {
 
 /// The UID of the new series of a "this and future" split (§19.7.6).
 /// `local` is the occurrence's local start; months count from 00.
-pub fn this_and_future_uid(uid: &str, local: NaiveDateTime, all_day: bool) -> String {
+pub fn this_and_future_uid(uid: &str, local: DateTime, all_day: bool) -> String {
     let (pre, post) = match uid.split_once('@') {
         Some((a, b)) => (a, Some(b)),
         None => (uid, None),
@@ -508,7 +508,7 @@ pub fn this_and_future_uid(uid: &str, local: NaiveDateTime, all_day: bool) -> St
     let mut s = format!(
         "{pre}_R{:04}{:02}{:02}",
         local.year(),
-        local.month0(),
+        local.month() - 1,
         local.day()
     );
     if !all_day {
@@ -529,13 +529,10 @@ pub fn this_and_future_uid(uid: &str, local: NaiveDateTime, all_day: bool) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+    use jiff::civil::date;
 
-    fn dt(y: i32, m: u32, d: u32, h: u32, mi: u32, s: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(y, m, d)
-            .unwrap()
-            .and_hms_opt(h, mi, s)
-            .unwrap()
+    fn dt(y: i16, m: i8, d: i8, h: i8, mi: i8, s: i8) -> DateTime {
+        date(y, m, d).at(h, mi, s, 0)
     }
 
     #[test]

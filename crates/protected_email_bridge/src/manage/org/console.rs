@@ -1,6 +1,6 @@
 //! Dashboard widgets of the organisation (§D.13), for its owner.
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -60,8 +60,8 @@ impl Resolution {
 /// The period of a widget: `from` and `to` are starts of a bucket in UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Period {
-    pub from: DateTime<Utc>,
-    pub to: DateTime<Utc>,
+    pub from: Timestamp,
+    pub to: Timestamp,
     pub resolution: Resolution,
 }
 
@@ -69,11 +69,11 @@ impl Period {
     fn request(&self, path: String, compare: bool) -> Result<Request> {
         let (days, max) = self.resolution.limits();
         let max = if compare { max / 2 } else { max };
-        let length = (self.to - self.from).num_seconds();
+        let length = self.to.duration_since(self.from).as_secs();
         if length < 0 || length > max * days * 86_400 {
             return Err(Error::Invalid(format!("a widget covers at most {max} buckets")));
         }
-        let iso = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let iso = |t: Timestamp| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
         Ok(Request::get(path)
             .query("From", iso(self.from))
             .query("To", iso(self.to))
@@ -280,8 +280,8 @@ mod tests {
     use serde_json::json;
 
     fn period(days: i64, resolution: Resolution) -> Period {
-        let from = DateTime::from_timestamp(1_790_812_800, 0).unwrap();
-        Period { from, to: from + chrono::Duration::days(days), resolution }
+        let from = Timestamp::from_second(1_790_812_800).unwrap();
+        Period { from, to: from + jiff::SignedDuration::from_hours(days * 24), resolution }
     }
 
     #[tokio::test]

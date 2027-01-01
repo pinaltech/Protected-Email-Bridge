@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use chrono::TimeZone;
+use crate::dates;
 use serde_json::json;
 use tracing::warn;
 
@@ -303,17 +303,18 @@ pub fn reply_component(
 pub fn when(v: &Component) -> (String, bool) {
     let t = edit::time_of(v, "DTSTART");
     match t {
-        Some(IcalTime::Date(d)) => (d.format("%A %-d %B %Y").to_string(), true),
+        Some(IcalTime::Date(d)) => (d.strftime("%A %-d %B %Y").to_string(), true),
         Some(IcalTime::DateTime { local, tz }) => {
             let s = match &tz {
-                TimeZoneKind::Named(n) => n
-                    .parse::<chrono_tz::Tz>()
-                    .ok()
-                    .and_then(|z| z.from_local_datetime(&local).earliest())
-                    .map(|d| d.format("%A %-d %B %Y %H:%M (%Z)").to_string())
-                    .unwrap_or_else(|| local.format("%A %-d %B %Y %H:%M").to_string()),
-                TimeZoneKind::Utc => local.format("%A %-d %B %Y %H:%M (UTC)").to_string(),
-                TimeZoneKind::Floating => local.format("%A %-d %B %Y %H:%M").to_string(),
+                TimeZoneKind::Named(n) => {
+                    let text = local.strftime("%A %-d %B %Y %H:%M").to_string();
+                    match dates::zone(n).and_then(|z| Some(dates::abbreviation(&z, dates::earliest(&z, local)?))) {
+                        Some(zone) => format!("{text} ({zone})"),
+                        None => text,
+                    }
+                }
+                TimeZoneKind::Utc => local.strftime("%A %-d %B %Y %H:%M (UTC)").to_string(),
+                TimeZoneKind::Floating => local.strftime("%A %-d %B %Y %H:%M").to_string(),
             };
             (s, false)
         }

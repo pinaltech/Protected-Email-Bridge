@@ -5,7 +5,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
-use chrono::TimeZone;
+use crate::dates;
 use hkdf::Hkdf;
 use pgp::composed::SignedPublicKey;
 use serde::Deserialize;
@@ -401,18 +401,12 @@ pub fn confirmation(
     let cal_key = opened.page.calendar_key()?;
     let sk = SessionKey::generate();
     let uid = parts::new_uid(uid_domain);
-    let tz: chrono_tz::Tz = slot
-        .timezone
-        .parse()
-        .map_err(|_| Error::Invalid(format!("unsupported zone {}", slot.timezone)))?;
+    let tz = dates::zone(&slot.timezone)
+        .ok_or_else(|| Error::Invalid(format!("unsupported zone {}", slot.timezone)))?;
     let local = |t: i64| -> IcalTime {
         IcalTime::DateTime {
-            local: tz
-                .timestamp_opt(t, 0)
-                .single()
-                .map(|d| d.naive_local())
-                .unwrap_or_default(),
-            tz: TimeZoneKind::Named(tz.name().to_string()),
+            local: dates::local(&tz, t).unwrap_or(dates::EPOCH),
+            tz: TimeZoneKind::Named(tz.iana_name().unwrap_or_default().to_string()),
         }
     };
     let token = parts::attendee_token(&uid, canonical_email)?;

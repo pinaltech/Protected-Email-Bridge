@@ -263,12 +263,12 @@ pub fn synthesize_header(msg: &Message, art: &LocalArtifacts) -> Header {
 
     let time_str = rfc1123z_ts(if m.time > 0 { m.time } else { FALLBACK_DATE });
     let parsed = h.get("Date").and_then(|d| parse_date(&d));
-    let date_ok = parsed.map(|d| d.timestamp() >= 0).unwrap_or(false);
+    let date_ok = parsed.map(|d| d >= 0).unwrap_or(false);
     if !date_ok {
         h.set("Date", &time_str);
         if !h.contains("X-Original-Date") {
             let orig = parsed
-                .map(crate::util::rfc1123z)
+                .map(rfc1123z_ts)
                 .unwrap_or_else(|| ZERO_DATE.to_string());
             h.set("X-Original-Date", &orig);
         }
@@ -535,9 +535,9 @@ pub fn build_failure_placeholder(m: &MessageMetadata, error: &str) -> Vec<u8> {
         html_escape(error),
         m.id
     );
-    let date = chrono::DateTime::from_timestamp(m.time, 0)
-        .unwrap_or_default()
-        .format("%d %b %y %H:%M UTC")
+    let date = crate::dates::utc(m.time)
+        .unwrap_or(crate::dates::EPOCH)
+        .strftime("%d %b %y %H:%M UTC")
         .to_string();
     let mut out = format!(
         "Date: {date}\r\nSubject: Message failed to build\r\nContent-Type: text/plain\r\n\

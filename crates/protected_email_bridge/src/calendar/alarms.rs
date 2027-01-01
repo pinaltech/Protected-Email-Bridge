@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Offset, TimeZone};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 
 use super::ical::{Component, IcalTime};
 use super::model::{Alarm, Notification, notification_type};
@@ -387,16 +388,10 @@ pub fn to_valarm(n: &Notification, title: &str, member_email: &str) -> Component
 /// offset difference between the alarm and the event. `offset_z` is the
 /// zone offset counted as UTC minus local time, so that a DST change
 /// between the alarm and the event is compensated.
-pub fn event_start(occurrence: i64, trigger: &str, z: chrono_tz::Tz) -> Option<i64> {
+pub fn event_start(occurrence: i64, trigger: &str, z: &TimeZone) -> Option<i64> {
     let d = Trigger::parse(trigger)?.total_seconds();
     let offset = |t: i64| -> Option<i64> {
-        Some(
-            z.timestamp_opt(t, 0)
-                .single()?
-                .offset()
-                .fix()
-                .utc_minus_local() as i64,
-        )
+        Some(-i64::from(z.to_offset(Timestamp::from_second(t).ok()?).seconds()))
     };
     let event = occurrence - d;
     Some(event - (offset(occurrence)? - offset(event)?))
@@ -580,16 +575,9 @@ mod tests {
         // Zurich: DST starts 2025-03-30 02:00 local. Event 2025-03-30 09:00
         // local (07:00 UTC); a -P1D trigger fires at 2025-03-29 09:00 local
         // (08:00 UTC).
-        let z = chrono_tz::Europe::Zurich;
-        let alarm = z
-            .with_ymd_and_hms(2025, 3, 29, 9, 0, 0)
-            .unwrap()
-            .timestamp();
-        let event = z
-            .with_ymd_and_hms(2025, 3, 30, 9, 0, 0)
-            .unwrap()
-            .timestamp();
-        assert_eq!(event_start(alarm, "-P1D", z), Some(event));
+        let z = &crate::dates::zone("Europe/Zurich").unwrap();
+        let at = |day| crate::dates::earliest(z, jiff::civil::date(2025, 3, day).at(9, 0, 0, 0)).unwrap();
+        assert_eq!(event_start(at(29), "-P1D", z), Some(at(30)));
         let mut w = AlarmWindow {
             start: 0,
             end: 100,

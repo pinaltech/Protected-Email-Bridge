@@ -24,7 +24,7 @@ use crate::util::{b64, b64_decode};
 /// Keep only the zones the client can interpret.
 pub fn filter_timezones(list: Vec<String>) -> Vec<String> {
     list.into_iter()
-        .filter(|t| t.parse::<chrono_tz::Tz>().is_ok())
+        .filter(|t| crate::dates::zone(t).is_some())
         .collect()
 }
 
@@ -85,15 +85,15 @@ pub fn map_timezone(name: &str) -> Option<String> {
     if let Some((_, iana)) = ALIASES.iter().find(|(a, _)| a.eq_ignore_ascii_case(n)) {
         return Some((*iana).to_string());
     }
-    if let Ok(tz) = n.parse::<chrono_tz::Tz>() {
-        return Some(tz.name().to_string());
+    if crate::dates::zone(n).is_some() {
+        return Some(n.to_string());
     }
     // Vendor prefixes such as `/mozilla.org/20050126_1/Europe/Berlin`.
     let tail: Vec<&str> = n.split('/').collect();
     for k in (2..=tail.len().min(3)).rev() {
         let cand = tail[tail.len() - k..].join("/");
-        if let Ok(tz) = cand.parse::<chrono_tz::Tz>() {
-            return Some(tz.name().to_string());
+        if crate::dates::zone(&cand).is_some() {
+            return Some(cand);
         }
     }
     None

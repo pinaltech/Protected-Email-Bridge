@@ -225,15 +225,15 @@ pub fn series_start(vevent: &Component) -> Result<Start> {
         .ok_or_else(|| Error::Invalid("event without DTSTART".into()))?;
     Ok(match t {
         IcalTime::Date(d) => Start {
-            local: d.and_hms_opt(0, 0, 0).expect("valid"),
+            local: d.at(0, 0, 0, 0),
             tz: None,
             all_day: true,
         },
         IcalTime::DateTime { local, tz } => {
             let zone = match tz {
                 crate::mobile::calendar::ical::TimeZoneKind::Named(n) => Some(
-                    n.parse::<chrono_tz::Tz>()
-                        .map_err(|_| Error::Invalid(format!("unsupported time zone {n}")))?,
+                    crate::dates::zone(&n)
+                        .ok_or_else(|| Error::Invalid(format!("unsupported time zone {n}")))?,
                 ),
                 _ => None,
             };
@@ -255,7 +255,7 @@ pub fn exdates_of(vevent: &Component, start: &Start) -> Vec<i64> {
             q.value = v.trim().to_string();
             if let Some(t) = IcalTime::parse(&q) {
                 out.push(match t {
-                    IcalTime::Date(d) => start.to_utc(d.and_time(start.local.time())),
+                    IcalTime::Date(d) => start.to_utc(d.to_datetime(start.local.time())),
                     IcalTime::DateTime {
                         local,
                         tz: crate::mobile::calendar::ical::TimeZoneKind::Floating,

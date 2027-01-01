@@ -19,8 +19,6 @@ base64 = "0.23.1"
 bcrypt = "0.19.3"
 blake3 = "1.8.9"
 cbc = { version = "0.2.1", features = ["alloc"] }
-chrono = "0.4.46"
-chrono-tz = "0.10.4"
 curve25519-dalek = "5.1"
 crypto-bigint = { version = "0.7.12", features = ["zeroize"] }
 ctr = "0.10.1"

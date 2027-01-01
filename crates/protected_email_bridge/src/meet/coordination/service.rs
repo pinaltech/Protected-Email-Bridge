@@ -58,8 +58,7 @@ impl Clock {
     fn note(&self, headers: &HeaderMap) {
         let get = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
         let own = |s: &str| {
-            let t = chrono::NaiveDateTime::parse_from_str(s.trim().trim_end_matches(" GMT"), "%d %b %Y %H:%M:%S").ok()?;
-            Some(t.and_utc().timestamp())
+            crate::dates::read(s.trim().trim_end_matches(" GMT"), "%d %b %Y %H:%M:%S").map(crate::dates::unix)
         };
         let http = |s: &str| httpdate::parse_http_date(s).ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64);
         let Some(secs) = get("x-pm-date").and_then(own).or_else(|| get("date").and_then(http)) else { return };

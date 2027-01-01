@@ -111,7 +111,7 @@ fn parse_time(s: &str) -> Option<i64> {
     s.trim()
         .parse()
         .ok()
-        .or_else(|| chrono::DateTime::parse_from_rfc3339(s.trim()).ok().map(|d| d.timestamp()))
+        .or_else(|| crate::dates::rfc3339(s.trim()).map(|d| d.secs))
 }
 
 /// The link-scoped meeting information (§21.3.2).
@@ -227,9 +227,9 @@ impl Schedule {
     /// A schedule from Unix times, formatted as `2026-12-15T15:00:00.000Z`.
     pub fn from_unix(start: i64, end: i64, timezone: &str, rrule: Option<String>) -> Self {
         let f = |t: i64| {
-            chrono::DateTime::from_timestamp(t, 0)
-                .unwrap_or_default()
-                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            crate::dates::utc(t)
+                .unwrap_or(crate::dates::EPOCH)
+                .strftime("%Y-%m-%dT%H:%M:%S.000Z")
                 .to_string()
         };
         Self {

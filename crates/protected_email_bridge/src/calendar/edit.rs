@@ -3,7 +3,9 @@
 //! personal-part edits, and the save, move and delete procedures that
 //! combine them with the organizer invitations of §19.13.
 
-use chrono::{Duration, NaiveDateTime, NaiveTime};
+use crate::dates;
+use jiff::SignedDuration;
+use jiff::civil::{Date, DateTime};
 use tracing::warn;
 
 use super::crypt::{EventKeys, KeyMode};
@@ -64,9 +66,9 @@ pub fn rrule_of(c: &Component) -> Option<RRule> {
 /// A date or date-time property with the form of `IcalTime`.
 pub fn time_prop(name: &str, t: &IcalTime) -> Property {
     match t {
-        IcalTime::Date(d) => prop(name, &[("VALUE", "DATE")], &d.format("%Y%m%d").to_string()),
+        IcalTime::Date(d) => prop(name, &[("VALUE", "DATE")], &d.strftime("%Y%m%d").to_string()),
         IcalTime::DateTime { local, tz } => {
-            let v = local.format("%Y%m%dT%H%M%S").to_string();
+            let v = local.strftime("%Y%m%dT%H%M%S").to_string();
             match tz {
                 TimeZoneKind::Utc => prop(name, &[], &format!("{v}Z")),
                 TimeZoneKind::Floating => prop(name, &[], &v),
@@ -77,7 +79,7 @@ pub fn time_prop(name: &str, t: &IcalTime) -> Property {
 }
 
 /// The same form as `like` (date, UTC, floating or zoned) at `local`.
-pub fn same_form(like: &IcalTime, local: NaiveDateTime) -> IcalTime {
+pub fn same_form(like: &IcalTime, local: DateTime) -> IcalTime {
     match like {
         IcalTime::Date(_) => IcalTime::Date(local.date()),
         IcalTime::DateTime { tz, .. } => IcalTime::DateTime {
@@ -257,7 +259,7 @@ pub fn allowed_scopes(i: &ScopeInput) -> Vec<Scope> {
 pub fn occurrence_component(
     series: &Component,
     edited: &Component,
-    original_local: NaiveDateTime,
+    original_local: DateTime,
 ) -> Result<Component> {
     let st = time_of(series, "DTSTART")
         .ok_or_else(|| Error::Invalid("series without DTSTART".into()))?;
@@ -276,7 +278,7 @@ pub fn occurrence_component(
 
 /// The occurrence of a series at `original_local`, as a component (the
 /// series with the occurrence's start and end, `RECURRENCE-ID`, no rule).
-pub fn derived_occurrence(series: &Component, original_local: NaiveDateTime) -> Result<Component> {
+pub fn derived_occurrence(series: &Component, original_local: DateTime) -> Result<Component> {
     let st = time_of(series, "DTSTART")
         .ok_or_else(|| Error::Invalid("series without DTSTART".into()))?;
     let start = read::series_start(series)?;
@@ -286,7 +288,7 @@ pub fn derived_occurrence(series: &Component, original_local: NaiveDateTime) -> 
     set_prop(&mut c, time_prop("DTSTART", &new_start));
     if series.prop("DTEND").is_some() {
         let end_local = if start.all_day {
-            original_local + Duration::seconds(dur)
+            later(original_local, dur)?
         } else {
             let utc = start.to_utc(original_local) + dur;
             local_in(&start, utc)
@@ -303,12 +305,19 @@ pub fn derived_occurrence(series: &Component, original_local: NaiveDateTime) -> 
 }
 
 /// The local time of `utc` in the zone of `start`.
-pub fn local_in(start: &Start, utc: i64) -> NaiveDateTime {
-    let dt = chrono::DateTime::from_timestamp(utc, 0).unwrap_or_default();
-    match start.tz {
-        Some(tz) => dt.with_timezone(&tz).naive_local(),
-        None => dt.naive_utc(),
+pub fn local_in(start: &Start, utc: i64) -> DateTime {
+    match &start.tz {
+        Some(tz) => dates::local(tz, utc),
+        None => dates::utc(utc),
     }
+    .unwrap_or(dates::EPOCH)
+}
+
+/// `secs` after a wall clock.
+fn later(local: DateTime, secs: i64) -> Result<DateTime> {
+    local
+        .checked_add(SignedDuration::from_secs(secs))
+        .map_err(|_| Error::Invalid("time out of range".into()))
 }
 
 /// Truncate a series before an occurrence (§19.11.7 step 1). `None` when
@@ -328,17 +337,12 @@ pub fn truncate_series(series: &Component, occ: &rrule::Occurrence, now: i64) ->
             set_prop(&mut s, prop("RRULE", &[], &r.to_value()));
         }
     } else {
-        let prev = occ.local.date() - Duration::days(1);
+        let prev = occ.local.date().yesterday().map_err(|_| Error::Invalid("time out of range".into()))?;
         r.until = Some(if start.all_day {
             Until::Date(prev)
         } else {
-            let local = prev.and_time(NaiveTime::from_hms_opt(23, 59, 59).expect("valid"));
-            let utc = start.to_utc(local);
-            Until::Utc(
-                chrono::DateTime::from_timestamp(utc, 0)
-                    .unwrap_or_default()
-                    .naive_utc(),
-            )
+            let utc = start.to_utc(prev.at(23, 59, 59, 0));
+            Until::Utc(dates::utc(utc).unwrap_or(dates::EPOCH))
         });
         r.count = None;
         set_prop(&mut s, prop("RRULE", &[], &r.to_value()));
@@ -348,23 +352,19 @@ pub fn truncate_series(series: &Component, occ: &rrule::Occurrence, now: i64) ->
 }
 
 /// The end of a local day as an `UNTIL` for `start`.
-fn end_of_day_until(start: &Start, day: chrono::NaiveDate) -> Until {
+fn end_of_day_until(start: &Start, day: Date) -> Until {
     if start.all_day {
         Until::Date(day)
     } else {
-        let local = day.and_time(NaiveTime::from_hms_opt(23, 59, 59).expect("valid"));
-        Until::Utc(
-            chrono::DateTime::from_timestamp(start.to_utc(local), 0)
-                .unwrap_or_default()
-                .naive_utc(),
-        )
+        let utc = start.to_utc(day.at(23, 59, 59, 0));
+        Until::Utc(dates::utc(utc).unwrap_or(dates::EPOCH))
     }
 }
 
 fn until_utc(u: &Until, start: &Start) -> i64 {
     match u {
-        Until::Date(d) => start.to_utc(d.and_hms_opt(0, 0, 0).expect("valid")),
-        Until::Utc(t) => t.and_utc().timestamp(),
+        Until::Date(d) => start.to_utc(d.at(0, 0, 0, 0)),
+        Until::Utc(t) => dates::unix(*t),
         Until::Local(t) => start.to_utc(*t),
     }
 }
@@ -459,7 +459,7 @@ pub fn all_series(
         };
         let start = read::series_start(&probe)?;
         let end_local = if start.all_day {
-            start.local + Duration::seconds(new_dur)
+            later(start.local, new_dur)?
         } else {
             local_in(&start, start.to_utc(start.local) + new_dur)
         };
@@ -478,8 +478,8 @@ pub fn all_series(
     let has_rule = rrule_of(orig).is_some();
     if old_day == Some(local_date(&new_st)) && has_rule && rule_equal {
         let local = match &new_st {
-            IcalTime::Date(_) => local_date(&orig_st).and_hms_opt(0, 0, 0).expect("valid"),
-            IcalTime::DateTime { local, .. } => local_date(&orig_st).and_time(local.time()),
+            IcalTime::Date(_) => local_date(&orig_st).at(0, 0, 0, 0),
+            IcalTime::DateTime { local, .. } => local_date(&orig_st).to_datetime(local.time()),
         };
         let t = same_form(&new_st, local);
         set_prop(&mut c, time_prop("DTSTART", &t));
@@ -492,7 +492,7 @@ pub fn all_series(
     Ok((AllMode::UseNewStartDate, c))
 }
 
-fn local_date(t: &IcalTime) -> chrono::NaiveDate {
+fn local_date(t: &IcalTime) -> Date {
     match t {
         IcalTime::Date(d) => *d,
         IcalTime::DateTime { local, .. } => local.date(),
@@ -533,18 +533,18 @@ pub fn propagate(orig: &Component, new: &Component, edit: &mut Component) -> boo
 
 /// Add an `EXDATE` for an occurrence, keeping the list sorted and unique by
 /// UTC, in the form and zone of `DTSTART`.
-pub fn add_exdate(series: &mut Component, occurrence_local: NaiveDateTime) -> Result<()> {
+pub fn add_exdate(series: &mut Component, occurrence_local: DateTime) -> Result<()> {
     let st = time_of(series, "DTSTART")
         .ok_or_else(|| Error::Invalid("series without DTSTART".into()))?;
     let start = read::series_start(series)?;
-    let mut all: Vec<(i64, NaiveDateTime)> = Vec::new();
+    let mut all: Vec<(i64, DateTime)> = Vec::new();
     for p in series.props("EXDATE") {
         for v in p.value.split(',') {
             let mut q = p.clone();
             q.value = v.trim().to_string();
             if let Some(t) = IcalTime::parse(&q) {
                 let local = match &t {
-                    IcalTime::Date(d) => d.and_hms_opt(0, 0, 0).expect("valid"),
+                    IcalTime::Date(d) => d.at(0, 0, 0, 0),
                     IcalTime::DateTime {
                         local,
                         tz: TimeZoneKind::Floating,
@@ -571,7 +571,7 @@ pub fn add_exdate(series: &mut Component, occurrence_local: NaiveDateTime) -> Re
 /// `RECURRENCE-ID`, `STATUS:CANCELLED` and an incremented `SEQUENCE`.
 pub fn cancelled_occurrence(
     series: &Component,
-    occurrence_local: NaiveDateTime,
+    occurrence_local: DateTime,
 ) -> Result<Component> {
     let mut c = derived_occurrence(series, occurrence_local)?;
     set_prop(&mut c, prop("STATUS", &[], "CANCELLED"));
@@ -588,7 +588,7 @@ pub fn cancelled_occurrence(
 pub fn attendee_deletion_part(
     series: &Component,
     edit: &Component,
-    occurrence_local: NaiveDateTime,
+    occurrence_local: DateTime,
     prodid: &str,
     signer: &crate::crypto::UnlockedKey,
 ) -> Result<Part> {
@@ -1582,7 +1582,7 @@ pub fn empty_write() -> EventWrite {
 mod tests {
     use super::*;
     use crate::calendar::ical;
-    use chrono::NaiveDate;
+    use jiff::civil::date;
 
     fn c(s: &str) -> Component {
         ical::parse(&format!("BEGIN:VEVENT\r\n{s}\r\nEND:VEVENT")).unwrap()
@@ -1707,10 +1707,7 @@ mod tests {
         let series = c(
             "UID:abc@x\r\nDTSTART;TZID=Europe/Zurich:20250106T100000\r\nDTEND;TZID=Europe/Zurich:20250106T110000\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEXDATE;TZID=Europe/Zurich:20250107T100000",
         );
-        let local = NaiveDate::from_ymd_opt(2025, 1, 8)
-            .unwrap()
-            .and_hms_opt(10, 0, 0)
-            .unwrap();
+        let local = date(2025, 1, 8).at(10, 0, 0, 0);
         let occ = derived_occurrence(&series, local).unwrap();
         assert_eq!(occ.prop("RECURRENCE-ID").unwrap().value, "20250108T100000");
         assert_eq!(occ.prop("DTEND").unwrap().value, "20250108T110000");

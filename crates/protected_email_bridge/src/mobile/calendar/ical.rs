@@ -1,6 +1,7 @@
 //! A tolerant iCalendar (RFC 5545) reader and writer.
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use crate::dates;
+use jiff::civil::{Date, DateTime};
 use tracing::debug;
 
 use crate::error::{Error, Result};
@@ -184,9 +185,9 @@ pub enum TimeZoneKind {
 /// A `DATE` or `DATE-TIME` value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IcalTime {
-    Date(NaiveDate),
+    Date(Date),
     DateTime {
-        local: NaiveDateTime,
+        local: DateTime,
         tz: TimeZoneKind,
     },
 }
@@ -201,15 +202,13 @@ impl IcalTime {
             .any(|x| x.eq_ignore_ascii_case("DATE"))
             || (v.len() == 8 && !v.contains('T'));
         if is_date {
-            return NaiveDate::parse_from_str(&v[..v.len().min(8)], "%Y%m%d")
-                .ok()
-                .map(IcalTime::Date);
+            return dates::read(&v[..v.len().min(8)], "%Y%m%d").map(|t| IcalTime::Date(t.date()));
         }
         let (s, utc) = match v.strip_suffix('Z') {
             Some(s) => (s, true),
             None => (v, false),
         };
-        let local = NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%S").ok()?;
+        let local = dates::read(s, "%Y%m%dT%H%M%S")?;
         let tz = if utc {
             TimeZoneKind::Utc
         } else {
@@ -225,25 +224,16 @@ impl IcalTime {
         matches!(self, IcalTime::Date(_))
     }
 
-    /// The zoned time, if the zone is known (floating times read as UTC).
-    pub fn zoned(&self) -> Option<DateTime<chrono_tz::Tz>> {
-        match self {
-            IcalTime::Date(d) => chrono_tz::UTC
-                .from_local_datetime(&d.and_hms_opt(0, 0, 0)?)
-                .single(),
-            IcalTime::DateTime { local, tz } => {
-                let zone: chrono_tz::Tz = match tz {
-                    TimeZoneKind::Utc | TimeZoneKind::Floating => chrono_tz::UTC,
-                    TimeZoneKind::Named(n) => n.parse().ok()?,
-                };
-                zone.from_local_datetime(local).earliest()
-            }
-        }
-    }
-
-    /// Unix seconds (dates at 00:00 UTC).
+    /// Unix seconds (dates at 00:00 UTC, floating times read as UTC), if the
+    /// zone is known and the time is not in a gap.
     pub fn unix(&self) -> Option<i64> {
-        self.zoned().map(|z| z.timestamp())
+        match self {
+            IcalTime::Date(d) => Some(dates::unix(d.at(0, 0, 0, 0))),
+            IcalTime::DateTime { local, tz } => match tz {
+                TimeZoneKind::Utc | TimeZoneKind::Floating => Some(dates::unix(*local)),
+                TimeZoneKind::Named(n) => dates::earliest(&dates::zone(n)?, *local),
+            },
+        }
     }
 
     /// The TZID parameter, if any.
@@ -260,10 +250,9 @@ impl IcalTime {
 
 /// Format a UTC timestamp as an iCalendar DATE-TIME (`…Z`).
 pub fn utc_stamp(ts: i64) -> String {
-    Utc.timestamp_opt(ts, 0)
-        .single()
-        .unwrap_or_default()
-        .format("%Y%m%dT%H%M%SZ")
+    dates::utc(ts)
+        .unwrap_or(dates::EPOCH)
+        .strftime("%Y%m%dT%H%M%SZ")
         .to_string()
 }
 
@@ -298,6 +287,6 @@ mod tests {
         let unknown =
             IcalTime::parse(&parse_line("DTSTART;TZID=Custom Zone:20250101T100000").unwrap())
                 .unwrap();
-        assert!(unknown.zoned().is_none());
+        assert!(unknown.unix().is_none());
     }
 }

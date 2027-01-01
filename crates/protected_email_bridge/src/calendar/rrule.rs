@@ -2,9 +2,12 @@
 //! and consistency checks, client-side expansion, `WKST` reduction, and the
 //! equality and subset relations of §19.11.1.
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Weekday};
+use jiff::SignedDuration;
+use jiff::civil::{Date, DateTime, Time, Weekday};
+use jiff::tz::TimeZone;
 
 use crate::config::limits::calendar as limits;
+use crate::dates::{self, earliest, read, unix};
 use crate::error::{Error, Result};
 
 /// `FREQ`.
@@ -58,31 +61,27 @@ impl Freq {
 /// without `Z`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Until {
-    Date(NaiveDate),
-    Utc(NaiveDateTime),
-    Local(NaiveDateTime),
+    Date(Date),
+    Utc(DateTime),
+    Local(DateTime),
 }
 
 impl Until {
     fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
         if s.len() == 8 {
-            return NaiveDate::parse_from_str(s, "%Y%m%d").ok().map(Until::Date);
+            return read(s, "%Y%m%d").map(|t| Until::Date(t.date()));
         }
         match s.strip_suffix('Z') {
-            Some(v) => NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S")
-                .ok()
-                .map(Until::Utc),
-            None => NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%S")
-                .ok()
-                .map(Until::Local),
+            Some(v) => read(v, "%Y%m%dT%H%M%S").map(Until::Utc),
+            None => read(s, "%Y%m%dT%H%M%S").map(Until::Local),
         }
     }
     fn format(&self) -> String {
         match self {
-            Until::Date(d) => d.format("%Y%m%d").to_string(),
-            Until::Utc(t) => t.format("%Y%m%dT%H%M%SZ").to_string(),
-            Until::Local(t) => t.format("%Y%m%dT%H%M%S").to_string(),
+            Until::Date(d) => d.strftime("%Y%m%d").to_string(),
+            Until::Utc(t) => t.strftime("%Y%m%dT%H%M%SZ").to_string(),
+            Until::Local(t) => t.strftime("%Y%m%dT%H%M%S").to_string(),
         }
     }
 }
@@ -113,26 +112,26 @@ pub struct RRule {
 
 fn weekday(s: &str) -> Option<Weekday> {
     Some(match s.to_ascii_uppercase().as_str() {
-        "MO" => Weekday::Mon,
-        "TU" => Weekday::Tue,
-        "WE" => Weekday::Wed,
-        "TH" => Weekday::Thu,
-        "FR" => Weekday::Fri,
-        "SA" => Weekday::Sat,
-        "SU" => Weekday::Sun,
+        "MO" => Weekday::Monday,
+        "TU" => Weekday::Tuesday,
+        "WE" => Weekday::Wednesday,
+        "TH" => Weekday::Thursday,
+        "FR" => Weekday::Friday,
+        "SA" => Weekday::Saturday,
+        "SU" => Weekday::Sunday,
         _ => return None,
     })
 }
 
 pub fn weekday_code(w: Weekday) -> &'static str {
     match w {
-        Weekday::Mon => "MO",
-        Weekday::Tue => "TU",
-        Weekday::Wed => "WE",
-        Weekday::Thu => "TH",
-        Weekday::Fri => "FR",
-        Weekday::Sat => "SA",
-        Weekday::Sun => "SU",
+        Weekday::Monday => "MO",
+        Weekday::Tuesday => "TU",
+        Weekday::Wednesday => "WE",
+        Weekday::Thursday => "TH",
+        Weekday::Friday => "FR",
+        Weekday::Saturday => "SA",
+        Weekday::Sunday => "SU",
     }
 }
 
@@ -297,7 +296,7 @@ impl RRule {
 
     /// The effective week start (default Monday).
     pub fn week_start(&self) -> Weekday {
-        self.wkst.unwrap_or(Weekday::Mon)
+        self.wkst.unwrap_or(Weekday::Monday)
     }
 }
 
@@ -451,58 +450,56 @@ pub fn check_consistent(r: &RRule, start: &Start) -> Result<()> {
 /// floating, UTC and all-day starts, which expand in UTC).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Start {
-    pub local: NaiveDateTime,
-    pub tz: Option<chrono_tz::Tz>,
+    pub local: DateTime,
+    pub tz: Option<TimeZone>,
     pub all_day: bool,
 }
 
 impl Start {
     /// Unix seconds of a local time in this zone. A time in a DST gap is
     /// moved forward by the gap.
-    pub fn to_utc(&self, local: NaiveDateTime) -> i64 {
-        match self.tz {
-            None => local.and_utc().timestamp(),
+    pub fn to_utc(&self, local: DateTime) -> i64 {
+        match &self.tz {
+            None => unix(local),
             Some(tz) => local_to_utc(tz, local),
         }
     }
 }
 
 /// Unix seconds of a local time in `tz`, resolving gaps forward.
-pub fn local_to_utc(tz: chrono_tz::Tz, local: NaiveDateTime) -> i64 {
+pub fn local_to_utc(tz: &TimeZone, local: DateTime) -> i64 {
     for shift in [0, 1, 2] {
-        if let Some(t) = tz
-            .from_local_datetime(&(local + Duration::hours(shift)))
-            .earliest()
+        if let Some(t) = local
+            .checked_add(SignedDuration::from_hours(shift))
+            .ok()
+            .and_then(|l| earliest(tz, l))
         {
-            return t.timestamp();
+            return t;
         }
     }
-    local.and_utc().timestamp()
+    unix(local)
 }
 
 /// One occurrence: its local start, UTC start, and 1-based number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Occurrence {
-    pub local: NaiveDateTime,
+    pub local: DateTime,
     pub utc: i64,
     pub number: usize,
 }
 
-fn last_day() -> NaiveDate {
-    NaiveDate::from_ymd_opt(limits::MAX_YEAR, 12, 31).expect("valid")
+fn last_day() -> Date {
+    jiff::civil::date(limits::MAX_YEAR as i16, 12, 31)
 }
 
-fn days_in_month(y: i32, m: u32) -> u32 {
-    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    (NaiveDate::from_ymd_opt(ny, nm, 1).expect("valid") - Duration::days(1)).day()
+/// `days` after `d`, `None` past the dates there are.
+fn add(d: Date, days: i64) -> Option<Date> {
+    d.checked_add(SignedDuration::from_secs(days.checked_mul(86_400)?)).ok()
 }
 
-fn days_in_year(y: i32) -> i32 {
-    if NaiveDate::from_ymd_opt(y, 2, 29).is_some() {
-        366
-    } else {
-        365
-    }
+/// The days from `since` to `d`.
+fn days_since(d: Date, since: Date) -> i64 {
+    d.duration_since(since).as_hours() / 24
 }
 
 fn matches_index(value: i32, len: i32, list: &[i32]) -> bool {
@@ -517,32 +514,31 @@ fn matches_index(value: i32, len: i32, list: &[i32]) -> bool {
 
 /// The week number of `d` in its year for week start `wkst` (week 1 is the
 /// first week with at least four days in the year).
-fn week_no(d: NaiveDate, wkst: Weekday) -> (i32, i32) {
-    let y = d.year();
-    let jan1 = NaiveDate::from_ymd_opt(y, 1, 1).expect("valid");
-    let offset =
-        (jan1.weekday().num_days_from_monday() as i32 - wkst.num_days_from_monday() as i32 + 7) % 7;
+fn week_no(d: Date, wkst: Weekday) -> (i32, i32) {
+    let jan1 = d.first_of_year();
+    let offset = (i32::from(jan1.weekday().to_monday_zero_offset())
+        - i32::from(wkst.to_monday_zero_offset())
+        + 7)
+        % 7;
     // Start of week 1.
     let w1 = if 7 - offset >= 4 {
-        jan1 - Duration::days(offset as i64)
+        add(jan1, -i64::from(offset))
     } else {
-        jan1 + Duration::days((7 - offset) as i64)
-    };
-    let n = ((d - w1).num_days().div_euclid(7) + 1) as i32;
-    let weeks = {
-        let dec31 = NaiveDate::from_ymd_opt(y, 12, 31).expect("valid");
-        ((dec31 - w1).num_days().div_euclid(7) + 1) as i32
-    };
+        add(jan1, i64::from(7 - offset))
+    }
+    .unwrap_or(jan1);
+    let n = (days_since(d, w1).div_euclid(7) + 1) as i32;
+    let weeks = (days_since(d.last_of_year(), w1).div_euclid(7) + 1) as i32;
     (n, weeks)
 }
 
-fn day_matches(r: &RRule, d: NaiveDate, start: NaiveDate) -> bool {
+fn day_matches(r: &RRule, d: Date, start: Date) -> bool {
     let has_month = !r.by_month.is_empty();
     let has_week = !r.by_week_no.is_empty();
     let has_yday = !r.by_year_day.is_empty();
     let has_mday = !r.by_month_day.is_empty();
     let has_day = !r.by_day.is_empty();
-    if has_month && !r.by_month.contains(&d.month()) {
+    if has_month && !r.by_month.contains(&(d.month() as u32)) {
         return false;
     }
     if has_week && r.freq == Freq::Yearly {
@@ -551,16 +547,10 @@ fn day_matches(r: &RRule, d: NaiveDate, start: NaiveDate) -> bool {
             return false;
         }
     }
-    if has_yday && !matches_index(d.ordinal() as i32, days_in_year(d.year()), &r.by_year_day) {
+    if has_yday && !matches_index(d.day_of_year().into(), d.days_in_year().into(), &r.by_year_day) {
         return false;
     }
-    if has_mday
-        && !matches_index(
-            d.day() as i32,
-            days_in_month(d.year(), d.month()) as i32,
-            &r.by_month_day,
-        )
-    {
+    if has_mday && !matches_index(d.day().into(), d.days_in_month().into(), &r.by_month_day) {
         return false;
     }
     if has_day {
@@ -576,12 +566,11 @@ fn day_matches(r: &RRule, d: NaiveDate, start: NaiveDate) -> bool {
             let (idx, total) = if in_month {
                 let idx = (d.day() as i32 - 1) / 7 + 1;
                 let total =
-                    (days_in_month(d.year(), d.month()) as i32 - (d.day() as i32 - 1) % 7 - 1) / 7
-                        + 1;
+                    (i32::from(d.days_in_month()) - (d.day() as i32 - 1) % 7 - 1) / 7 + 1;
                 (idx, total)
             } else {
-                let idx = (d.ordinal() as i32 - 1) / 7 + 1;
-                let total = (days_in_year(d.year()) - (d.ordinal() as i32 - 1) % 7 - 1) / 7 + 1;
+                let idx = (d.day_of_year() as i32 - 1) / 7 + 1;
+                let total = (i32::from(d.days_in_year()) - (d.day_of_year() as i32 - 1) % 7 - 1) / 7 + 1;
                 (idx, total)
             };
             matches_index(idx, total, &[*n])
@@ -604,23 +593,22 @@ fn day_matches(r: &RRule, d: NaiveDate, start: NaiveDate) -> bool {
     }
 }
 
-fn times(r: &RRule, start: NaiveTime, all_day: bool) -> Vec<NaiveTime> {
+fn times(r: &RRule, start: Time, all_day: bool) -> Vec<Time> {
     if all_day {
-        return vec![NaiveTime::MIN];
+        return vec![Time::midnight()];
     }
-    use chrono::Timelike;
     let hs = if r.by_hour.is_empty() {
-        vec![start.hour()]
+        vec![start.hour() as u32]
     } else {
         r.by_hour.clone()
     };
     let ms = if r.by_minute.is_empty() {
-        vec![start.minute()]
+        vec![start.minute() as u32]
     } else {
         r.by_minute.clone()
     };
     let ss = if r.by_second.is_empty() {
-        vec![start.second()]
+        vec![start.second() as u32]
     } else {
         r.by_second.clone()
     };
@@ -628,7 +616,8 @@ fn times(r: &RRule, start: NaiveTime, all_day: bool) -> Vec<NaiveTime> {
     for h in &hs {
         for m in &ms {
             for s in &ss {
-                if let Some(t) = NaiveTime::from_hms_opt(*h, *m, (*s).min(59)) {
+                let t = i8::try_from(*h).ok().zip(i8::try_from(*m).ok());
+                if let Some(t) = t.and_then(|(h, m)| Time::new(h, m, (*s).min(59) as i8, 0).ok()) {
                     out.push(t);
                 }
             }
@@ -640,32 +629,28 @@ fn times(r: &RRule, start: NaiveTime, all_day: bool) -> Vec<NaiveTime> {
 }
 
 /// The days of the `k`-th period.
-fn period_days(r: &RRule, start: NaiveDate, k: i64) -> Option<Vec<NaiveDate>> {
-    let step = r.interval() * k;
-    let days: Vec<NaiveDate> = match r.freq {
-        Freq::Daily => vec![start.checked_add_signed(Duration::days(step))?],
+fn period_days(r: &RRule, start: Date, k: i64) -> Option<Vec<Date>> {
+    let step = r.interval().checked_mul(k)?;
+    let days: Vec<Date> = match r.freq {
+        Freq::Daily => vec![add(start, step)?],
         Freq::Weekly => {
-            let back = (start.weekday().num_days_from_monday() as i64
-                - r.week_start().num_days_from_monday() as i64
+            let back = (i64::from(start.weekday().to_monday_zero_offset())
+                - i64::from(r.week_start().to_monday_zero_offset())
                 + 7)
                 % 7;
-            let ws = start - Duration::days(back) + Duration::weeks(step);
-            (0..7).map(|i| ws + Duration::days(i)).collect()
+            let ws = add(add(start, -back)?, step.checked_mul(7)?)?;
+            (0..7).filter_map(|i| add(ws, i)).collect()
         }
         Freq::Monthly => {
-            let m0 = start.year() as i64 * 12 + start.month0() as i64 + step;
-            let (y, m) = (m0.div_euclid(12) as i32, (m0.rem_euclid(12) + 1) as u32);
-            let first = NaiveDate::from_ymd_opt(y, m, 1)?;
-            (0..days_in_month(y, m))
-                .map(|i| first + Duration::days(i as i64))
-                .collect()
+            let m0 = (i64::from(start.year()) * 12 + i64::from(start.month()) - 1).checked_add(step)?;
+            let y = i16::try_from(m0.div_euclid(12)).ok()?;
+            let first = Date::new(y, (m0.rem_euclid(12) + 1) as i8, 1).ok()?;
+            (0..i64::from(first.days_in_month())).filter_map(|i| add(first, i)).collect()
         }
         Freq::Yearly => {
-            let y = start.year() + step as i32;
-            let first = NaiveDate::from_ymd_opt(y, 1, 1)?;
-            (0..days_in_year(y))
-                .map(|i| first + Duration::days(i as i64))
-                .collect()
+            let y = i16::try_from(i64::from(start.year()).checked_add(step)?).ok()?;
+            let first = Date::new(y, 1, 1).ok()?;
+            (0..i64::from(first.days_in_year())).filter_map(|i| add(first, i)).collect()
         }
         _ => return None,
     };
@@ -694,12 +679,12 @@ pub fn expand(
     let until_utc = r.until.map(|u| match u {
         Until::Date(d) => {
             if start.all_day {
-                d.and_hms_opt(0, 0, 0).expect("valid").and_utc().timestamp()
+                unix(d.to_datetime(Time::midnight()))
             } else {
-                start.to_utc(d.and_hms_opt(23, 59, 59).expect("valid"))
+                start.to_utc(d.at(23, 59, 59, 0))
             }
         }
-        Until::Utc(t) => t.and_utc().timestamp(),
+        Until::Utc(t) => dates::unix(t),
         Until::Local(t) => start.to_utc(t),
     });
     let sd = start.local.date();
@@ -714,14 +699,14 @@ pub fn expand(
         if days.first().is_none_or(|d| *d > limit) {
             break;
         }
-        let mut set: Vec<NaiveDateTime> = days
+        let mut set: Vec<DateTime> = days
             .iter()
             .filter(|d| day_matches(r, **d, sd))
-            .flat_map(|d| ts.iter().map(move |t| d.and_time(*t)))
+            .flat_map(|d| ts.iter().map(move |t| d.to_datetime(*t)))
             .collect();
         if !r.by_set_pos.is_empty() {
             let n = set.len() as i32;
-            let mut picked: Vec<NaiveDateTime> = r
+            let mut picked: Vec<DateTime> = r
                 .by_set_pos
                 .iter()
                 .filter_map(|&p| {
@@ -768,9 +753,9 @@ pub fn expand(
 /// The week start of Appendix C.14 as a weekday (0 and 1 = Monday).
 pub fn week_start_of(code: i64) -> Weekday {
     match code {
-        6 => Weekday::Sat,
-        7 => Weekday::Sun,
-        _ => Weekday::Mon,
+        6 => Weekday::Saturday,
+        7 => Weekday::Sunday,
+        _ => Weekday::Monday,
     }
 }
 
@@ -784,7 +769,7 @@ pub fn reduce_wkst(r: &mut RRule, explicit: bool, user_week_start: i64) {
     } else {
         r.week_start()
     };
-    r.wkst = (w != Weekday::Mon && r.wkst_significant()).then_some(w);
+    r.wkst = (w != Weekday::Monday && r.wkst_significant()).then_some(w);
 }
 
 fn normalised(r: &RRule) -> RRule {
@@ -793,10 +778,10 @@ fn normalised(r: &RRule) -> RRule {
     if !n.wkst_significant() {
         n.wkst = None;
     } else if n.wkst.is_none() {
-        n.wkst = Some(Weekday::Mon);
+        n.wkst = Some(Weekday::Monday);
     }
     n.by_day
-        .sort_by_key(|(o, w)| (*o, w.num_days_from_monday()));
+        .sort_by_key(|(o, w)| (*o, w.to_monday_zero_offset()));
     n.by_day.dedup();
     for v in [
         &mut n.by_month_day,
@@ -873,12 +858,9 @@ pub fn is_subset(new: Option<&RRule>, old: Option<&RRule>, start: &Start) -> boo
 mod tests {
     use super::*;
 
-    fn st(y: i32, m: u32, d: u32, h: u32, mi: u32) -> Start {
+    fn st(y: i16, m: i8, d: i8, h: i8, mi: i8) -> Start {
         Start {
-            local: NaiveDate::from_ymd_opt(y, m, d)
-                .unwrap()
-                .and_hms_opt(h, mi, 0)
-                .unwrap(),
+            local: jiff::civil::date(y, m, d).at(h, mi, 0, 0),
             tz: None,
             all_day: false,
         }
@@ -887,26 +869,21 @@ mod tests {
     fn dates(r: &str, s: &Start, n: usize) -> Vec<String> {
         expand(&RRule::parse(r).unwrap(), s, &[], None, n)
             .iter()
-            .map(|o| o.local.format("%Y-%m-%d").to_string())
+            .map(|o| o.local.date().to_string())
             .collect()
     }
 
     #[test]
     fn parse_and_serialise() {
         let r = RRule::parse("FREQ=MONTHLY;BYDAY=-1FR;COUNT=3;X-FOO=1").unwrap();
-        assert_eq!(r.by_day, vec![(Some(-1), Weekday::Fri)]);
+        assert_eq!(r.by_day, vec![(Some(-1), Weekday::Friday)]);
         assert_eq!(r.to_value(), "FREQ=MONTHLY;COUNT=3;BYDAY=-1FR;X-FOO=1");
         assert!(RRule::parse("COUNT=3").is_err());
         assert!(RRule::parse("FREQ=DAILY;BYMONTH=13").is_err());
         let u = RRule::parse("FREQ=DAILY;UNTIL=20250105T235959Z").unwrap();
         assert_eq!(
             u.until,
-            Some(Until::Utc(
-                NaiveDate::from_ymd_opt(2025, 1, 5)
-                    .unwrap()
-                    .and_hms_opt(23, 59, 59)
-                    .unwrap()
-            ))
+            Some(Until::Utc(jiff::civil::date(2025, 1, 5).at(23, 59, 59, 0)))
         );
     }
 
@@ -966,7 +943,7 @@ mod tests {
         // Zoned expansion keeps local times across DST.
         let z = Start {
             local: st(2025, 3, 29, 9, 0).local,
-            tz: Some(chrono_tz::Europe::Zurich),
+            tz: dates::zone("Europe/Zurich"),
             all_day: false,
         };
         let o = expand(
@@ -1008,7 +985,7 @@ mod tests {
     fn wkst_equality_subset() {
         let mut r = RRule::parse("FREQ=WEEKLY;BYDAY=MO").unwrap();
         reduce_wkst(&mut r, true, 7);
-        assert_eq!(r.wkst, Some(Weekday::Sun));
+        assert_eq!(r.wkst, Some(Weekday::Sunday));
         reduce_wkst(&mut r, true, 1);
         assert_eq!(r.wkst, None);
         let mut d = RRule::parse("FREQ=DAILY;WKST=SU").unwrap();

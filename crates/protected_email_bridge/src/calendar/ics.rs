@@ -1,9 +1,12 @@
 //! iCalendar import and export (§19.20, §19.21), including the
 //! normalisation of §19.20.3 that received invitations share.
 
+use crate::dates;
 use std::time::Duration as StdDuration;
 
-use chrono::{Datelike, Duration, NaiveDateTime, NaiveTime, TimeZone};
+use jiff::SignedDuration;
+use jiff::civil::DateTime;
+use jiff::tz::TimeZone;
 use tracing::warn;
 
 use super::alarms;
@@ -149,10 +152,10 @@ impl NormaliseContext<'_> {
     fn is_reply(&self) -> bool {
         matches!(&self.mode, Mode::Invitation { method } if method.eq_ignore_ascii_case("REPLY"))
     }
-    fn zone(&self, name: &str) -> Option<chrono_tz::Tz> {
+    fn zone(&self, name: &str) -> Option<TimeZone> {
         let mapped = map_timezone(name)?;
         (self.supported)(&mapped)
-            .then(|| mapped.parse().ok())
+            .then(|| dates::zone(&mapped))
             .flatten()
     }
 }
@@ -179,7 +182,7 @@ fn truncate_text(c: &mut Component, name: &str, max: usize) {
 }
 
 /// Convert a time to UTC seconds given floating resolution.
-fn to_utc(t: &IcalTime, floating: Option<chrono_tz::Tz>) -> Option<i64> {
+fn to_utc(t: &IcalTime, floating: Option<&TimeZone>) -> Option<i64> {
     match t {
         IcalTime::DateTime {
             local,
@@ -192,11 +195,12 @@ fn to_utc(t: &IcalTime, floating: Option<chrono_tz::Tz>) -> Option<i64> {
     }
 }
 
-fn in_zone(utc: i64, z: chrono_tz::Tz) -> NaiveDateTime {
-    z.timestamp_opt(utc, 0)
-        .single()
-        .map(|d| d.naive_local())
-        .unwrap_or_default()
+fn in_zone(utc: i64, z: &TimeZone) -> DateTime {
+    dates::local(z, utc).unwrap_or(dates::EPOCH)
+}
+
+fn zone_name(z: &TimeZone) -> String {
+    z.iana_name().unwrap_or_default().to_string()
 }
 
 fn in_range(t: &IcalTime) -> bool {
@@ -204,7 +208,7 @@ fn in_range(t: &IcalTime) -> bool {
         IcalTime::Date(d) => d.year(),
         IcalTime::DateTime { local, .. } => local.year(),
     };
-    (limits::MIN_YEAR..=limits::MAX_YEAR).contains(&y)
+    (limits::MIN_YEAR..=limits::MAX_YEAR).contains(&y.into())
 }
 
 /// Normalise one event (§19.20.3).
@@ -225,7 +229,7 @@ pub fn normalise(
             IcalTime::DateTime {
                 tz: TimeZoneKind::Named(n),
                 local,
-            } => ctx.zone(n).map(|z| rrule::local_to_utc(z, *local)),
+            } => ctx.zone(n).map(|z| rrule::local_to_utc(&z, *local)),
             IcalTime::DateTime {
                 tz: TimeZoneKind::Floating,
                 ..
@@ -272,11 +276,11 @@ pub fn normalise(
                     local,
                     tz: TimeZoneKind::Utc,
                 } => match x_wr {
-                    Some(z) if !has_rrule => {
-                        let l = in_zone(local.and_utc().timestamp(), z);
+                    Some(ref z) if !has_rrule => {
+                        let l = in_zone(dates::unix(local), z);
                         IcalTime::DateTime {
                             local: l,
-                            tz: TimeZoneKind::Named(z.name().to_string()),
+                            tz: TimeZoneKind::Named(zone_name(z)),
                         }
                     }
                     _ => IcalTime::DateTime {
@@ -287,10 +291,10 @@ pub fn normalise(
                 IcalTime::DateTime {
                     local,
                     tz: TimeZoneKind::Floating,
-                } => match floating_zone {
+                } => match &floating_zone {
                     Some(z) => IcalTime::DateTime {
                         local,
-                        tz: TimeZoneKind::Named(z.name().to_string()),
+                        tz: TimeZoneKind::Named(zone_name(z)),
                     },
                     None => return unsupported("floating time without a zone"),
                 },
@@ -300,7 +304,7 @@ pub fn normalise(
                 } => match ctx.zone(&n) {
                     Some(z) => IcalTime::DateTime {
                         local,
-                        tz: TimeZoneKind::Named(z.name().to_string()),
+                        tz: TimeZoneKind::Named(zone_name(&z)),
                     },
                     None => return unsupported(&format!("time zone {n}")),
                 },
@@ -335,16 +339,20 @@ pub fn normalise(
         if secs > 0 {
             let end = match &start {
                 IcalTime::Date(day) => {
-                    IcalTime::Date(*day + Duration::days(secs.div_euclid(86_400).max(1)))
+                    IcalTime::Date(
+                        day.checked_add(SignedDuration::from_secs((secs.div_euclid(86_400).max(1)).saturating_mul(86_400)))
+                            .map_err(|_| Issue::Invalid("DURATION".into()))?,
+                    )
                 }
                 IcalTime::DateTime { local, tz } => IcalTime::DateTime {
                     local: match tz {
                         TimeZoneKind::Named(n) => {
-                            let z: chrono_tz::Tz =
-                                n.parse().map_err(|_| Issue::Unsupported(n.clone()))?;
-                            in_zone(rrule::local_to_utc(z, *local) + secs, z)
+                            let z = dates::zone(n).ok_or_else(|| Issue::Unsupported(n.clone()))?;
+                            in_zone(rrule::local_to_utc(&z, *local).saturating_add(secs), &z)
                         }
-                        _ => *local + Duration::seconds(secs),
+                        _ => local
+                            .checked_add(SignedDuration::from_secs(secs))
+                            .map_err(|_| Issue::Invalid("DURATION".into()))?,
                     },
                     tz: tz.clone(),
                 },
@@ -366,9 +374,9 @@ pub fn normalise(
                 let t = fix_time(&q)?;
                 let local = match (&t, &start) {
                     (IcalTime::Date(d), IcalTime::DateTime { local, .. }) => {
-                        d.and_time(local.time())
+                        d.to_datetime(local.time())
                     }
-                    (IcalTime::Date(d), _) => d.and_hms_opt(0, 0, 0).expect("valid"),
+                    (IcalTime::Date(d), _) => d.at(0, 0, 0, 0),
                     (IcalTime::DateTime { local, .. }, IcalTime::Date(_)) => *local,
                     (
                         other,
@@ -377,13 +385,10 @@ pub fn normalise(
                             ..
                         },
                     ) => {
-                        let z: chrono_tz::Tz =
-                            n.parse().map_err(|_| Issue::Unsupported(n.clone()))?;
-                        in_zone(other.unix().unwrap_or(0), z)
+                        let z = dates::zone(n).ok_or_else(|| Issue::Unsupported(n.clone()))?;
+                        in_zone(other.unix().unwrap_or(0), &z)
                     }
-                    (other, _) => chrono::DateTime::from_timestamp(other.unix().unwrap_or(0), 0)
-                        .unwrap_or_default()
-                        .naive_utc(),
+                    (other, _) => dates::utc(other.unix().unwrap_or(0)).unwrap_or(dates::EPOCH),
                 };
                 out.push(time_prop("EXDATE", &super::edit::same_form(&start, local)));
             }
@@ -416,7 +421,8 @@ pub fn normalise(
                 (Until::Date(d), true) => Until::Date(d),
                 (Until::Utc(t), true) => Until::Date(
                     rs.tz
-                        .map(|z| in_zone(t.and_utc().timestamp(), z))
+                        .as_ref()
+                        .map(|z| in_zone(dates::unix(t), z))
                         .unwrap_or(t)
                         .date(),
                 ),
@@ -426,34 +432,26 @@ pub fn normalise(
                         Until::Date(d) => d,
                         Until::Utc(t) => rs
                             .tz
-                            .map(|z| in_zone(t.and_utc().timestamp(), z))
+                            .as_ref()
+                            .map(|z| in_zone(dates::unix(t), z))
                             .unwrap_or(t)
                             .date(),
                         Until::Local(t) => t.date(),
                     };
-                    let local = day.and_time(NaiveTime::from_hms_opt(23, 59, 59).expect("valid"));
-                    let utc = rs.to_utc(local);
-                    Until::Utc(
-                        chrono::DateTime::from_timestamp(utc, 0)
-                            .unwrap_or_default()
-                            .naive_utc(),
-                    )
+                    let utc = rs.to_utc(day.at(23, 59, 59, 0));
+                    Until::Utc(dates::utc(utc).unwrap_or(dates::EPOCH))
                 }
             };
             let before = match fixed {
                 Until::Date(d) => d < rs.local.date(),
-                Until::Utc(t) => t.and_utc().timestamp() < rs.to_utc(rs.local),
+                Until::Utc(t) => dates::unix(t) < rs.to_utc(rs.local),
                 Until::Local(_) => false,
             };
             r.until = Some(if before {
                 if rs.all_day {
                     Until::Date(rs.local.date())
                 } else {
-                    Until::Utc(
-                        chrono::DateTime::from_timestamp(rs.to_utc(rs.local), 0)
-                            .unwrap_or_default()
-                            .naive_utc(),
-                    )
+                    Until::Utc(dates::utc(rs.to_utc(rs.local)).unwrap_or(dates::EPOCH))
                 }
             } else {
                 fixed
@@ -917,8 +915,8 @@ pub fn convert_recurrence_id(edit: &mut Component, series: &Component) -> Result
         .ok_or_else(|| Error::Invalid("without RECURRENCE-ID".into()))?;
     let start = super::read::series_start(series)?;
     let local = match (&rid, &st) {
-        (IcalTime::Date(d), IcalTime::DateTime { local, .. }) => d.and_time(local.time()),
-        (IcalTime::Date(d), _) => d.and_hms_opt(0, 0, 0).expect("valid"),
+        (IcalTime::Date(d), IcalTime::DateTime { local, .. }) => d.to_datetime(local.time()),
+        (IcalTime::Date(d), _) => d.at(0, 0, 0, 0),
         (IcalTime::DateTime { local, .. }, IcalTime::Date(_)) => *local,
         (other, _) => super::edit::local_in(&start, other.unix().unwrap_or(0)),
     };

@@ -3,7 +3,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::{DateTime, TimeZone, Utc};
+use crate::dates;
 use rand::{Rng, RngExt};
 use std::time::Duration;
 
@@ -154,14 +154,9 @@ pub fn plus_tag(email: &str) -> Option<&str> {
     local.split_once('+').map(|(_, tag)| tag)
 }
 
-/// RFC 1123Z formatted date (`Mon, 02 Jan 2006 15:04:05 -0700`), in UTC.
-pub fn rfc1123z(dt: DateTime<Utc>) -> String {
-    dt.format("%a, %d %b %Y %H:%M:%S %z").to_string()
-}
-
-/// RFC 1123Z formatted unix timestamp (UTC).
+/// RFC 1123Z formatted unix timestamp (`Mon, 02 Jan 2006 15:04:05 +0000`).
 pub fn rfc1123z_ts(ts: i64) -> String {
-    rfc1123z(Utc.timestamp_opt(ts, 0).single().unwrap_or_default())
+    dates::utc(ts).unwrap_or(dates::EPOCH).strftime("%a, %d %b %Y %H:%M:%S +0000").to_string()
 }
 
 /// Percent-encode `s` for use as one URL path segment.
@@ -209,7 +204,7 @@ pub(crate) use api_path;
 
 /// Current unix time in seconds.
 pub fn now_unix() -> i64 {
-    Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }
 
 /// Strip surrounding angle brackets and whitespace from a message id.

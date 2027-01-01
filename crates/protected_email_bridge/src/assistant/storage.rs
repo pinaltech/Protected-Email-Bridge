@@ -34,7 +34,7 @@ pub fn time(v: &Value) -> Option<i64> {
         Value::String(s) => s.trim(),
         _ => return None,
     };
-    chrono::DateTime::parse_from_rfc3339(s).map(|t| t.timestamp()).ok().or_else(|| s.parse().ok())
+    crate::dates::rfc3339(s).map(|t| t.secs).or_else(|| s.parse().ok())
 }
 
 /// `SpaceType` (Appendix C.72).

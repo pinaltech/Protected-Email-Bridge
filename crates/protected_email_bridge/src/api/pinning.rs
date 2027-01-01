@@ -175,9 +175,10 @@ pub fn tls_report(
     app_version: &str,
     now: i64,
 ) -> serde_json::Value {
-    let ts = chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let ts = crate::dates::utc(now)
+        .unwrap_or(crate::dates::EPOCH)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let chain: Vec<String> = failure.chain_der.iter().map(|c| cert_pem(c)).collect();
     serde_json::json!({
         "date-time": ts,
