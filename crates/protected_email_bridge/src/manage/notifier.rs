@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::debug;
 
 use crate::api::ApiClient;
@@ -78,11 +79,24 @@ pub fn decode_ws_message(text: &str) -> Option<NotifierEvent> {
 }
 
 /// An incremental Server-Sent Events parser yielding (event, data) pairs.
-#[derive(Debug, Default)]
+/// One event is bounded: a stream that passes the limit is no longer read
+/// ([`overflowed`](Self::overflowed)).
+#[derive(Debug)]
 pub struct SseParser {
+    /// The line being received.
     buf: Vec<u8>,
     event: String,
     data: Vec<String>,
+    /// Octets of the lines taken into the event being received.
+    len: usize,
+    max: usize,
+    overflowed: bool,
+}
+
+impl Default for SseParser {
+    fn default() -> Self {
+        Self::with_limit(limits::SSE_EVENT_MAX)
+    }
 }
 
 impl SseParser {
@@ -90,12 +104,30 @@ impl SseParser {
         Self::default()
     }
 
+    /// A parser for events of at most `max` octets, comments aside.
+    pub fn with_limit(max: usize) -> Self {
+        Self { buf: Vec::new(), event: String::new(), data: Vec::new(), len: 0, max, overflowed: false }
+    }
+
+    /// Whether an event passed the limit. Nothing more is read then.
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
     /// Feed octets; returns every completed frame.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<(String, String)> {
-        self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+        for piece in chunk.split_inclusive(|&b| b == b'\n') {
+            if self.overflowed || piece.len() > self.max.saturating_sub(self.len + self.buf.len()) {
+                *self = Self { overflowed: true, ..Self::with_limit(self.max) };
+                break;
+            }
+            self.buf.extend_from_slice(piece);
+            if self.buf.last() != Some(&b'\n') {
+                break;
+            }
+            let octets = self.buf.len();
+            let mut line = std::mem::take(&mut self.buf);
             line.pop();
             if line.last() == Some(&b'\r') {
                 line.pop();
@@ -112,11 +144,13 @@ impl SseParser {
                 }
                 self.event.clear();
                 self.data.clear();
+                self.len = 0;
                 continue;
             }
             if line.starts_with(':') {
                 continue;
             }
+            self.len += octets;
             let (field, value) = match line.split_once(':') {
                 Some((f, v)) => (f.to_string(), v.strip_prefix(' ').unwrap_or(v).to_string()),
                 None => (line.clone(), String::new()),
@@ -196,9 +230,9 @@ pub enum Transport {
 const API_EVENTS_PATH: &str = "/event-notifier/v1/events";
 const EVENT_HOST_PATH: &str = "/v1/events";
 
-/// How long the event host may take to open the stream before the API path
-/// is used.
-const EVENT_HOST_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the stream may take to open, on the event host (before the API
+/// path is used) and on the API.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 type WebSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -242,12 +276,15 @@ async fn open_websocket(api: &ApiClient, base: Option<&str>, path_and_query: &st
     let tcp = tokio::net::TcpStream::connect(&addrs[..])
         .await
         .map_err(|e| Error::Network(e.to_string()))?;
+    let frames = WebSocketConfig::default()
+        .max_message_size(Some(limits::NOTIFIER_FRAME_MAX))
+        .max_frame_size(Some(limits::NOTIFIER_FRAME_MAX));
     let connector = if parsed.scheme() == "wss" {
         tokio_tungstenite::Connector::Rustls(Arc::new(t.tls))
     } else {
         tokio_tungstenite::Connector::Plain
     };
-    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(req, tcp, None, Some(connector))
+    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(req, tcp, Some(frames), Some(connector))
         .await
         .map_err(|e| Error::Network(e.to_string()))?;
     Ok(ws)
@@ -266,6 +303,8 @@ pub struct ChangeNotifier {
     poll_interval: Duration,
     wake: Arc<Notify>,
     event_base_url: Option<String>,
+    /// The longest the open stream may send nothing.
+    silence: Duration,
 }
 
 impl ChangeNotifier {
@@ -283,6 +322,7 @@ impl ChangeNotifier {
             poll_interval,
             wake: Arc::new(Notify::new()),
             event_base_url: None,
+            silence: limits::NOTIFIER_SILENCE_MAX,
         }
     }
 
@@ -344,17 +384,18 @@ impl ChangeNotifier {
         F: Future<Output = Result<S>>,
     {
         if let Some(host) = self.event_host() {
-            match tokio::time::timeout(EVENT_HOST_TIMEOUT, open(Some(host.to_string()))).await {
+            match tokio::time::timeout(OPEN_TIMEOUT, open(Some(host.to_string()))).await {
                 Ok(Ok(s)) => return Ok(s),
                 Ok(Err(e)) => debug!("change-notification host: {e}"),
                 Err(_) => debug!("change-notification host: no answer"),
             }
         }
-        open(None).await
+        tokio::time::timeout(OPEN_TIMEOUT, open(None)).await.map_err(|_| Error::Network("no answer".into()))?
     }
 
     /// One connection: fetch a fresh token, open the stream, process frames
-    /// until the connection drops or `Goodbye` arrives.
+    /// until the connection drops or `Goodbye` arrives. A connection that
+    /// falls silent, sends too long a frame or too many of them is left.
     async fn connect_once(&self) -> Result<()> {
         if self.transport == Transport::WebSocket {
             return self.connect_websocket().await;
@@ -371,15 +412,26 @@ impl ChangeNotifier {
             })
             .await?;
         let mut stream = Box::pin(stream);
-        let mut parser = SseParser::new();
-        while let Some(chunk) = stream.next().await {
+        let mut parser = SseParser::with_limit(limits::NOTIFIER_FRAME_MAX);
+        let mut connection = Connection::default();
+        while let Some(chunk) = self.heard(stream.next()).await? {
             for (event, data) in parser.feed(&chunk?) {
-                if self.handle(decode_event(&event, &data)).await {
+                if self.handle(&mut connection, decode_event(&event, &data)).await? {
                     return Ok(());
                 }
             }
+            if parser.overflowed() {
+                return Err(Error::Limit("change-notification frame".into()));
+            }
         }
         Ok(())
+    }
+
+    /// `next`, unless the stream stays silent too long for it.
+    async fn heard<T>(&self, next: impl Future<Output = T>) -> Result<T> {
+        tokio::time::timeout(self.silence, next)
+            .await
+            .map_err(|_| Error::Network("the stream fell silent".into()))
     }
 
     async fn connect_websocket(&self) -> Result<()> {
@@ -392,14 +444,15 @@ impl ChangeNotifier {
                 open_websocket(&self.api, host.as_deref(), &format!("{path}?ConnectionToken={enc}")).await
             })
             .await?;
-        while let Some(msg) = ws.next().await {
+        let mut connection = Connection::default();
+        while let Some(msg) = self.heard(ws.next()).await? {
             let ev = match msg.map_err(|e| Error::Network(e.to_string()))? {
                 Message::Text(t) => decode_ws_message(t.as_str()),
                 Message::Binary(b) => std::str::from_utf8(&b).ok().and_then(decode_ws_message),
                 Message::Close(_) => return Ok(()),
                 _ => None,
             };
-            if self.handle(ev).await {
+            if self.handle(&mut connection, ev).await? {
                 return Ok(());
             }
         }
@@ -407,20 +460,34 @@ impl ChangeNotifier {
     }
 
     /// Process one event; true when the client must reconnect.
-    async fn handle(&self, ev: Option<NotifierEvent>) -> bool {
+    async fn handle(&self, connection: &mut Connection, ev: Option<NotifierEvent>) -> Result<bool> {
+        connection.frames += 1;
+        if connection.frames > limits::NOTIFIER_FRAMES_MAX {
+            return Err(Error::Limit("change-notification frames".into()));
+        }
         match ev {
-            Some(NotifierEvent::Hello { id }) => {
+            // Once for each connection: every `Hello` would be a request.
+            Some(NotifierEvent::Hello { id }) if !connection.subscribed => {
                 if subscribe(&self.api, &id, &self.loops, &[]).await.is_ok() {
+                    connection.subscribed = true;
                     self.handler.subscribed(true);
                 }
             }
+            Some(NotifierEvent::Hello { .. }) => {}
             Some(NotifierEvent::Ping { kind, identifier }) => self.handler.ping(&kind, &identifier),
-            Some(NotifierEvent::Goodbye) => return true,
+            Some(NotifierEvent::Goodbye) => return Ok(true),
             Some(NotifierEvent::Error(text)) => debug!("change-notification error: {text}"),
             None => {}
         }
-        false
+        Ok(false)
     }
+}
+
+/// What has been read on one connection.
+#[derive(Default)]
+struct Connection {
+    subscribed: bool,
+    frames: usize,
 }
 
 #[cfg(test)]
@@ -446,6 +513,102 @@ mod tests {
                 identifier: "u1".into()
             })
         );
+    }
+
+    #[test]
+    fn sse_events_are_bounded() {
+        // A line with no end, returns alone among it, and lines that never
+        // close their event.
+        for endless in [&b"x"[..], b"\r", b"\r\r\n", b"data:\n", b"event: x\n"] {
+            let mut p = SseParser::with_limit(100);
+            let fed = (0..200).take_while(|_| {
+                assert!(p.feed(endless).is_empty());
+                !p.overflowed()
+            });
+            assert!(fed.count() <= 100, "{endless:?}");
+            assert!(p.overflowed() && p.feed(b"\n\ndata: late\n\n").is_empty() && p.buf.is_empty());
+        }
+        // Each event on its own counts, and comments don't.
+        let mut p = SseParser::with_limit(20);
+        for _ in 0..1000 {
+            assert_eq!(p.feed(b": keep alive\ndata: 0123456\r\n\r\n").len(), 1);
+        }
+        assert!(!p.overflowed());
+        // The limit holds within one chunk too, after the events before it.
+        let mut p = SseParser::with_limit(20);
+        assert_eq!(p.feed(b"data: a\n\ndata: 0123456789012345678\n\ndata: b\n\n"), [("message".to_string(), "a".to_string())]);
+        assert!(p.overflowed());
+    }
+
+    /// A server answering each connection with `body` and then nothing, on a
+    /// connection it keeps open.
+    async fn held_open(body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let n = s.read(&mut [0; 4096]).await.unwrap();
+                assert!(n > 0);
+                let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+                s.write_all(head).await.unwrap();
+                s.write_all(&body).await.ok();
+                held.push(s);
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn a_dead_or_flooding_stream_is_left() {
+        use crate::push::test_support::{self, Seen};
+        let api_stub = test_support::start(Arc::new(|_: &Seen| (200, r#"{"Code":1000,"ConnectionToken":{"Token":"t"}}"#.into()))).await;
+        let api = test_support::client(&api_stub.base).await;
+        let pings = Arc::new(Pings::default());
+        let left = async |body: Vec<u8>, silence: u64| {
+            let host = held_open(body).await;
+            let mut notifier = ChangeNotifier::new(api.clone(), vec![], pings.clone(), Duration::from_secs(30)).with_event_base_url(&host);
+            notifier.silence = Duration::from_millis(silence);
+            tokio::time::timeout(Duration::from_secs(60), notifier.connect_once()).await.expect("never left").unwrap_err().to_string()
+        };
+        assert!(left(b"".to_vec(), 200).await.contains("silent"));
+        assert!(left(vec![b'\r'; 20_000], 30_000).await.contains("frame"));
+        let ping = "event: Ping\ndata: {\"type\":\"mail\",\"identifier\":\"u\"}\n\n";
+        assert!(left(ping.repeat(10_001).into_bytes(), 30_000).await.contains("frames"));
+        assert_eq!(pings.0.lock().unwrap().len(), 10_000);
+    }
+
+    #[tokio::test]
+    async fn a_dead_or_oversized_websocket_is_left() {
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            for size in [0, 20_000] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                if size > 0 {
+                    ws.send(Message::text("x".repeat(size))).await.ok();
+                }
+                held.push(ws);
+            }
+            std::future::pending::<()>().await;
+        });
+        use crate::push::test_support::{self, Seen};
+        let api_stub = test_support::start(Arc::new(|_: &Seen| (200, r#"{"Code":1000,"ConnectionToken":{"Token":"t"}}"#.into()))).await;
+        let api = test_support::client(&api_stub.base).await;
+        for (silence, why) in [(200, "silent"), (30_000, "too long")] {
+            let mut notifier = ChangeNotifier::new(api.clone(), vec![], Arc::new(Pings::default()), Duration::from_secs(30))
+                .with_transport(Transport::WebSocket)
+                .with_event_base_url(&base);
+            notifier.silence = Duration::from_millis(silence);
+            let error = tokio::time::timeout(Duration::from_secs(60), notifier.connect_once()).await.expect("never left").unwrap_err();
+            assert!(error.to_string().contains(why), "{error}");
+        }
     }
 
     #[test]

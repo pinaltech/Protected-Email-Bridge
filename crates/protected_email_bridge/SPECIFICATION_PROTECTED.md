@@ -6748,6 +6748,12 @@ of the channel MUST be handled silently.
 
 Unknown events and malformed data MUST be ignored.
 
+**Limits.** A client MUST bound what it buffers of the stream: a frame of at
+most 16 KiB, counting every octet of its lines (carriage returns included).
+It leaves, and reconnects with the back-off below, a connection that does not
+open within 15 s, sends nothing for 10 minutes, sends a longer frame, or
+sends more than 10,000 frames. It subscribes once for each connection.
+
 **Subscription.** After `Hello`, send
 `POST /event-notifier/v1/connection/{id}/loops` with
 `{"Add": [{"Type": S, "Identifier": S}], "Remove": [{"Type": S, "Identifier": S}]}`.

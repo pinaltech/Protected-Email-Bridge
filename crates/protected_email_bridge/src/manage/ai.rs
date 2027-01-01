@@ -121,14 +121,23 @@ pub type CompletionEvent = (String, String);
 fn events(
     stream: impl Stream<Item = Result<Vec<u8>>> + Send + 'static,
 ) -> impl Stream<Item = Result<CompletionEvent>> + Send {
-    let mut parser = SseParser::new();
-    stream.flat_map(move |chunk| {
-        let items: Vec<Result<CompletionEvent>> = match chunk {
-            Ok(c) => parser.feed(&c).into_iter().map(Ok).collect(),
-            Err(e) => vec![Err(e)],
-        };
-        futures::stream::iter(items)
-    })
+    let parser = SseParser::new();
+    stream
+        .scan(parser, |parser, chunk| {
+            // One event past the limit ends the stream, with an error.
+            if parser.overflowed() {
+                return std::future::ready(None);
+            }
+            let mut items: Vec<Result<CompletionEvent>> = match chunk {
+                Ok(c) => parser.feed(&c).into_iter().map(Ok).collect(),
+                Err(e) => vec![Err(e)],
+            };
+            if parser.overflowed() {
+                items.push(Err(Error::Limit("completion event".into())));
+            }
+            std::future::ready(Some(futures::stream::iter(items)))
+        })
+        .flatten()
 }
 
 /// `POST /ai/v1/chat/completions` → the stream of Server-Sent Events.

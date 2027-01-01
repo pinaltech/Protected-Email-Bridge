@@ -647,6 +647,15 @@ pub mod limits {
         pub const NOTIFIER_RECONNECT_UNIT: Duration = Duration::from_secs(2);
         pub const NOTIFIER_JITTER: Duration = Duration::from_secs(1);
         pub const NOTIFIER_MAX_ATTEMPTS: usize = 7;
+        /// The longest one frame of the notification stream may be (§17.3.4).
+        pub const NOTIFIER_FRAME_MAX: usize = 16 * 1024;
+        /// The frames read from one connection before it is left.
+        pub const NOTIFIER_FRAMES_MAX: usize = 10_000;
+        /// A stream that sends nothing for this long is taken for dead.
+        pub const NOTIFIER_SILENCE_MAX: Duration = Duration::from_secs(600);
+        /// The longest event an [`SseParser`](crate::manage::notifier::SseParser)
+        /// takes unless told otherwise.
+        pub const SSE_EVENT_MAX: usize = 1024 * 1024;
         pub const NOTIFIED_POLL_FACTOR: u32 = 60;
         pub const TOTP_DIGITS: u32 = 6;
         pub const TOTP_PERIOD: u32 = 30;
