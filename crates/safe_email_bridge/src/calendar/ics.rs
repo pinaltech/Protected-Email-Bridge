@@ -1,9 +1,10 @@
 //! iCalendar (RFC 5545) export and import of events (§13.7, §13.8).
 
-use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
-use chrono_tz::Tz;
+use jiff::civil::{Date, DateTime, Time};
+use jiff::tz::TimeZone;
 
 use super::{ADVANCED_RULE_NAMES, Attendee, AttendeeStatus, CalendarEvent, Frequency, RepeatEnd, RepeatRule, Trigger, TriggerUnit};
+use crate::dates::{self, earliest, unix, zone};
 use crate::{Error, Result};
 
 /// iCalendar methods (Appendix A.26), by their numeric code.
@@ -23,23 +24,24 @@ pub fn method_name(method: u64) -> &'static str {
 /// The attachment name of an invitation: `<method-lowercase>-<YYYYMD>.ics` (§13.7).
 pub fn invitation_file_name(method: u64, now_ms: i64) -> String {
     let d = utc(now_ms);
-    format!("{}-{}{}{}.ics", method_name(method).to_lowercase(), d.format("%Y"), d.format("%-m"), d.format("%-d"))
+    format!("{}-{}{}{}.ics", method_name(method).to_lowercase(), d.strftime("%Y"), d.strftime("%-m"), d.strftime("%-d"))
 }
 
-fn utc(ms: i64) -> DateTime<Utc> {
-    Utc.timestamp_millis_opt(ms).single().unwrap_or_default()
+/// The UTC wall clock of `ms`; 1970 for a time beyond the years that can be written.
+fn utc(ms: i64) -> DateTime {
+    dates::utc(ms.div_euclid(1000)).unwrap_or(dates::EPOCH)
 }
 
 fn utc_stamp(ms: i64) -> String {
-    utc(ms).format("%Y%m%dT%H%M%SZ").to_string()
+    utc(ms).strftime("%Y%m%dT%H%M%SZ").to_string()
 }
 
 fn date_stamp(ms: i64) -> String {
-    utc(ms).format("%Y%m%d").to_string()
+    utc(ms).strftime("%Y%m%d").to_string()
 }
 
-fn local_stamp(ms: i64, tz: &Tz) -> String {
-    utc(ms).with_timezone(tz).format("%Y%m%dT%H%M%S").to_string()
+fn local_stamp(ms: i64, tz: &TimeZone) -> String {
+    dates::local(tz, unix(utc(ms))).unwrap_or(dates::EPOCH).strftime("%Y%m%dT%H%M%S").to_string()
 }
 
 /// Escapes `\`, `;`, `,` and newlines (RFC 5545 §3.3.11).
@@ -79,10 +81,10 @@ fn fold(line: &str) -> String {
     out
 }
 
-fn time_property(name: &str, ms: i64, all_day: bool, tz: Option<&Tz>) -> String {
+fn time_property(name: &str, ms: i64, all_day: bool, tz: Option<&TimeZone>) -> String {
     match (all_day, tz) {
         (true, _) => format!("{name};VALUE=DATE:{}", date_stamp(ms)),
-        (false, Some(tz)) => format!("{name};TZID={}:{}", tz.name(), local_stamp(ms, tz)),
+        (false, Some(tz)) => format!("{name};TZID={}:{}", tz.iana_name().unwrap_or_default(), local_stamp(ms, tz)),
         (false, None) => format!("{name}:{}", utc_stamp(ms)),
     }
 }
@@ -130,8 +132,8 @@ fn rrule(rule: &RepeatRule, all_day: bool) -> String {
 pub fn export(events: &[CalendarEvent], method: u64, prodid: &str, now_ms: i64) -> String {
     let mut lines = vec!["BEGIN:VCALENDAR".to_string(), format!("PRODID:{prodid}"), "VERSION:2.0".into(), "CALSCALE:GREGORIAN".into(), format!("METHOD:{}", method_name(method))];
     for e in events {
-        let tz = e.start_time_zone.as_deref().and_then(|t| t.parse::<Tz>().ok()).filter(|_| !e.all_day);
-        let end_tz = e.end_time_zone.as_deref().and_then(|t| t.parse::<Tz>().ok()).filter(|_| !e.all_day).or(tz);
+        let tz = e.start_time_zone.as_deref().and_then(zone).filter(|_| !e.all_day);
+        let end_tz = e.end_time_zone.as_deref().and_then(zone).filter(|_| !e.all_day).or_else(|| tz.clone());
         lines.push("BEGIN:VEVENT".into());
         lines.push(time_property("DTSTART", e.start_ms, e.all_day, tz.as_ref()));
         lines.push(time_property("DTEND", e.end_ms, e.all_day, end_tz.as_ref()));
@@ -148,10 +150,10 @@ pub fn export(events: &[CalendarEvent], method: u64, prodid: &str, now_ms: i64) 
         if let Some(rule) = &e.repeat_rule {
             lines.push(rrule(rule, e.all_day));
             if !rule.excluded_dates.is_empty() {
-                let rule_tz = rule.time_zone.parse::<Tz>().ok();
+                let rule_tz = zone(&rule.time_zone);
                 let line = match (e.all_day, rule_tz) {
                     (true, _) => format!("EXDATE;VALUE=DATE:{}", rule.excluded_dates.iter().map(|d| date_stamp(*d)).collect::<Vec<_>>().join(",")),
-                    (false, Some(tz)) => format!("EXDATE;TZID={}:{}", tz.name(), rule.excluded_dates.iter().map(|d| local_stamp(*d, &tz)).collect::<Vec<_>>().join(",")),
+                    (false, Some(tz)) => format!("EXDATE;TZID={}:{}", tz.iana_name().unwrap_or_default(), rule.excluded_dates.iter().map(|d| local_stamp(*d, &tz)).collect::<Vec<_>>().join(",")),
                     (false, None) => format!("EXDATE:{}", rule.excluded_dates.iter().map(|d| utc_stamp(*d)).collect::<Vec<_>>().join(",")),
                 };
                 lines.push(line);
@@ -240,13 +242,13 @@ pub(crate) fn unfold(text: &str) -> Vec<String> {
 
 /// Splits `YYYYMMDD`, optionally followed by `T` or `THHMMSS[Z]`, into the date
 /// and the time with whether it is UTC (§13.8).
-fn split_time(v: &str) -> Option<(NaiveDate, Option<(NaiveTime, bool)>)> {
+fn split_time(v: &str) -> Option<(Date, Option<(Time, bool)>)> {
     let digits = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
     let (d, t) = v.split_once('T').unwrap_or((v, ""));
     if !digits(d, 8) {
         return None;
     }
-    let date = NaiveDate::from_ymd_opt(d[..4].parse().ok()?, d[4..6].parse().ok()?, d[6..].parse().ok()?)?;
+    let date = Date::new(d[..4].parse().ok()?, d[4..6].parse().ok()?, d[6..].parse().ok()?).ok()?;
     if t.is_empty() {
         return Some((date, None));
     }
@@ -255,8 +257,8 @@ fn split_time(v: &str) -> Option<(NaiveDate, Option<(NaiveTime, bool)>)> {
         return None;
     }
     // A leap second counts as the second before it (RFC 5545 §3.3.12).
-    let second: u32 = t[4..].parse().ok()?;
-    let time = NaiveTime::from_hms_opt(t[..2].parse().ok()?, t[2..4].parse().ok()?, if second == 60 { 59 } else { second })?;
+    let second: i8 = t[4..].parse().ok()?;
+    let time = Time::new(t[..2].parse().ok()?, t[2..4].parse().ok()?, if second == 60 { 59 } else { second }, 0).ok()?;
     Some((date, Some((time, utc))))
 }
 
@@ -267,13 +269,13 @@ fn parse_time(p: &Property) -> Result<(i64, bool)> {
     let (date, time) = split_time(v).ok_or_else(bad)?;
     let time = time.filter(|_| !p.param("VALUE").is_some_and(|x| x.eq_ignore_ascii_case("DATE")));
     let Some((time, utc)) = time else {
-        return Ok((date.and_time(NaiveTime::MIN).and_utc().timestamp_millis(), true));
+        return Ok((unix(date.to_datetime(Time::midnight())) * 1000, true));
     };
-    let t = date.and_time(time);
-    match p.param("TZID").and_then(|z| z.parse::<Tz>().ok()).filter(|_| !utc) {
-        Some(tz) => Ok((tz.from_local_datetime(&t).earliest().ok_or_else(bad)?.timestamp_millis(), false)),
+    let t = date.to_datetime(time);
+    match p.param("TZID").and_then(zone).filter(|_| !utc) {
+        Some(tz) => Ok((earliest(&tz, t).ok_or_else(bad)? * 1000, false)),
         // Floating times and unknown zones are taken as UTC.
-        None => Ok((t.and_utc().timestamp_millis(), false)),
+        None => Ok((unix(t) * 1000, false)),
     }
 }
 

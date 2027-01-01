@@ -276,7 +276,7 @@ pub async fn sync_folder<S: MailSource>(clients: &Clients, mailbox: &Mailbox, so
                 }
             };
             let (mail_state, unread, reply) = mapped(&m, folder.special_use.as_deref());
-            let received_ms = m.received_ms.unwrap_or_else(|| parsed.root.header.get("Date").and_then(|d| crate::mime::parse_date(&d)).map(|d| d.timestamp_millis()).unwrap_or(0));
+            let received_ms = m.received_ms.unwrap_or_else(|| parsed.root.header.get("Date").and_then(|d| crate::mime::parse_date(&d)).unwrap_or(0));
             let local = local_labels(&m.labels, labels);
             let mut message = ImportMessage::new(parsed, mail_state, unread, reply, received_ms);
             message.migration = Some(MigrationSource { source_id: m.id.clone(), imap_uid: m.uid, mod_seq: m.mod_seq });

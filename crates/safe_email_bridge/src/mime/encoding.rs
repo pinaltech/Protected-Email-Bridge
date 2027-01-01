@@ -3,7 +3,8 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use chrono::{DateTime, Utc};
+
+use crate::dates::rfc2822;
 use encoding_rs::Encoding;
 
 /// A display name and address.
@@ -280,24 +281,20 @@ pub fn parse_address_list_lenient(value: &str) -> Vec<Addr> {
         .collect()
 }
 
-/// Parse an RFC 5322 date.
-pub fn parse_date(value: &str) -> Option<DateTime<Utc>> {
+/// Parse an RFC 5322 date, as milliseconds since 1970 (UTC).
+pub fn parse_date(value: &str) -> Option<i64> {
     let v = value.trim();
     if v.is_empty() {
         return None;
     }
-    if let Ok(d) = DateTime::parse_from_rfc2822(v) {
-        return Some(d.with_timezone(&Utc));
-    }
     // Strip trailing comments such as "(UTC)" and retry.
     let stripped = v.split(" (").next().unwrap_or(v);
-    if let Ok(d) = DateTime::parse_from_rfc2822(stripped) {
-        return Some(d.with_timezone(&Utc));
+    if let Some((secs, leap)) = rfc2822(v).or_else(|| rfc2822(stripped)) {
+        return Some((secs + i64::from(leap)) * 1000);
     }
     let raw = format!("Date: {v}\r\n\r\n");
     let msg = mail_parser::MessageParser::new().parse_headers(raw.as_bytes())?;
-    let d = msg.date()?;
-    DateTime::from_timestamp(d.to_timestamp(), 0)
+    msg.date()?.to_timestamp().checked_mul(1000)
 }
 
 #[cfg(test)]

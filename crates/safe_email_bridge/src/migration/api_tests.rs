@@ -378,7 +378,7 @@ fn provider_errors() {
 fn waits_between_attempts() {
     assert_eq!([1, 2, 3, 7, 8].map(|n| retry_wait(n, None).as_secs()), [1, 2, 4, 64, 120]);
     assert_eq!((retry_wait(5, Some(Duration::from_secs(3))).as_secs(), retry_wait(1, Some(Duration::from_secs(900))).as_secs()), (3, 120));
-    let until = (chrono::Utc::now() + chrono::Duration::seconds(50)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let until = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(50)).strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     let r = HttpResponse::new(429, json!({"error": {"message": format!("User-rate limit exceeded.  Retry after {until}")}}).to_string());
     let wait = asked_wait(&r, &provider_error(Api::Gmail, &r).0).unwrap().as_secs();
     assert!((48..=50).contains(&wait), "{wait}");

@@ -2,7 +2,8 @@
 //! (synchronising and RFC 7888 non-synchronising), tokens, sequence sets,
 //! dates, and string rendering for responses.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use crate::dates;
+use jiff::civil::Date;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{Error, Result};
@@ -319,18 +320,18 @@ impl SequenceSet {
 
 /// `date-time` of RFC 3501: ` 1-Feb-1994 21:52:25 +0000`.
 pub fn format_date_time(secs: i64) -> String {
-    let d = DateTime::<Utc>::from_timestamp(secs, 0).unwrap_or_default();
-    format!("{:>2}-{} +0000", d.format("%-d"), d.format("%b-%Y %H:%M:%S"))
+    let d = dates::utc(secs).unwrap_or(dates::EPOCH);
+    format!("{:>2}-{} +0000", d.day(), d.strftime("%b-%Y %H:%M:%S"))
 }
 
 /// Parses an APPEND `date-time` into Unix seconds.
 pub fn parse_date_time(s: &str) -> Option<i64> {
-    DateTime::parse_from_str(s.trim(), "%d-%b-%Y %H:%M:%S %z").ok().map(|d| d.timestamp())
+    dates::read(s.trim(), "%d-%b-%Y %H:%M:%S %z").map(|(t, east)| dates::unix(t) - i64::from(east))
 }
 
 /// Parses a SEARCH `date` (`1-Feb-1994`).
-pub fn parse_date(s: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(s.trim(), "%d-%b-%Y").ok()
+pub fn parse_date(s: &str) -> Option<Date> {
+    dates::read(s.trim(), "%d-%b-%Y").map(|(t, _)| t.date())
 }
 
 /// A string as a quoted string when that is possible, else as a literal.
@@ -404,7 +405,7 @@ mod tests {
         assert_eq!(SequenceSet::render(&[1, 2, 3, 5, 7, 8]), "1:3,5,7:8");
         assert_eq!(format_date_time(760_131_145), " 1-Feb-1994 19:32:25 +0000");
         assert_eq!(parse_date_time(" 1-Feb-1994 21:32:25 +0200"), Some(760_131_145));
-        assert_eq!(parse_date("1-Feb-1994"), NaiveDate::from_ymd_opt(1994, 2, 1));
+        assert_eq!(parse_date("1-Feb-1994"), Some(jiff::civil::date(1994, 2, 1)));
         let mut out = Vec::new();
         string(&mut out, b"a\"b");
         string(&mut out, "ü".as_bytes());

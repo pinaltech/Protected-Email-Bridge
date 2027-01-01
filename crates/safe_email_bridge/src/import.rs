@@ -64,7 +64,7 @@ impl ImportMessage {
     /// From a parsed message: the header block is the root's, the sent date its `Date`.
     pub fn new(parsed: ParsedMessage, state: MailState, unread: bool, reply_type: u64, received_ms: i64) -> Self {
         let headers = String::from_utf8_lossy(&parsed.root.header.to_bytes()).to_string();
-        let sent_ms = parsed.root.header.get("Date").and_then(|d| crate::mime::parse_date(&d)).map(|d| d.timestamp_millis()).unwrap_or(received_ms);
+        let sent_ms = parsed.root.header.get("Date").and_then(|d| crate::mime::parse_date(&d)).unwrap_or(received_ms);
         ImportMessage { parsed, headers, state, unread, reply_type, received_ms, sent_ms, migration: None }
     }
 }

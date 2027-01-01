@@ -11,7 +11,8 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use chrono::{Datelike, Utc};
+use crate::config::now_unix;
+use crate::dates;
 use rcgen_ring as rcgen;
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -67,15 +68,16 @@ impl TlsIdentity {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        let now = Utc::now();
-        let (y, m, d) = (now.year(), now.month() as u8, now.day().min(28) as u8);
+        let now = dates::utc(now_unix()).unwrap_or(dates::EPOCH);
+        let (y, m, d) = (i32::from(now.year()), now.month() as u8, now.day().min(28) as u8);
         params.not_before = date_time_ymd(y, m, d);
         let end_year = y + TLS_CERT_VALIDITY_YEARS;
         params.not_after = date_time_ymd(end_year, m, d);
         let cert = params.self_signed(&key).map_err(tls_err)?;
-        let not_after_unix = chrono::NaiveDate::from_ymd_opt(end_year, m as u32, d as u32)
-            .and_then(|nd| nd.and_hms_opt(0, 0, 0))
-            .map(|ndt| ndt.and_utc().timestamp())
+        let not_after_unix = i16::try_from(end_year)
+            .ok()
+            .and_then(|y| jiff::civil::Date::new(y, m as i8, d as i8).ok())
+            .map(|nd| dates::unix(nd.to_datetime(jiff::civil::Time::midnight())))
             .unwrap_or(i64::MAX);
         Ok(Self {
             cert_der: cert.der().to_vec(),
@@ -86,7 +88,7 @@ impl TlsIdentity {
 
     /// True if the certificate expires within 31 days.
     pub fn needs_renewal(&self) -> bool {
-        self.not_after_unix - Utc::now().timestamp() < TLS_CERT_RENEW_DAYS * 86_400
+        self.not_after_unix - now_unix() < TLS_CERT_RENEW_DAYS * 86_400
     }
 
     /// Return `existing` unless it must be renewed.

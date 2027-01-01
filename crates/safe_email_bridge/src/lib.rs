@@ -64,6 +64,7 @@ pub mod clients;
 pub mod config;
 pub mod contacts;
 pub mod crypto;
+mod dates;
 pub mod drive;
 pub mod encoding;
 pub mod entities;

@@ -1,9 +1,10 @@
 //! SEARCH criteria (RFC 3501 §6.4.4): parsing and evaluation against the
 //! local flags and, for header, text and size criteria, the message literal.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::civil::Date;
 
 use super::wire::{SequenceSet, Token, parse_date};
+use crate::dates;
 use crate::mime::{Header, Part, decode_rfc2047, parse_date as parse_header_date};
 use crate::{Error, Result};
 
@@ -23,12 +24,12 @@ pub enum SearchKey {
     Larger(u64),
     Smaller(u64),
     /// Internal date before / on / since a day.
-    Before(NaiveDate),
-    On(NaiveDate),
-    Since(NaiveDate),
-    SentBefore(NaiveDate),
-    SentOn(NaiveDate),
-    SentSince(NaiveDate),
+    Before(Date),
+    On(Date),
+    Since(Date),
+    SentBefore(Date),
+    SentOn(Date),
+    SentSince(Date),
     Header(String, String),
     Body(String),
     Text(String),
@@ -38,7 +39,7 @@ fn astring(t: Option<&Token>) -> Result<String> {
     t.and_then(Token::as_astring).ok_or_else(|| Error::invalid("missing search argument"))
 }
 
-fn date(t: Option<&Token>) -> Result<NaiveDate> {
+fn date(t: Option<&Token>) -> Result<Date> {
     let s = astring(t)?;
     parse_date(&s).ok_or_else(|| Error::invalid(format!("bad date {s}")))
 }
@@ -151,8 +152,8 @@ impl Candidate<'_> {
         self.flags.iter().any(|f| f.eq_ignore_ascii_case(flag))
     }
 
-    fn day(&self) -> NaiveDate {
-        DateTime::<Utc>::from_timestamp(self.internal_date, 0).unwrap_or_default().date_naive()
+    fn day(&self) -> Date {
+        dates::utc(self.internal_date).unwrap_or(dates::EPOCH).date()
     }
 
     fn header(&self) -> Header {
@@ -161,8 +162,8 @@ impl Candidate<'_> {
         Header::parse(&l[..end]).unwrap_or_default()
     }
 
-    fn sent_day(&self) -> Option<NaiveDate> {
-        self.header().get("Date").and_then(|d| parse_header_date(&d)).map(|d| d.date_naive())
+    fn sent_day(&self) -> Option<Date> {
+        self.header().get("Date").and_then(|d| parse_header_date(&d)).and_then(|ms| dates::utc(ms.div_euclid(1000))).map(|t| t.date())
     }
 
     fn text(&self) -> String {

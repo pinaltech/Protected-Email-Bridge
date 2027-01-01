@@ -1,6 +1,6 @@
 //! Exporting a mail as an RFC 5322 message (§12.6).
 
-use chrono::{TimeZone, Utc};
+use crate::dates;
 
 use crate::crypto::random_bytes;
 use crate::encoding::b64;
@@ -79,7 +79,7 @@ fn one_word(text: &str) -> String {
 
 /// `Ddd, D Mon YYYY HH:MM:SS +0000`.
 pub fn format_date(ms: i64) -> String {
-    Utc.timestamp_millis_opt(ms).single().unwrap_or_default().format("%a, %-d %b %Y %H:%M:%S +0000").to_string()
+    dates::utc(ms.div_euclid(1000)).unwrap_or(dates::EPOCH).strftime("%a, %-d %b %Y %H:%M:%S +0000").to_string()
 }
 
 /// Bytes encoded at a time: whole 78-character lines of whole base64 quads.

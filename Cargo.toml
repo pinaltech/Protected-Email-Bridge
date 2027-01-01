@@ -34,6 +34,9 @@ hkdf = "0.13"
 hmac = "0.13"
 httpdate = "1.0.4"
 imbl = { version = "7.1.0", features = ["serde"] }
+# Dates and zones. The zone data is bundled (jiff-tzdb), never the system's, so
+# that every machine reads an invitation alike.
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 lz4_flex = { version = "1.0.1", default-features = false, features = ["std"] }
 mail-parser = "1.1.2"
 md-5 = "0.11.0"

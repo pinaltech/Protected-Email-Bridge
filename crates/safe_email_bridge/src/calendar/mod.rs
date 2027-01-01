@@ -10,10 +10,12 @@ pub mod invite;
 pub mod rrule;
 pub mod store;
 
+use jiff::SignedDuration;
 use rand::RngExt;
 use sha2::{Digest, Sha256};
 
 use crate::encoding::{b64, b64url};
+use crate::dates;
 use crate::entity::Entity;
 use crate::ids::custom_id_from_text;
 use crate::{Error, Result};
@@ -220,8 +222,8 @@ impl RepeatRule {
             RepeatEnd::Never => {}
             RepeatEnd::Count(n) => value.push_str(&format!(";COUNT={}", n.min(i64::MAX as u64))),
             RepeatEnd::Until(t) => {
-                let until = chrono::DateTime::from_timestamp_millis(if all_day { t - DAY_MS } else { t - 1000 }).ok_or_else(|| Error::malformed("repeat end out of range"))?;
-                value.push_str(&if all_day { format!(";UNTIL={}", until.format("%Y%m%d")) } else { format!(";UNTIL={}", until.format("%Y%m%dT%H%M%SZ")) });
+                let until = dates::utc((if all_day { t - DAY_MS } else { t - 1000 }).div_euclid(1000)).ok_or_else(|| Error::malformed("repeat end out of range"))?;
+                value.push_str(&if all_day { format!(";UNTIL={}", until.strftime("%Y%m%d")) } else { format!(";UNTIL={}", until.strftime("%Y%m%dT%H%M%SZ")) });
             }
         }
         for (kind, v) in &self.advanced {
@@ -241,12 +243,16 @@ pub fn occurrences(event: &CalendarEvent, from_ms: i64, to_ms: i64, max: usize) 
     let Some(rule) = &event.repeat_rule else {
         return Ok(if overlaps(event, from_ms, to_ms) && max > 0 { vec![(event.start_ms, event.end_ms)] } else { Vec::new() });
     };
-    let utc = chrono::DateTime::from_timestamp_millis(event.start_ms).ok_or_else(|| Error::malformed("event start out of range"))?;
-    let tz: Option<chrono_tz::Tz> = if event.all_day { None } else { rule.time_zone.parse().ok().or_else(|| event.start_time_zone.as_deref().and_then(|z| z.parse().ok())) };
-    let local = match tz {
-        Some(tz) => utc.with_timezone(&tz).naive_local(),
-        None => utc.naive_utc(),
+    let secs = event.start_ms.div_euclid(1000);
+    let out_of_range = || Error::malformed("event start out of range");
+    let utc = dates::utc(secs).ok_or_else(out_of_range)?;
+    let tz = if event.all_day { None } else { dates::zone(&rule.time_zone).or_else(|| event.start_time_zone.as_deref().and_then(dates::zone)) };
+    let local = match &tz {
+        Some(tz) => dates::local(tz, secs).ok_or_else(out_of_range)?,
+        None => utc,
     };
+    // With its milliseconds the start lies after the series' first time, which is then left out, as before.
+    let local = local.checked_add(SignedDuration::from_millis(event.start_ms.rem_euclid(1000))).map_err(|_| out_of_range())?;
     let start = rrule::Start { local, tz, all_day: event.all_day };
     let exdates: Vec<i64> = rule.excluded_dates.iter().map(|d| d.div_euclid(1000)).collect();
     // Occurrences that started before `from` may still overlap it.
@@ -286,8 +292,8 @@ pub fn birthday_event(contact_id: &str, name: &str, birthday: &str) -> Option<Ca
             (y.parse::<i32>().ok()?.max(1970), md)
         }
     };
-    let date = chrono::NaiveDate::parse_from_str(&format!("{year}-{md}"), "%Y-%m-%d").ok()?;
-    let start_ms = date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis();
+    let (date, _) = dates::read(&format!("{year}-{md}"), "%Y-%m-%d")?;
+    let start_ms = dates::unix(date) * 1000;
     Some(CalendarEvent {
         uid: Some(format!("{BIRTHDAY_UID_PREFIX}{contact_id}")),
         summary: name.to_string(),
@@ -538,10 +544,10 @@ mod tests {
     fn birthdays() {
         let b = birthday_event("C1", "Ann", "1990-03-15").unwrap();
         assert_eq!(b.uid.as_deref(), Some("birthday-C1"));
-        let year_2030 = chrono::NaiveDate::from_ymd_opt(2030, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis();
+        let year_2030 = dates::unix(jiff::civil::date(2030, 1, 1).at(0, 0, 0, 0)) * 1000;
         let occ = occurrences(&b, year_2030, year_2030 + 365 * DAY_MS, 5).unwrap();
         assert_eq!(occ.len(), 1);
-        assert_eq!(chrono::DateTime::from_timestamp_millis(occ[0].0).unwrap().format("%m-%d").to_string(), "03-15");
+        assert_eq!(dates::utc(occ[0].0 / 1000).unwrap().strftime("%m-%d").to_string(), "03-15");
         assert!(birthday_event("C2", "Bo", "--02-29").is_none(), "1970 has no 29 February");
         assert!(birthday_event("C3", "Cy", "--12-24").is_some());
         assert!(birthday_event("C4", "Di", "garbage").is_none());

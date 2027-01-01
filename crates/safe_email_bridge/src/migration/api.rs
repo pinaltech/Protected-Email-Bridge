@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
+use crate::dates;
 use super::OAuthToken;
 use super::oauth::{self, Endpoints, form};
 use super::source::{Examined, Fetched, LastRun, MailSource, Opened, SourceChange, SourceMailbox, SourceMessage};
@@ -121,8 +122,9 @@ fn asked_wait(response: &HttpResponse, error: &Error) -> Option<Duration> {
     let message = error_message(response);
     let at = message.to_ascii_lowercase().find("retry after ")? + "retry after ".len();
     let time = message[at..].split_whitespace().next()?.trim_end_matches([')', ',']);
-    let time = chrono::DateTime::parse_from_rfc3339(time).ok()?;
-    (time.to_utc() - chrono::Utc::now()).to_std().ok()
+    let time = dates::rfc3339(time)?;
+    let at = i128::from(time.secs) * 1_000_000_000 + i128::from(time.nanos);
+    u64::try_from(at - jiff::Timestamp::now().as_nanosecond()).ok().map(Duration::from_nanos)
 }
 
 fn error_message(response: &HttpResponse) -> String {
@@ -679,7 +681,7 @@ impl MailSource for GraphSource {
             let verb = items(&m["singleValueExtendedProperties"]).iter().find_map(|p| p["value"].as_str());
             let flags = [("\\Seen", m["isRead"] == true), ("\\Draft", m["isDraft"] == true), ("\\Answered", matches!(verb, Some("102" | "103"))), ("$Forwarded", verb == Some("104"))];
             let flags = flags.into_iter().filter(|(_, set)| *set).map(|(f, _)| f.to_string()).collect();
-            let time = |name: &str| m[name].as_str().and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()).map(|d| d.timestamp_millis());
+            let time = |name: &str| m[name].as_str().and_then(dates::rfc3339).map(|d| d.millis());
             self.listed.insert(id.clone(), Listed { flags, received_ms: time("receivedDateTime"), modified_ms: time("lastModifiedDateTime").and_then(|t| t.try_into().ok()) });
             ids.push(id);
         }

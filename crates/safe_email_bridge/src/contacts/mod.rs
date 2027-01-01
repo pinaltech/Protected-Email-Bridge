@@ -289,7 +289,7 @@ fn parse_date(value: &str) -> Option<String> {
     }
     let year = year.filter(|y| *y != "1111");
     // Without a year, 29 February is a valid day.
-    chrono::NaiveDate::from_ymd_opt(year.unwrap_or("2000").parse().ok()?, month.parse().ok()?, day.parse().ok()?)?;
+    jiff::civil::Date::new(year.unwrap_or("2000").parse().ok()?, month.parse().ok()?, day.parse().ok()?).ok()?;
     Some(format!("{}-{month}-{day}", year.unwrap_or("-")))
 }
 

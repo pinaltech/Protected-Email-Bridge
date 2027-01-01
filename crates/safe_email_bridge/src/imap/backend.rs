@@ -530,7 +530,7 @@ impl ImapBackend {
         } else {
             (self.mbx.set(&mb.id).ok_or_else(|| Error::NotFound("folder".into()))?, Vec::new())
         };
-        let received = parsed.root.header.get("Date").and_then(|d| crate::mime::parse_date(&d)).map(|d| d.timestamp_millis()).unwrap_or_else(|| now_unix() * 1000);
+        let received = parsed.root.header.get("Date").and_then(|d| crate::mime::parse_date(&d)).unwrap_or_else(|| now_unix() * 1000);
         let message = ImportMessage::new(parsed, state, !seen, if answered { 1 } else { 0 }, received);
         Importer::new(&self.ctx.entities, &self.ctx.blobs).import_one(&self.mbx.mail_group, &folder.id, &folder.name, &labels, &message, self.ctx.settings.import_wait).await
     }
