@@ -144,10 +144,11 @@ any type of Appendix C; the items below have no dedicated API yet.
   addresses; there is no combined view of several mailboxes.
 * OpenPGP and SRP: not part of this protocol (§12.1).
 
-By default TLS uses rustls with the ring provider, which lacks hybrid
-post-quantum key exchange. The `aws-lc` feature switches to the aws-lc
+By default (feature `ring`) TLS uses rustls with the ring provider, which lacks
+hybrid post-quantum key exchange. The `aws-lc` feature switches to the aws-lc
 provider, which prefers X25519MLKEM768; it is off by default because aws-lc-sys
-does not link on every build host. The transport is pluggable through
+does not link on every build host. With `default-features = false` and `aws-lc`,
+ring is left out of the build. The transport is pluggable through
 `rest::http::HttpClient`.
 
 ## Testing
@@ -155,6 +156,7 @@ does not link on every build host. The transport is pluggable through
 ```sh
 cargo test --locked -p safe_email_bridge
 cargo clippy --all-targets --locked -p safe_email_bridge --features aws-lc -- -D warnings
+cargo test --locked -p safe_email_bridge --no-default-features --features aws-lc
 ```
 
 Unit tests sit next to the code (test vectors from RFC 6238, RFC 7748, RFC 8032

@@ -1,5 +1,5 @@
-//! The bundled HTTPS transport: reqwest over rustls (the ring provider, or
-//! aws-lc with the `aws-lc` feature) and the operating system's certificate
+//! The bundled HTTPS transport: reqwest over rustls (aws-lc with the `aws-lc`
+//! feature, the ring provider otherwise) and the operating system's certificate
 //! verifier.
 
 use std::sync::Arc;

@@ -52,18 +52,19 @@ quoted_printable = "0.5.2"
 rand = "0.10.5"
 rand_chacha = "0.10.1"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
-# rcgen and tokio-rustls on the ring provider, for safe_email_bridge's listeners.
-rcgen-ring = { package = "rcgen", version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+# rcgen and tokio-rustls for safe_email_bridge's listeners. Their crypto
+# provider, and rustls's below, is chosen by its `ring` and `aws-lc` features.
+rcgen-ring = { package = "rcgen", version = "0.14.12", default-features = false, features = ["pem"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "query", "rustls", "http2", "cookies", "stream"] }
-# reqwest and rustls on the ring provider, for safe_email_bridge: its tests then
-# link on hosts where aws-lc-sys does not. Its `aws-lc` feature adds the aws-lc
-# provider to the same rustls.
+# reqwest and rustls without a crypto provider of their own, for
+# safe_email_bridge: its default `ring` feature links on hosts where aws-lc-sys
+# does not.
 reqwest-ring = { package = "reqwest", version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2"] }
 rmpv = "1.3.1"
 rsa = { version = "0.10.0", default-features = false, features = ["std"] }
 rustls = "0.23.49"
-rustls-ring = { package = "rustls", version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-ring = { package = "rustls", version = "0.23.49", default-features = false, features = ["std", "tls12"] }
 rustls-platform-verifier = "0.7.1"
 rustls-webpki = { version = "0.103.17", features = ["aws-lc-rs"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -75,7 +76,7 @@ subtle = "2.6.1"
 thiserror = "2.0.26"
 tokio = { version = "1.55.1", features = ["full"] }
 tokio-rustls = "0.26.6"
-tokio-rustls-ring = { package = "tokio-rustls", version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
+tokio-rustls-ring = { package = "tokio-rustls", version = "0.26.6", default-features = false, features = ["logging", "tls12"] }
 tls_codec = { version = "0.5.0", features = ["derive", "mls"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }
 tracing = "0.1.45"

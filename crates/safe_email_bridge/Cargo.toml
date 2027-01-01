@@ -53,13 +53,17 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [features]
+default = ["ring"]
+# TLS and listener certificates on ring, which has no post-quantum key exchange
+# but links on hosts where aws-lc-sys does not. Turn the default features off
+# and `aws-lc` on to leave ring out of the build; one of the two is needed.
+ring = ["rustls-ring/ring", "tokio-rustls-ring/ring", "rcgen-ring/ring"]
 # TLS through rustls's aws-lc provider, which prefers the hybrid post-quantum
-# key exchange (X25519MLKEM768). Off, TLS uses the ring provider, which has no
-# post-quantum key exchange but links on hosts where aws-lc-sys does not.
+# key exchange (X25519MLKEM768), and listener certificates through aws-lc.
+aws-lc = ["rustls-ring/aws_lc_rs", "rustls-ring/prefer-post-quantum", "tokio-rustls-ring/aws_lc_rs", "rcgen-ring/aws_lc_rs"]
 # Report HTTPS connections' cipher suites to a `ConnectionObserver`, through
 # a reqwest patched to expose them (as Picacho's is).
 tls-cipher = []
-aws-lc = ["rustls-ring/aws_lc_rs", "rustls-ring/prefer-post-quantum", "tokio-rustls-ring/aws_lc_rs"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
