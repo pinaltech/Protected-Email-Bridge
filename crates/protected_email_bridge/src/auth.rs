@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 use crate::api::auth::{AuthResponse, Fido2Assertion};
 use crate::api::types::{Address, KeySalt, User};
-use crate::api::{ApiClient, HumanVerification, SessionTokens};
+use crate::api::{ApiClient, HumanVerification, SessionTokens, SignInStep};
 use crate::crypto::{self, KeyRing};
 use crate::error::{Error, Result};
 use crate::keys;
@@ -68,40 +68,23 @@ pub async fn login(
     is_connected_user: impl Fn(&str) -> bool,
 ) -> Result<PendingLogin> {
     client.set_human_verification(hv).await;
-    let cfg = client.config().clone();
-
-    let info = client.auth_info(username).await?;
-    let signing_key = crypto::parse_public_key(cfg.modulus_signing_key.as_bytes())?;
-    let modulus = srp::verify_modulus(&info.modulus, &signing_key)?;
-    let salt = if info.version >= 3 {
-        info.salt.as_str()
-    } else {
-        ""
+    let mut proven = prove(client, username, password).await;
+    // Proton refused the session before the sign-in: one new one is tried.
+    if proven.as_ref().is_err_and(|e| e.status() == Some(401)) && client.has_pre_session() {
+        client.end_sign_in_session().await;
+        proven = prove(client, username, password).await;
+    }
+    let auth = match proven {
+        Ok(auth) => auth,
+        Err(e) => {
+            // The check is answered by signing in again, on the same session.
+            if !matches!(e, Error::HumanVerificationRequired { .. }) {
+                client.end_sign_in_session().await;
+            }
+            return Err(e);
+        }
     };
-    let hashed = srp::hash_password(
-        info.version,
-        password,
-        username,
-        salt,
-        &modulus,
-        &cfg.srp_salt_suffix,
-    )?;
-    let server_eph = crate::util::b64_decode(&info.server_ephemeral)?;
-    let proofs = srp::generate_proofs(&modulus, &server_eph, &hashed)?;
-
-    let auth = match client
-        .auth(
-            username,
-            &proofs.client_ephemeral,
-            &proofs.client_proof,
-            &info.srp_session,
-        )
-        .await
-    {
-        Ok(a) => a,
-        Err(e) => return Err(hv_from_error(&e).unwrap_or(e)),
-    };
-    srp::verify_server_proof(&proofs.expected_server_proof, &auth.server_proof)?;
+    client.forget_pre_session();
 
     client
         .set_tokens(SessionTokens {
@@ -123,6 +106,50 @@ pub async fn login(
         auth,
         password: Zeroizing::new(password.to_vec()),
     })
+}
+
+/// The SRP exchange: `auth/info`, then the proof.
+async fn prove(client: &ApiClient, username: &str, password: &[u8]) -> Result<AuthResponse> {
+    let cfg = client.config().clone();
+    if let Err(e) = client.open_pre_session().await {
+        return Err(hv_from_error(&e).unwrap_or(e));
+    }
+
+    client.note_sign_in_step(SignInStep::Info);
+    let info = client.auth_info(username).await?;
+    let signing_key = crypto::parse_public_key(cfg.modulus_signing_key.as_bytes())?;
+    let modulus = srp::verify_modulus(&info.modulus, &signing_key)?;
+    let salt = if info.version >= 3 {
+        info.salt.as_str()
+    } else {
+        ""
+    };
+    let hashed = srp::hash_password(
+        info.version,
+        password,
+        username,
+        salt,
+        &modulus,
+        &cfg.srp_salt_suffix,
+    )?;
+    let server_eph = crate::util::b64_decode(&info.server_ephemeral)?;
+    let proofs = srp::generate_proofs(&modulus, &server_eph, &hashed)?;
+
+    client.note_sign_in_step(SignInStep::Password);
+    let auth = match client
+        .auth(
+            username,
+            &proofs.client_ephemeral,
+            &proofs.client_proof,
+            &info.srp_session,
+        )
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return Err(hv_from_error(&e).unwrap_or(e)),
+    };
+    srp::verify_server_proof(&proofs.expected_server_proof, &auth.server_proof)?;
+    Ok(auth)
 }
 
 impl PendingLogin {
@@ -331,6 +358,10 @@ pub async fn unlock_from_passphrase(client: &ApiClient, salted: &[u8]) -> Result
     let ring = keys::unlock_user_keyring(&user.keys, salted)?;
     Ok((user, ring))
 }
+
+#[cfg(test)]
+#[path = "auth_presession_tests.rs"]
+mod presession_tests;
 
 #[cfg(test)]
 mod tests {

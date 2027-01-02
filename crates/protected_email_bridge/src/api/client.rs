@@ -413,6 +413,7 @@ struct Inner {
     refresh_lock: Mutex<()>,
     user_agent: RwLock<String>,
     hv: RwLock<Option<HumanVerification>>,
+    pre_session: std::sync::Mutex<super::presession::PreSession>,
     connectivity: watch::Sender<bool>,
     clock_offset: AtomicI64,
     deauth_fired: AtomicBool,
@@ -452,6 +453,7 @@ impl ApiClient {
                 refresh_lock: Mutex::new(()),
                 user_agent: RwLock::new(user_agent),
                 hv: RwLock::new(None),
+                pre_session: Default::default(),
                 connectivity: tx,
                 clock_offset: AtomicI64::new(0),
                 deauth_fired: AtomicBool::new(false),
@@ -460,6 +462,10 @@ impl ApiClient {
                 deauth_listener: RwLock::new(None),
             }),
         })
+    }
+
+    pub(super) fn pre_session(&self) -> std::sync::MutexGuard<'_, super::presession::PreSession> {
+        self.inner.pre_session.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn config(&self) -> &DeploymentConfig {

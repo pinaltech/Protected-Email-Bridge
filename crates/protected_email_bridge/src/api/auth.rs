@@ -155,12 +155,10 @@ pub(crate) fn empty_fido2() -> Value {
 impl ApiClient {
     /// `POST /auth/v4/info`.
     pub async fn auth_info(&self, username: &str) -> Result<AuthInfo> {
-        self.send_json(
-            Request::post("/auth/v4/info")
-                .unauthenticated()
-                .json(json!({ "Username": username })),
-        )
-        .await
+        let req = Request::post("/auth/v4/info")
+            .unauthenticated()
+            .json(json!({ "Username": username }));
+        self.send_json(self.as_pre_session(req)).await
     }
 
     /// `POST /auth/v4` (SRP proof). Human verification headers are attached
@@ -201,7 +199,7 @@ impl ApiClient {
         }
         let req = Request::post("/auth/v4").unauthenticated().json(body);
         let req = self.with_hv(req).await;
-        self.send_json(req).await
+        self.send_json(self.as_pre_session(req)).await
     }
 
     /// `POST /auth/v4/2fa` with a TOTP code (§5.2.1) → the updated session
