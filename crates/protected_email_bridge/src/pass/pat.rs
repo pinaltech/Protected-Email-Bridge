@@ -298,7 +298,7 @@ pub async fn list(api: &ApiClient, pat_product: &str) -> Result<Vec<AccessToken>
     // "LastToken"}}` (double nested); a bare array is accepted as well.
     match v.get("PersonalAccessTokens") {
         Some(Value::Object(o)) => crate::mobile::field_or_default(&Value::Object(o.clone()), "PersonalAccessTokens"),
-        Some(a @ Value::Array(_)) => Ok(serde_json::from_value(a.clone())?),
+        Some(a @ Value::Array(_)) => Ok(crate::lenient::from_value(a.clone())?),
         _ => Ok(Vec::new()),
     }
 }
@@ -336,7 +336,7 @@ pub async fn audit_log(api: &ApiClient, pat_id: &str) -> Result<Vec<AuditRecord>
         }
         let v = get_json(api, r).await?;
         let page: Vec<AuditRecord> = match v.pointer("/Actions/Records") {
-            Some(x) if !x.is_null() => serde_json::from_value(x.clone())?,
+            Some(x) if !x.is_null() => crate::lenient::from_value(x.clone())?,
             _ => Vec::new(),
         };
         let n = page.len();

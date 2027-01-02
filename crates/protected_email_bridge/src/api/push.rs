@@ -82,7 +82,7 @@ fn check_items(v: &Value) -> Result<()> {
         // Empty body: success is the HTTP status (§8.7).
         return Ok(());
     }
-    let r: MultiStatus = serde_json::from_value(v.clone())?;
+    let r: MultiStatus = crate::lenient::from_value(v.clone())?;
     match r.responses.iter().find(|i| i.response.code != 1000) {
         Some(bad) => Err(Error::Api(ApiError {
             status: 200,

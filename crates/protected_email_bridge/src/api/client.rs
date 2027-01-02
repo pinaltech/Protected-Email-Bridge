@@ -220,7 +220,7 @@ impl RawResponse {
 
 impl RawResponse {
     pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
-        Ok(serde_json::from_slice(&self.body)?)
+        Ok(crate::lenient::from_slice(&self.body)?)
     }
 }
 

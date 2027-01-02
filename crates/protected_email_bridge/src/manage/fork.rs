@@ -435,7 +435,7 @@ pub async fn pull_with(
         req = req.header("x-pm-fork-secret", s.expose().to_string());
     }
     match get_json(api, req).await {
-        Ok(v) => Ok(Some(serde_json::from_value(v)?)),
+        Ok(v) => Ok(Some(crate::lenient::from_value(v)?)),
         Err(e) if e.status() == Some(422) => Ok(None),
         Err(e) => Err(e),
     }
@@ -455,7 +455,7 @@ pub struct CodeLocation {
 /// user before pushing a flow-C fork.
 pub async fn code_location(api: &ApiClient, user_code: &str) -> Result<CodeLocation> {
     validate_user_code(user_code)?;
-    Ok(serde_json::from_value(
+    Ok(crate::lenient::from_value(
         get_json(
             api,
             Request::get(format!("/auth/v4/sessions/forks/code/{}", path_segment(user_code))),

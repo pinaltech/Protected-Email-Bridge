@@ -216,7 +216,7 @@ pub async fn organization(api: &ApiClient) -> Result<Organization> {
 }
 
 pub async fn settings(api: &ApiClient) -> Result<OrganizationSettings> {
-    Ok(serde_json::from_value(
+    Ok(crate::lenient::from_value(
         get_json(api, Request::get("/core/v4/organizations/settings")).await?,
     )?)
 }
@@ -229,7 +229,7 @@ pub async fn update_settings(api: &ApiClient, changes: &Map<String, Value>) -> R
         .filter(|(k, _)| !READ_ONLY_SETTINGS.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    Ok(serde_json::from_value(
+    Ok(crate::lenient::from_value(
         get_json(api, Request::put("/core/v4/organizations/settings").json(Value::Object(body))).await?,
     )?)
 }

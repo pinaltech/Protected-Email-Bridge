@@ -73,7 +73,7 @@ pub(crate) async fn get_bytes(api: &ApiClient, req: Request) -> Result<Vec<u8>> 
 /// Decode `v[key]`; a missing or `null` key is an error.
 pub(crate) fn field<T: DeserializeOwned>(v: &Value, key: &str) -> Result<T> {
     match v.get(key) {
-        Some(x) if !x.is_null() => Ok(serde_json::from_value(x.clone())?),
+        Some(x) if !x.is_null() => Ok(crate::lenient::from_value(x.clone())?),
         _ => Err(Error::Invalid(format!("response without {key}"))),
     }
 }
@@ -81,7 +81,7 @@ pub(crate) fn field<T: DeserializeOwned>(v: &Value, key: &str) -> Result<T> {
 /// Decode `v[key]`, reading a missing or `null` key as the default.
 pub(crate) fn field_or_default<T: DeserializeOwned + Default>(v: &Value, key: &str) -> Result<T> {
     match v.get(key) {
-        Some(x) if !x.is_null() => Ok(serde_json::from_value(x.clone())?),
+        Some(x) if !x.is_null() => Ok(crate::lenient::from_value(x.clone())?),
         _ => Ok(T::default()),
     }
 }

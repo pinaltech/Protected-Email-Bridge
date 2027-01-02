@@ -228,7 +228,7 @@ impl DriveClient {
 
     /// `GET /drive/search/initialize`.
     pub async fn search_key(&self) -> Result<SearchKey> {
-        Ok(serde_json::from_value(self.api.call(Request::get("/drive/search/initialize")).await?)?)
+        Ok(crate::lenient::from_value(self.api.call(Request::get("/drive/search/initialize")).await?)?)
     }
 
     /// `POST /drive/search/initialize`: store the user search key (once).
@@ -258,7 +258,7 @@ impl DriveClient {
             "Limit": limit,
             "AvailableExtractors": extractors,
         });
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.api.call(Request::post("/drive/search/extraction-queue").json(body)).await?,
         )?)
     }
@@ -295,7 +295,7 @@ impl DriveClient {
         if let Some(a) = anchor {
             req = req.query("Anchor", a);
         }
-        Ok(serde_json::from_value(self.api.call(req).await?)?)
+        Ok(crate::lenient::from_value(self.api.call(req).await?)?)
     }
 
     /// Every stored extract of a context, page by page (§20.26.3 step 2).

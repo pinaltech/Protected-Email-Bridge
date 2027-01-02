@@ -71,7 +71,7 @@ impl Skl {
     /// Decode from a JSON value (`null` → `None`).
     pub fn from_value(v: Option<&Value>) -> Option<Self> {
         v.filter(|v| !v.is_null())
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| crate::lenient::from_value(v.clone()).ok())
     }
 
     /// From the address model of §16.5.9 (where 0 stands for null).
@@ -247,7 +247,7 @@ impl KtClient {
     /// `GET /kt/epochs/{id}`, verified as a specific epoch.
     pub async fn epoch(&self, id: i64) -> Result<Epoch> {
         let v = get_json(&self.api, Request::get(crate::util::api_path!("/kt/epochs/{}", id))).await?;
-        let e: Epoch = serde_json::from_value(v.get("Epoch").cloned().unwrap_or(v))?;
+        let e: Epoch = crate::lenient::from_value(v.get("Epoch").cloned().unwrap_or(v))?;
         epoch::verify_specific(&e, self.api.server_now(), &self.cfg)?;
         Ok(e)
     }

@@ -63,7 +63,7 @@ impl MeetEvents {
     }
 
     async fn apply_page(&self, event: &Envelope, cache: &FetchCache) -> Result<()> {
-        let page: MeetEventPage = serde_json::from_value(event.raw.clone())?;
+        let page: MeetEventPage = crate::lenient::from_value(event.raw.clone())?;
         let mut fetched: Vec<(String, Option<Meeting>)> = Vec::new();
         let upserts = page.meet_meetings.iter().filter(|r| r.action != 0).count();
         if upserts > limits::EVENT_REFETCH_ABOVE {

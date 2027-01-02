@@ -145,7 +145,7 @@ fn verify_invitation(org_public: &SignedPublicKey, data: &str, sig: &str, notati
 // ---------------------------------------------------------------------------
 
 pub async fn request(api: &ApiClient) -> Result<UnprivatizationRequest> {
-    Ok(serde_json::from_value(get_json(api, Request::get("/core/v4/members/me/unprivatize")).await?)?)
+    Ok(crate::lenient::from_value(get_json(api, Request::get("/core/v4/members/me/unprivatize")).await?)?)
 }
 
 /// Decline: `DELETE /core/v4/members/me/unprivatize`.

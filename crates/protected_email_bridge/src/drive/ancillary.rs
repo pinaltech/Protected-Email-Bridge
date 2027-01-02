@@ -39,7 +39,7 @@ impl DriveSettings {
             revision_retention_days: s.get("RevisionRetentionDays").and_then(Value::as_i64),
             photo_tags: s
                 .get("PhotoTags")
-                .and_then(|t| serde_json::from_value(t.clone()).ok()),
+                .and_then(|t| crate::lenient::from_value(t.clone()).ok()),
             content_search_enabled: s.get("ContentSearchEnabled").and_then(Value::as_bool),
             docs_comments_notifications_enabled: s
                 .get("DocsCommentsNotificationsEnabled")
@@ -268,7 +268,7 @@ impl DriveClient {
             if packets.len() + unreadable.len() >= limits::MIGRATION_BATCH {
                 let r = self.api.migrate_shares(&packets, &unreadable).await?;
                 migrated.extend(
-                    serde_json::from_value::<Vec<String>>(
+                    crate::lenient::from_value::<Vec<String>>(
                         r.get("ShareIDs").cloned().unwrap_or_default(),
                     )
                     .unwrap_or_default(),
@@ -280,7 +280,7 @@ impl DriveClient {
         if !packets.is_empty() || !unreadable.is_empty() {
             let r = self.api.migrate_shares(&packets, &unreadable).await?;
             migrated.extend(
-                serde_json::from_value::<Vec<String>>(
+                crate::lenient::from_value::<Vec<String>>(
                     r.get("ShareIDs").cloned().unwrap_or_default(),
                 )
                 .unwrap_or_default(),

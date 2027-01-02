@@ -83,10 +83,10 @@ where
 pub fn values_of<T: DeserializeOwned>(v: Value) -> Result<Vec<T>, serde_json::Error> {
     match v {
         Value::Null => Ok(Vec::new()),
-        Value::Array(a) => a.into_iter().map(serde_json::from_value).collect(),
+        Value::Array(a) => a.into_iter().map(crate::lenient::from_value).collect(),
         Value::Object(m) => m
             .into_iter()
-            .map(|(_, v)| serde_json::from_value(v))
+            .map(|(_, v)| crate::lenient::from_value(v))
             .collect(),
         other => Err(serde::de::Error::custom(format!(
             "expected an array or an object, got {other}"

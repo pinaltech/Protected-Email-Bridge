@@ -293,7 +293,7 @@ pub async fn role_holders(api: &ApiClient, role_id: &str) -> Result<Vec<RoleHold
         let v = get_json(api, base.clone().query("Page", page).query("PageSize", size)).await?;
         let items = holder_list(&v);
         let n = items.len();
-        out.extend(items.into_iter().filter_map(|h| serde_json::from_value(h).ok()));
+        out.extend(items.into_iter().filter_map(|h| crate::lenient::from_value(h).ok()));
         let total = v.get("Total").and_then(Value::as_u64).map(|t| t as usize);
         if n < size || total.is_some_and(|t| out.len() >= t) {
             break;
@@ -355,7 +355,7 @@ impl MyPermissions {
 }
 
 pub async fn me(api: &ApiClient) -> Result<MyPermissions> {
-    Ok(serde_json::from_value(get_json(api, Request::get("/permissions/v1/me")).await?)?)
+    Ok(crate::lenient::from_value(get_json(api, Request::get("/permissions/v1/me")).await?)?)
 }
 
 pub async fn roles(api: &ApiClient) -> Result<Vec<Role>> {
@@ -382,7 +382,7 @@ pub struct MemberRoles {
 
 pub async fn member_roles(api: &ApiClient, member_id: &str) -> Result<MemberRoles> {
     let mut r: MemberRoles =
-        serde_json::from_value(get_json(api, Request::get(crate::util::api_path!("/permissions/v1/members/{}/roles", member_id))).await?)?;
+        crate::lenient::from_value(get_json(api, Request::get(crate::util::api_path!("/permissions/v1/members/{}/roles", member_id))).await?)?;
     r.member_id = member_id.to_string();
     Ok(r)
 }

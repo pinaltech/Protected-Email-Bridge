@@ -56,7 +56,7 @@ impl PaymentStatus {
 
 /// `vendor`: `google` or `apple`.
 pub async fn status(api: &ApiClient, vendor: &str) -> Result<PaymentStatus> {
-    Ok(serde_json::from_value(
+    Ok(crate::lenient::from_value(
         get_json(api, Request::get(crate::util::api_path!("/payments/v6/status/{}", vendor))).await?,
     )?)
 }

@@ -72,7 +72,7 @@ pub async fn leave_managed(api: &ApiClient, cal: &str) -> Result<()> {
 
 /// `GET /calendar/v2/{calID}/bootstrap`.
 pub async fn get_bootstrap(api: &ApiClient, cal: &str) -> Result<Bootstrap> {
-    Ok(serde_json::from_value(
+    Ok(crate::lenient::from_value(
         get_json(api, Request::get(crate::util::api_path!("/calendar/v2/{}/bootstrap", cal))).await?,
     )?)
 }
@@ -386,7 +386,7 @@ pub async fn attendees_page(
     event: &str,
     page: usize,
 ) -> Result<AttendeesInfo> {
-    Ok(serde_json::from_value(
+    Ok(crate::lenient::from_value(
         get_json(
             api,
             Request::get(crate::util::api_path!("/calendar/v1/{}/events/{}/attendees", cal, event))

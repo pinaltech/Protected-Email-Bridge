@@ -400,7 +400,7 @@ pub async fn create_contacts(api: &ApiClient, contacts: &[Vec<Card>], opts: Crea
             Created {
                 index: r.get("Index").and_then(Value::as_u64).unwrap_or_default() as usize,
                 code: resp.get("Code").and_then(Value::as_i64).unwrap_or_default(),
-                contact: resp.get("Contact").and_then(|c| serde_json::from_value(c.clone()).ok()),
+                contact: resp.get("Contact").and_then(|c| crate::lenient::from_value(c.clone()).ok()),
                 error: resp.get("Error").and_then(Value::as_str).map(str::to_string),
             }
         })
@@ -414,7 +414,7 @@ pub async fn update_contact(api: &ApiClient, contact_id: &str, cards_new: &[Card
         Request::put(crate::util::api_path!("/contacts/v4/contacts/{}", contact_id)).json(json!({ "Cards": cards_new })),
     )
     .await?;
-    Ok(v.get("Contact").and_then(|c| serde_json::from_value(c.clone()).ok()))
+    Ok(v.get("Contact").and_then(|c| crate::lenient::from_value(c.clone()).ok()))
 }
 
 /// `GET /contacts/v4/contacts/emails/{contactEmailID}`.

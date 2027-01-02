@@ -1102,7 +1102,7 @@ impl AssistantStorage {
     /// The change-log page after `event_id`. Apply its [`ChangePage::plan`],
     /// keep its ID, and go on while [`ChangePage::more`].
     pub async fn changes(&self, event_id: &str) -> Result<ChangePage> {
-        Ok(serde_json::from_value(self.send(Request::get(api_path!("/lumo/v1/events/{}", event_id))).await?)?)
+        Ok(crate::lenient::from_value(self.send(Request::get(api_path!("/lumo/v1/events/{}", event_id))).await?)?)
     }
 }
 

@@ -850,7 +850,7 @@ impl ExtendedLink {
                         .map(Into::into),
                     thumbnails: r
                         .get("Thumbnails")
-                        .and_then(|t| serde_json::from_value(t.clone()).ok())
+                        .and_then(|t| crate::lenient::from_value(t.clone()).ok())
                         .unwrap_or_default(),
                     checksum_verified: r
                         .get("ChecksumVerified")
@@ -1207,7 +1207,7 @@ impl ConflictDetails {
         Some(
             a.details
                 .as_ref()
-                .and_then(|d| serde_json::from_value(d.clone()).ok())
+                .and_then(|d| crate::lenient::from_value(d.clone()).ok())
                 .unwrap_or_default(),
         )
     }

@@ -479,7 +479,7 @@ impl UnifiedItem {
     fn object<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
         self.rest
             .get(key)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| crate::lenient::from_value(v.clone()).ok())
     }
 }
 
@@ -508,7 +508,7 @@ pub fn apply_unified(session: &MobileSession, raw: &Value) -> Result<i64> {
     };
     let list = |k: &str| -> Vec<UnifiedItem> {
         raw.get(k)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| crate::lenient::from_value(v.clone()).ok())
             .unwrap_or_default()
     };
     let messages = list("Messages");
@@ -521,13 +521,13 @@ pub fn apply_unified(session: &MobileSession, raw: &Value) -> Result<i64> {
     let cc: Vec<Count> = field_or_default(raw, "ConversationCounts")?;
     let user: Option<core::User> = raw
         .get("User")
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
+        .and_then(|v| crate::lenient::from_value(v.clone()).ok());
     let user_settings: Option<core::UserSettings> = raw
         .get("UserSettings")
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
+        .and_then(|v| crate::lenient::from_value(v.clone()).ok());
     let mail_settings: Option<MailSettings> = raw
         .get("MailSettings")
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
+        .and_then(|v| crate::lenient::from_value(v.clone()).ok());
     let incoming = !list("IncomingDefaults").is_empty();
     let now = session.now();
     let invalidate = user.is_some() || !addresses.is_empty();

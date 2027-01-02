@@ -143,7 +143,7 @@ pub mod custom_email {
     pub async fn list(api: &ApiClient) -> Result<Vec<Value>> {
         let v = get_json(api, Request::get("/pass/v1/breach/custom_email")).await?;
         Ok(v.pointer("/Emails/CustomEmails")
-            .and_then(|e| serde_json::from_value(e.clone()).ok())
+            .and_then(|e| crate::lenient::from_value(e.clone()).ok())
             .unwrap_or_default())
     }
     /// Add an email; a verification code is sent.

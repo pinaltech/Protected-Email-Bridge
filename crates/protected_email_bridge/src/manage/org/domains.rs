@@ -67,14 +67,14 @@ pub mod states {
 pub struct Domain {
     #[serde(rename = "ID")]
     pub id: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub domain_name: String,
     /// [`domain_type`].
     #[serde(rename = "Type", default, deserialize_with = "flex_i64")]
     pub kind: i64,
     #[serde(default, deserialize_with = "flex_i64")]
     pub state: i64,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub verify_code: String,
     #[serde(default, deserialize_with = "flex_i64")]
     pub verify_state: i64,
@@ -236,7 +236,7 @@ pub struct DnsLookup {
 
 /// `GET /core/v4/domains/{id}/lookup`.
 pub async fn lookup(api: &ApiClient, id: &str) -> Result<DnsLookup> {
-    Ok(serde_json::from_value(
+    Ok(crate::lenient::from_value(
         get_json(api, Request::get(crate::util::api_path!("/core/v4/domains/{}/lookup", id))).await?,
     )?)
 }

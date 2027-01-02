@@ -69,7 +69,7 @@ impl Envelope {
     /// Decode the typed domain payload. A failure aborts the poll
     /// (§15.3.5 step 1).
     pub fn payload<T: DeserializeOwned>(&self) -> Result<T> {
-        Ok(serde_json::from_value(self.raw.clone())?)
+        Ok(crate::lenient::from_value(self.raw.clone())?)
     }
 }
 
@@ -88,7 +88,7 @@ impl FetchCache {
             .expect("fetch cache")
             .get(&(kind.to_string(), id.to_string()))
             .cloned()?;
-        serde_json::from_value(v).ok()
+        crate::lenient::from_value(v).ok()
     }
 
     pub fn put<T: Serialize>(&self, kind: &str, id: &str, value: &T) {

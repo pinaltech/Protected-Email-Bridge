@@ -255,7 +255,7 @@ pub async fn widget(api: &ApiClient, widget: Widget, period: &Period, compare: b
     if compare {
         r = r.query("Compare", 1);
     }
-    Ok(serde_json::from_value(get_json(api, r).await?)?)
+    Ok(crate::lenient::from_value(get_json(api, r).await?)?)
 }
 
 /// The rows behind a widget.
@@ -270,7 +270,7 @@ pub async fn details(api: &ApiClient, widget: Widget, period: &Period, q: &Detai
     if let Some(k) = &q.sort_key {
         r = r.query("SortKey", k).query("SortDirection", if q.descending { "desc" } else { "asc" });
     }
-    Ok(serde_json::from_value(get_json(api, r).await?)?)
+    Ok(crate::lenient::from_value(get_json(api, r).await?)?)
 }
 
 #[cfg(test)]

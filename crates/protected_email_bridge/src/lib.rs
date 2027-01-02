@@ -76,6 +76,7 @@ pub mod imap;
 pub mod import;
 pub mod keyops;
 pub mod keys;
+pub mod lenient;
 pub mod literal;
 pub mod manage;
 pub mod meet;

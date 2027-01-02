@@ -142,7 +142,7 @@ impl CalendarLog {
         loop {
             let cursor = self.cursor(cal).expect("set");
             let v = api::model_events(self.client.api(), cal, &cursor).await?;
-            let ev: ModelEvent = serde_json::from_value(v)?;
+            let ev: ModelEvent = crate::lenient::from_value(v)?;
             if !ev.calendar_keys.is_empty() {
                 self.client.invalidate(cal);
             }
@@ -274,7 +274,7 @@ impl CalendarClient {
                 }
                 if let Some(c) = e
                     .get("Calendar")
-                    .and_then(|c| serde_json::from_value::<Calendar>(c.clone()).ok())
+                    .and_then(|c| crate::lenient::from_value::<Calendar>(c.clone()).ok())
                 {
                     let mut c = c;
                     if c.members.is_empty() {
@@ -301,7 +301,7 @@ impl CalendarClient {
                     .to_string();
                 let member = e
                     .get("Member")
-                    .and_then(|m| serde_json::from_value::<Member>(m.clone()).ok());
+                    .and_then(|m| crate::lenient::from_value::<Member>(m.clone()).ok());
                 self.apply_member(&id, act, member);
             }
         }

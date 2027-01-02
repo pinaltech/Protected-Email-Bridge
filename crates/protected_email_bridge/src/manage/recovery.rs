@@ -59,7 +59,7 @@ pub async fn recovery_methods(api: &ApiClient, username: &str) -> Result<Recover
     )
     .await
     {
-        Ok(v) => Ok(serde_json::from_value(v)?),
+        Ok(v) => Ok(crate::lenient::from_value(v)?),
         Err(e) if api_code(&e) == Some(2029) => {
             Err(Error::NotFound("no recovery method is available".into()))
         }
@@ -149,7 +149,7 @@ pub async fn reset_context(api: &ApiClient, username: &str, code: &str) -> Resul
     )
     .await
     {
-        Ok(v) => Ok(serde_json::from_value(v)?),
+        Ok(v) => Ok(crate::lenient::from_value(v)?),
         Err(e) if api_code(&e) == Some(2001) => Err(Error::Auth("invalid reset code".into())),
         Err(e) => Err(e),
     }
@@ -457,7 +457,7 @@ async fn phrase_srp(
             e
         }
     })?;
-    let auth: AuthResponse = serde_json::from_value(v)?;
+    let auth: AuthResponse = crate::lenient::from_value(v)?;
     srp::verify_server_proof(&m2, &auth.server_proof)?;
     Ok(auth)
 }

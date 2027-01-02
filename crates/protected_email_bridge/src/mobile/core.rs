@@ -46,7 +46,7 @@ pub struct SignedKeyList {
 pub struct Address {
     #[serde(rename = "ID")]
     pub id: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub email: String,
     /// `Send` ≠ 0: the address can send.
     #[serde(default, deserialize_with = "flex_i64")]
@@ -59,7 +59,7 @@ pub struct Address {
     pub kind: i64,
     #[serde(default, deserialize_with = "flex_i64")]
     pub order: i64,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub display_name: String,
     #[serde(default, deserialize_with = "null_default")]
     pub keys: Vec<Key>,
@@ -411,7 +411,7 @@ pub struct MnemonicSetting {
 pub struct UserSettings {
     #[serde(default, deserialize_with = "null_default")]
     pub password: PasswordSetting,
-    #[serde(rename = "2FA", default, deserialize_with = "null_default")]
+    #[serde(rename = "2FA", default, deserialize_with = "crate::lenient::null_field")]
     pub two_factor: TwoFactorSetting,
     /// Appendix C.14: 0 = default (Monday), 1 = Monday, 6 = Saturday,
     /// 7 = Sunday.
@@ -421,7 +421,7 @@ pub struct UserSettings {
     pub date_format: i64,
     #[serde(default, deserialize_with = "flex_i64")]
     pub time_format: i64,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub locale: String,
     #[serde(default, deserialize_with = "flex_i64")]
     pub telemetry: i64,
@@ -429,30 +429,30 @@ pub struct UserSettings {
     pub crash_reports: i64,
     #[serde(default, deserialize_with = "flex_i64")]
     pub device_recovery: i64,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub email: RecoverySetting,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub phone: RecoverySetting,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub high_security: HighSecurity,
     #[serde(default)]
     pub referral: Value,
     /// 0 disabled, 1 basic, 2 advanced (§17.4.1).
     #[serde(default, deserialize_with = "flex_i64")]
     pub log_auth: i64,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub breach_alerts: BreachAlertsSetting,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub mnemonic: MnemonicSetting,
     /// Newsletter subscription bitmask.
     #[serde(default, deserialize_with = "flex_i64")]
     pub news: i64,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub invoice_text: String,
     #[serde(default, deserialize_with = "flex_i64")]
     pub early_access: i64,
     /// `{"Welcomed", "SupportPgpV6Keys", ...}` (§17.4.1).
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub flags: Map<String, Value>,
     /// 0 unset, 1 off, 2 server-side, 3 on-device.
     #[serde(rename = "AIAssistantFlags", default, deserialize_with = "flex_i64")]
@@ -469,10 +469,10 @@ pub struct UserSettings {
     #[serde(default, deserialize_with = "flex_i64")]
     pub login_identifier_policy: i64,
     /// Per-product opt-out map.
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub product_disabled: Map<String, Value>,
     /// Active onboarding checklist identifiers (§17.26).
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub checklists: Vec<String>,
     /// The other settings (`Theme`, `ThemeType`, `Welcome`, `WelcomeFlag`,
     /// `AppWelcome`, `UsedClientFlags`, `UsedClients`,
@@ -580,7 +580,7 @@ pub async fn update_address(
     .await?;
     // The Service answers with only `Code`; the update has applied by now.
     match v.get("Address").filter(|a| !a.is_null()) {
-        Some(a) => Ok(serde_json::from_value(a.clone())?),
+        Some(a) => Ok(crate::lenient::from_value(a.clone())?),
         None => field(
             &get_json(api, Request::get(crate::util::api_path!("/core/v4/addresses/{}", id))).await?,
             "Address",

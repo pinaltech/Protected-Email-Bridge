@@ -189,7 +189,7 @@ impl BreakoutWatch {
             let was_open = std::mem::take(&mut self.open);
             return was_open.then_some(BreakoutChange { breakout: None, announcement: None });
         };
-        let mut b: BreakoutMetadata = serde_json::from_value(b.clone()).ok()?;
+        let mut b: BreakoutMetadata = crate::lenient::from_value(b.clone()).ok()?;
         if self.published_at.is_some_and(|last| b.published_at <= last) {
             return None;
         }

@@ -73,7 +73,7 @@ fn flex_bool_map<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
 }
 
 pub async fn status(api: &ApiClient) -> Result<BillingStatus> {
-    Ok(serde_json::from_value(get_json(api, Request::get("/payments/v5/status")).await?)?)
+    Ok(crate::lenient::from_value(get_json(api, Request::get("/payments/v5/status")).await?)?)
 }
 
 /// `GET /payments/v4/plans[?Currency=&Offer=]`.
@@ -419,7 +419,7 @@ pub async fn check(api: &ApiClient, req: &CheckRequest) -> Result<CheckResult> {
     if !CYCLES.contains(&req.cycle) {
         return Err(Error::Invalid(format!("invalid cycle {}", req.cycle)));
     }
-    Ok(serde_json::from_value(
+    Ok(crate::lenient::from_value(
         get_json(api, Request::post("/payments/v5/subscription/check").json(req)).await?,
     )?)
 }
@@ -489,7 +489,7 @@ pub async fn create_token(api: &ApiClient, amount: i64, currency: &str, source: 
         PaymentSource::Saved(id) => b["PaymentMethodID"] = json!(id),
         PaymentSource::Bitcoin => b["Payment"] = json!({"Type": "cryptocurrency", "Details": {"Coin": "bitcoin"}}),
     }
-    Ok(serde_json::from_value(get_json(api, Request::post("/payments/v5/tokens").json(b)).await?)?)
+    Ok(crate::lenient::from_value(get_json(api, Request::post("/payments/v5/tokens").json(b)).await?)?)
 }
 
 fn looks_like_raw_card(d: &Value) -> bool {
@@ -774,7 +774,7 @@ pub struct LumoCredit {
 
 /// `GET /payments/v5/products/lumo-credit`.
 pub async fn lumo_credit(api: &ApiClient) -> Result<LumoCredit> {
-    Ok(serde_json::from_value(get_json(api, Request::get("/payments/v5/products/lumo-credit")).await?)?)
+    Ok(crate::lenient::from_value(get_json(api, Request::get("/payments/v5/products/lumo-credit")).await?)?)
 }
 
 /// `PUT /payments/v5/products/lumo-credit/auto-top-up`.
@@ -1094,7 +1094,7 @@ impl Entitlements {
 }
 
 pub async fn entitlements(api: &ApiClient) -> Result<Entitlements> {
-    Ok(serde_json::from_value(get_json(api, Request::get("/core/v5/entitlements")).await?)?)
+    Ok(crate::lenient::from_value(get_json(api, Request::get("/core/v5/entitlements")).await?)?)
 }
 
 /// What each plan and add-on grants.

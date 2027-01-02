@@ -372,7 +372,7 @@ async fn bulk(api: &ApiClient, path: &str, body: Value) -> Result<BulkResult> {
         responses: field_or_default(&v, "Responses")?,
         undo_token: v
             .get("UndoToken")
-            .and_then(|t| serde_json::from_value(t.clone()).ok()),
+            .and_then(|t| crate::lenient::from_value(t.clone()).ok()),
     })
 }
 
@@ -999,7 +999,7 @@ pub async fn send_draft(
         r = r.query("Source", src);
     }
     let v = get_json(api, r).await?;
-    Ok(serde_json::from_value(v)?)
+    Ok(crate::lenient::from_value(v)?)
 }
 
 /// A direct-send attachment.
@@ -1404,7 +1404,7 @@ pub async fn all_public_keys(
         .str("Email", Some(email))
         .intbool("InternalOnly", internal_only);
     match get_json(api, Request::get("/core/v4/keys/all").queries(q.0)).await {
-        Ok(v) => Ok(serde_json::from_value(v)?),
+        Ok(v) => Ok(crate::lenient::from_value(v)?),
         Err(e)
             if internal_only == Some(true)
                 && matches!(crate::mobile::api_code(&e), Some(33102) | Some(33103)) =>

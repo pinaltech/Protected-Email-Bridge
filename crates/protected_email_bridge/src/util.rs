@@ -230,11 +230,13 @@ pub mod intbool {
         enum Raw {
             Int(i64),
             Bool(bool),
+            Text(String),
             Null(()),
         }
         Ok(match Raw::deserialize(d)? {
             Raw::Int(i) => i != 0,
             Raw::Bool(b) => b,
+            Raw::Text(s) => matches!(s.trim(), "1" | "true"),
             Raw::Null(()) => false,
         })
     }

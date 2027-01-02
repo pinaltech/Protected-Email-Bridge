@@ -138,7 +138,7 @@ impl DriveApi {
     }
 
     async fn multi(&self, req: Request) -> Result<MultiStatus> {
-        Ok(serde_json::from_value(self.call(req).await?)?)
+        Ok(crate::lenient::from_value(self.call(req).await?)?)
     }
 
     // -----------------------------------------------------------------------
@@ -192,14 +192,14 @@ impl DriveApi {
     /// `GET /drive/v2/shares/my-files`; 422/2501 if no active regular
     /// volume.
     pub async fn my_files(&self) -> Result<RootBootstrap> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(Request::get("/drive/v2/shares/my-files")).await?,
         )?)
     }
 
     /// `GET /drive/v2/shares/photos`; 422/2501 if no photo volume.
     pub async fn photos_root(&self) -> Result<RootBootstrap> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(Request::get("/drive/v2/shares/photos")).await?,
         )?)
     }
@@ -223,7 +223,7 @@ impl DriveApi {
 
     /// `GET /drive/shares/{share}` (share bootstrap).
     pub async fn get_share(&self, share: &str) -> Result<ShareBootstrap> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(Request::get(format!("/drive/shares/{}", seg(share))))
                 .await?,
         )?)
@@ -364,7 +364,7 @@ impl DriveApi {
         hashes: &[String],
         client_uids: Option<&[String]>,
     ) -> Result<AvailableHashes> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(
                 Request::post(format!(
                     "/drive/v2/volumes/{}/links/{}/checkAvailableHashes",
@@ -638,7 +638,7 @@ impl DriveApi {
 
     /// `POST /drive/blocks` → storage URLs for blocks and thumbnails.
     pub async fn request_blocks(&self, body: &BlockRequest) -> Result<BlockUrls> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(Request::post("/drive/blocks").json(body)).await?,
         )?)
     }
@@ -765,7 +765,7 @@ impl DriveApi {
     /// IDs): storage URLs for the thumbnail of type `kind` of each revision
     /// (§20.13.6). Code 2501 in `Errors` means "no such thumbnail".
     pub async fn revision_thumbnails(&self, vol: &str, revision_ids: &[String], kind: i64) -> Result<RevisionThumbnailUrls> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(
                 Request::post(format!("/drive/volumes/{}/revisions/thumbnails", seg(vol)))
                     .json(json!({ "RevisionIDs": revision_ids, "Type": kind })),
@@ -777,7 +777,7 @@ impl DriveApi {
     /// Deprecated: `POST /drive/volumes/{vol}/thumbnails` (≤ 30 thumbnail
     /// IDs). Use [`DriveApi::revision_thumbnails`].
     pub async fn thumbnails(&self, vol: &str, ids: &[String]) -> Result<ThumbnailUrls> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(
                 Request::post(format!("/drive/volumes/{}/thumbnails", seg(vol)))
                     .json(json!({ "ThumbnailIDs": ids })),
@@ -873,7 +873,7 @@ impl DriveApi {
 
     /// `GET /drive/v2/shares/invitations/{inv}`.
     pub async fn invitation_details(&self, inv: &str) -> Result<InvitationDetails> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(Request::get(format!(
                 "/drive/v2/shares/invitations/{}",
                 seg(inv)
@@ -1028,7 +1028,7 @@ impl DriveApi {
 
     /// `POST /drive/v2/shares/{share}/security` (malware check).
     pub async fn share_security(&self, share: &str, hashes: &[String]) -> Result<SecurityResults> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(
                 Request::post(format!("/drive/v2/shares/{}/security", seg(share)))
                     .json(json!({ "Hashes": hashes })),
@@ -1119,7 +1119,7 @@ impl DriveApi {
 
     /// `GET /drive/urls/{token}/info` (SRP handshake start).
     pub async fn url_info(&self, token: &str) -> Result<UrlInfo> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(Request::get(format!("/drive/urls/{}/info", seg(token))))
                 .await?,
         )?)
@@ -1133,7 +1133,7 @@ impl DriveApi {
         client_proof: &str,
         srp_session: &str,
     ) -> Result<UrlAuth> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(
                 Request::post(format!("/drive/urls/{}/auth", seg(token))).json(json!({
                     "ClientEphemeral": client_ephemeral,
@@ -1161,7 +1161,7 @@ impl DriveApi {
 
     /// `POST /drive/urls/{token}/security`.
     pub async fn url_security(&self, token: &str, hashes: &[String]) -> Result<SecurityResults> {
-        Ok(serde_json::from_value(
+        Ok(crate::lenient::from_value(
             self.call(
                 Request::post(format!("/drive/urls/{}/security", seg(token)))
                     .json(json!({ "Hashes": hashes })),
@@ -1672,7 +1672,7 @@ impl DriveApi {
         if let Some(t) = trigger {
             req = req.query("Trigger", t);
         }
-        Ok(serde_json::from_value(self.call(req).await?)?)
+        Ok(crate::lenient::from_value(self.call(req).await?)?)
     }
 
     /// `GET /drive/volumes/{vol}/events/{event}` (previous format).

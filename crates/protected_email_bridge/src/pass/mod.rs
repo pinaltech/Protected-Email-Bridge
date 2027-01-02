@@ -337,7 +337,7 @@ pub(crate) async fn paginate<T: serde::de::DeserializeOwned>(
         }
         let v = get_json(api, req).await?;
         let items: Vec<T> = match v.pointer(items_at) {
-            Some(x) if !x.is_null() => serde_json::from_value(x.clone())?,
+            Some(x) if !x.is_null() => crate::lenient::from_value(x.clone())?,
             _ => Vec::new(),
         };
         let n = items.len();

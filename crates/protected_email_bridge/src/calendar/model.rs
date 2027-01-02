@@ -373,7 +373,7 @@ fn utc() -> String {
 
 impl Default for CalendarUserSettings {
     fn default() -> Self {
-        serde_json::from_value(Value::Object(Map::new())).expect("defaults")
+        crate::lenient::from_value(Value::Object(Map::new())).expect("defaults")
     }
 }
 
@@ -386,7 +386,7 @@ impl CalendarUserSettings {
                 provider: Some(2),
                 display_notification: 1,
             }),
-            Some(v) if v.is_object() => serde_json::from_value(v.clone()).ok(),
+            Some(v) if v.is_object() => crate::lenient::from_value(v.clone()).ok(),
             Some(_) => None,
         }
     }
@@ -561,9 +561,10 @@ pub struct Event {
     pub is_organizer: i64,
     #[serde(default, deserialize_with = "flex_bool")]
     pub is_personal_single_edit: bool,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub author: String,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub color: Option<String>,
 
     #[serde(rename = "UID", default, deserialize_with = "null_string")]
@@ -572,17 +573,18 @@ pub struct Event {
     pub start_time: i64,
     #[serde(default, deserialize_with = "flex_i64")]
     pub end_time: i64,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub start_timezone: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub end_timezone: String,
     #[serde(default, deserialize_with = "flex_i64")]
     pub full_day: i64,
     #[serde(rename = "RRule", default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub rrule: Option<String>,
     #[serde(rename = "RecurrenceID", default, deserialize_with = "flex_opt_i64")]
     pub recurrence_id: Option<i64>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub exdates: Vec<i64>,
 
     #[serde(default)]
@@ -593,16 +595,17 @@ pub struct Event {
     pub address_id: Option<String>,
     #[serde(default)]
     pub calendar_key_packet: Option<String>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub shared_events: Vec<Part>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub calendar_events: Vec<Part>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub attendees_events: Vec<Part>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub attendees_info: AttendeesInfo,
     /// `None` = the calendar defaults.
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub notifications: Option<Vec<Notification>>,
 
     /// `PROP_INTERNAL_INVITE_FLAG` and any other property.

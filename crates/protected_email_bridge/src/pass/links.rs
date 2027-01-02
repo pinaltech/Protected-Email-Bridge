@@ -233,7 +233,7 @@ pub async fn link_files(
     )
     .await?;
     let files: Vec<File> = match v.pointer("/Files/Files") {
-        Some(f) if !f.is_null() => serde_json::from_value(f.clone())?,
+        Some(f) if !f.is_null() => crate::lenient::from_value(f.clone())?,
         _ => Vec::new(),
     };
     let sealer = Sealer(cfg);

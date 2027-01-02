@@ -218,7 +218,7 @@ pub async fn redeem_link(api: &ApiClient, link: &JoiningLink, email: &str) -> Re
 /// Redemption step 2: the code yields an auth response for the member
 /// account (installed). An expired session returns the flow to step 1.
 pub async fn verify_link_code(api: &ApiClient, code: &str) -> Result<AuthResponseExt> {
-    let r: AuthResponseExt = serde_json::from_value(
+    let r: AuthResponseExt = crate::lenient::from_value(
         get_json(api, Request::post("/auth/v4/organizations/loginlink/verify-code").json(json!({ "Code": code }))).await?,
     )?;
     api.set_tokens(r.tokens()).await;

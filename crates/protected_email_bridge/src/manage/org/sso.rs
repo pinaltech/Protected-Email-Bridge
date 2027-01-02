@@ -127,12 +127,12 @@ pub struct Scim {
 }
 
 pub async fn scim(api: &ApiClient) -> Result<Scim> {
-    Ok(serde_json::from_value(get_json(api, Request::get("/core/v4/organizations/scim")).await?)?)
+    Ok(crate::lenient::from_value(get_json(api, Request::get("/core/v4/organizations/scim")).await?)?)
 }
 
 /// Set up provisioning with a credential.
 pub async fn setup_scim(api: &ApiClient, password: &str) -> Result<Scim> {
-    Ok(serde_json::from_value(
+    Ok(crate::lenient::from_value(
         get_json(api, Request::post("/core/v4/organizations/scim").json(json!({ "Password": password }))).await?,
     )?)
 }

@@ -318,7 +318,7 @@ impl VaultClient {
         )
         .await?;
         let keys: Vec<WrappedKey> = match v.pointer("/Keys/Keys") {
-            Some(k) if !k.is_null() => serde_json::from_value(k.clone())?,
+            Some(k) if !k.is_null() => crate::lenient::from_value(k.clone())?,
             _ => Vec::new(),
         };
         keys.iter()
@@ -538,7 +538,7 @@ impl VaultClient {
     pub(crate) fn apply_summaries(&self, share_id: &str, summaries: &[Value]) {
         let parsed: Vec<ItemSummary> = summaries
             .iter()
-            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .filter_map(|v| crate::lenient::from_value(v.clone()).ok())
             .collect();
         if parsed.is_empty() {
             return;
@@ -733,7 +733,7 @@ impl VaultClient {
                 .pointer("/Revisions/RevisionsData")
                 .filter(|r| !r.is_null())
             {
-                out.extend(serde_json::from_value::<Vec<ItemRevision>>(r.clone())?);
+                out.extend(crate::lenient::from_value::<Vec<ItemRevision>>(r.clone())?);
             }
         }
         self.open_items(share_id, out.clone())?;

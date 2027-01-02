@@ -163,7 +163,7 @@ pub async fn keys(api: &ApiClient, id: &str) -> Result<Vec<ShareKey>> {
     )
     .await?;
     Ok(match v.pointer("/ShareKeys/Keys") {
-        Some(k) if !k.is_null() => serde_json::from_value(k.clone())?,
+        Some(k) if !k.is_null() => crate::lenient::from_value(k.clone())?,
         _ => Vec::new(),
     })
 }
@@ -506,7 +506,7 @@ pub async fn pending_keys(api: &ApiClient, share_id: &str) -> Result<Vec<Pending
     )
     .await?;
     Ok(match v.pointer("/PendingShareKeys/Pending") {
-        Some(p) if !p.is_null() => serde_json::from_value(p.clone())?,
+        Some(p) if !p.is_null() => crate::lenient::from_value(p.clone())?,
         _ => Vec::new(),
     })
 }
@@ -757,7 +757,7 @@ pub async fn share_for_vault(api: &ApiClient, vault_id: &str) -> Result<Option<S
     .await?;
     Ok(v.get("Share")
         .filter(|s| !s.is_null())
-        .map(|s| serde_json::from_value(s.clone()))
+        .map(|s| crate::lenient::from_value(s.clone()))
         .transpose()?)
 }
 

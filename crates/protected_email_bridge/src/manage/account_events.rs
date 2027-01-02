@@ -271,7 +271,7 @@ impl AccountEntities {
 fn changes(raw: &Value, key: &str) -> Vec<ChangeRef> {
     raw.get(key)
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|x| serde_json::from_value(x.clone()).ok()).collect())
+        .map(|a| a.iter().filter_map(|x| crate::lenient::from_value(x.clone()).ok()).collect())
         .unwrap_or_default()
 }
 

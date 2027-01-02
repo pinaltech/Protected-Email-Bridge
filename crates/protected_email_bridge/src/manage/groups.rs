@@ -42,7 +42,7 @@ fn parse_group(group_id: &str, v: &Value) -> Result<GroupAddress> {
         .get("Keys")
         .or_else(|| g.get("Keys"))
         .filter(|k| !k.is_null())
-        .map(|k| serde_json::from_value(k.clone()))
+        .map(|k| crate::lenient::from_value(k.clone()))
         .transpose()?
         .unwrap_or_default();
     Ok(GroupAddress {

@@ -111,7 +111,7 @@ impl OrganizationKeys {
 }
 
 pub async fn organization_keys(api: &ApiClient) -> Result<OrganizationKeys> {
-    Ok(serde_json::from_value(
+    Ok(crate::lenient::from_value(
         get_json(api, Request::get("/core/v4/organizations/keys")).await?,
     )?)
 }

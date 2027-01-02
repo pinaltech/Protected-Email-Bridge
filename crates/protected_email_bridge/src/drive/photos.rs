@@ -295,7 +295,7 @@ impl DriveClient {
                     .api()
                     .and_then(|a| a.details.as_ref())
                     .and_then(|d| d.get("ChildLinkIDs"))
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .and_then(|v| crate::lenient::from_value(v.clone()).ok())
                     .unwrap_or_default();
                 Ok(AlbumDeletion::HasForeignPhotos(ids))
             }

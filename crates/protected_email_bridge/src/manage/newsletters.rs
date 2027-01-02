@@ -47,9 +47,9 @@ pub struct Subscription {
     #[serde(default)]
     pub received_messages: ReceivedCounts,
     #[serde(default)]
-    pub first_received_time: Option<String>,
+    pub first_received_time: Option<i64>,
     #[serde(default)]
-    pub last_received_time: Option<String>,
+    pub last_received_time: Option<i64>,
     #[serde(default)]
     pub last_read_time: Option<i64>,
     #[serde(default)]
@@ -159,7 +159,7 @@ pub async fn list(api: &ApiClient, query_string: &str) -> Result<Page> {
     }
     let v = get_json(api, r).await?;
     Ok(Page {
-        subscriptions: crate::mobile::field_or_default(&v, "NewsletterSubscriptions")?,
+        subscriptions: crate::lenient::list(v.get("NewsletterSubscriptions")).0,
         total: v
             .pointer("/PageInfo/Total")
             .and_then(Value::as_i64)

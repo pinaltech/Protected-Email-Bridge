@@ -640,7 +640,7 @@ impl CalendarClient {
         let keys = BookingKeys::from_link(link)?;
         let v =
             api::public_booking(self.api(), &keys.uid_b64url(), start, end, authenticated).await?;
-        let page: PublicPage = serde_json::from_value(booking_page(v))?;
+        let page: PublicPage = crate::lenient::from_value(booking_page(v))?;
         let owner = if authenticated {
             self.author_keys(&page.email).await
         } else {

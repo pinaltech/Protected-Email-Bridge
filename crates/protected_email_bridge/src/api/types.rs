@@ -289,23 +289,26 @@ pub struct MessageMetadata {
     pub label_ids: Vec<String>,
     #[serde(rename = "ExternalID", default, deserialize_with = "null_default")]
     pub external_id: String,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub subject: String,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub sender: Addr,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub to_list: Vec<Addr>,
-    #[serde(rename = "CCList", default, deserialize_with = "null_default")]
+    #[serde(rename = "CCList", default, deserialize_with = "crate::lenient::null_field")]
     pub cc_list: Vec<Addr>,
-    #[serde(rename = "BCCList", default, deserialize_with = "null_default")]
+    #[serde(rename = "BCCList", default, deserialize_with = "crate::lenient::null_field")]
     pub bcc_list: Vec<Addr>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub reply_tos: Vec<Addr>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub flags: i64,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub time: i64,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub size: i64,
     #[serde(default, with = "intbool")]
     pub unread: bool,
@@ -316,6 +319,7 @@ pub struct MessageMetadata {
     #[serde(default, with = "intbool")]
     pub is_forwarded: bool,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub num_attachments: i64,
     /// The conversation the message belongs to (§14.7). Not used by the
     /// IMAP/SMTP Gateway.
@@ -443,15 +447,15 @@ pub struct Attachment {
 pub struct Message {
     #[serde(flatten)]
     pub metadata: MessageMetadata,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub header: String,
     #[serde(default)]
     pub parsed_headers: ParsedHeaders,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub body: String,
-    #[serde(rename = "MIMEType", default, deserialize_with = "null_default")]
+    #[serde(rename = "MIMEType", default, deserialize_with = "crate::lenient::null_field")]
     pub mime_type: String,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub attachments: Vec<Attachment>,
 }
 
@@ -771,7 +775,8 @@ pub struct SessionInfo {
     pub uid: String,
     #[serde(default)]
     pub create_time: i64,
-    #[serde(rename = "ClientID", default)]
+    // Which app it is, shown to the person: not an id to keep strict.
+    #[serde(rename = "ClientID", default, deserialize_with = "crate::lenient::field")]
     pub client_id: String,
     #[serde(rename = "MemberID", default)]
     pub member_id: Option<String>,

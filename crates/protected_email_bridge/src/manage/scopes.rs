@@ -319,7 +319,7 @@ impl Manager {
         let two_factor: TwoFactorInfo = info
             .get("2FA")
             .cloned()
-            .map(serde_json::from_value)
+            .map(crate::lenient::from_value)
             .transpose()?
             .unwrap_or_default();
         let (mut fields, m2) = srp_fields(&self.api, &info, &self.username, &password)?;

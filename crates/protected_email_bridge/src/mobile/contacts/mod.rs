@@ -31,7 +31,7 @@ use crate::util::null_default;
 pub struct ContactBasic {
     #[serde(rename = "ID")]
     pub id: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub name: String,
     #[serde(rename = "UID", default, deserialize_with = "null_string")]
     pub uid: String,
@@ -65,13 +65,13 @@ pub struct ContactEmail {
     pub id: String,
     #[serde(rename = "ContactID", default, deserialize_with = "null_string")]
     pub contact_id: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub email: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub canonical_email: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub name: String,
-    #[serde(rename = "Type", default, deserialize_with = "null_default")]
+    #[serde(rename = "Type", default, deserialize_with = "crate::lenient::null_field")]
     pub kind: Vec<String>,
     /// 0 = custom sending preferences, 1 = default (Appendix C.13).
     #[serde(default, deserialize_with = "flex_i64")]
@@ -100,9 +100,9 @@ impl ContactEmail {
 pub struct ContactFull {
     #[serde(flatten)]
     pub basic: ContactBasic,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub cards: Vec<Card>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub contact_emails: Vec<ContactEmail>,
 }
 
@@ -679,7 +679,7 @@ pub fn apply_unified(
             }
         } else if let Some(v) = &l.label
             && v.get("Type").and_then(Value::as_i64) == Some(2)
-            && let Ok(g) = serde_json::from_value::<ContactGroup>(v.clone())
+            && let Ok(g) = crate::lenient::from_value::<ContactGroup>(v.clone())
         {
             state.groups.insert(g.id.clone(), g);
         }

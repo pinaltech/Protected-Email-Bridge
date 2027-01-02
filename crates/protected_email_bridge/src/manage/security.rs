@@ -28,7 +28,7 @@ pub fn advise_against_reset(user: &User, settings: &UserSettings) -> bool {
 pub fn settings_of(v: &Value) -> Option<UserSettings> {
     v.get("UserSettings")
         .cloned()
-        .and_then(|s| serde_json::from_value(s).ok())
+        .and_then(|s| crate::lenient::from_value(s).ok())
 }
 
 /// `GET /core/v4/settings`.
@@ -508,7 +508,9 @@ pub fn auth_event_name(code: i64) -> &'static str {
 
 /// `GET /core/v4/logs/auth`, every page (§17.3.1).
 pub async fn auth_log(api: &ApiClient) -> Result<Vec<AuthLog>> {
-    super::fetch_paged(api, Request::get("/core/v4/logs/auth"), "Logs").await
+    let all: Vec<serde_json::Value> =
+        super::fetch_paged(api, Request::get("/core/v4/logs/auth"), "Logs").await?;
+    Ok(crate::lenient::list(Some(&all.into())).0)
 }
 
 /// `DELETE /core/v4/logs/auth`.

@@ -139,7 +139,7 @@ pub fn validate_simple(v: &Value) -> Result<SimpleFilter> {
             return Err(bad("a condition without Values"));
         }
     }
-    let f: SimpleFilter = serde_json::from_value(v.clone()).map_err(|e| bad(&e.to_string()))?;
+    let f: SimpleFilter = crate::lenient::from_value(v.clone()).map_err(|e| bad(&e.to_string()))?;
     if !matches!(f.operator.value.as_str(), "all" | "any") {
         return Err(bad("Operator must be all or any"));
     }

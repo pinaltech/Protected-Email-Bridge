@@ -229,7 +229,7 @@ pub fn parse_response(v: &Value) -> Result<Vec<OpResult>> {
             event: resp
                 .get("Event")
                 .filter(|e| !e.is_null())
-                .map(|e| serde_json::from_value(e.clone()))
+                .map(|e| crate::lenient::from_value(e.clone()))
                 .transpose()?,
             error: resp
                 .get("Error")

@@ -357,7 +357,7 @@ pub async fn emergency_sign_in(
         .source_email
         .as_deref()
         .ok_or_else(|| Error::Invalid("incoming access without SourceEmail".into()))?;
-    let r: DelegatedAuth = serde_json::from_value(
+    let r: DelegatedAuth = crate::lenient::from_value(
         get_json(api, Request::post(crate::util::api_path!("/account/v1/access/{}/auth", access.id))).await?,
     )?;
     let source_keys = verified_public_keys(api, kt, source_email, false).await?;
@@ -476,7 +476,7 @@ pub struct RecoveryKeys {
 }
 
 pub async fn recovery_keys(api: &ApiClient, id: &str) -> Result<RecoveryKeys> {
-    Ok(serde_json::from_value(get_json(api, Request::get(crate::util::api_path!("/account/v1/access/{}/keys", id))).await?)?)
+    Ok(crate::lenient::from_value(get_json(api, Request::get(crate::util::api_path!("/account/v1/access/{}/keys", id))).await?)?)
 }
 
 /// Recovered user keys, ready for reactivation.
@@ -573,7 +573,7 @@ pub async fn reactivate_recovered(
 
 /// The JSON shape of a delegated access, for change-log consumers.
 pub fn parse(v: &Value) -> Result<DelegatedAccess> {
-    Ok(serde_json::from_value(v.clone())?)
+    Ok(crate::lenient::from_value(v.clone())?)
 }
 
 #[cfg(test)]

@@ -34,7 +34,7 @@ pub async fn challenge(api: &ApiClient, method: &str, token: &str) -> Result<Own
         Request::get(crate::util::api_path!("/core/v4/verification/{}/{}", method, token)),
     )
     .await?;
-    Ok(serde_json::from_value(v)?)
+    Ok(crate::lenient::from_value(v)?)
 }
 
 /// Step 2: send (or re-send) a one-time code to the destination.

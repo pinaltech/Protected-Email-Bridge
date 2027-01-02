@@ -605,7 +605,7 @@ impl ApiClient {
             .await?;
         let v: Value = raw.json()?;
         check_code(&v)?;
-        let r: R = serde_json::from_value(v)?;
+        let r: R = crate::lenient::from_value(v)?;
         let mut out: Vec<Result<String>> = (0..reqs.len())
             .map(|_| Err(Error::Other("no import response for message".into())))
             .collect();

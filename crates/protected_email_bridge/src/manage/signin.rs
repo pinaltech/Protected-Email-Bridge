@@ -254,7 +254,7 @@ pub async fn password_auth_with(
         let req = super::session::authenticating(api, Request::post("/auth/v4").json(Value::Object(fields))).await;
         match get_json(api, req).await {
             Ok(r) => {
-                let auth: AuthResponseExt = serde_json::from_value(r)?;
+                let auth: AuthResponseExt = crate::lenient::from_value(r)?;
                 srp::verify_server_proof(&m2, &auth.server_proof)?;
                 api.set_tokens(auth.tokens()).await;
                 return Ok(PasswordAuth {

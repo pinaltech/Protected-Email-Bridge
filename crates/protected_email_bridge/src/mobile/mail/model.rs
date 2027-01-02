@@ -120,11 +120,12 @@ pub fn is_exclusive(id: &str, labels: &BTreeMap<String, Label>) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Sender {
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub address: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub name: String,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub bimi_selector: Option<String>,
     #[serde(default, deserialize_with = "flex_bool")]
     pub display_sender_image: bool,
@@ -143,12 +144,13 @@ impl Sender {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Recipient {
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub address: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub name: String,
     /// The contact-group path when added through a group.
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub group: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -343,17 +345,17 @@ pub struct MessageMetadata {
     pub label_ids: Vec<String>,
     #[serde(rename = "ExternalID", default, deserialize_with = "null_string")]
     pub external_id: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub subject: String,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub sender: Sender,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub to_list: Vec<Recipient>,
-    #[serde(rename = "CCList", default, deserialize_with = "null_default")]
+    #[serde(rename = "CCList", default, deserialize_with = "crate::lenient::null_field")]
     pub cc_list: Vec<Recipient>,
-    #[serde(rename = "BCCList", default, deserialize_with = "null_default")]
+    #[serde(rename = "BCCList", default, deserialize_with = "crate::lenient::null_field")]
     pub bcc_list: Vec<Recipient>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub reply_tos: Vec<Sender>,
     #[serde(default, deserialize_with = "flex_u64")]
     pub flags: u64,
@@ -375,7 +377,7 @@ pub struct MessageMetadata {
     pub snooze_time: i64,
     #[serde(default, deserialize_with = "flex_i64")]
     pub expiration_time: i64,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub attachments_metadata: Vec<AttachmentMetadata>,
     /// MIME type → `{"attachment"?: I, "inline"?: I}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,13 +422,13 @@ impl MessageMetadata {
 pub struct MessageAttachment {
     #[serde(rename = "ID")]
     pub id: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub name: String,
     #[serde(default, deserialize_with = "flex_i64")]
     pub size: i64,
-    #[serde(rename = "MIMEType", default, deserialize_with = "null_string")]
+    #[serde(rename = "MIMEType", default, deserialize_with = "crate::lenient::field")]
     pub mime_type: String,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub disposition: String,
     #[serde(default, deserialize_with = "null_string")]
     pub key_packets: String,
@@ -434,7 +436,7 @@ pub struct MessageAttachment {
     pub signature: Option<String>,
     #[serde(default)]
     pub enc_signature: Option<String>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub headers: Map<String, Value>,
 }
 
@@ -471,6 +473,7 @@ pub struct AttachmentDetails {
     #[serde(rename = "ContentID", default)]
     pub content_id: Option<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub sender: Option<Sender>,
     #[serde(default, deserialize_with = "flex_bool")]
     pub is_auto_forwardee: bool,
@@ -482,17 +485,18 @@ pub struct AttachmentDetails {
 pub struct Message {
     #[serde(flatten)]
     pub metadata: MessageMetadata,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub header: String,
     #[serde(default)]
     pub parsed_headers: ParsedHeaders,
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub body: String,
-    #[serde(rename = "MIMEType", default, deserialize_with = "null_string")]
+    #[serde(rename = "MIMEType", default, deserialize_with = "crate::lenient::field")]
     pub mime_type: String,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub attachments: Vec<MessageAttachment>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub reply_to: Option<Sender>,
     /// Draft / password-protected message fields (§16.5.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -509,7 +513,7 @@ pub struct Message {
 fn eo_recipient<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Recipient>, D::Error> {
     Ok(match Value::deserialize(d)? {
         Value::String(a) if !a.is_empty() => Some(Recipient::new("", &a)),
-        v @ Value::Object(_) => serde_json::from_value(v).ok(),
+        v @ Value::Object(_) => crate::lenient::from_value(v).ok(),
         _ => None,
     })
 }
@@ -592,7 +596,7 @@ fn d_2() -> i64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MailSettings {
-    #[serde(default, deserialize_with = "null_string")]
+    #[serde(default, deserialize_with = "crate::lenient::field")]
     pub display_name: String,
     #[serde(default, deserialize_with = "null_string")]
     pub signature: String,
@@ -647,6 +651,7 @@ pub struct MailSettings {
     #[serde(default, deserialize_with = "flex_opt_i64")]
     pub auto_delete_spam_and_trash_days: Option<i64>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub mobile_settings: Option<MobileSettings>,
     /// Client preferences with no protocol effect (`ConfirmLink`,
     /// `SwipeLeft`, `PromptPin`, …) and deployment-named properties,
@@ -657,7 +662,7 @@ pub struct MailSettings {
 
 impl Default for MailSettings {
     fn default() -> Self {
-        serde_json::from_value(Value::Object(Map::new())).expect("defaults")
+        crate::lenient::from_value(Value::Object(Map::new())).expect("defaults")
     }
 }
 

@@ -154,7 +154,7 @@ pub async fn set_track_settings(
         })),
     )
     .await?;
-    Ok(serde_json::from_value(v)?)
+    Ok(crate::lenient::from_value(v)?)
 }
 
 /// `POST …/participants/{participantUUID}/remove` (host): ends the

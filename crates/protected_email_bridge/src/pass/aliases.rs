@@ -120,9 +120,9 @@ impl VaultClient {
         )
         .await?;
         let a: ItemRevision =
-            serde_json::from_value(v.pointer("/Bundle/Alias").cloned().unwrap_or_default())?;
+            crate::lenient::from_value(v.pointer("/Bundle/Alias").cloned().unwrap_or_default())?;
         let i: ItemRevision =
-            serde_json::from_value(v.pointer("/Bundle/Item").cloned().unwrap_or_default())?;
+            crate::lenient::from_value(v.pointer("/Bundle/Item").cloned().unwrap_or_default())?;
         self.open_items(share_id, vec![a.clone(), i.clone()])?;
         Ok((a, i))
     }
@@ -189,7 +189,7 @@ impl VaultClient {
                 .pointer("/Revisions/RevisionsData")
                 .filter(|r| !r.is_null())
             {
-                let revs: Vec<ItemRevision> = serde_json::from_value(r.clone())?;
+                let revs: Vec<ItemRevision> = crate::lenient::from_value(r.clone())?;
                 n += revs.len();
                 self.open_items(share_id, revs)?;
             }
@@ -509,7 +509,7 @@ pub async fn custom_domains(api: &ApiClient) -> Result<Vec<Value>> {
         }
         let v = get_json(api, r).await?;
         let page: Vec<Value> = match v.pointer("/CustomDomains/Domains") {
-            Some(d) if !d.is_null() => serde_json::from_value(d.clone())?,
+            Some(d) if !d.is_null() => crate::lenient::from_value(d.clone())?,
             _ => Vec::new(),
         };
         let total = v

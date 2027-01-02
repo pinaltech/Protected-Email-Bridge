@@ -283,7 +283,7 @@ pub async fn claimed_address_fallback_with(
         let req = authenticating(api, Request::post("/auth/v4").json(Value::Object(body))).await;
         match get_json(api, req).await {
             Ok(v) => {
-                let r: AuthResponseExt = serde_json::from_value(v)?;
+                let r: AuthResponseExt = crate::lenient::from_value(v)?;
                 srp::verify_server_proof(&m2, &r.server_proof)?;
                 api.set_tokens(r.tokens()).await;
                 return Ok(r);
@@ -352,7 +352,7 @@ pub async fn complete_sso_with(
             .json(Value::Object(body)),
     )
     .await?;
-    let mut r: AuthResponseExt = serde_json::from_value(v)?;
+    let mut r: AuthResponseExt = crate::lenient::from_value(v)?;
     if r.uid.is_empty() {
         r.uid = handback.uid.clone();
     }
@@ -376,7 +376,7 @@ pub async fn jwt_session(
         body["ClientSecret"] = json!(s);
     }
     let r: AuthResponseExt =
-        serde_json::from_value(get_json(api, Request::post("/auth/v4/jwt").unauthenticated().json(body)).await?)?;
+        crate::lenient::from_value(get_json(api, Request::post("/auth/v4/jwt").unauthenticated().json(body)).await?)?;
     api.set_tokens(r.tokens()).await;
     Ok(r)
 }
@@ -984,7 +984,7 @@ pub async fn refresh_tokens(api: &ApiClient) -> Result<RefreshResponse> {
             })),
     )
     .await?;
-    let r: RefreshResponse = serde_json::from_value(v)?;
+    let r: RefreshResponse = crate::lenient::from_value(v)?;
     api.set_tokens(SessionTokens {
         uid: if r.uid.is_empty() { t.uid } else { r.uid.clone() },
         access_token: r.access_token.clone(),
@@ -1023,7 +1023,7 @@ pub async fn anonymous_web_session_with(
         req = req.json(Value::Object(b));
     }
     let v = get_json(api, req).await?;
-    let r: AuthResponseExt = serde_json::from_value(v)?;
+    let r: AuthResponseExt = crate::lenient::from_value(v)?;
     api.set_tokens(r.tokens()).await;
     Ok(r)
 }

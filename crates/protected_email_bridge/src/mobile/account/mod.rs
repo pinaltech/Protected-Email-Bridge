@@ -167,7 +167,7 @@ impl LoginFlow {
             Request::post("/auth/v4").unauthenticated().json(body),
         )
         .await?;
-        let auth: AuthResponse = serde_json::from_value(v)?;
+        let auth: AuthResponse = crate::lenient::from_value(v)?;
         srp::verify_server_proof(&proofs.expected_server_proof, &auth.server_proof)?;
         self.api
             .set_tokens(SessionTokens {

@@ -181,13 +181,13 @@ pub struct CalendarEvent {
     pub calendar_id: String,
     #[serde(rename = "AddressID", default)]
     pub address_id: Option<String>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub shared_events: Vec<Part>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub calendar_events: Vec<Part>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub attendees_events: Vec<Part>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "crate::lenient::null_field")]
     pub attendees: Vec<Attendee>,
     #[serde(default)]
     pub shared_key_packet: Option<String>,
@@ -195,8 +195,10 @@ pub struct CalendarEvent {
     pub address_key_packet: Option<String>,
     /// `None` = use the calendar defaults.
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub notifications: Option<Vec<Notification>>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::lenient::field")]
     pub color: Option<String>,
     #[serde(default, deserialize_with = "flex_i64")]
     pub start_time: i64,
@@ -250,7 +252,7 @@ pub fn personal_body(color: Option<&str>, notifications: &NotificationsUpdate) -
 
 /// `GET /calendar/v1/{calendarID}/bootstrap`.
 pub async fn get_bootstrap(api: &ApiClient, calendar_id: &str) -> Result<Bootstrap> {
-    Ok(serde_json::from_value(
+    Ok(crate::lenient::from_value(
         get_json(
             api,
             Request::get(crate::util::api_path!("/calendar/v1/{}/bootstrap", calendar_id)),

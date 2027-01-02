@@ -232,15 +232,8 @@ impl ApiClient {
 
     /// `GET /auth/v4/sessions`.
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
-        #[derive(Deserialize)]
-        struct R {
-            #[serde(rename = "Sessions", default)]
-            sessions: Vec<SessionInfo>,
-        }
-        Ok(self
-            .send_json::<R>(Request::get("/auth/v4/sessions"))
-            .await?
-            .sessions)
+        let v: Value = self.send_json(Request::get("/auth/v4/sessions")).await?;
+        Ok(crate::lenient::list(v.get("Sessions")).0)
     }
 
     /// `DELETE /auth/v4/sessions/{uid}`.
