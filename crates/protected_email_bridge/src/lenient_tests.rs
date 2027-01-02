@@ -241,6 +241,9 @@ fn ids_tokens_and_keys_stay_strict() {
     for other in [json!(null), json!(5)] {
         assert!(from_value::<SessionInfo>(json!({ "UID": other })).is_err(), "{other}");
     }
+    // Version 0 is the oldest password hash, never what a `null` means.
+    let info = json!({"Version": null, "Modulus": "m", "ServerEphemeral": "e", "SRPSession": "s"});
+    assert!(from_value::<crate::api::auth::AuthInfo>(info).is_err());
     // Inside a list of keys, and in a signed part, nothing is turned into anything.
     #[derive(serde::Deserialize, Default)]
     #[serde(rename_all = "PascalCase", default)]

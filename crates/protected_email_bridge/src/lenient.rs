@@ -74,7 +74,8 @@ fn strict(name: &str) -> bool {
     ];
     n.ends_with("id")
         || n.ends_with("ids")
-        || matches!(n.as_str(), "sign" | "recipienttype" | "srpsession" | "hash")
+        // `version` says how a password is hashed and what a key is.
+        || matches!(n.as_str(), "sign" | "recipienttype" | "srpsession" | "hash" | "version")
         || PARTS.iter().any(|p| n.contains(p))
 }
 
